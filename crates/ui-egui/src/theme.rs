@@ -1015,6 +1015,16 @@ pub fn mono(size: f32) -> FontId {
     FontId::monospace(size)
 }
 
+/// Soft drop shadow for a floating panel.
+///
+/// epaint blurs a rect inwards from its outline, so a shadow drawn at the frame rect leaves only
+/// a hard line around it. Expanding the caster by half the blur makes the fade run outwards and
+/// gives a real, soft penumbra; the alpha is the panel's share of the theme shadow.
+pub fn floating_shadow(t: &Tokens, offset_y: i8, blur: u8, strength: f32) -> egui::Shadow {
+    egui::Shadow { offset: [0, offset_y], blur, spread: blur / 2, color: t.shadow.linear_multiply(strength) }
+}
+
+
 /// Apply a theme to egui's global style and publish its tokens.
 pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
     // Keep native windows at SystemDefault so macOS continues reporting OS appearance changes,
@@ -1035,7 +1045,7 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
     v.error_fg_color = t.danger;
     v.window_corner_radius = CornerRadius::same(t.radius_lg as u8);
     v.menu_corner_radius = CornerRadius::same(t.radius as u8);
-    v.window_shadow = egui::Shadow { offset: [0, 10], blur: 32, spread: 0, color: t.shadow };
+    v.window_shadow = floating_shadow(&t, 10, 32, 0.25);
     v.popup_shadow = egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: t.shadow };
     v.selection.bg_fill = if t.bevel || t.pro { t.accent } else { t.accent_soft };
     v.selection.stroke = Stroke::new(1.0, t.accent_text);

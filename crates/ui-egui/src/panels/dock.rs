@@ -11,7 +11,7 @@ use super::{PhotocraftApp, Stroke, Tokens, icons, pos2};
 /// docking layout, with the icon rail at the window's end edge in the Studio themes.
 pub fn dock_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    if app.ui.panels.rail && !t.pro {
+    if app.ui.panels.rail && !t.pro && app.ui.rail_float.is_none() {
         rail(app, ui, &t);
     }
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| crate::panel_docking::show(app, ui));
@@ -28,7 +28,7 @@ pub fn dock_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("dock-edge-rendered-frame"), frame));
     let t = Tokens::get(ui.ctx());
     let (rail_w, _) = rail_widths(t.pro);
-    let rail_shown = app.ui.panels.rail;
+    let rail_shown = app.ui.panels.rail && app.ui.rail_float.is_none();
     let rw = if rail_shown { rail_w } else { 0.0 };
     let content = ui.available_rect_before_wrap();
     let range = crate::panels::dock_width_range(content.width());
@@ -53,7 +53,7 @@ pub fn dock_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     let rect = ui.max_rect();
                     let inner = rect.shrink2(egui::vec2(4.0, 8.0));
                     let mut rail_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-                    rail_body(app, &mut rail_ui, &t);
+                    rail_body(app, &mut rail_ui, &t, false);
                 },
             );
         }
@@ -140,7 +140,7 @@ pub fn dock_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     ui.allocate_rect(rail_rect, egui::Sense::hover());
                     let inner = rail_rect.shrink2(egui::vec2(4.0, 8.0));
                     let mut rail_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-                    rail_body(app, &mut rail_ui, &t);
+                    rail_body(app, &mut rail_ui, &t, false);
                     if crate::direction::is_rtl() {
                         dock_rect.max.x = rail_rect.left();
                     } else {
@@ -158,35 +158,28 @@ pub fn dock_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 let dock_edge = if crate::direction::is_rtl() { dock_rect.right() } else { dock_rect.left() };
                 let cover = egui::Rect::from_min_max(egui::pos2(dock_edge - 1.0, dock_rect.top()), egui::pos2(dock_edge + 1.0, dock_rect.bottom()));
                 let _ = ui.interact(cover, egui::Id::unique("dock-content-edge"), egui::Sense::click_and_drag());
-                // The panel's inner edge (between the toolbox and the rail) is the resize handle.
+                // The panel's inner edge (between the toolbox and the rail): a grip that floats the
+                // whole right panel, dock column and rail together, the same gesture as the rail grip.
                 let panel_rect = ui.max_rect();
                 let panel_edge = if crate::direction::is_rtl() { panel_rect.right() } else { panel_rect.left() };
                 let handle = egui::Rect::from_min_max(egui::pos2(panel_edge - 4.0, panel_rect.top()), egui::pos2(panel_edge + 4.0, panel_rect.bottom()));
-                // A locked workspace, an empty dock (nothing to resize), a modal dialog or a disabled
-                // UI leaves the handle inert.
+                // A locked workspace, an empty dock, a modal dialog or a disabled UI leaves the grip inert.
                 let sense = if resizable { egui::Sense::drag() } else { egui::Sense::hover() };
                 let response = ui.interact(handle, egui::Id::unique("dock-edge-handle"), sense);
                 // The bar is always visible, on the foreground layer so no panel, rail or dock
                 // content can hide it; it brightens under the pointer.
                 let active = resizable && (response.hovered() || response.dragged());
                 if active {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                 }
                 let line = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("dock-edge-line"));
-                // The theme's separator colour at rest, the accent while the edge is hovered or
-                // dragged: a dark divider that lights up, not a permanently lit bar.
-                let color = if active { t.accent } else { t.separator };
-                ui.ctx().layer_painter(line).vline(panel_edge, panel_rect.y_range(), Stroke::new(1.0, color));
-                if response.drag_started() {
-                    let start_x = response.interact_pointer_pos().map_or(panel_edge, |pos| pos.x);
-                    ui.ctx().data_mut(|d| d.insert_temp(drag_id, (start_x, panel_w, generation)));
+                // The resize edge is an affordance, not a permanent rule: an idle full-height line
+                // reads as a stray panel border when the rail and the big panel are both floating.
+                // Draw it only while the edge is hovered or dragged, and light it in the accent.
+                if active {
+                    ui.ctx().layer_painter(line).vline(panel_edge, panel_rect.y_range(), Stroke::new(1.0, t.accent));
                 }
-                if response.dragged() {
-                    ui.ctx().request_repaint();
-                }
-                if response.drag_stopped() {
-                    ui.ctx().data_mut(|d| d.remove::<(f32, f32, u64)>(drag_id));
-                }
+                grip_whole_panel(app, ui, egui::Id::unique("dock-edge-handle"), &response);
             },
         );
     crate::panel_docking::record::dock_panel_rect(ui.ctx(), panel.response.rect);
@@ -223,7 +216,7 @@ pub(crate) fn dock_panel_rect(ctx: &egui::Context) -> egui::Rect {
 pub(crate) fn canvas_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let backdrop = if app.ui.view.hides_chrome() { egui::Color32::BLACK } else { crate::prefs_ui::pasteboard_color(app).unwrap_or(t.canvas) };
-    if app.ui.panels.rail && t.pro {
+    if app.ui.panels.rail && t.pro && app.ui.rail_float.is_none() {
         rail(app, ui, &t);
     }
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(backdrop)).show(ui, |ui| {
@@ -237,8 +230,33 @@ pub(crate) fn canvas_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 }
 
 /// The icon rail's width and its buttons' size, in points.
-fn rail_widths(pro: bool) -> (f32, f32) {
+pub(crate) fn rail_widths(pro: bool) -> (f32, f32) {
     if pro { (36.0, 28.0) } else { (44.0, 32.0) }
+}
+
+/// Shared whole-panel grip drag: on press the end dock column floats out as one window; while the
+/// button stays held the window follows the pointer every frame; on release it stays where it was
+/// dropped. The grip widget keeps the gesture; this only stages the float start and applies the
+/// follow-through [`crate::panel_docking::rail_float_move`].
+fn grip_whole_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: egui::Id, response: &egui::Response) {
+    let record_id = id.with("whole-panel-float");
+    if response.drag_started()
+        && let Some(at) = response.interact_pointer_pos()
+    {
+        if let Some(panel) = crate::panel_docking::rail_float_start(app, at) {
+            ui.ctx().data_mut(|data| data.insert_temp(record_id, (panel, at)));
+        }
+    }
+    if response.dragged()
+        && let Some(pointer) = response.interact_pointer_pos()
+        && let Some((panel, origin)) = ui.ctx().data(|d| d.get_temp::<(String, egui::Pos2)>(record_id))
+    {
+        crate::panel_docking::rail_float_move(app, &panel, origin, pointer);
+        ui.ctx().request_repaint();
+    }
+    if response.drag_stopped() {
+        ui.ctx().data_mut(|data| data.remove::<(String, egui::Pos2)>(record_id));
+    }
 }
 
 /// Narrow icon rail, unless an embedding app hides it: shows, expands or collapses panel groups.
@@ -248,19 +266,32 @@ fn rail(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) {
         .resizable(false)
         .exact_size(rw)
         .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(4, 8)))
-        .show(ui, |ui| rail_body(app, ui, t));
+        .show(ui, |ui| rail_body(app, ui, t, false));
+}
+
+/// How many group buttons the rail shows in its current mode: once a customized layout holds a
+/// group inside the big panel, that group keeps no rail button.
+fn rail_entry_count(app: &PhotocraftApp) -> usize {
+    use crate::dock::Group;
+    let customized = app.ui.docking.is_some();
+    [Group::Properties, Group::Navigator, Group::Color, Group::Layers, Group::History, Group::Brushes]
+        .into_iter()
+        .filter(|group| !customized || crate::panel_docking::rail_group_independent(app, *group))
+        .count()
 }
 
 /// The rail's buttons, without the panel that normally holds them.
-fn rail_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) {
-    let customized = app.ui.docking.is_some();
+fn rail_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens, native: bool) {    let customized = app.ui.docking.is_some();
     let p = app.ui.panels.clone();
     let (_, rb) = rail_widths(t.pro);
-    // The separator is on the canvas side, inside the rail's inset.
-    let r = ui.max_rect();
-    let x = if crate::direction::is_rtl() { r.right() } else { r.left() };
-    ui.painter().line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, t.separator));
     ui.spacing_mut().item_spacing.y = 4.0;
+    // The rail's grip sits at its top: a capsule that says it can be grabbed, level with the
+    // panel's tab strip. Dragging it tears the rail itself out of the window edge as its own
+    // floating strip; the big right panel has a separate handle. The band is allocated first and
+    // its drag is registered after it, so no sibling handle drawn earlier can take the press.
+    let band = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 28.0));
+    ui.allocate_rect(band, egui::Sense::hover());
+    rail_grip(app, ui, band, rb, t, native);
     use crate::dock::Group;
     let entries: [(&str, &str, Group); 6] = [
         ("sliders-horizontal", tl!("Properties"), Group::Properties),
@@ -271,17 +302,156 @@ fn rail_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) {
         ("brush", tl!("Brushes"), Group::Brushes),
     ];
     for (icon, name, g) in entries {
+        // The big panel's own tab strips switch the groups it holds, so the rail keeps only the
+        // panels that are not there: the independent ones, floated out of the dock's column.
+        if customized && !crate::panel_docking::rail_group_independent(app, g) {
+            continue;
+        }
         // Studio floats Properties outside the dock.
         let docked = t.pro || g != Group::Properties;
         let on = if customized { crate::panel_docking::rail_on(app, g) } else { g.shown(&p) && !(docked && app.ui.dock.is_collapsed(g)) };
         if icons::rail_button(ui, icon, rb, on, name).clicked() {
             if customized {
-                crate::panel_docking::rail_click(app, g);
+                crate::panel_docking::rail_independent_click(app, g);
             } else {
                 crate::dock::rail_click(app, g, docked);
             }
         }
     }
+}
+
+/// The rail's top capsule: while the rail is docked a drag tears the rail itself out as its own
+/// floating strip; once floating the same capsule moves that strip. It never floats the big
+/// right panel, which has its own handle.
+fn rail_grip(app: &mut PhotocraftApp, ui: &mut egui::Ui, band: egui::Rect, rw: f32, t: &Tokens, native: bool) {
+    let grip = ui.interact(band, egui::Id::unique("rail-drag-band"), egui::Sense::drag());
+    let active = grip.hovered() || grip.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(if grip.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+    }
+    crate::panels::toolbar::grip_handle(ui, band, t, active);
+    let grip = grip.on_hover_text(tl!("Drag panels"));
+    if app.ui.rail_float.is_some() {
+        if native {
+            // The window manager's own move loop (see `options_bar::grip_move`): from the press
+            // until the button is let go the strip is the manager's, at the compositor's rate —
+            // it needs none of this app's frames, so no slow frame can make it trail the hand.
+            let pressed = ui.ctx().input(|i| i.pointer.primary_pressed()) && (grip.hovered() || grip.is_pointer_button_down_on());
+            match crate::panels::options_bar::grip_move(pressed, ui.ctx(), tl!("Tool rail"), "rail-float-move", app.ui.rail_float.as_mut()) {
+                crate::panels::options_bar::GripMove::Manager => return,
+                crate::panels::options_bar::GripMove::Ours => {}
+            }
+            // Platforms without that loop: keep the grabbed point under the screen cursor.
+            if grip.drag_started() {
+                let grab = ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(band.center());
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("rail-native-grab"), grab));
+            }
+            if grip.dragged() {
+                let grab = ui.ctx().data(|d| d.get_temp::<egui::Pos2>(egui::Id::new("rail-native-grab"))).unwrap_or(band.center());
+                let outer = ui.ctx().input(|i| i.viewport().outer_rect.map(|r| r.min));
+                let local = ui.ctx().input(|i| i.pointer.latest_pos());
+                if let (Some(outer), Some(local)) = (outer, local)
+                    && let Some(rect) = app.ui.rail_float.as_mut()
+                {
+                    rect[0] = outer.x + local.x - grab.x;
+                    rect[1] = outer.y + local.y - grab.y;
+                }
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        if grip.dragged() {
+            let delta = ui.ctx().input(|i| i.pointer.delta());
+            let screen = ui.ctx().content_rect();
+            if let Some(rect) = app.ui.rail_float.as_mut() {
+                rect[0] = (rect[0] + delta.x).clamp(screen.left() - rect[2] + 90.0, screen.right() - 90.0);
+                rect[1] = (rect[1] + delta.y).clamp(screen.top(), (screen.bottom() - 40.0).max(screen.top()));
+            }
+            ui.ctx().request_repaint();
+        }
+        return;
+    }
+    if grip.drag_started()
+        && let Some(pointer) = grip.interact_pointer_pos()
+    {
+        let offset = pointer - band.min;
+        let screen = ui.ctx().content_rect();
+        let origin = ui.ctx().input(|i| i.viewport().outer_rect.map(|r| r.min)).unwrap_or_default();
+        let height = (screen.height() - 80.0).max(300.0);
+        let x = (origin.x + pointer.x - offset.x - 4.0)
+            .clamp(origin.x + screen.left() - rw + 90.0, origin.x + screen.right() - 90.0);
+        let y = (origin.y + pointer.y - offset.y - 8.0)
+            .clamp(origin.y + screen.top(), (origin.y + screen.bottom() - 40.0).max(origin.y + screen.top()));
+        let rect = [x, y, rw, height];
+        app.ui.rail_float = Some(rect);
+        ui.ctx().data_mut(|d| d.insert_temp(rail_float_drag_id(), (pointer, rect)));
+    }
+}
+
+fn rail_float_drag_id() -> egui::Id {
+    egui::Id::unique("rail-float-drag")
+}
+
+/// After the rail's grip press has detached it, keep the new strip under the pointer for the rest
+/// of that drag: the docked grip it started on is gone, so no widget reports `dragged`.
+fn follow_rail_float(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let Some((origin, start)) = ctx.data(|d| d.get_temp::<(egui::Pos2, [f32; 4])>(rail_float_drag_id())) else { return };
+    if !ctx.input(|i| i.pointer.any_down()) {
+        ctx.data_mut(|d| d.remove::<(egui::Pos2, [f32; 4])>(rail_float_drag_id()));
+        return;
+    }
+    let Some(pointer) = ctx.input(|i| i.pointer.latest_pos()) else { return };
+    if let Some(rect) = app.ui.rail_float.as_mut() {
+        rect[0] = start[0] + (pointer.x - origin.x);
+        rect[1] = start[1] + (pointer.y - origin.y);
+    }
+    ctx.request_repaint();
+}
+
+/// The icon rail as its own floating strip when [`PhotocraftApp`] has torn it out of the dock's
+/// edge (`UiState::rail_float`). A native viewport, so the strip can live outside the editor
+/// window; the capsule grip hands the drag to the OS window system.
+pub(crate) fn floating_rail(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    let Some([x, y, w, _]) = app.ui.rail_float else { return };
+    let t = Tokens::get(ui.ctx());
+    let (rw, rb) = rail_widths(t.pro);
+    let ctx = ui.ctx().clone();
+    let screen = ctx.content_rect();
+    let width = if w > 0.0 { w } else { rw };
+    // Contents, not a remembered height: the grip band plus one box per visible group.
+    let height = 16.0 + 28.0 + rail_entry_count(app) as f32 * (rb + 4.0);
+    let height = height.clamp(120.0, (screen.height() - 8.0).max(120.0));
+    // The saved place is the strip's outer corner in screen points.
+    let mut builder = egui::ViewportBuilder::default()
+        .with_title(tl!("Tool rail"))
+        .with_inner_size([width, height])
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_taskbar(false)
+        .with_window_level(super::options_bar::floating_level(&ctx));
+    if let Some(pos) = super::options_bar::strip_position(&ctx, [x, y]) {
+        builder = builder.with_position(pos);
+    }
+    let viewport = egui::ViewportId::from_hash_of("floating-rail-native");
+    ctx.show_viewport_immediate(viewport, builder, |ui, class| {
+        let native = !matches!(class, egui::ViewportClass::EmbeddedWindow);
+        let t = Tokens::get(ui.ctx());
+        let frame = egui::Frame::NONE
+            .fill(t.chrome)
+            .stroke(super::options_bar::floating_edge(&t, ui.ctx()))
+            .corner_radius(egui::CornerRadius::same(t.radius_lg as u8))
+            .inner_margin(egui::Margin::symmetric(4, 8));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            ui.set_width((width - 8.0).max(0.0));
+            rail_body(app, ui, &t, native);
+        });
+        // Only a real move updates the strip's place, and only its position: the size belongs to
+        // the builder (reading the outer size back made the window grow every frame). One writer
+        // only: the builder sends the move when the saved place changes. The old "put it back"
+        // command raced the builder's own move every frame of a drag — the two fought over the
+        // window, which is what shook it under the hand.
+        let _ = native;
+    });
 }
 
 /// The dock's narrowest width (points). It is the right dock, on the left in a right-to-left UI.

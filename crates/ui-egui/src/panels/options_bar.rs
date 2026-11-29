@@ -4,6 +4,7 @@ use super::brush_controls::{
 use super::properties::{select_and_mask_button, selection_mode_buttons};
 use super::{BlendMode, Color32, PhotocraftApp, RichText, Sense, Tokens, Tool, Value, icons, json, starts_blend_group, widgets};
 use photocraft_paint::BrushSettings;
+use egui::vec2;
 
 // Custom controls also need to bring keyboard focus into a scroll viewport.
 pub(super) fn reveal_focused_control(ui: &egui::Ui) {
@@ -41,6 +42,62 @@ pub(super) fn options_bar_height(pro: bool, narrow: bool) -> f32 {
     }
 }
 
+/// The leading grab band of the floating bar, and the padding between its frame and contents.
+const GRIP_W: f32 = 16.0;
+const FLOAT_PAD: f32 = 8.0;
+
+/// The level a floating tool window takes: above its own application's windows while that
+/// application is active, behind other applications' windows while it is not. A normal-level
+/// window raised while another application is in front would land in front of it too (egui
+/// raises by toggling the level), so an inactive window goes to the bottom instead.
+pub(crate) fn floating_level(ctx: &egui::Context) -> egui::WindowLevel {
+    let active = app_active(ctx);
+    if active {
+        egui::WindowLevel::AlwaysOnTop
+    } else if cfg!(target_os = "windows") {
+        egui::WindowLevel::AlwaysOnBottom
+    } else {
+        egui::WindowLevel::Normal
+    }
+}
+
+/// Whether the application is the active one: its own window or any of its tool windows has
+/// focus. The floating windows draw their edge in a dimmed, semi-transparent black while it is
+/// not, so a strip that has lost the foreground reads as inactive instead of wearing a bright
+/// white outline over whatever window is in front.
+pub(crate) fn app_active(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.focused || i.raw.viewports.values().any(|v| v.focused == Some(true)))
+}
+
+/// The edge of a floating strip: the theme's card border while the application is active, a
+/// semi-transparent black while it is not.
+pub(crate) fn floating_edge(t: &Tokens, ctx: &egui::Context) -> egui::Stroke {
+    if app_active(ctx) {
+        egui::Stroke::new(1.0, t.card_border)
+    } else {
+        egui::Stroke::new(1.0, egui::Color32::from_black_alpha(96))
+    }
+}
+
+/// Where the measured width of the bar's controls is kept: the floating bar is exactly as wide
+/// as what it stands, so the docked bar measures it and the torn-out one uses it next frame.
+fn options_content_id() -> egui::Id {
+    egui::Id::new("options-content-width")
+}
+
+/// Keeps the measured width for the floating bar's next frame. A sub-point difference is not a
+/// resize: forwarding it would resize the OS window every frame and shake it.
+fn remember_options_content(ctx: &egui::Context, width: f32) {
+    if !width.is_finite() || width <= 0.0 {
+        return;
+    }
+    let previous = ctx.data(|d| d.get_temp::<f32>(options_content_id()));
+    if previous.is_some_and(|p| (p - width).abs() <= 1.0) {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(options_content_id(), width));
+}
+
 /// The tools the options bar stands side by side: the whole toolbar slot the active tool belongs
 /// to, in the toolbar's own order (hidden tools left out), or the tool alone when it sits in none.
 fn tool_group(app: &PhotocraftApp) -> Vec<Tool> {
@@ -54,16 +111,260 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     crate::eraser_ui::alert_for_a_field_gone(app, ui.ctx());
     let t = Tokens::get(ui.ctx());
     let narrow = app.session.prefs().workspace.narrow_options_bar();
+    follow_options_drag(app, ui.ctx());
+    if let Some([x, y, ..]) = app.ui.options_float {
+        floating_options_bar(app, ui, &t, narrow, x, y);
+        return;
+    }
+    let height = options_bar_height(t.pro, narrow);
     egui::Panel::top("options_bar")
-        .exact_size(options_bar_height(t.pro, narrow))
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 0)))
+        .exact_size(height)
+        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(0, 0)))
         .show(ui, |ui| {
-            ui.style_mut().spacing.scroll = egui::style::ScrollStyle { bar_width: 4.0, ..egui::style::ScrollStyle::floating() };
-            egui::ScrollArea::horizontal().id_salt("tool-options").auto_shrink([false, false]).show(ui, |ui| {
-                // Font ink can extend beyond its advance width at fractional positions.
-                // Include its gutter in the container layout, including right-aligned actions.
-                egui::Frame::NONE.inner_margin(egui::Margin { right: 2, ..Default::default() }).show(ui, |ui| {
-                    crate::direction::horizontal_centered(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                docked_options_grip(app, ui, &t, height);
+                let content_w = options_bar_body(app, ui, &t, narrow);
+                // The torn-out bar sizes its window to these controls, so it starts out right.
+                remember_options_content(ui.ctx(), content_w);
+            });
+        });
+}
+
+/// The bar's leading capsule: a drag tears the whole bar out of the window top into its own OS
+/// window, which the same capsule then moves.
+fn docked_options_grip(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens, height: f32) {
+    let band = egui::Rect::from_min_size(ui.cursor().min, vec2(16.0, height));
+    ui.allocate_rect(band, egui::Sense::hover());
+    let grip = ui.interact(band, egui::Id::unique("options-grip"), egui::Sense::drag());
+    let active = grip.hovered() || grip.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(if grip.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+    }
+    let pill = egui::Rect::from_center_size(band.center(), vec2((band.width() * 0.2).clamp(4.0, 6.0), 26.0));
+    ui.painter().rect_filled(pill, pill.height() * 0.5, if active { t.accent } else { t.text_faint });
+    let grip = grip.on_hover_text(tl!("Drag Options Bar"));
+    if grip.drag_started()
+        && let Some(pointer) = grip.interact_pointer_pos()
+    {
+        let screen = ui.ctx().content_rect();
+        let origin = ui.ctx().input(|i| i.viewport().outer_rect.map(|r| r.min)).unwrap_or_default();
+        // Exactly the controls the bar stands, plus its grip and its frame: it keeps the width
+        // the docked bar measured for it and only ever shows that row.
+        let content = ui.ctx().data(|d| d.get_temp::<f32>(options_content_id())).filter(|w| w.is_finite() && *w > 0.0).unwrap_or(420.0);
+        let width = (GRIP_W + 2.0 * FLOAT_PAD + content + 2.0).max(240.0);
+        let x = origin.x + screen.left() + 16.0;
+        let y = origin.y + (pointer.y - 7.0).clamp(screen.top(), (screen.bottom() - 60.0).max(screen.top()));
+        let rect = [x, y, width, height + 2.0 * FLOAT_PAD + 2.0];
+        app.ui.options_float = Some(rect);
+        ui.ctx().data_mut(|d| d.insert_temp(options_drag_id(), (pointer, rect)));
+    }
+}
+
+fn options_drag_id() -> egui::Id {
+    egui::Id::unique("options-float-drag")
+}
+
+/// The position to hand a floating strip's `ViewportBuilder`: the saved place, but only when the
+/// window is not already there.
+///
+/// A builder's position command is applied *after* the frame's UI has run, so one queued while a
+/// press moved the window would put it straight back where the move began — with the saved place
+/// unchanged during the drag that is every frame, which turned a native move into "no move at
+/// all".
+pub(crate) fn strip_position(ctx: &egui::Context, saved: [f32; 2]) -> Option<egui::Pos2> {
+    // A strip its own mover thread is carrying is not placed from here: a command sent now lands
+    // after this frame and would fight the move.
+    if photocraft_winorder::strip_move_active() {
+        return None;
+    }
+    let want = egui::pos2(saved[0], saved[1]);
+    match ctx.input(|i| i.viewport().outer_rect.map(|r| r.min)) {
+        Some(now) if now.distance(want) <= 2.0 => None,
+        _ => Some(want),
+    }
+}
+
+/// Where a floating strip's grip press is moved from.
+pub(crate) enum GripMove {
+    /// A thread of its own holds the strip: this frame must not place it.
+    Manager,
+    /// No thread was started: the caller places the strip itself, once per frame.
+    Ours,
+}
+
+/// Registers this app's own window mover with the dock, once per process: a press on a floating
+/// panel's bar then moves its window for every millisecond of the press
+/// ([`photocraft_winorder::strip_move_begin`]) instead of once a frame, which read as dropped
+/// frames. Each panel window is found by the title the dock gave it.
+pub(crate) fn register_window_mover() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        craft_ui::docking::set_window_mover(|title| {
+            photocraft_winorder::strip_move_begin(title)
+                .then(photocraft_winorder::strip_move_end)
+                .flatten()
+                .map(|(x, y, w, h)| [x, y, w, h])
+        });
+    });
+}
+
+/// A press on a floating strip's grip, moved by [`photocraft_winorder::strip_move_begin`];
+/// `title` is the strip's window title and `rect` its saved `[x, y, w, h]`.
+///
+/// The window is placed on every millisecond of the press inside that call — while the button is
+/// down, no frame of this app is drawn at all, and the frame that was drawn before the press had
+/// already sent its (unchanged) position. The app is not in the loop, so nothing it draws can
+/// pull the strip back: the move ends where the hand lets go, once.
+pub(crate) fn grip_move(pressed: bool, ctx: &egui::Context, title: &str, id: &str, rect: Option<&mut [f32; 4]>) -> GripMove {
+    let key = egui::Id::new(id);
+    let ppp = ctx.pixels_per_point();
+    let place = |rect: Option<&mut [f32; 4]>, at: (i32, i32)| {
+        if let Some(rect) = rect {
+            rect[0] = at.0 as f32 / ppp;
+            rect[1] = at.1 as f32 / ppp;
+        }
+    };
+    if pressed {
+        if !photocraft_winorder::strip_move_begin(title) {
+            return GripMove::Ours;
+        }
+        log::info!("strip move: {title}");
+        // The button came up inside the move: the window is already where it was let go.
+        if let Some((x, y, _, _)) = photocraft_winorder::strip_move_end() {
+            log::info!("strip moved to {x},{y}");
+            place(rect, (x, y));
+        }
+        ctx.data_mut(|d| d.insert_temp(key, true));
+        return GripMove::Manager;
+    }
+    if ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false) {
+        // The press this app last moved is over, though egui may still count it down: nothing
+        // here may place the strip again until it does not.
+        if ctx.input(|i| i.pointer.any_down()) {
+            return GripMove::Manager;
+        }
+        ctx.data_mut(|d| d.remove::<bool>(key));
+        return GripMove::Manager;
+    }
+    GripMove::Ours
+}
+
+/// After a tear-out press, keep the new bar under the pointer for the rest of that drag: the
+/// docked grip it started on is gone, so no widget reports `dragged`.
+fn follow_options_drag(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let Some((origin, start)) = ctx.data(|d| d.get_temp::<(egui::Pos2, [f32; 4])>(options_drag_id())) else { return };
+    // Only this press: another press that began elsewhere must never drag the bar with the stale
+    // anchor of the tear-out (it put the bar a screen away from where it was let go).
+    let press = ctx.input(|i| i.pointer.press_origin());
+    if !ctx.input(|i| i.pointer.any_down()) || press.is_none_or(|press| press.distance(origin) > 1.0) {
+        ctx.data_mut(|d| d.remove::<(egui::Pos2, [f32; 4])>(options_drag_id()));
+        return;
+    }
+    if let Some(pointer) = ctx.input(|i| i.pointer.latest_pos())
+        && let Some(rect) = app.ui.options_float.as_mut()
+    {
+        rect[0] = start[0] + (pointer.x - origin.x);
+        rect[1] = start[1] + (pointer.y - origin.y);
+    }
+    ctx.request_repaint();
+}
+
+/// The bar torn out as its own OS window: one row of controls, as tall as that row, as wide as
+/// the controls it stands, with its grab capsule down the leading edge.
+fn floating_options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens, narrow: bool, x: f32, y: f32) {
+    let ctx = ui.ctx().clone();
+    let screen = ctx.content_rect();
+    let bar = options_bar_height(t.pro, narrow);
+    let content = ctx.data(|d| d.get_temp::<f32>(options_content_id())).filter(|w| w.is_finite() && *w > 0.0).unwrap_or(420.0);
+    let width = (GRIP_W + 2.0 * FLOAT_PAD + content + 2.0).clamp(200.0, (screen.width() - 8.0).max(200.0));
+    // Fixed, one row: the grip's band is the row's own height, so the bar never grows a second
+    // line and never leaves a strip of empty frame under its controls.
+    let height = bar + 2.0 * FLOAT_PAD + 2.0;
+    let mut builder = egui::ViewportBuilder::default()
+        .with_title(tl!("Options"))
+        .with_inner_size([width, height])
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_taskbar(false)
+        .with_window_level(floating_level(&ctx));
+    if let Some(pos) = strip_position(&ctx, [x, y]) {
+        builder = builder.with_position(pos);
+    }
+    let viewport = egui::ViewportId::from_hash_of("floating-options-native");
+    ctx.show_viewport_immediate(viewport, builder, |ui, class| {
+        let native = !matches!(class, egui::ViewportClass::EmbeddedWindow);
+        let frame = egui::Frame::NONE
+            .fill(t.chrome)
+            .stroke(floating_edge(t, ui.ctx()))
+            .corner_radius(egui::CornerRadius::same(t.radius_lg as u8))
+            .inner_margin(egui::Margin::symmetric(FLOAT_PAD as i8, FLOAT_PAD as i8));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                floating_options_grip(app, ui, t, bar);
+                let w = options_bar_body(app, ui, t, narrow);
+                // Next frame's width: never copied back from the OS window, so it cannot feed
+                // itself (the old read-back loop made the bar flicker).
+                remember_options_content(ui.ctx(), w);
+            });
+        });
+        // The saved place is the only source of the window's position, and the builder above is
+        // the only writer: it sends the move when the saved place changes. A second
+        // `OuterPosition` here raced the builder's own command during a drag; the two fought
+        // over the window frame by frame, which is what shook it under the hand.
+        let _ = native;
+    });
+}
+
+/// The floating bar's grab capsule, down its leading edge: the shape and drag of the docked
+/// grip, so the two read as the same handle.
+fn floating_options_grip(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens, height: f32) {
+    let band = egui::Rect::from_min_size(ui.cursor().min, vec2(GRIP_W, height));
+    ui.allocate_rect(band, egui::Sense::hover());
+    let grip = ui.interact(band, egui::Id::unique("options-float-grip"), egui::Sense::drag());
+    let active = grip.hovered() || grip.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(if grip.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+    }
+    let pill = egui::Rect::from_center_size(band.center(), vec2((band.width() * 0.2).clamp(4.0, 6.0), 26.0));
+    ui.painter().rect_filled(pill, pill.height() * 0.5, if active { t.accent } else { t.text_faint });
+    let grip = grip.on_hover_text(tl!("Move Options Bar"));
+    let pressed = ui.ctx().input(|i| i.pointer.primary_pressed()) && (grip.hovered() || grip.is_pointer_button_down_on());
+    match grip_move(pressed, ui.ctx(), tl!("Options"), "options-float-move", app.ui.options_float.as_mut()) {
+        GripMove::Manager => return,
+        GripMove::Ours => {}
+    }
+    // Platforms without a manager move loop: keep the grabbed point under the screen cursor.
+    if grip.drag_started() {
+        let grab = ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(band.center());
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("options-float-grab"), grab));
+    }
+    if grip.dragged() {
+        let grab = ui.ctx().data(|d| d.get_temp::<egui::Pos2>(egui::Id::new("options-float-grab"))).unwrap_or(band.center());
+        let outer = ui.ctx().input(|i| i.viewport().outer_rect.map(|r| r.min));
+        let local = ui.ctx().input(|i| i.pointer.latest_pos());
+        if let (Some(outer), Some(local)) = (outer, local)
+            && let Some(rect) = app.ui.options_float.as_mut()
+        {
+            rect[0] = outer.x + local.x - grab.x;
+            rect[1] = outer.y + local.y - grab.y;
+        }
+        ui.ctx().request_repaint();
+    }
+}
+
+/// The bar's controls. On its own line, so a docked bar and a floating one draw the same.
+/// Returns the width the controls take: the floating bar sizes its window to it.
+fn options_bar_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens, _narrow: bool) -> f32 {
+    ui.style_mut().spacing.scroll = egui::style::ScrollStyle { bar_width: 4.0, ..egui::style::ScrollStyle::floating() };
+    let out = egui::ScrollArea::horizontal().id_salt("tool-options").auto_shrink([false, false]).show(ui, |ui| {
+        // A row that is measured, not one that fills: the bar's width must follow its controls
+        // (a bar that fills the window would measure its own window and never shrink).
+        ui.set_max_width(ui.available_width().min(4096.0));
+        let frame = egui::Frame::NONE.inner_margin(egui::Margin { right: 2, left: 10, ..Default::default() }).show(ui, |ui| {
+            ui.with_layout(crate::direction::row(), |ui| {
                         if t.pro {
                             crate::chrome_ui::home_button(app, ui);
                             widgets::vline(ui, 22.0);
@@ -173,18 +474,19 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                         let brush_before = app.session.tools.brush.clone();
                         let mut brush = brush_before.clone();
                         let b = &mut brush;
-                        tool_specific_options(app, ui, t, tool, b);
+                        tool_specific_options(app, ui, *t, tool, b);
                         // Painting symmetry is independent of visual theme. Keep the options-bar
                         // action available for Brush, Pencil and Eraser in every palette (#2659).
                         if matches!(tool, Tool::Brush | Tool::Pencil | Tool::Eraser) {
                             crate::symmetry_ui::menu(app, ui);
                         }
                         crate::brush_panel::commit_gesture(app, ui.ctx(), &brush_before, &brush);
-                    });
-                    reveal_focused_control(ui);
-                });
             });
+            reveal_focused_control(ui);
         });
+        frame.response.rect.width()
+    });
+    out.inner
 }
 
 /// The per-tool options of the bar: the brush, mixer, marquee, pencil and view controls.

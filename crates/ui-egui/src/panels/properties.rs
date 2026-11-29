@@ -24,7 +24,7 @@ pub fn properties_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
         .fill(t.card)
         .stroke(Stroke::new(1.0, t.card_border))
         .corner_radius(CornerRadius::same(t.radius_lg as u8))
-        .shadow(egui::Shadow { offset: [0, 12], blur: 36, spread: 0, color: t.shadow })
+        .shadow(crate::theme::floating_shadow(&t, 2, 12, 0.12))
         .inner_margin(egui::Margin::same(14));
     // A floating panel (Order::Middle like other panels, so menus, popups and dialogs stay above
     // it), anchored to the canvas corner and dragged by its title off the part being worked on.

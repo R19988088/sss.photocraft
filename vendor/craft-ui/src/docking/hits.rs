@@ -134,7 +134,7 @@ impl<P: Clone + Eq + Hash + Debug + Send + Sync + 'static> DockArea<'_, P> {
     /// draw (all its panels hidden, or a frame maximized) keeps its last rect there: check
     /// `ctx.memory(|m| m.areas().is_visible(&layer))` before treating it as covering anything.
     pub fn floating_layer(id: Id, window: &Floating<P>) -> Option<LayerId> {
-        window.panels().next().map(|first| LayerId::new(Order::Middle, id.with(("floating", first))))
+        window.panels().next().map(|first| LayerId::new(Order::Foreground, id.with(("floating", first))))
     }
 }
 

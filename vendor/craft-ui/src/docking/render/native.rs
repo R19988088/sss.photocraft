@@ -627,7 +627,9 @@ impl<P: Clone + Eq + Hash + Debug + Send + Sync + 'static> Renderer<'_, P> {
             .with_titlebar_buttons_shown(false)
             .with_resizable(!self.input_blocked && window.panels().all(|p| self.permissions(p).movable));
         #[cfg(not(target_os = "macos"))]
-        let builder = builder.with_decorations(false);
+        // A non-resizable borderless window has no thick frame, so the system draws the same
+        // small drop shadow as the floating tool strips instead of a large sizing frame's.
+        let builder = builder.with_decorations(false).with_resizable(false);
         // While the application is inactive, raising a palette leaves focus with the application
         // in use.
         if (active || normal) && !self.input_blocked && self.activation.as_ref().is_some_and(|panel| window.contains(panel)) {
@@ -672,7 +674,9 @@ impl<P: Clone + Eq + Hash + Debug + Send + Sync + 'static> Renderer<'_, P> {
             if window.panels().all(|p| self.permissions(p).movable) {
                 if OS_RESIZES {
                     leave_cursor_to_os(ui, full);
-                } else {
+                } else if !cfg!(target_os = "windows") {
+                    // Windows opens these windows non-resizable: a resize band there would only
+                    // take the pointer off the bar's top edge and do nothing with it.
                     resize_edges(ui, self.id.with(("native-edges", window.id)), full, &buttons);
                 }
             }
@@ -795,7 +799,7 @@ impl<P: Clone + Eq + Hash + Debug + Send + Sync + 'static> Renderer<'_, P> {
         let (move_label, close_label) = (self.style.move_window_label.clone(), self.style.close_window_label.clone());
         // On macOS the bar keeps the arrow, as native title bars do: AppKit's resize areas
         // cover its ends and top edge, and a cursor set over them flickers with AppKit's.
-        let mut bar = TitleBar::new(self.id.with(("native-bar", window.id)), &move_label).movable(movable && !OS_RESIZES);
+        let mut bar = TitleBar::new(self.id.with(("native-bar", window.id)), &move_label).movable(movable && !OS_RESIZES).grip(true);
         if closable {
             bar = bar.close(&close_label).close_at(close_hit, close_glyph);
         }
@@ -805,13 +809,11 @@ impl<P: Clone + Eq + Hash + Debug + Send + Sync + 'static> Renderer<'_, P> {
         }
         // Where the window system moves the window, it takes the press, as a title bar's;
         // a drag that egui would only start past the click distance would lose the way there.
-        let start = if self.window_system.moves_windows() {
-            response.bar.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed())
-        } else {
-            response.bar.drag_started()
-        };
+        // The application's own mover does the same on Windows, so the press starts the move
+        // there too: a drag that waited for egui's distance moved a frame late.
+        let start = response.bar.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
         if movable && start {
-            self.start_window_drag(ui, window.id, false);
+            self.start_window_drag(ui, window, false);
         }
         response.close.iter().chain(&response.menu).map(|r| r.rect).collect()
     }
@@ -831,7 +833,7 @@ impl<P: Clone + Eq + Hash + Debug + Send + Sync + 'static> Renderer<'_, P> {
                 d.remove::<Drag<P>>(drag_key);
                 d.remove::<GroupDrag<P>>(group_key);
             });
-            self.start_window_drag(ui, window.id, true);
+            self.start_window_drag(ui, window, true);
         }
         self.escape_elsewhere(ctx, Some(window.id));
         let origin = ui.input(|i| content_of(i.viewport())).map(|(origin, _)| origin);
@@ -850,10 +852,14 @@ impl<P: Clone + Eq + Hash + Debug + Send + Sync + 'static> Renderer<'_, P> {
     /// or by handing the move to the window system: where it moves windows smoothly (macOS),
     /// tracking the drag, and where it reports no positions (Wayland), leaving it alone. `docks`:
     /// the drag began on the window's only tab or group.
-    fn start_window_drag(&mut self, ui: &Ui, window: u64, docks: bool) {
+    ///
+    /// Windows has no window system move that reports positions, and commanding the place once a
+    /// frame moved the window once a frame, which reads as dropped frames: there the application's
+    /// own mover runs the whole press ([`Self::move_now`]).
+    fn start_window_drag(&mut self, ui: &Ui, window: &Floating<P>, docks: bool) {
         let ctx = ui.ctx();
         let key = self.id.with("window-drag");
-        if ctx.data(|d| d.get_temp::<WindowDrag>(key)).is_some_and(|d| d.window == window) {
+        if ctx.data(|d| d.get_temp::<WindowDrag>(key)).is_some_and(|d| d.window == window.id) {
             return;
         }
         let os = self.window_system.moves_windows();
@@ -861,15 +867,65 @@ impl<P: Clone + Eq + Hash + Debug + Send + Sync + 'static> Renderer<'_, P> {
         let press =
             ui.input(|i| if os { i.pointer.latest_pos().or(i.pointer.press_origin()) } else { i.pointer.press_origin().or(i.pointer.latest_pos()) });
         match (ui.input(|i| content_of(i.viewport())), press) {
-            (Some((origin, _)), Some(press)) => {
-                let drag = WindowDrag { window, grab: press.to_vec2(), to: origin, start: origin, docks, os, moved: !os || docks };
+            (Some((origin, frame)), Some(press)) => {
+                let drag = WindowDrag { window: window.id, grab: press.to_vec2(), to: origin, start: origin, docks, os, moved: !os || docks };
                 ctx.data_mut(|d| d.insert_temp(key, drag));
                 if os {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                } else {
+                    self.move_now(ui, window, drag, frame);
                 }
             }
             _ => ctx.send_viewport_cmd(ViewportCommand::StartDrag),
         }
+    }
+
+    /// A bar drag on Windows, moved by the application's own [`crate::docking::WindowMover`]: it
+    /// holds this thread for every millisecond of the press, so the window is where the hand is
+    /// and never a frame behind it. When it returns the window has already been let go: the drag
+    /// ends here, once, with the place it ended at, and its release reaches the docking of a
+    /// released bar drag.
+    fn move_now(&mut self, ui: &Ui, window: &Floating<P>, drag: WindowDrag, frame: Vec2) {
+        let ctx = ui.ctx();
+        let key = self.id.with("window-drag");
+        let title = crate::docking::dock_model::first_active(&window.root).map(|p| self.label_of(p)).unwrap_or_default();
+        let Some(mover) = crate::docking::window_mover() else {
+            log::warn!("dock move: no mover registered, {title} left to the per-frame path");
+            return;
+        };
+        let Some([x, y, ..]) = mover(&title) else {
+            log::warn!("dock move: {title} not moved: no window of that title under the cursor");
+            return;
+        };
+        log::info!("dock move: {title} -> {x},{y}");
+        let ppp = ctx.pixels_per_point();
+        let mut to = pos2(x as f32 / ppp, y as f32 / ppp) + frame;
+        // Left with too little of its bar on a monitor to grab it: back onto the nearest, once.
+        if let Some(size) = ui.input(|i| i.viewport().inner_rect.map(|r| r.size())) {
+            let [kx, ky, ..] = kept_reachable([to.x, to.y, size.x, size.y], &self.monitors);
+            if pos2(kx, ky).distance(to) > 0.5 {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(kx, ky) - frame));
+                to = pos2(kx, ky);
+            }
+        }
+        self.cross.moved = Some(to);
+        let mut ended = drag;
+        ended.to = to;
+        ended.moved = true;
+        let pointer = DragPointer {
+            owner: Some(window.id),
+            origin: Some(to),
+            local: Some(ended.grab.to_pos2()),
+            down: false,
+            released: true,
+            escape: false,
+            command: ui.input(|i| i.modifiers.command || i.modifiers.ctrl || i.modifiers.mac_cmd),
+            window: Some(window.id),
+            docks: ended.docks,
+        };
+        self.write_pointer(ctx, pointer);
+        ctx.data_mut(|d| d.remove::<WindowDrag>(key));
+        self.end_window_drag(ended, pointer);
     }
 
     /// Move the window by `OuterPosition` while the button is held, so the pressed point stays

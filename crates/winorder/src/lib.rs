@@ -41,6 +41,35 @@ pub fn is_attached(child: isize) -> bool {
     platform::is_attached(child)
 }
 
+/// Begin moving the app's own top-level window under the desktop cursor — the strip whose grip
+/// was just pressed, named by `title` — on a thread of its own. From here until the button is
+/// released, that thread places the window on every millisecond of the press, following the
+/// cursor, while the app keeps drawing frames: the strip moves at the compositor's rate however
+/// slowly the app paints, which the per-frame "put it where the cursor is" could never do.
+///
+/// Returns whether such a window was found and a move started.
+pub fn strip_move_begin(title: &str) -> bool {
+    platform::strip_move_begin(title)
+}
+
+/// Whether a move started by [`strip_move_begin`] is still running: while it is, nothing else
+/// may place that window.
+pub fn strip_move_active() -> bool {
+    platform::strip_move_active()
+}
+
+/// The place the last move left its window, `(x, y, width, height)` in physical pixels, taken
+/// once: `None` while a move runs or when no move has ended since the last call.
+pub fn strip_move_end() -> Option<(i32, i32, i32, i32)> {
+    platform::strip_move_end()
+}
+
+/// Where the strip with that `title` is at this instant, `(x, y, width, height)` in physical
+/// pixels: the window's own answer, not the frame's — it is what a move in progress has just set.
+pub fn strip_window_rect(title: &str) -> Option<(i32, i32, i32, i32)> {
+    platform::strip_window_rect(title)
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use objc2::MainThreadMarker;
@@ -86,6 +115,24 @@ mod platform {
             return false;
         };
         window(mtm, child_number).is_some_and(|child| child.parentWindow().is_some())
+    }
+
+    pub(super) fn strip_move_begin(_title: &str) -> bool {
+        // AppKit starts its own drag from the mouse event (`performWindowDragWithEvent:`), which
+        // this crate does not hold: the caller keeps placing the window frame by frame there.
+        false
+    }
+
+    pub(super) const fn strip_move_active() -> bool {
+        false
+    }
+
+    pub(super) const fn strip_move_end() -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+
+    pub(super) const fn strip_window_rect(_title: &str) -> Option<(i32, i32, i32, i32)> {
+        None
     }
 }
 
@@ -148,6 +195,84 @@ mod platform {
     pub(super) fn is_attached(child_number: isize) -> bool {
         window(child_number).is_some_and(|child| owner(&child) != 0)
     }
+
+    /// The place the last [`strip_move_begin`] left its window, until [`strip_move_end`] takes it.
+    static MOVED: std::sync::Mutex<Option<(i32, i32, i32, i32)>> = std::sync::Mutex::new(None);
+
+    /// See [`crate::strip_move_begin`]. The window is the one under the cursor with that title
+    /// (Windows has no per-viewport handle the caller could pass), and the grab point is taken
+    /// once, so the strip keeps the same point under the cursor for the whole move.
+    ///
+    /// The move runs on *this* thread, not a thread of its own: `SetWindowPos` from another
+    /// thread sends `WM_WINDOWPOSCHANGING` to the window's owner and waits for it to be handled,
+    /// so a mover thread can place the window only once per frame this app draws — measured as
+    /// 40 px jumps. Here each placement returns before the next millisecond.
+    pub(super) fn strip_move_begin(title: &str) -> bool {
+        let Some(window) = window_under_cursor(title) else {
+            return false;
+        };
+        let (Ok(cursor), Ok(rect)) = (winsafe::GetCursorPos(), window.GetWindowRect()) else {
+            return false;
+        };
+        let offset = (cursor.x - rect.left, cursor.y - rect.top);
+        let mut placed = (rect.left, rect.top);
+        while winsafe::GetAsyncKeyState(co::VK::LBUTTON) {
+            if let Ok(cursor) = winsafe::GetCursorPos() {
+                let at = (cursor.x - offset.0, cursor.y - offset.1);
+                if at != placed {
+                    // No size, no Z order, no activation: this is a move, nothing else.
+                    let _ = window.SetWindowPos(
+                        HwndPlace::None,
+                        POINT { x: at.0, y: at.1 },
+                        SIZE::new(),
+                        co::SWP::NOSIZE | co::SWP::NOZORDER | co::SWP::NOACTIVATE,
+                    );
+                    placed = at;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if let (Ok(mut slot), Ok(ended)) = (
+            MOVED.lock(),
+            window.GetWindowRect().map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top)),
+        ) {
+            *slot = Some(ended);
+        }
+        true
+    }
+
+    /// Nothing runs it elsewhere, so a move is never "active" between two of this app's frames.
+    pub(super) const fn strip_move_active() -> bool {
+        false
+    }
+
+    pub(super) fn strip_window_rect(title: &str) -> Option<(i32, i32, i32, i32)> {
+        let window = window_under_cursor(title)?;
+        let rect = window.GetWindowRect().ok()?;
+        Some((rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top))
+    }
+
+    pub(super) fn strip_move_end() -> Option<(i32, i32, i32, i32)> {
+        let mut slot = MOVED.lock().ok()?;
+        slot.take()
+    }
+
+    /// The app's own top-level window under the desktop cursor, whose title is `title`.
+    fn window_under_cursor(title: &str) -> Option<HWND> {
+        let cursor = winsafe::GetCursorPos().ok()?;
+        let under = HWND::WindowFromPoint(cursor)?;
+        let top = under.GetAncestor(co::GA::ROOT)?;
+        let (_, process) = top.GetWindowThreadProcessId();
+        if process != std::process::id() {
+            return None;
+        }
+        // Not the root alone: a tooltip of this app would pass the process test, so the title is
+        // checked too, and only the named strip is moved.
+        if top.GetWindowText().ok()? != title {
+            return None;
+        }
+        Some(top)
+    }
 }
 
 /// Nothing to attach to where neither AppKit nor the Win32 window manager is: the app keeps its
@@ -162,6 +287,22 @@ mod platform {
 
     pub(super) const fn is_attached(_child_number: isize) -> bool {
         false
+    }
+
+    pub(super) const fn strip_move_begin(_title: &str) -> bool {
+        false
+    }
+
+    pub(super) const fn strip_move_active() -> bool {
+        false
+    }
+
+    pub(super) const fn strip_move_end() -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+
+    pub(super) const fn strip_window_rect(_title: &str) -> Option<(i32, i32, i32, i32)> {
+        None
     }
 }
 

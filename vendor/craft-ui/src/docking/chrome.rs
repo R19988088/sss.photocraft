@@ -5,9 +5,7 @@
 
 use std::sync::Arc;
 
-use egui::{
-    Color32, Context, FontId, Galley, Id, Key, LayerId, Order, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetText, pos2, vec2,
-};
+use egui::{Color32, Context, FontId, Galley, Id, Key, LayerId, Order, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetText, pos2, vec2};
 
 use super::{DockStyle, PanelLimits, resize::AnchoredResize};
 
@@ -28,6 +26,10 @@ pub struct ChromeStyle {
     /// Painted under the contents, so the window stays opaque when the contents are not.
     pub background: Color32,
     pub stroke: Stroke,
+    /// Corner rounding of the frame, its title bar and its outline.
+    pub corner_radius: egui::CornerRadius,
+    /// Shadow painted under the frame by the window itself, so it moves with the window.
+    pub shadow: Option<egui::Shadow>,
     pub title_background: Color32,
     pub text: Color32,
     pub weak_text: Color32,
@@ -50,6 +52,8 @@ impl ChromeStyle {
         Self {
             background: visuals.window_fill,
             stroke: visuals.window_stroke,
+            corner_radius: visuals.window_corner_radius,
+            shadow: None,
             title_background: visuals.extreme_bg_color,
             text: visuals.text_color(),
             weak_text: visuals.weak_text_color(),
@@ -64,6 +68,8 @@ impl ChromeStyle {
         Self {
             background: style.floating_background,
             stroke: style.floating_stroke,
+            corner_radius: style.window_corner_radius,
+            shadow: style.floating_shadow,
             title_background: style.tab_background,
             text: style.text,
             weak_text: style.inactive_text,
@@ -109,7 +115,7 @@ fn handles(rect: Rect) -> [(&'static str, Rect, Vec2); 8] {
     ]
 }
 
-/// An opaque in-window frame on its own `Order::Middle` layer, `id`, at `rect`.
+/// An opaque in-window frame on its own `Order::Foreground` layer, `id`, at `rect`.
 pub struct FloatingFrame<'a> {
     id: Id,
     rect: Rect,
@@ -195,7 +201,7 @@ impl<'a> FloatingFrame<'a> {
     }
 
     pub fn layer(id: Id) -> LayerId {
-        LayerId::new(Order::Middle, id)
+        LayerId::new(Order::Foreground, id)
     }
 
     /// Draw the frame, then `add_contents` with the rect for its contents (the frame's rect below
@@ -203,26 +209,33 @@ impl<'a> FloatingFrame<'a> {
     pub fn show<R>(self, ctx: &Context, style: &ChromeStyle, add_contents: impl FnOnce(&mut Ui, Rect) -> R) -> FrameResponse<R> {
         let bounds = self.bounds.unwrap_or_else(|| ctx.content_rect());
         let rect = clamp(self.rect, bounds);
-        let area = egui::Area::new(self.id)
-            .fade_in(false)
-            .order(Order::Middle)
-            .fixed_pos(rect.min)
-            .default_size(rect.size())
-            .movable(false)
-            .constrain_to(bounds);
+        let area =
+            egui::Area::new(self.id).fade_in(false).order(Order::Foreground).fixed_pos(rect.min).default_size(rect.size()).movable(false).constrain_to(bounds);
+        if let Some(shadow) = style.shadow {
+            // The shadow lives in a stable layer of this window, painted just before its frame.
+            // It is emitted only while the window is shown, so it moves with the frame and no
+            // copy is left at an old position. `epaint` feathers a blurred rect inward from its
+            // edge, so the caster is grown by `spread` (half the blur); the fade then runs
+            // outwards and reads as a real drop shadow rather than a hard outline.
+            let layer = LayerId::new(Order::Middle, self.id.with("floating-shadow"));
+            let spread = f32::from(shadow.spread);
+            let caster = rect.expand(spread);
+            let shape_shadow = egui::Shadow { spread: 0, ..shadow };
+            ctx.layer_painter(layer).add(shape_shadow.as_shape(caster, style.corner_radius.nw + shadow.spread));
+        }
         let shown = area.show(ctx, |ui| {
             ui.multiply_opacity(self.opacity);
             // Drawn at `rect` itself, also in egui's first (sizing) pass of a new area.
             ui.set_min_size(rect.size());
             ui.allocate_rect(rect, Sense::hover());
-            ui.painter().rect_filled(rect, 0.0, style.background);
+            ui.painter().rect_filled(rect, style.corner_radius, style.background);
             let contents = if self.resizable && self.reserve_top_resize_band {
                 Rect::from_min_max(pos2(rect.left(), (rect.top() + RESIZE_BAND).min(rect.bottom())), rect.max)
             } else {
                 rect
             };
             let inner = add_contents(ui, contents);
-            ui.painter().rect_stroke(rect, 0.0, style.stroke, StrokeKind::Outside);
+            ui.painter().rect_stroke(rect, style.corner_radius, style.stroke, StrokeKind::Outside);
             let (resized, resize_started, handles) = if self.resizable { self.handles(ui, rect, bounds, style) } else { (None, None, Vec::new()) };
             FrameResponse { inner, rect, layer: Self::layer(self.id), resized, resize_started, handles }
         });
@@ -278,10 +291,7 @@ impl<'a> FloatingFrame<'a> {
             let mut delta = Vec2::ZERO;
             if response.has_focus() {
                 ui.memory_mut(|memory| {
-                    memory.set_focus_lock_filter(
-                        response.id,
-                        egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() },
-                    )
+                    memory.set_focus_lock_filter(response.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() })
                 });
                 ui.input_mut(|input| {
                     for (key, step) in [
@@ -366,6 +376,8 @@ pub struct TitleBar<'a> {
     /// The ×'s hit area and glyph, where the caller places them.
     close_at: Option<(Rect, Rect)>,
     movable: bool,
+    /// Draw the capsule move handle centered in a title-less bar.
+    grip: bool,
 }
 
 /// The parts of a [`TitleBar`] that were shown.
@@ -380,7 +392,7 @@ impl<'a> TitleBar<'a> {
     /// `id` is the bar's own; the buttons use `id.with("menu")` and `id.with("close")`.
     /// `move_label` names the bar for accessibility.
     pub fn new(id: Id, move_label: &'a str) -> Self {
-        Self { id, move_label, title: None, menu: None, close: None, close_at: None, movable: true }
+        Self { id, move_label, title: None, menu: None, close: None, close_at: None, movable: true, grip: false }
     }
 
     /// Text at the leading edge, cut with '…' to fit.
@@ -415,6 +427,12 @@ impl<'a> TitleBar<'a> {
         self
     }
 
+    /// Draw a capsule grip centered in the bar: the visible handle that moves a floating window.
+    pub fn grip(mut self, grip: bool) -> Self {
+        self.grip = grip;
+        self
+    }
+
     /// Draw the title bar into `rect` and return its responses.
     ///
     /// `close_at` rects are in logical points, already mirrored in a right-to-left layout; without it
@@ -426,7 +444,9 @@ impl<'a> TitleBar<'a> {
     /// is used, with `"menu"` and `"close"` child ids for the buttons.
     pub fn show(self, ui: &mut Ui, rect: Rect, style: &ChromeStyle) -> TitleResponse {
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        painter.rect_filled(rect, 0.0, style.title_background);
+        // The bar keeps the frame's top corners and stays square along the body it covers.
+        let top = egui::CornerRadius { nw: style.corner_radius.nw, ne: style.corner_radius.ne, sw: 0, se: 0 };
+        painter.rect_filled(rect, top, style.title_background);
         let side = rect.height();
         // Laid out left to right, then mirrored in a right-to-left layout.
         let mirror = |r: Rect| {
@@ -448,6 +468,13 @@ impl<'a> TitleBar<'a> {
         let bar = ui.interact(bar_rect, self.id, Sense::click_and_drag());
         let bar = if self.movable { bar.on_hover_cursor(egui::CursorIcon::Grab) } else { bar };
         bar.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), self.move_label));
+        if self.grip && self.title.is_none() {
+            // The floating window's handle: a capsule in the middle of the title bar, faint at
+            // rest and in the accent while it is hovered or dragged.
+            let pill = Rect::from_center_size(pos2(rect.center().x, rect.center().y), vec2(44.0, 6.0));
+            let color = if bar.hovered() || bar.dragged() { style.accent } else { style.weak_text.gamma_multiply(0.55) };
+            painter.rect_filled(pill, pill.height() * 0.5, color);
+        }
         if let Some(title) = self.title {
             let galley = truncated(ui, title, (bar_rect.width() - 12.0).max(0.0), style.font.clone());
             let x = if style.right_to_left { bar_rect.right() - 6.0 - galley.size().x } else { bar_rect.left() + 6.0 };

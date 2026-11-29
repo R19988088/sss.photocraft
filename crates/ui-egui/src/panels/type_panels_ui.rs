@@ -144,7 +144,7 @@ fn float_frame(t: &Tokens) -> egui::Frame {
         .fill(t.card)
         .stroke(Stroke::new(1.0, t.card_border))
         .corner_radius(CornerRadius::same(t.radius_lg as u8))
-        .shadow(egui::Shadow { offset: [0, 10], blur: 30, spread: 0, color: t.shadow })
+        .shadow(crate::theme::floating_shadow(&t, 2, 12, 0.12))
         .inner_margin(egui::Margin::same(8))
 }
 

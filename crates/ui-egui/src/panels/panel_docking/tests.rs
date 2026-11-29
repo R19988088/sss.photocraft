@@ -65,6 +65,36 @@ fn docking_a_floating_group_docks_all_of_its_panels() {
 }
 
 #[test]
+fn the_rail_grip_floats_the_rail_itself_not_the_right_panel() {
+    let mut h = harness(app(), vec2(1280.0, 800.0));
+    let grip = h.ctx.read_response(egui::Id::unique("rail-drag-band")).expect("the rail draws its grip").rect;
+    drag(&mut h, grip.center(), grip.center() + vec2(-220.0, 80.0));
+    let rect = h.state().ui.rail_float.expect("the rail tore out of the dock edge");
+    assert!(rect[0] < grip.left(), "the floating rail followed the pointer: {rect:?}");
+    assert!(h.state().ui.docking_whole_float.is_none(), "only the rail floated; the big right panel stayed docked");
+}
+
+#[test]
+fn the_rail_grip_floats_the_right_panel_as_one_locked_window() {
+    let mut app = app();
+    let first = rail_float_start(&mut app, pos2(1100.0, 80.0)).expect("the end dock column floats");
+    let marker = app.ui.docking_whole_float.expect("the floated column is the locked whole panel");
+    let window = lay(&app).floating.iter().find(|window| window.id == marker).expect("the locked window is live").clone();
+    let members: Vec<String> = window.panels().cloned().collect();
+    assert!(members.contains(&first));
+    assert!(members.len() >= 2, "the whole column came out as one window, not one group");
+    // Neither a member can be merged into another panel...
+    let before = app.ui.docking.clone();
+    let moved = app.run("window.panel.move", json!({"panel": members[0], "anchor": "layers"}));
+    assert!(moved.is_err(), "a locked member left its window: {moved:?}");
+    assert_eq!(app.ui.docking, before, "the locked whole panel stayed in its window");
+    // ...nor can another panel join it.
+    let joined = app.run("window.panel.move", json!({"panel": "info", "anchor": members[0]}));
+    assert!(joined.is_err(), "a panel merged into the locked window: {joined:?}");
+    assert_eq!(app.ui.docking, before);
+}
+
+#[test]
 fn floating_panel_rail_toggle_closes_the_float_window() {
     let mut app = app();
     app.run("window.panel.float", json!({"panel":"properties","x":50,"y":70,"width":330,"height":410})).unwrap();
@@ -380,9 +410,8 @@ fn the_color_tabs_menu_is_the_panels_own_only() {
     h.event(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE });
     h.run_steps(3);
     // The check-mark rows carry Photoshop's mark column: "✔ " when chosen, blanks when not.
-    let offers = |h: &Harness<'static, PhotocraftApp>, label: &str| {
-        ["✔ ", "   ", ""].iter().any(|mark| h.query_all_by_label(&format!("{mark}{label}")).count() > 0)
-    };
+    let offers =
+        |h: &Harness<'static, PhotocraftApp>, label: &str| ["✔ ", "   ", ""].iter().any(|mark| h.query_all_by_label(&format!("{mark}{label}")).count() > 0);
     for label in ["Mixing Strength", "Copy Color as HTML", "Copy Color's Hex Code"] {
         assert!(h.query_all_by_label(label).count() > 0, "the Color tab's menu offers {label}");
     }
@@ -392,7 +421,7 @@ fn the_color_tabs_menu_is_the_panels_own_only() {
     for label in ["Float Panel", "Group with", "Close Panel", "Close Tab Group", "Float Tab Group", "Move Group To", "Minimize", "Collapse to Icons"] {
         assert_eq!(h.query_all_by_label(label).count(), 0, "the Color tab's menu keeps {label} out");
     }
-   }
+}
 
 /// Explicit offscreen evidence for the C2 Color panel: the colour value over the hue strip, and
 /// the tab's menu carrying the panel's own rows only (no stock float/move/close/group tail).
@@ -408,26 +437,21 @@ fn capture_c2_colour_value_and_panel_menu_fixtures() {
         app.ui.color_panel.mode = crate::state::ColorPanelMode::C2;
         app.run("window.panel.activate", json!({"panel": "color"})).unwrap();
         let mut ready = false;
-        let mut h = Harness::builder()
-            .with_size(vec2(1280.0, 800.0))
-            .with_pixels_per_point(2.0)
-            .with_accessibility_check(false)
-            .wgpu()
-            .build_ui_state(
-                move |ui, app: &mut PhotocraftApp| {
-                    if !ready {
-                        PhotocraftApp::setup_context(ui.ctx(), theme);
-                        app.ui.theme = theme;
-                        ready = true;
-                        return;
-                    }
-                    crate::panels::dock_area(app, ui);
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        ui.label("Custom panel workspace");
-                    });
-                },
-                app,
-            );
+        let mut h = Harness::builder().with_size(vec2(1280.0, 800.0)).with_pixels_per_point(2.0).with_accessibility_check(false).wgpu().build_ui_state(
+            move |ui, app: &mut PhotocraftApp| {
+                if !ready {
+                    PhotocraftApp::setup_context(ui.ctx(), theme);
+                    app.ui.theme = theme;
+                    ready = true;
+                    return;
+                }
+                crate::panels::dock_area(app, ui);
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.label("Custom panel workspace");
+                });
+            },
+            app,
+        );
         h.input_mut().max_texture_side = Some(8192);
         h.run_steps(5);
         h.render().unwrap().save(directory.join(format!("photocraft-c2-color-value-{}.png", theme.id()))).unwrap();

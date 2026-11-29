@@ -88,8 +88,10 @@ fn documents(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         // strip between the tabs.
         let rect = ui.available_rect_before_wrap();
         let ctx = ui.ctx().clone();
+        // Above the canvas (a Background layer), below the floating tool strips, menus, popups
+        // and dialogs: the document tab is part of the workspace, not chrome that covers panels.
         egui::Area::new(egui::Id::new("document-tabs"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .fixed_pos(rect.min)
             .default_size(egui::vec2(rect.width(), 0.0))
             .movable(false)

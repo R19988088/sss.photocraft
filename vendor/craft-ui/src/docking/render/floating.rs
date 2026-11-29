@@ -155,7 +155,7 @@ impl<P: Clone + Eq + Hash + Debug + Send + Sync + 'static> Renderer<'_, P> {
         let movable = window.panels().all(|p| self.permissions(p).movable);
         let closable = self.style.close_button && window.panels().all(|p| self.permissions(p).closable);
         let (move_label, close_label) = (self.style.move_window_label.clone(), self.style.close_window_label.clone());
-        let mut bar = TitleBar::new(self.id.with(("move-group", Some(first))), &move_label).movable(movable);
+        let mut bar = TitleBar::new(self.id.with(("move-group", Some(first))), &move_label).movable(movable).grip(true);
         if closable {
             bar = bar.close(&close_label);
         }

@@ -77,6 +77,7 @@ pub(crate) use dock::DOCK_MIN_WIDTH;
 pub(crate) use dock::dock_panel_width;
 pub(crate) use dock::{canvas_panel, dock_body, dock_width_id, dock_width_range};
 pub(crate) use dock::{clear_dock_edge_drag, dock_edge_drag_active};
+pub(crate) use dock::{floating_rail, rail_widths};
 pub use dock::{dock_area, dock_panel, request_dock_width};
 #[cfg(test)]
 use history::history;

@@ -7,6 +7,76 @@ use super::{
 };
 
 impl PhotocraftApp {
+    /// Release builds start with both tool strips floating: the left palette and the right icon
+    /// rail are separate windows, and the big right panel floats as a third one with its own top
+    /// handle. Debug builds and tests keep the docked layout, whose geometry thousands of tests
+    /// address; a saved ui state with positions already set keeps them.
+    fn ensure_floating_strips(&mut self, ctx: &egui::Context) {
+        if cfg!(debug_assertions) {
+            return;
+        }
+        let screen = ctx.content_rect();
+        // The strips live in screen coordinates: moving the main window must not drag them
+        // along (and must not fight their own placement).
+        let origin = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min)).unwrap_or_default();
+        let t = theme::Tokens::get(ctx);
+        let top = origin.y + screen.top() + 64.0;
+        let height = (screen.bottom() - 48.0 - 64.0).max(300.0);
+        if self.ui.toolbar_float.is_none() {
+            let m = if t.pro { 5.0 } else { 7.0 };
+            let w = crate::panels::toolbar::toolbar_width(t.pro, self.ui.panels.toolbar_double) + m * 2.0;
+            let x = if crate::direction::is_rtl() { origin.x + screen.right() - w - 8.0 } else { origin.x + screen.left() + 8.0 };
+            self.ui.toolbar_float = Some([x, top, w, height.min(620.0)]);
+        }
+        if self.ui.rail_float.is_none() {
+            let rw = crate::panels::rail_widths(t.pro).0;
+            let x = if crate::direction::is_rtl() { origin.x + screen.left() + 8.0 } else { origin.x + screen.right() - rw - 8.0 };
+            self.ui.rail_float = Some([x, top, rw, height]);
+            // The rail is no longer part of the dock column, so the big panel comes out as its
+            // own window too; the top handle on its title bar then moves it. Once floated, shift
+            // it left far enough that its right edge clears the rail instead of covering it.
+            let panel_x = if crate::direction::is_rtl() { screen.left() + 620.0 } else { screen.right() - 620.0 };
+            let mut first = crate::panel_docking::rail_float_start(self, egui::pos2(panel_x, top + 40.0));
+            if first.is_none() {
+                // A saved workspace may already carry the right panel as a floating window from
+                // before this rail split (no locked-whole marker): take the rightmost one as it.
+                let found = self.ui.docking.as_ref().and_then(|workspace| {
+                    let window = workspace.layout.floating.iter().max_by(|a, b| {
+                        (a.rect[0] + a.rect[2]).total_cmp(&(b.rect[0] + b.rect[2]))
+                    })?;
+                    Some((window.id, window.panels().next().cloned()?))
+                });
+                if let Some((id, panel)) = found {
+                    if self.ui.docking_whole_float.is_none() {
+                        self.ui.docking_whole_float = Some(id);
+                    }
+                    first = Some(panel);
+                }
+            }
+            if let Some(panel) = first {
+                let dx = self
+                    .ui
+                    .docking
+                    .as_ref()
+                    .and_then(|workspace| workspace.layout.floating.iter().find(|window| window.contains(&panel)))
+                    .map(|window| {
+                        if crate::direction::is_rtl() {
+                            (screen.left() + rw + 24.0) - window.rect[0]
+                        } else {
+                            (screen.right() - rw - 24.0) - (window.rect[0] + window.rect[2])
+                        }
+                    });
+                if let Some(dx) = dx
+                    && dx.abs() > 1.0
+                {
+                    crate::panel_docking::rail_float_move(self, &panel, egui::pos2(0.0, 0.0), egui::pos2(dx, 0.0));
+                }
+            }
+        }
+    }
+}
+
+impl PhotocraftApp {
     /// Wait out the rest of [`Self::min_frame_ms`] since the last frame started.
     fn cap_frame_rate(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -295,10 +365,20 @@ impl PhotocraftApp {
         }
         // Home is only the menu bar and the Home content; the saved panel prefs are untouched.
         let home = self.home_screen_up();
-        if ((chrome && self.ui.panels.options_bar) || tabbed_in) && !home {
+        if !home {
+            self.ensure_floating_strips(&ctx);
+        }
+        let options_shown = (chrome && self.ui.panels.options_bar) || tabbed_in;
+        // A torn-out options bar is its own OS window, drawn after the canvas like the tool strips.
+        let floating_options = options_shown && !home && self.ui.options_float.is_some();
+        if options_shown && !home && !floating_options {
             panels::options_bar(self, ui);
         }
         let toolbar_shown = ((chrome && self.ui.panels.toolbar) || tabbed_in) && !home;
+        // A floating toolbar is drawn after the document tabs and the dock: egui stacks a window
+        // over an earlier Area of the same order, so the strip no longer hides under the document
+        // title. Menus/popups stay in Foreground, above both.
+        let floating_toolbar = toolbar_shown && self.ui.toolbar_float.is_some();
         // craft-ui's layout holds the canvas as its protected `canvas` panel.
         let docking = ((chrome && self.ui.panels.dock) || tabbed_in) && !home;
         let toolbar_side = self.ui.panels.toolbar_side.resolve();
@@ -310,7 +390,9 @@ impl PhotocraftApp {
         // nothing else is docked beside it. A panel already beside the canvas keeps the standard
         // layout so it stays visible and dockable. The layout must not change once a drag starts:
         // craft-ui records the areas on the press, and swapping the shape cancels the drag.
-        let dock_edge_layout = toolbar_shown && docking && toolbar_at_dock_edge && crate::panel_docking::canvas_alone(self);
+        // A palette torn out of the edge takes no column, so the dock-edge layout (which stacks
+        // the toolbox between the canvas and the dock) is only for the docked one.
+        let dock_edge_layout = toolbar_shown && self.ui.toolbar_float.is_none() && docking && toolbar_at_dock_edge && crate::panel_docking::canvas_alone(self);
         if dock_edge_layout {
             // Dock outermost, then its rail, then the toolbox, then the canvas: the toolbox sits
             // between the canvas and the dock, not outside the dock at the window edge.
@@ -327,7 +409,7 @@ impl PhotocraftApp {
                 canvas::document_area(self, ui);
             });
         } else {
-            if toolbar_shown {
+            if toolbar_shown && !floating_toolbar {
                 panels::toolbar(self, ui);
             }
             if docking {
@@ -345,6 +427,18 @@ impl PhotocraftApp {
                     panels::properties_window(self, &ctx);
                 }
             }
+        }
+        // The floating palette goes after the canvas's document-tabs Area, so both tool strips
+        // sit above the document title. Docked palettes still take layout space above.
+        if floating_toolbar {
+            panels::toolbar(self, ui);
+        }
+        if floating_options {
+            panels::options_bar(self, ui);
+        }
+        // The rail is its own floating strip now, not part of the dock column.
+        if !home && (chrome || tabbed_in) && self.ui.panels.rail && self.ui.rail_float.is_some() {
+            panels::floating_rail(self, ui);
         }
         // The floating editor windows belong to the editor: Home covers them (dialogs and notices
         // below stay).

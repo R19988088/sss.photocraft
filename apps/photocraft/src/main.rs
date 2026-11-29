@@ -472,7 +472,18 @@ fn main() -> eframe::Result {
     gpu_startup::configure(&mut options.wgpu_options.wgpu_setup, &plan, os, wanted_adapter, sentinel.clone(), gpu_note.clone());
     // Preferences › Performance › Low-Latency Drawing (#1343): without vsync a stroke shows about
     // 50 ms sooner; wgpu picks Immediate, else Mailbox, else Fifo by what the driver offers.
-    if gpu_startup::read_low_latency(services::prefs_file().as_deref()) {
+    let low_latency = gpu_startup::read_low_latency(services::prefs_file().as_deref());
+    if low_latency {
+        options.wgpu_options.surface.present_mode = eframe::wgpu::PresentMode::AutoNoVsync;
+    }
+    // The toolbar strips are their own OS windows (the default layout), each presenting on its
+    // own surface and waiting for its own vertical blank. With vsync a frame then costs one
+    // refresh per window — measured at 50–66 ms per frame (15–20 fps) with three strips open,
+    // felt as lag under the hand everywhere, canvas strokes included. So the default layout
+    // presents without waiting. An explicit `--present-mode` / `PHOTOCRAFT_PRESENT_MODE` (read
+    // below) still wins, and debug builds, which keep the strips docked, keep vsync.
+    let floats_by_default = !cfg!(debug_assertions);
+    if floats_by_default && !low_latency && present_mode.is_none() && std::env::var("PHOTOCRAFT_PRESENT_MODE").is_err() {
         options.wgpu_options.surface.present_mode = eframe::wgpu::PresentMode::AutoNoVsync;
     }
     // Testers' present mode and frame latency overrides (#1343), after the preference.
