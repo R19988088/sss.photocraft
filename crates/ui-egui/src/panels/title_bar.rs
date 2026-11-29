@@ -34,7 +34,10 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             let gap = egui::Rect::from_x_y_ranges(gap_l.max(full.left())..=gap_r.min(full.right()).max(gap_l), full.y_range());
             ui.ctx().data_mut(|d| d.insert_temp(crate::titlebar::modal_drag_area_id(), gap));
             let drag = ui.interact(gap, ui.scope_id().with("titledrag"), Sense::click_and_drag());
-            if drag.drag_started_by(egui::PointerButton::Primary) {
+            // The press starts the move, as a title bar's does: waiting for egui's click distance
+            // began the move a frame late and then jumped to catch up. A click that never moves
+            // ends the system's loop where it started.
+            if drag.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
                 crate::titlebar::start_os_move(ui.ctx());
             }
             if drag.double_clicked() {
