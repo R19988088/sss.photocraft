@@ -475,6 +475,15 @@ fn main() -> eframe::Result {
     if gpu_startup::read_low_latency(services::prefs_file().as_deref()) {
         options.wgpu_options.surface.present_mode = eframe::wgpu::PresentMode::AutoNoVsync;
     }
+    // A floating panel is a window of its own, and every window presents a frame of its own: with
+    // vsync each of those presents waits for the display, measured here as 66 ms a frame with four
+    // floating panels — the main window then moves and the canvas pans at that pace. Presenting
+    // without vsync (wgpu picks Immediate, else Mailbox, else the driver's) makes those presents
+    // free, so one frame of the editor stays one frame whatever floats. A launch that asks for a
+    // mode explicitly still gets it (the overrides below run after this).
+    if matches!(options.wgpu_options.surface.present_mode, eframe::wgpu::PresentMode::AutoVsync | eframe::wgpu::PresentMode::Fifo) {
+        options.wgpu_options.surface.present_mode = eframe::wgpu::PresentMode::AutoNoVsync;
+    }
     // Testers' present mode and frame latency overrides (#1343), after the preference.
     let present = presentation::Overrides::from_args_or_env(present_mode, frame_latency);
     options.wgpu_options.surface = present.apply(options.wgpu_options.surface);
