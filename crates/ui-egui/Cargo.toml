@@ -33,8 +33,6 @@ photocraft-codecs = { workspace = true }
 # Reading embedded thumbnail resources (1036/1033) for recent files in Home screen.
 photocraft-psd = { workspace = true }
 egui = { workspace = true }
-# The window manager's own move loop for a floating strip (`options_bar::grip_move`).
-photocraft-winorder = { workspace = true }
 egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
 eframe = { workspace = true, features = ["wgpu", "accesskit", "clipboard"] }
 serde = { workspace = true }

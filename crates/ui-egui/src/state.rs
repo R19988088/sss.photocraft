@@ -540,24 +540,6 @@ pub struct UiState {
     /// One-frame focus/raise request from an explicit panel reveal.
     #[serde(skip)]
     pub docking_reveal: Option<String>,
-    /// The floating window locked as one non-merging whole panel (rail / edge grip float);
-    /// kept with the ui state, so the right panel stays floating and non-merging after a restart.
-    #[serde(default)]
-    pub docking_whole_float: Option<u64>,
-    /// The tool palette torn out of the window edge: `[x, y, width, height]` in screen points.
-    /// Dragging its top grip floats it, and a floating palette is a plain egui window, so no
-    /// drag can merge it back into the docking layout. None keeps the docked panel.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub toolbar_float: Option<[f32; 4]>,
-    /// The options bar torn out of the window's top: `[x, y, width, height]` in screen points.
-    /// Dragging its leading grip floats it; None keeps it docked above the canvas.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub options_float: Option<[f32; 4]>,
-    /// The icon rail as its own floating strip: `[x, y, width, height]` in screen points. Its
-    /// grip tears it out of the dock's edge; the big right panel keeps a separate handle. None
-    /// keeps the docked rail.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rail_float: Option<[f32; 4]>,
     /// Which chip the Color panel edits, and how it shows the colour.
     #[serde(default)]
     pub color_panel: ColorPanelState,
@@ -736,10 +718,6 @@ impl Default for UiState {
             docking_generation: 0,
             docking_collapsed: Vec::new(),
             docking_reveal: None,
-            docking_whole_float: None,
-            toolbar_float: None,
-            rail_float: None,
-            options_float: None,
             color_panel: Default::default(),
             color_panel_synced: None,
             brush_section: 0,

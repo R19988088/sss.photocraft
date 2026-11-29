@@ -119,7 +119,7 @@ fn float_window(
         .fill(t.card)
         .stroke(Stroke::new(1.0, t.card_border))
         .corner_radius(CornerRadius::same(t.radius_lg as u8))
-        .shadow(crate::theme::floating_shadow(&t, 10, 30, 0.25))
+        .shadow(egui::Shadow { offset: [0, 10], blur: 30, spread: 0, color: t.shadow })
         .inner_margin(egui::Margin::same(8));
     let canvas = canvas_drop_rect(app);
     let mut close = false;

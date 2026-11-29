@@ -5870,7 +5870,6 @@ dependencies = [
  "photocraft-testkit",
  "photocraft-text",
  "photocraft-vector",
- "photocraft-winorder",
  "pollster 0.4.0",
  "procraft-engine",
  "rayon",

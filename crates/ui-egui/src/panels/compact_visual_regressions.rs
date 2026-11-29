@@ -32,30 +32,6 @@ fn toolbar_harness_sized(kind: theme::ThemeKind, scale: f32, height: f32) -> egu
     harness
 }
 
-/// The palette's top grip tears it out of the window edge; the floating window it becomes is a
-/// plain egui window, so the palette never docks back into the layout.
-#[test]
-fn the_toolbar_grip_tears_the_palette_out_as_a_floating_window() {
-    let mut h = toolbar_harness(theme::ThemeKind::ALL[0], 1.0);
-    let grip = h.ctx.read_response(egui::Id::unique("toolbar-grip")).expect("the palette draws its grip").rect;
-    let from = grip.center();
-    h.event(egui::Event::PointerMoved(from));
-    h.run_steps(1);
-    h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
-    h.run_steps(1);
-    let to = from + vec2(260.0, 120.0);
-    for step in 1..=6 {
-        h.event(egui::Event::PointerMoved(from + (to - from) * (step as f32 / 6.0)));
-        h.run_steps(1);
-    }
-    h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
-    h.run_steps(2);
-    let rect = h.state().ui.toolbar_float.expect("the grip tore the palette out");
-    assert!(rect[0] > grip.left(), "the floating palette followed the pointer: {rect:?}");
-    let floating = h.ctx.read_response(egui::Id::unique("toolbar-grip")).expect("the floating palette draws its grip too").rect;
-    assert!(floating.width() > 0.0, "the floating palette is still drawn");
-}
-
 #[test]
 fn compact_toolbar_scrolls_to_and_activates_the_last_tool() {
     for kind in theme::ThemeKind::ALL {

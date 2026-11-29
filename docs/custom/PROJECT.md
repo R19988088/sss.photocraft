@@ -498,15 +498,3 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
   菜单两组、`ui.set colorPanel` 认 `colorWheel` 与 `hsbStrip/labStrip`、拒收已删面）；
   `color_tab_theme_tests` 改按控件 rect 取点。与 stash 基线比没有新红（基线 49 红 → 现 46 红，少的三条是
   本轮顺手修好的；剩下的既有红与本轮无关：测试机缺中文字体、dock/浮窗主题等）。
-## 13. 自研改动：两个工具条的手把、浮动与禁止合并（2026-11-26）
-
-用户口径：「给两个工具条顶端加入拖拽的手把 需要是浮动式 并且禁止合并到窗口；右侧大面板保持浮动式禁止合并吸附到其他窗口」。
-
-- 左侧工具条、右侧图标条和大面板标题栏各有一条**胶囊**手把（26×4–6 pt 的圆角短条，静止 `text_faint`、悬停/拖拽 `accent`，抓取光标），不再是两行三点。
-- 左侧工具条：手把拖动把工具栏撕出成独立浮动窗（`UiState.toolbar_float` 存 `[x,y,w,h]`）；浮动窗是普通 egui Window，不参与 craft-ui 停靠，拖不回窗口、也不会和别的面板合并。浮动窗内的手把只移动它。
-- 右侧图标条：手把**只浮动图标条本身**（`UiState.rail_float` 存 `[x,y,w,h]`，`floating_rail` 用普通 egui 窗口绘制），不再借历史遗留的 `rail_float_start` 去浮动整个右列；图标条和大面板因此是两张独立的浮动窗。
-- 右侧大面板：`rail_float_start` 只在大面板自己的入口（面板标题栏手把、dock 内边缘手把）使用；浮动窗标记 `docking_whole_float`，标题栏用 craft-ui 的新 `TitleBar::grip(true)` 在无标题时画居中的 44×6 胶囊。
-- 默认浮动：release 首帧 `ensure_floating_strips` 把左侧工具条、右侧图标条都设为浮动，并把右大面板浮出、放在图标条左侧 24 pt 之外（旧工作区已有浮动大面板时也按最靠右的浮动窗对齐），避免两张窗互相遮住。debug/测试构建保持停靠布局，免得 6000+ 停靠测试的几何全变。
-- 禁止合并：浮动大面板成员的 `permissions_for` 关闭 `accepts_tabs`/`accepts_splits`，`command_moves_to_anchor` 拒绝成员外移/合组；craft-ui 所有浮窗 `title_bar_docks=false`。两条工具条是普通 egui 窗口，天然不参与停靠。
-- 圆角：`DockStyle.window_corner_radius` → `ChromeStyle.corner_radius`，浮窗背景、标题条上两角、外描边、光晕阴影都用主题 `t.radius_lg`；浮动工具条/图标条用同样的 `radius_lg` + 阴影。
-- 测试：`the_toolbar_grip_tears_the_palette_out_as_a_floating_window`（左条撕出）、`the_rail_grip_floats_the_rail_itself_not_the_right_panel`（右条只浮自己、大面板不跟着动）、`the_rail_grip_floats_the_right_panel_as_one_locked_window`（大面板整列浮出后成员不能合并、别的面板不能加入）。

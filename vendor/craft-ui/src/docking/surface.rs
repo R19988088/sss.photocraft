@@ -51,10 +51,6 @@ pub struct DockStyle {
     /// Painted under every floating window, so it stays opaque when the panel colors are not.
     pub floating_background: Color32,
     pub floating_stroke: Stroke,
-    /// Corner rounding of a floating window's frame, title bar and outline.
-    pub window_corner_radius: egui::CornerRadius,
-    /// Shadow painted under a floating window by its own frame, so it moves with the window.
-    pub floating_shadow: Option<egui::Shadow>,
     /// Painted over a native floating window while [`DockArea::input_blocked`] is on.
     pub blocked_dim: Color32,
     /// Height of a floating window's title bar.
@@ -207,8 +203,6 @@ impl DockStyle {
             drag_bar_width: 40.0,
             floating_background: visuals.window_fill,
             floating_stroke: visuals.window_stroke,
-            window_corner_radius: visuals.window_corner_radius,
-            floating_shadow: None,
             blocked_dim: visuals.panel_fill.gamma_multiply(0.6),
             title_height: super::chrome::TITLE_HEIGHT,
             edge_band: 28.0,

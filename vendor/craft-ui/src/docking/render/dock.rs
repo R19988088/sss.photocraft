@@ -457,12 +457,6 @@ impl<P: Clone + Eq + Hash + Debug + Send + Sync + 'static> Renderer<'_, P> {
         if !usable(rect) {
             return;
         }
-        // A column whose panels all floated away is empty: it has no bar, body or edge to show.
-        // A hairline column has no room for a body either. Both would otherwise paint a full-
-        // height border line, which reads as a stray divider left behind by the floating panel.
-        if rect.width() <= 2.0 || column.groups.iter().all(|group| group.panels.is_empty()) {
-            return;
-        }
         let side = side_at(edge, self.style.right_to_left);
         self.content.column_rect(ui.ctx(), column, rect, side);
         self.record_column_float(column.groups.iter().flat_map(|g| g.panels.iter().cloned()).collect(), rect);

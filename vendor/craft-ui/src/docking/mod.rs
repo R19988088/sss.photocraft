@@ -40,24 +40,6 @@ pub use targets::{
 };
 pub use workspace::Workspace;
 
-/// A move of a native window by the platform's own means, provided by the application: it runs
-/// until the button comes up and returns where the window was left, in physical pixels, so a
-/// bar drag follows the hand at the rate the platform moves windows rather than once a frame.
-pub type WindowMover = fn(&str) -> Option<[i32; 4]>;
-
-static WINDOW_MOVER: std::sync::OnceLock<WindowMover> = std::sync::OnceLock::new();
-
-/// Provides [`WindowMover`], once per process: called with a native window's title, it moves that
-/// window until the press ends — `None` if no window of the application carries the title, and the
-/// drag is left to the per-frame path.
-pub fn set_window_mover(mover: WindowMover) {
-    let _ = WINDOW_MOVER.set(mover);
-}
-
-pub(crate) fn window_mover() -> Option<WindowMover> {
-    WINDOW_MOVER.get().copied()
-}
-
 use surface::{Drag, GroupDrag, GroupGesture};
 
 #[cfg(test)]

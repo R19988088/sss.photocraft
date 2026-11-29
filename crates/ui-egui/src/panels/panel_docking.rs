@@ -10,8 +10,7 @@
 
 use crate::dock::Group;
 use craft_ui::docking::{
-    Action, Column, DockCommand, DockHeights, DockOperation, FloatSpace, Floating, Layout, Location, Node, PanelState, Permissions, Placement, Side, Target,
-    UiDock, Zone,
+    Action, Column, DockCommand, DockHeights, FloatSpace, Floating, Layout, Location, Node, PanelState, Permissions, Placement, Side, Target, Zone,
 };
 use craft_ui::layout::{SplitAxis, SplitSize};
 use serde_json::{Map, Value, json};
@@ -92,31 +91,7 @@ pub(crate) const CANVAS: &str = "canvas";
 
 /// Every other panel may move, float and close; the workspace lock limits them all.
 fn permissions(id: &String) -> Permissions {
-    permissions_for(id, &Default::default())
-}
-
-/// Permissions for one panel, resolved against the members of the locked whole-panel float.
-/// The canvas stays protected; panels inside that one locked window take neither tabs nor side
-/// splits. Every other panel keeps the stock defaults, so ordinary panels dock and merge exactly
-/// as before. The lock is computed from the current layout each frame, never by panel id alone.
-fn permissions_for(id: &String, locked: &std::collections::HashSet<String>) -> Permissions {
-    if id == CANVAS {
-        Permissions { accepts_splits: true, ..Permissions::PROTECTED }
-    } else if locked.contains(id) {
-        // The three floating strips are permanent furniture: a member of the locked whole panel
-        // can never be closed (the bar draws no × for it either).
-        Permissions { accepts_tabs: false, accepts_splits: false, closable: false, ..Permissions::default() }
-    } else {
-        Permissions::default()
-    }
-}
-
-/// Members of the floating window locked as one non-merging whole panel, if it is still live.
-/// `None` marker / a window that closed or docked back yields an empty set: nothing is locked.
-fn locked_members(app: &PhotocraftApp) -> std::collections::HashSet<String> {
-    let Some(marker) = app.ui.docking_whole_float else { return Default::default() };
-    let Some(workspace) = &app.ui.docking else { return Default::default() };
-    workspace.layout.floating.iter().find(|window| window.id == marker).map(|window| window.panels().cloned().collect()).unwrap_or_default()
+    if id == CANVAS { Permissions { accepts_splits: true, ..Permissions::PROTECTED } } else { Permissions::default() }
 }
 
 /// The width of the dock column in a layout built from the native dock.
@@ -504,28 +479,6 @@ fn default_place(app: &PhotocraftApp, layout: &Layout<String>, panel: &str) -> A
     }
 }
 
-/// The panel an action names, if any.
-fn action_panel(action: &Action<String>) -> Option<&String> {
-    match action {
-        Action::Move { panel, .. }
-        | Action::MovePanel { panel, .. }
-        | Action::MoveGroup { panel, .. }
-        | Action::MoveColumn { panel, .. }
-        | Action::MoveWindow { panel, .. }
-        | Action::Float { panel, .. }
-        | Action::Activate { panel }
-        | Action::Close { panel }
-        | Action::CloseGroup { panel }
-        | Action::CloseWindow { panel }
-        | Action::CloseOthers { panel }
-        | Action::MoveFloating { panel, .. }
-        | Action::SetMinimized { panel, .. }
-        | Action::SetIconic { panel, .. }
-        | Action::SetNative { panel, .. } => Some(panel),
-        _ => None,
-    }
-}
-
 /// The panel a command names, if any.
 fn command_panel(command: &DockCommand<String>) -> Option<&String> {
     use craft_ui::docking::{DockOperation, UiDock};
@@ -547,7 +500,7 @@ fn command_panel(command: &DockCommand<String>) -> Option<&String> {
             | DockOperation::Float { panel, .. }
             | DockOperation::Move { panel, .. },
         )) => Some(panel),
-        DockCommand::Layout { action } | DockCommand::UiDock(UiDock::Action { action }) => action_panel(action),
+        DockCommand::Layout { action: Action::Activate { panel } } | DockCommand::UiDock(UiDock::Action { action: Action::Activate { panel } }) => Some(panel),
         _ => None,
     }
 }
@@ -575,25 +528,6 @@ fn closes(command: &DockCommand<String>) -> bool {
             | DockCommand::CloseOthers { .. }
             | DockCommand::UiDock(UiDock::Operation(DockOperation::Close { .. }))
     )
-}
-
-/// True when the command docks or moves a panel onto another panel / dock edge — a merge into a
-/// tab group, a new split column, or another floating window. Floating, closing, activating and
-/// resizing in place do not count.
-fn command_moves_to_anchor(command: &DockCommand<String>) -> bool {
-    match command {
-        DockCommand::Move { .. } | DockCommand::Dock { .. } => true,
-        DockCommand::Layout { action } => action_moves_to_anchor(action),
-        DockCommand::UiDock(ui) => match ui {
-            UiDock::Action { action } => action_moves_to_anchor(action),
-            UiDock::Operation(op) => matches!(op, DockOperation::Move { .. }),
-        },
-        _ => false,
-    }
-}
-
-fn action_moves_to_anchor(action: &Action<String>) -> bool {
-    matches!(action, Action::Move { .. } | Action::MovePanel { .. } | Action::MoveGroup { .. } | Action::MoveColumn { .. } | Action::MoveWindow { .. })
 }
 
 pub(crate) fn command(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
@@ -676,14 +610,6 @@ fn run(app: &mut PhotocraftApp, command: DockCommand<String>) -> Result<Value, S
     let mut workspace = workspace_of(app)?;
     let mut returns = app.ui.docking_returns.clone();
     let panel = command_panel(&command).cloned();
-    let locked = locked_members(app);
-    let policy = |panel: &String| permissions_for(panel, &locked);
-    // The locked whole-panel float stays independent: a command that moves one of its members onto
-    // another anchor (tab group, dock column or frame) is refused here, before any layout changes.
-    // Re-floating, activating, closing and resizing its own window are unaffected.
-    if panel.as_ref().is_some_and(|source| locked.contains(source)) && command_moves_to_anchor(&command) {
-        return Err("the locked floating panel cannot be merged into another panel".into());
-    }
     // A hidden panel a command moves is shown first, as the Window menu shows it.
     if let Some(panel) = panel.as_ref().filter(|_| !closes(&command)) {
         ensure(app, &mut workspace, panel)?;
@@ -709,7 +635,7 @@ fn run(app: &mut PhotocraftApp, command: DockCommand<String>) -> Result<Value, S
                 group: false,
                 column: false,
             };
-            sized.apply(&mut workspace, rtl, &space, policy).map_err(|e| e.to_string())?
+            sized.apply(&mut workspace, rtl, &space, permissions).map_err(|e| e.to_string())?
         }
         DockCommand::Window { panel, native } if native.unwrap_or(true) => {
             if workspace.layout.floating.iter().any(|window| window.id == PROPERTIES_WINDOW && window.contains(panel)) {
@@ -720,9 +646,9 @@ fn run(app: &mut PhotocraftApp, command: DockCommand<String>) -> Result<Value, S
             {
                 returns.insert(panel.clone(), location);
             }
-            command.apply(&mut workspace, rtl, &space, policy).map_err(|e| e.to_string())?
+            command.apply(&mut workspace, rtl, &space, permissions).map_err(|e| e.to_string())?
         }
-        command => command.apply(&mut workspace, rtl, &space, policy).map_err(|e| e.to_string())?,
+        command => command.apply(&mut workspace, rtl, &space, permissions).map_err(|e| e.to_string())?,
     };
     if !valid_workspace(&workspace) {
         return Err("docking action contains an unknown panel".into());
@@ -732,7 +658,7 @@ fn run(app: &mut PhotocraftApp, command: DockCommand<String>) -> Result<Value, S
         && workspace.layout.panel_state(panel) != PanelState::Front
     {
         // A minimized window opens again; where nothing is minimized the action is refused.
-        let _ = workspace.apply(Action::SetMinimized { panel: panel.clone(), minimized: false }, policy);
+        let _ = workspace.apply(Action::SetMinimized { panel: panel.clone(), minimized: false }, permissions);
     }
     commit(app, workspace, returns);
     if let Some(panel) = &reveal {
@@ -859,7 +785,6 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 /// Draw the workspace layout; `dock_only` drops the canvas so [`show_dock`] draws only the dock
 /// column and the toolbox can sit between them.
 fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
-    crate::panels::options_bar::register_window_mover();
     let area = area_id();
     let changed_workspace = ui.ctx().data_mut(|data| {
         let previous = data.get_temp::<u64>(area.with("generation"));
@@ -884,14 +809,6 @@ fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
     let layout = if dock_only { without_canvas(layout) } else { layout };
     let collapsed = collapsed_members(app, &layout);
     let layout = presented(layout, &collapsed);
-    // The whole-panel lock follows the live layout: clear it once its floating window closed or
-    // docked back, so a normal panel in another layout is never locked by a stale marker.
-    if let Some(marker) = app.ui.docking_whole_float
-        && !layout.floating.iter().any(|window| window.id == marker)
-    {
-        app.ui.docking_whole_float = None;
-    }
-    let locked_panels = locked_members(app);
     let fillers = fillers(&layout);
     let reveal = app.ui.docking_reveal.take();
     let t = crate::theme::Tokens::get(ui.ctx());
@@ -901,21 +818,10 @@ fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
     // A floating window's own title bar: tall enough to read as one and to grab (craft-ui's 14 pt
     // is a hairline). Double-clicking it collapses the group.
     style.title_height = 22.0;
-    // With a title bar there is nothing to grab above it; the bar itself moves the window. A
-    // window's title bar never docks it: floating windows (the torn-out right panel included)
-    // stay floating instead of snapping into another window or the dock's edge. Panels still
-    // dock by dragging their tab strips, as before.
-    style.title_bar_docks = false;
+    // With a title bar there is nothing to grab above it; the bar itself moves the window.
+    style.title_bar_docks = true;
     style.min_pane = 0.0;
     style.background = t.card;
-    // Floating groups get the theme's window rounding, the same corner radius as the app's own
-    // floating windows (Brush Settings), so a torn-out panel reads as detached at every corner.
-    style.window_corner_radius = egui::CornerRadius::same(t.radius_lg as u8);
-    // No shadow of our own around floating groups: a floating panel is its own OS window now,
-    // and the window system draws its standard (small) shadow outside it. Painting a second,
-    // hand-tuned shadow inside the frame only doubled it — a wide grey band under the panel's
-    // edge that read as the shadow being too big.
-    style.floating_shadow = None;
     // Studio themes leave the strip transparent over the dock's card; a floating group has no
     // card behind it, so the canvas showed through its titles (#4509).
     style.tab_background = if t.tab_strip.a() == 0 { t.card } else { t.tab_strip };
@@ -926,9 +832,6 @@ fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
     style.accent = t.accent;
     style.right_to_left = crate::direction::is_rtl();
     style.new_dock_zones = true;
-    // Dragging a panel's top off the dock floats it (the whole column drags as one window) instead
-    // of opening a new dock column wherever the pointer was released.
-    style.float_on_empty_drop = false;
     let style = style.localized(|key| DOCK_LABELS.iter().find(|(k, _)| *k == key).map(|(_, english)| tl!(english).to_string()));
     let mut dock = craft_ui::docking::DockArea::new(area)
         .locked(locked)
@@ -943,6 +846,8 @@ fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
     }
     let mut commands = Vec::new();
     let strip = style.tab_height;
+    // The floating groups' shadows go under the frame `craft_ui` draws for them.
+    floating_shadows(app, ui.ctx());
     let card: std::collections::HashSet<String> =
         layout.floating.iter().filter(|window| window.id == PROPERTIES_WINDOW).flat_map(|window| window.panels().cloned()).collect();
     record::clear_bodies(ui.ctx());
@@ -953,7 +858,7 @@ fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
         &layout,
         &style,
         |id| PANELS.iter().find(|p| p.0 == id).map(|p| tl!(p.1).to_string()).unwrap_or_else(|| id.clone()),
-        |id| permissions_for(id, &locked_panels),
+        permissions,
         |id| {
             if id == CANVAS {
                 craft_ui::docking::PanelLimits { min: egui::vec2(CANVAS_MIN_WIDTH, 120.0), ..Default::default() }
@@ -1313,6 +1218,34 @@ pub(crate) mod record {
     pub(crate) fn dock_panel_rect(_: &egui::Context, _: egui::Rect) {}
 }
 
+/// Screen rects of the in-window floating panel groups, in the order the layout lists them.
+/// Their drop shadows are drawn by the app: `craft_ui::docking::FloatingFrame` fills the window
+/// but paints no shadow, so a floating group would sit flat on the canvas.
+fn floating_rects(app: &PhotocraftApp) -> Vec<egui::Rect> {
+    let layout = app.ui.docking.as_ref().map_or_else(|| legacy(app), |workspace| workspace.layout.clone());
+    layout
+        .floating
+        .iter()
+        .filter_map(|window| {
+            let [x, y, w, h] = window.rect;
+            (w > 0.0 && h > 0.0).then(|| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)))
+        })
+        .collect()
+}
+
+/// Draw the floating groups' drop shadows under their windows, in the same layer the
+/// `craft_ui` frame draws them (inside that frame's paint index this is already the pass
+/// before its own `rect_filled`).
+pub(crate) fn floating_shadows(app: &PhotocraftApp, ctx: &egui::Context) {
+    let t = crate::theme::Tokens::get(ctx);
+    for rect in floating_rects(app) {
+        let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique(("floating-shadow", rect.min.x as i32, rect.min.y as i32)));
+        let painter = ctx.layer_painter(layer);
+        let shadow = egui::Shadow { offset: [0, 3], blur: 9, spread: 0, color: t.shadow.linear_multiply(0.30) };
+        painter.add(shadow.as_shape(rect, 0));
+    }
+}
+
 /// Where tests find panels and docking controls as drawn last frame.
 #[cfg(test)]
 pub(crate) mod probe {
@@ -1436,83 +1369,6 @@ pub(crate) fn rail_on(app: &PhotocraftApp, group: Group) -> bool {
         let collapsed = collapsed_members(app, layout);
         PANELS.iter().filter(|p| p.2 == group).any(|p| layout.contains(&p.0.to_owned()) && !collapsed.contains(p.0))
     })
-}
-
-/// Does the big panel already hold `group`? The rail only offers what the big panel does not
-/// hold: the independent panels, floated out of its column.
-pub(crate) fn rail_group_independent(app: &PhotocraftApp, group: Group) -> bool {
-    let layout = match &app.ui.docking {
-        Some(workspace) => workspace.layout.clone(),
-        None => legacy(app),
-    };
-    !PANELS.iter().filter(|p| p.2 == group).any(|p| in_dock_column(&layout, p.0))
-}
-
-/// A rail click on an independent group: float its tab group as a window of its own, or close
-/// it when it already floats as one.
-pub(crate) fn rail_independent_click(app: &mut PhotocraftApp, group: Group) {
-    let pro = app.ui.theme.is_pro();
-    let Some(panel) = group.tabs(pro).get(*group.tab_mut(&mut app.ui.dock_tabs)).and_then(|label| normalize(label)) else { return };
-    let shown = app.ui.docking.as_ref().is_some_and(|workspace| workspace.layout.contains(&panel.to_owned()));
-    let result = if shown {
-        group_command(app, &json!({"panel": panel, "operation":"close"}))
-    } else {
-        dock_command(app, "window.panel.float", &json!({"panel": panel, "group": true}))
-    };
-    if let Err(error) = result {
-        app.ui.status = error;
-    }
-}
-
-/// Begin the rail / edge-grip whole-panel float: take the end dock column out as one floating
-/// window at `at`, and record that window as the locked whole panel (see `docking_whole_float`).
-/// Returns the first panel of the floated column — the handle the follow-through move keys on.
-pub(crate) fn rail_float_start(app: &mut PhotocraftApp, at: egui::Pos2) -> Option<String> {
-    // The whole panel is already out: the grip now moves that window instead of floating a second
-    // one (the dock column it came from no longer exists).
-    if let Some(marker) = app.ui.docking_whole_float
-        && let Some(workspace) = &app.ui.docking
-        && let Some(window) = workspace.layout.floating.iter().find(|window| window.id == marker)
-    {
-        return window.panels().next().cloned();
-    }
-    let layout = match &app.ui.docking {
-        Some(workspace) => workspace.layout.clone(),
-        None => legacy(app),
-    };
-    let first = layout.root.as_ref().and_then(end_dock_node).and_then(|node| match node {
-        Node::Dock { columns, .. } => columns.iter().flat_map(|column| column.groups.iter()).flat_map(|group| group.panels.iter()).next().cloned(),
-        _ => None,
-    })?;
-    let x = at.x - 24.0;
-    let y = at.y - 10.0;
-    if let Err(error) = dock_command(app, "window.panel.float", &json!({"panel": first, "column": true, "x": x, "y": y})) {
-        app.ui.status = error;
-        return None;
-    }
-    // Record the resulting window as the locked whole panel, if it exists.
-    let window_id = app.ui.docking.as_ref().and_then(|ws| ws.layout.floating.iter().find(|window| window.contains(&first)).map(|window| window.id));
-    app.ui.docking_whole_float = window_id;
-    Some(first)
-}
-
-/// Follow-through for the same grip drag: reposition the locked floating window under the pointer
-/// every frame, so it tracks the gesture instead of jumping to the pointer on release or snapping
-/// back.
-pub(crate) fn rail_float_move(app: &mut PhotocraftApp, panel: &str, origin: egui::Pos2, pointer: egui::Pos2) {
-    let Some(workspace) = app.ui.docking.as_mut() else { return };
-    let Some((first, [x, y, width, height])) = workspace
-        .layout
-        .floating
-        .iter()
-        .find(|window| window.contains(panel))
-        .and_then(|window| window.panels().next().cloned().map(|first| (first, window.rect)))
-    else {
-        return;
-    };
-    let rect = [x + (pointer.x - origin.x), y + (pointer.y - origin.y), width, height];
-    // In-place window repositioning touches no anchor, so the stock default permissions apply.
-    let _ = workspace.apply(Action::MoveFloating { panel: first, rect }, permissions);
 }
 
 pub(crate) fn rail_click(app: &mut PhotocraftApp, group: Group) {
