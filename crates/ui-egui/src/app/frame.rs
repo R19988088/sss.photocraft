@@ -295,12 +295,12 @@ impl PhotocraftApp {
         }
         // Home is only the menu bar and the Home content; the saved panel prefs are untouched.
         let home = self.home_screen_up();
-        if ((chrome && self.ui.panels.options_bar) || tabbed_in) && !home {
+        if ((chrome && self.ui.panels.options_bar) || tabbed_in) && !home && self.ui.panels.options_float.is_none() {
             panels::options_bar(self, ui);
         }
         let toolbar_shown = ((chrome && self.ui.panels.toolbar) || tabbed_in) && !home;
         // craft-ui's layout holds the canvas as its protected `canvas` panel.
-        let docking = ((chrome && self.ui.panels.dock) || tabbed_in) && !home;
+        let docking = ((chrome && self.ui.panels.dock) || tabbed_in) && !home && self.ui.panels.dock_float.is_none();
         let toolbar_side = self.ui.panels.toolbar_side.resolve();
         let toolbar_right = toolbar_side == crate::state::ToolbarSide::Right;
         // The compact layout stacks the dock, rail and toolbar on the dock's physical edge.
@@ -310,7 +310,7 @@ impl PhotocraftApp {
         // nothing else is docked beside it. A panel already beside the canvas keeps the standard
         // layout so it stays visible and dockable. The layout must not change once a drag starts:
         // craft-ui records the areas on the press, and swapping the shape cancels the drag.
-        let dock_edge_layout = toolbar_shown && docking && toolbar_at_dock_edge && crate::panel_docking::canvas_alone(self);
+        let dock_edge_layout = toolbar_shown && docking && toolbar_at_dock_edge && self.ui.panels.toolbar_float.is_none() && crate::panel_docking::canvas_alone(self);
         if dock_edge_layout {
             // Dock outermost, then its rail, then the toolbox, then the canvas: the toolbox sits
             // between the canvas and the dock, not outside the dock at the window edge.
@@ -327,7 +327,7 @@ impl PhotocraftApp {
                 canvas::document_area(self, ui);
             });
         } else {
-            if toolbar_shown {
+            if toolbar_shown && self.ui.panels.toolbar_float.is_none() {
                 panels::toolbar(self, ui);
             }
             if docking {
@@ -346,6 +346,9 @@ impl PhotocraftApp {
                 }
             }
         }
+        // The four panels as windows of their own, drawn after the canvas: the editor keeps one
+        // pass a frame, each panel draws into its own window (panels::floats).
+        panels::floats::show(self, &ctx);
         // The floating editor windows belong to the editor: Home covers them (dialogs and notices
         // below stay).
         if !home {

@@ -50,11 +50,25 @@ fn tool_group(app: &PhotocraftApp) -> Vec<Tool> {
 }
 
 pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    bar(app, ui, "options_bar");
+}
+
+/// The same bar in a window of its own: its layout state is keyed apart from the main window's.
+pub fn floating(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    bar(app, ui, "options-bar-float");
+}
+
+/// The bar's own height, for the window that floats it.
+pub(crate) fn height(pro: bool, narrow: bool) -> f32 {
+    options_bar_height(pro, narrow)
+}
+
+fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
     crate::vector_ui::track_arrow_default_selection(app, ui.ctx());
     crate::eraser_ui::alert_for_a_field_gone(app, ui.ctx());
     let t = Tokens::get(ui.ctx());
     let narrow = app.session.prefs().workspace.narrow_options_bar();
-    egui::Panel::top("options_bar")
+    egui::Panel::top(id)
         .exact_size(options_bar_height(t.pro, narrow))
         .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 0)))
         .show(ui, |ui| {

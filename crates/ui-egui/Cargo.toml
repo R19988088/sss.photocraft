@@ -28,6 +28,8 @@ photocraft-vector = { workspace = true }
 photocraft-paint = { workspace = true }
 # Reading files to open them (bounded reads, a clear error for files larger than memory).
 photocraft-format = { workspace = true }
+# Floating panel windows that move by the pointer's own pace (panels::floats).
+photocraft-winorder = { workspace = true }
 # Decoding the brand mark's PNG (`brand.rs`); already linked through photocraft-io.
 photocraft-codecs = { workspace = true }
 # Reading embedded thumbnail resources (1036/1033) for recent files in Home screen.
@@ -66,6 +68,7 @@ winsafe = { version = "=0.0.29", default-features = false, features = ["kernel",
 photocraft-io = { workspace = true, features = ["testgen"] }
 # `examples/paint_modes_bench.rs` with `PC_PROCRAFT=1`: the dabs come from ProCraft's brush.
 photocraft-brush-bridge = { path = "../brush-bridge" }
+photocraft-winorder = { workspace = true }
 procraft-engine = { path = "../procraft-engine" }
 # egui's own default fonts in tests: the oracle for egui_fonts.rs, and contexts made with
 # `Context::default()` (no install_fonts) can lay out text.

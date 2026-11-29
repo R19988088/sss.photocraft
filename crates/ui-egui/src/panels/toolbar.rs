@@ -184,6 +184,15 @@ fn more_slot_flyout(app: &mut PhotocraftApp, ui: &mut egui::Ui, button: &egui::R
 /// The tool palette panel, on the side `panels.toolbar_side` resolves to, with its width
 /// toggle and Move Toolbar header buttons.
 pub fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    bar(app, ui, "toolbar");
+}
+
+/// The same palette in a window of its own: its layout state is keyed apart from the main window's.
+pub fn floating(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    bar(app, ui, "toolbar-float");
+}
+
+fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
     let t = Tokens::get(ui.ctx());
     let (_, bx) = toolbar_columns(t.pro);
     let m = if t.pro { 5i8 } else { 7i8 };
@@ -192,7 +201,7 @@ pub fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let double = app.ui.panels.toolbar_double;
     let w = toolbar_width(t.pro, double);
     let side = app.ui.panels.toolbar_side.resolve();
-    let panel = if side == ToolbarSide::Right { egui::Panel::right("toolbar") } else { egui::Panel::left("toolbar") };
+    let panel = if side == ToolbarSide::Right { egui::Panel::right(id) } else { egui::Panel::left(id) };
     panel.resizable(false).exact_size(w).frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(m, 8))).show(ui, |ui| {
         // Toolbar width is a user preference, not a Pro-only feature. The two header buttons share
         // the narrow toolbar column (14-point targets in every theme, including RTL layouts), so
