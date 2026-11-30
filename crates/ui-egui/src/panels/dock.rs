@@ -11,6 +11,8 @@ use super::{PhotocraftApp, Stroke, Tokens, icons, pos2};
 /// docking layout, with the icon rail at the window's end edge in the Studio themes.
 pub fn dock_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    // The column's height is the window's: the groups take their share of it every frame.
+    crate::dock::fit_heights(app, ui.max_rect().height());
     if app.ui.panels.rail && !t.pro {
         rail(app, ui, &t);
     }
@@ -31,6 +33,8 @@ pub fn dock_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let rail_shown = app.ui.panels.rail;
     let rw = if rail_shown { rail_w } else { 0.0 };
     let content = ui.available_rect_before_wrap();
+    // The dock column's own height, so its groups always leave room for the footer at their bottom.
+    crate::dock::fit_heights(app, content.height());
     let range = crate::panels::dock_width_range(content.width());
     // The dock must leave the toolbox and the canvas's 200-point minimum room: the standard
     // layout enforces the canvas minimum inside craft-ui, the fixed-size dock-edge panel does not.

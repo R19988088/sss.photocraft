@@ -325,6 +325,34 @@ impl DockLayout {
     }
 }
 
+/// Stretch the shown groups to the height the dock column has: as the window grows or shrinks,
+/// every group takes its share of the room, so the list's footer row at the dock's bottom — the
+/// link, effect, mask and folder buttons — stays on screen instead of being cut off.
+pub(crate) fn fit_heights(app: &mut PhotocraftApp, available: f32) {
+    if !(available.is_finite() && available > 80.0) {
+        return;
+    }
+    let groups: Vec<Group> = app.ui.dock.order().into_iter().filter(|g| g.shown(&app.ui.panels) && !app.ui.dock.is_collapsed(*g)).collect();
+    if groups.is_empty() {
+        return;
+    }
+    let heights: Vec<f32> = groups.iter().map(|g| app.ui.dock.height(*g)).collect();
+    let total: f32 = heights.iter().sum();
+    let floor: f32 = groups.iter().map(|g| g.min_height()).sum();
+    // The room the column has, never less than the groups' own minimums.
+    let room = available.max(floor + 4.0);
+    if (total - room).abs() <= 1.0 {
+        return;
+    }
+    // Every group keeps its share (so a height the user dragged survives as a ratio) and takes
+    // the points the window's own height gives it.
+    let scale = room / total.max(1.0);
+    for (group, height) in groups.iter().zip(heights) {
+        let fitted = (height * scale).clamp(group.min_height(), MAX_HEIGHT);
+        app.ui.dock.heights.insert(*group, fitted);
+    }
+}
+
 /// Show `g` and expand it (Window › <panel>, the icon rail): a panel asked for is always
 /// brought back, whatever state it was left in (#129).
 pub fn reveal(app: &mut PhotocraftApp, g: Group) {

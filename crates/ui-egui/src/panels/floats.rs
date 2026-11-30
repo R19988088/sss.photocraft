@@ -1,14 +1,17 @@
-//! The four panels as palettes floating *inside* the editor's window: the toolbox strip, the tool
-//! rail, the options bar and the right dock.
+//! The panels that float *inside* the editor's window: the toolbox strip, the tool rail and the
+//! options bar.
 //!
 //! They are drawn in the window's own pass and in its own layer, over the canvas, each with its own
 //! small shadow and a handle to carry it by. Nothing here is a window of the window system's: a
 //! palette lives in the app's surface, so there is no frame of Windows' to flash over it, no second
 //! swapchain to present, and moving one costs the same one pass a frame the canvas already takes.
-//! The place a palette was left at is its own `[x, y, w, h]` in window points, and it never leaves
-//! the window.
+//!
+//! Each palette takes its own metrics: the toolbox its column width (one column or two, as the
+//! header chevron asks), the rail its icon column, the options bar its height. The other dimension
+//! is what the canvas's area leaves — so a palette always fits the window it lies on, and a window
+//! that grows or shrinks grows or shrinks them with it.
 
-use egui::{Rect, UiBuilder, vec2};
+use egui::{Rect, UiBuilder, pos2, vec2};
 
 use super::{PhotocraftApp, Tokens, dock, options_bar, toolbar};
 
@@ -26,15 +29,17 @@ enum Handle {
     Top,
 }
 
-/// Draw the four floating palettes of this frame, and keep their places in the app's state. A
-/// palette without a place yet gets one beside the window's edge and starts floating next frame.
+/// Draw the floating palettes of this frame, and keep their places in the app's state. A palette
+/// without a place yet gets one beside the window's edge and starts floating next frame.
 pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, body_rect: Rect) {
     if app.home_screen_up() || app.ui.view.hides_chrome() {
         return;
     }
     // The canvas's rect, in the same coordinates the palettes are placed in.
     let frame_rect = if body_rect.is_finite() { body_rect } else { ui.max_rect() };
-    if !frame_rect.is_finite() || frame_rect.width() < 120.0 { return; }
+    if !frame_rect.is_finite() || frame_rect.width() < 120.0 {
+        return;
+    }
     let ctx = ui.ctx().clone();
     let t = Tokens::get(&ctx);
     let pro = t.pro;
@@ -42,19 +47,25 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, body_rect: Rect) {
     // The dock (colour and layers) never leaves its column: an earlier build could save a place
     // for it, and that place is dropped here so the dock always draws docked.
     app.ui.panels.dock_float = None;
-    ensure(app, frame_rect, pro, narrow);
+    ensure(app, frame_rect);
+    let bounds = frame_rect.shrink(4.0);
 
-    // The toolbox strip: its width is the column the palette asks for, its place is saved.
+    // The toolbox strip: its width is its own column, its height the room the canvas leaves.
     if let Some(mut place) = app.ui.panels.toolbar_float {
+        place[2] = toolbar::toolbar_width(pro, app.ui.panels.toolbar_double) + GRIP;
+        place[3] = (bounds.bottom() - place[1]).max(160.0);
         palette(app, ui, frame_rect, "float-toolbar", &mut place, Handle::Top, |app, ui| {
             toolbar::floating(app, ui);
         });
         app.ui.panels.toolbar_float = Some(place);
     }
 
-    // The tool rail: one column of group icons.
+    // The tool rail: one column of group icons, as tall as the icons it holds.
     if let Some(mut place) = app.ui.panels.rail_float {
-        place[2] = dock::rail_width(pro);
+        let (rw, rb) = dock::rail_widths(pro);
+        place[2] = rw + GRIP;
+        // Six icons down the column: their own height, the gaps between them, the inset and the grip.
+        place[3] = 6.0 * rb + 5.0 * 4.0 + 16.0 + GRIP;
         palette(app, ui, frame_rect, "float-rail", &mut place, Handle::Top, |app, ui| {
             let tokens = Tokens::get(ui.ctx());
             dock::floating_rail(app, ui, &tokens);
@@ -62,24 +73,19 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, body_rect: Rect) {
         app.ui.panels.rail_float = Some(place);
     }
 
-    // The options bar: a single fixed-height row, its handle at the left as asked, as wide as the
-    // window leaves room for after the toolbox.
+    // The options bar: its height is the bar's own, its width the room left to the window's edge.
     if let Some(mut place) = app.ui.panels.options_float {
-        place[3] = options_bar::height(pro, narrow);
-        place[2] = (frame_rect.right() - 4.0 - place[0]).max(240.0);
+        place[3] = options_bar::height(pro, narrow) + GRIP;
+        place[2] = (bounds.right() - place[0]).max(260.0);
         palette(app, ui, frame_rect, "float-options", &mut place, Handle::Left, |app, ui| {
             options_bar::floating(app, ui);
         });
         app.ui.panels.options_float = Some(place);
     }
-
-    // The right dock stays docked: its own docking tree already floats panels of its own, and
-    // drawing that tree a second time here would duplicate every widget in it.
-    let _ = &mut app.ui.panels.dock_float;
 }
 
 /// One palette: a card at `place` with its own small shadow, its handle and its content. A press on
-/// the handle carries it; the card stays inside `frame_rect`, the window it belongs to.
+/// the handle carries it; the card stays inside `frame_rect`, the area it belongs to.
 fn palette(
     app: &mut PhotocraftApp,
     ui: &mut egui::Ui,
@@ -97,7 +103,7 @@ fn palette(
     let mut size = vec2(place[2], place[3]);
     size.x = size.x.min(bounds.width());
     size.y = size.y.min(bounds.height());
-    let mut pos = egui::pos2(place[0], place[1]);
+    let mut pos = pos2(place[0], place[1]);
     let rect = Rect::from_min_size(pos, size);
 
     // The same layer and the same pass as the docked panels: a palette is the same panel in another
@@ -121,14 +127,14 @@ fn palette(
     child.painter().rect_filled(grip.shrink(2.0), 3, t.card);
     for n in 0..3 {
         let at = match handle {
-            Handle::Left => egui::pos2(grip.center().x, grip.center().y + (n as f32 - 1.0) * 5.0),
-            Handle::Top => egui::pos2(grip.center().x + (n as f32 - 1.0) * 5.0, grip.center().y),
+            Handle::Left => pos2(grip.center().x, grip.center().y + (n as f32 - 1.0) * 5.0),
+            Handle::Top => pos2(grip.center().x + (n as f32 - 1.0) * 5.0, grip.center().y),
         };
         child.painter().circle_filled(at, 1.2, t.text_faint);
     }
     let body = match handle {
-        Handle::Left => Rect::from_min_max(egui::pos2(full.left() + GRIP, full.top()), full.max),
-        Handle::Top => Rect::from_min_max(egui::pos2(full.left(), full.top() + GRIP), full.max),
+        Handle::Left => Rect::from_min_max(pos2(full.left() + GRIP, full.top()), full.max),
+        Handle::Top => Rect::from_min_max(pos2(full.left(), full.top() + GRIP), full.max),
     };
     let mut body_ui = child.new_child(UiBuilder::new().max_rect(body));
     content(app, &mut body_ui);
@@ -140,9 +146,8 @@ fn palette(
         pos += response.drag_delta();
     }
 
-    // Inside the window, always: a palette is a part of the editor's surface, not a window that
+    // Inside the area, always: a palette is a part of the editor's surface, not a window that
     // could be pushed past its edge.
-    let bounds = frame_rect.shrink(4.0);
     pos.x = pos.x.clamp(bounds.left(), (bounds.right() - size.x).max(bounds.left()));
     pos.y = pos.y.clamp(bounds.top(), (bounds.bottom() - size.y).max(bounds.top()));
     place[0] = pos.x;
@@ -151,18 +156,16 @@ fn palette(
     place[3] = size.y;
 }
 
-/// Give every palette a place the first time it floats: the strips over the window's edges, the
-/// dock at its right. Their sizes are the panels' own, so a saved place only says where.
-fn ensure(app: &mut PhotocraftApp, main: Rect, pro: bool, narrow: bool) {
+/// Give every palette a place the first time it floats: the strips beside the window's edge. Their
+/// sizes are set from their own metrics as they draw; the values here only seed the place.
+fn ensure(app: &mut PhotocraftApp, main: Rect) {
     if app.ui.panels.toolbar_float.is_none() && app.ui.panels.toolbar {
-        app.ui.panels.toolbar_float = Some([main.left() + 6.0, main.top() + 44.0, 44.0, 420.0]);
+        app.ui.panels.toolbar_float = Some([main.left() + 6.0, main.top() + 74.0, 56.0, 420.0]);
     }
     if app.ui.panels.rail_float.is_none() && app.ui.panels.rail {
-        app.ui.panels.rail_float = Some([main.right() - 30.0, main.top() + 44.0, 24.0, 470.0]);
+        app.ui.panels.rail_float = Some([main.right() - 34.0, main.top() + 74.0, 28.0, 470.0]);
     }
     if app.ui.panels.options_float.is_none() && app.ui.panels.options_bar {
-        let x = main.left() + 56.0;
-        let w = (main.right() - 4.0 - x).max(240.0);
-        app.ui.panels.options_float = Some([x, main.top() + 34.0, w, options_bar::height(pro, narrow)]);
+        app.ui.panels.options_float = Some([main.left() + 64.0, main.top() + 70.0, 620.0, 34.0]);
     }
 }

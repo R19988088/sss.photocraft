@@ -91,7 +91,8 @@ pub(crate) const CANVAS: &str = "canvas";
 
 /// Every other panel may move, float and close; the workspace lock limits them all.
 fn permissions(id: &String) -> Permissions {
-    if id == CANVAS { Permissions { accepts_splits: true, ..Permissions::PROTECTED } } else { Permissions::default() }
+    // No panel of the dock floats: dragging a tab out never tears it into a window of its own.
+    if id == CANVAS { Permissions { accepts_splits: true, ..Permissions::PROTECTED } } else { Permissions { floatable: false, ..Permissions::default() } }
 }
 
 /// The width of the dock column in a layout built from the native dock.
@@ -331,6 +332,9 @@ pub(crate) fn load(saved: &Value) -> Option<(Workspace, Returns)> {
     workspace.saved = workspace.saved.map(beside_canvas);
     let mut returns: Returns = saved.get("dockingReturns").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     returns.retain(|panel, at| registered(panel) && at.floating.is_none() && floats(&workspace.layout, panel));
+    // A workspace saved by an older build could hold panels floating as windows of their own;
+    // it is dropped, and the dock's own arrangement (all docked) is built instead.
+    if !workspace.layout.floating.is_empty() { return None; }
     valid_workspace(&workspace).then_some((workspace, returns))
 }
 
