@@ -717,6 +717,10 @@ fn tab_in_full_screen_shows_and_hides_the_chrome_and_leaving_restores_the_panels
 fn navigator_preview_fills_its_group_and_keeps_aspect() {
     assert!(Group::Navigator.scrolls_itself(0), "the Navigator tab lays itself out");
     assert!(!Group::Navigator.scrolls_itself(1) && !Group::Navigator.scrolls_itself(2), "Histogram and Info still scroll");
+    // The Brushes tab too: its search row stays put and only the rows under the group header
+    // scroll. Tool Presets in the same group keeps the shared column scroll.
+    assert!(Group::Brushes.scrolls_itself(0), "the Brushes tab lays itself out");
+    assert!(!Group::Brushes.scrolls_itself(1), "Tool Presets still scrolls in the column");
     for theme in [ThemeKind::ProMedium, ThemeKind::Studio] {
         let mut sizes = Vec::new();
         for tall in [150.0, 260.0, 420.0] {

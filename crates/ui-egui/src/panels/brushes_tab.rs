@@ -20,10 +20,10 @@
 //! picker keeps every group stacked in one scroll ([`ListLayout::paged`]).
 
 use egui::{Color32, RichText, Sense, Stroke, pos2, vec2};
-use photocraft_engine::paint::{BrushPreset, MAX_BRUSH_SIZE};
+use photocraft_engine::paint::BrushPreset;
 use serde_json::json;
 
-use crate::brush_panel::{BrushesPanelState, BrushesView, Renaming, UNGROUPED, commit_gesture, full_uv, grouped_presets, run_or_status};
+use crate::brush_panel::{BrushesPanelState, BrushesView, Renaming, UNGROUPED, full_uv, grouped_presets, run_or_status};
 use crate::brush_preview;
 use crate::theme::{self, Tokens};
 use crate::{PhotocraftApp, icons, widgets};
@@ -108,11 +108,6 @@ pub struct ListLayout {
 
 /// The Brushes tab's list.
 pub const PANEL_LIST: ListLayout = ListLayout { id: "brush-presets", max_height: 400.0, cell: 52.0, indent: 20.0, cards: false, paged: true };
-
-fn responsive_list_layout(ui: &egui::Ui) -> ListLayout {
-    let height = ui.available_height().clamp(180.0, 640.0);
-    ListLayout { max_height: height, ..PANEL_LIST }
-}
 
 /// The group key (`BrushPreset::group`) behind a panel label: ungrouped presets show as
 /// [`UNGROUPED`].
@@ -1106,7 +1101,10 @@ fn pager_arrow(ui: &egui::Ui, rect: egui::Rect, icon: &str, label: &str, enabled
 /// renames update `st`; the returned actions are commands for [`apply`].
 pub fn preset_list(ui: &mut egui::Ui, presets: &[BrushPreset], current: Option<&str>, st: &mut BrushesPanelState, layout: ListLayout) -> Vec<Action> {
     let mut acts = Vec::new();
+    let before = ui.available_height();
     rename_bar(ui, st, &mut acts);
+    // The rename bar sits above the list inside the same fixed height: give it its room back.
+    let layout = ListLayout { max_height: (layout.max_height - (before - ui.available_height()).max(0.0)).max(80.0), ..layout };
     let filter = st.filter.trim().to_lowercase();
     let grid = st.view == BrushesView::Grid;
     let show = (st.show_name, st.show_stroke, st.show_tip);
@@ -1201,59 +1199,18 @@ pub fn preset_list(ui: &mut egui::Ui, presets: &[BrushPreset], current: Option<&
 pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let inner_w = ui.available_width().max(180.0);
-    // Size of the current brush (Photoshop's Brushes panel slider).
-    let before = app.session.tools.brush.clone();
-    let mut b = before.clone();
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(tl!("Size")).color(t.text_dim));
-        let slider_w = (ui.available_width() - 90.0).clamp(100.0, 260.0);
-        let mut lv = b.size.max(1.0).ln();
-        ui.add_sized(vec2(slider_w, 18.0), |ui: &mut egui::Ui| {
-            let r = widgets::slider(ui, &mut lv, 0.0..=MAX_BRUSH_SIZE.ln(), None);
-            if r.changed() {
-                b.size = lv.exp().round().clamp(1.0, MAX_BRUSH_SIZE);
-            }
-            r
-        });
-        let mut s = b.size;
-        if widgets::value_field_integer(ui, &mut s, 1.0..=MAX_BRUSH_SIZE, "px", 74.0).accessible_name(tl!("Size")).changed() {
-            b.size = s.round().clamp(1.0, MAX_BRUSH_SIZE);
-        }
-    });
-    commit_gesture(app, ui.ctx(), &before, &b);
-    ui.add_space(4.0);
+    // The panel's own size slider is gone: the brush size already has its field in the options
+    // bar, and the row it took goes to the presets.
     ui.horizontal(|ui| {
         icons::paint(ui, egui::Rect::from_min_size(ui.cursor().min + vec2(0.0, 3.0), vec2(16.0, 16.0)), "search", 14.0, t.text_faint);
         ui.add_space(20.0);
-        let search_w = (inner_w - 112.0).clamp(90.0, inner_w - 40.0);
+        // Room for the search glyph, its gap and the three actions on the right; `clamp` would
+        // panic on a column narrower than the minimum, so the ceiling never drops below it.
+        let search_w = (inner_w - 132.0).clamp(90.0, (inner_w - 96.0).max(90.0));
         widgets::text_field(ui, ui.scope_id().with("brush-search"), &mut app.ui.brushes_panel.filter, tl!("Search Brushes"), search_w, false);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let view = &mut app.ui.brushes_panel.view;
-            let grid_tip = "Grid view";
-            let list_tip = "List view";
-            if icons::button(ui, "grid-2x2", 24.0, *view == BrushesView::Grid, tl!(grid_tip)).clicked() {
-                *view = BrushesView::Grid;
-            }
-            if icons::button(ui, "align-justify", 24.0, *view == BrushesView::List, tl!(list_tip)).clicked() {
-                *view = BrushesView::List;
-            }
-        });
-    });
-    // The preview-size slider Photoshop puts here is gone: the list draws its rows at one size,
-    // and the space it took goes to the presets themselves.
-    app.ui.brushes_panel.scale = 1.0;
-    ui.add_space(6.0);
-    let acts = preset_list(ui, &app.session.tools.presets, app.session.tools.current_preset.as_deref(), &mut app.ui.brushes_panel, responsive_list_layout(ui));
-    apply(app, acts);
-    ui.add_space(4.0);
-    widgets::hairline(ui);
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(crate::i18n::trn(crate::i18n::current(), app.session.tools.presets.len() as u64, "{n} preset", "{n} presets")).color(t.text_faint),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // The current preset by identity: editing the brush after picking must not deselect it.
+            // The three preset actions, moved up from the footer row. The list/grid switch that
+            // was here is gone: the panel always draws the list.
             let current = app.session.tools.current_preset.clone().filter(|n| app.session.tools.presets.iter().any(|p| p.name.eq_ignore_ascii_case(n)));
             if ui.add_enabled_ui(current.is_some(), |ui| icons::button(ui, "trash", 24.0, false, "Delete brush")).inner.clicked()
                 && let Some(name) = current
@@ -1269,6 +1226,16 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
         });
     });
+    // The preview-size slider Photoshop puts here is gone: the list draws its rows at one size,
+    // and the space it took goes to the presets themselves.
+    app.ui.brushes_panel.scale = 1.0;
+    ui.add_space(6.0);
+    // The panel scrolls itself (`Group::scrolls_itself`): the search row and the group's header
+    // stay put and only the rows under it scroll, so the list takes exactly the group's rest. The
+    // footer count that sat under it is gone, its three actions now in the search row.
+    let rest = ui.available_height().max(120.0);
+    let acts = preset_list(ui, &app.session.tools.presets, app.session.tools.current_preset.as_deref(), &mut app.ui.brushes_panel, ListLayout { max_height: rest, ..PANEL_LIST });
+    apply(app, acts);
     // Forget previews of presets that no longer exist.
     let names: std::collections::HashSet<&str> = app.session.tools.presets.iter().map(|p| p.name.as_str()).collect();
     brush_preview::with_cache(ui.ctx(), |c| {
