@@ -836,6 +836,12 @@ fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
     style.right_to_left = crate::direction::is_rtl();
     style.new_dock_zones = true;
     let style = style.localized(|key| DOCK_LABELS.iter().find(|(k, _)| *k == key).map(|(_, english)| tl!(english).to_string()));
+    // The Color card refuses to be squeezed under the height its content drew last frame: the
+    // face is a square of the dock's width and the strips under it fixed, so a shorter card cut
+    // the colour area off under whatever card followed. The limit is read here because this call
+    // passes its own per-panel limits below (craft-ui's `Overrides`), which would shadow the
+    // `DockContent::limits` impl otherwise.
+    let color_min = (app.ui.dock_tabs.color == 0).then(|| app.ui.color_panel.natural_height).filter(|h| *h > 0.0);
     let mut dock = craft_ui::docking::DockArea::new(area)
         .locked(locked)
         .auto_collapse_iconic(app.session.prefs().workspace.auto_collapse_icon_panels)
@@ -868,8 +874,10 @@ fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
             } else if collapsed.contains(id) {
                 craft_ui::docking::PanelLimits { min: egui::vec2(220.0, 0.0), max: egui::vec2(1_000_000.0, 0.0) }
             } else {
-                // The native group's smallest height, tab strip included.
+                // The native group's smallest height, tab strip included. The Color tab's is the
+                // height its content needs, so the card below never rides up over the face.
                 let height = PANELS.iter().find(|p| p.0 == id).map_or(80.0, |p| p.2.min_height() - strip);
+                let height = if id == "color" { height.max(color_min.unwrap_or(0.0)) } else { height };
                 craft_ui::docking::PanelLimits { min: egui::vec2(220.0, height), ..Default::default() }
             }
         },
@@ -1688,15 +1696,6 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
         }
         let fill = if self.fillers.contains(id) { body(group.preferred_fill()).max(1.0) } else { 0.0 };
         Some(DockHeights::new(body(group.default_height())).compact(body(group.compact_height())).fill(fill))
-    }
-    /// The Color group cannot be squeezed under the content its tab drew: the face would lose
-    /// its proportions there, and the strips under it would be cut off.
-    fn limits(&self, id: &String) -> PanelLimits {
-        let mut limits = PanelLimits::default();
-        if id == "color" && let Some(natural) = self.color_natural() {
-            limits.min.y = natural;
-        }
-        limits
     }
     fn panel_menu(&mut self, ui: &mut egui::Ui, id: &String) {
         panel_menu(self.app, ui, id);

@@ -118,10 +118,12 @@ fn dragging_the_splitter_resizes_and_survives_a_ui_state_round_trip() {
     let (mut app, _, _) = app_with_layers();
     // CodeRabbit on #9606: the Color panel's options ride the same frames and preferences.
     app.ui.color_panel.hsb_strip = true;
-    let mut h = harness(app, vec2(1200.0, 800.0), ThemeKind::ProMedium);
+    // Tall enough that every divider of the default column is in view: the Color card keeps the
+    // height its content needs, and a column that can't hold it scrolls instead of squeezing it.
+    let mut h = harness(app, vec2(1200.0, 1250.0), ThemeKind::ProMedium);
     let props = rect_of(&h, Group::Properties);
     let color = rect_of(&h, Group::Color);
-    let split = probe::hit_rect(&h.ctx, &craft_ui::docking::Hit::Divider(craft_ui::docking::Divider::Group("properties".into())))
+    let split = probe::hit_rect(&h.ctx, &craft_ui::docking::Hit::Divider(craft_ui::docking::Divider::Group("adjustments".into())))
         .expect("divider below Properties")
         .center();
     // Less than Properties has above its minimum, so the groups above don't give way.
@@ -134,7 +136,7 @@ fn dragging_the_splitter_resizes_and_survives_a_ui_state_round_trip() {
     let saved = serde_json::to_value(&h.state().ui).unwrap();
     let (mut app2, _, _) = app_with_layers();
     app2.ui = serde_json::from_value(saved).unwrap();
-    let h2 = harness(app2, vec2(1200.0, 800.0), ThemeKind::ProMedium);
+    let h2 = harness(app2, vec2(1200.0, 1250.0), ThemeKind::ProMedium);
     assert_eq!(drawn(&h2).0, drawn(&h).0);
 
     // Remembered in the preferences once the mouse is up, and restored at the next launch.
@@ -578,6 +580,25 @@ fn color_card_keeps_its_content_and_layers_gives_way() {
     // the card asked the dock for.
     assert!(body.height() >= natural - 16.5, "the Color body gets its content: {} for {natural}", body.height());
     assert!(rect_of(&h, Group::Layers).height() >= Group::Layers.compact_height() - 0.5, "Layers stays usable above the fold");
+}
+
+/// The divider under the Color card cannot be dragged up over its content: the card's minimum is
+/// `natural_height`, so what is under it never rides up and cuts the colour area off.
+#[test]
+fn the_color_card_cannot_be_dragged_shorter_than_its_content() {
+    let (app, _, _) = app_with_layers();
+    let mut h = harness(app, vec2(1440.0, 1100.0), ThemeKind::ProMedium);
+    let natural = h.state().ui.color_panel.natural_height;
+    assert!(natural > 0.0, "the Color panel measures its content");
+    let before = rect_of(&h, Group::Color);
+    let split = probe::hit_rect(&h.ctx, &craft_ui::docking::Hit::Divider(craft_ui::docking::Divider::Group("color".into())))
+        .expect("divider under the Color card")
+        .center();
+    drag(&mut h, split, split - vec2(0.0, 300.0));
+    let after = rect_of(&h, Group::Color);
+    assert!(after.height() >= before.height() - 1.0, "dragging up stops at the card's minimum: {before:?} -> {after:?}");
+    let body = crate::panel_docking::last_bodies(&h.ctx).into_iter().find(|(id, _)| id == "color").expect("the Color body is drawn").1;
+    assert!(body.height() >= natural - 16.5, "the colour area stays whole: {} for {natural}", body.height());
 }
 
 /// #150: Window › Character opens a Character | Paragraph group next to Properties (which
