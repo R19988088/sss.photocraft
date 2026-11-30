@@ -13,9 +13,9 @@ pub fn dock_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     // The column's height is the window's: the groups take their share of it every frame.
     crate::dock::fit_heights(app, ui.max_rect().height());
-    if app.ui.panels.rail && !t.pro && app.ui.panels.rail_float.is_none() {
-        rail(app, ui, &t);
-    }
+    // The icon rail is always the floating strip of panels that are not in this column: the dock
+    // never draws a second one of its own beside the canvas.
+    let _ = &t;
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| crate::panel_docking::show(app, ui));
     crate::dock::persist(app, ui.ctx());
     crate::color_panel_ui::persist(app);
@@ -30,7 +30,7 @@ pub fn dock_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("dock-edge-rendered-frame"), frame));
     let t = Tokens::get(ui.ctx());
     let (rail_w, _) = rail_widths(t.pro);
-    let rail_shown = app.ui.panels.rail && app.ui.panels.rail_float.is_none();
+    let rail_shown = false;
     let rw = if rail_shown { rail_w } else { 0.0 };
     let content = ui.available_rect_before_wrap();
     // The dock column's own height, so its groups always leave room for the footer at their bottom.
