@@ -40,6 +40,12 @@ pub struct ColorPanelState {
     /// The colours picked most recently (newest first), drawn as the C2 layout's swatch column.
     #[serde(default = "recent_default")]
     pub recent: [[f32; 4]; 6],
+    /// The height the Color tab drew its content at last frame: the chips, the face's square (its
+    /// side follows the dock's width, never its height) and the strips under it. The dock gives a
+    /// Color group at least this much, so the face keeps its proportions and nothing is cut off
+    /// under the group that follows. Read back next frame, never saved.
+    #[serde(skip)]
+    pub natural_height: f32,
 }
 
 impl Default for ColorPanelState {
@@ -51,6 +57,7 @@ impl Default for ColorPanelState {
             hsb_strip: false,
             lab_strip: false,
             recent: recent_default(),
+            natural_height: 0.0,
         }
     }
 }

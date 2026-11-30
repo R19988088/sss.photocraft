@@ -564,24 +564,20 @@ fn default_layout_shows_ten_layer_rows_at_900pt() {
     }
 }
 
-/// #147: in a tall column the groups above Layers keep their default heights, and heights the
-/// user set stay as they are in a shorter one.
+/// #147: the groups above Layers give way to it. The Color card is the exception: its face is a
+/// square of the dock's width, so it keeps the height its content needs (`natural_height`) — the
+/// card below never cuts it off.
 #[test]
-fn defaults_give_way_to_layers_but_user_sizes_stay() {
+fn color_card_keeps_its_content_and_layers_gives_way() {
     let (app, _, _) = app_with_layers();
     let h = harness(app, vec2(1440.0, 1400.0), ThemeKind::ProMedium);
-    for g in [Group::Color, Group::Properties] {
-        let height = rect_of(&h, g).height();
-        assert!((height - g.default_height()).abs() < 2.0, "{g:?}: {height}");
-    }
-    let (mut app, _, _) = app_with_layers();
-    app.ui.dock.heights.insert(Group::Properties, 340.0);
-    app.ui.dock.heights.insert(Group::Color, 200.0);
-    let h = harness(app, vec2(1440.0, 800.0), ThemeKind::ProMedium);
-    for (g, want) in [(Group::Color, 200.0), (Group::Properties, 340.0)] {
-        let height = rect_of(&h, g).height();
-        assert!((height - want).abs() < 2.0, "{g:?}: {height}");
-    }
+    let natural = h.state().ui.color_panel.natural_height;
+    assert!(natural > 0.0, "the Color panel measures its content");
+    let body = crate::panel_docking::last_bodies(&h.ctx).into_iter().find(|(id, _)| id == "color").expect("the Color body is drawn").1;
+    // The body's frame margins (8 above and below in the Pro themes) are not part of the content
+    // the card asked the dock for.
+    assert!(body.height() >= natural - 16.5, "the Color body gets its content: {} for {natural}", body.height());
+    assert!(rect_of(&h, Group::Layers).height() >= Group::Layers.compact_height() - 0.5, "Layers stays usable above the fold");
 }
 
 /// #150: Window › Character opens a Character | Paragraph group next to Properties (which

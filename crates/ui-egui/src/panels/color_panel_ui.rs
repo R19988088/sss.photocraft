@@ -505,6 +505,10 @@ fn check_item(ui: &mut egui::Ui, on: bool, label: &str) -> bool {
 /// are set to: a strip is switched on, never swapped for the disc.
 pub(crate) fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let area = ui.max_rect();
+    let top = ui.cursor().min.y;
+    // The face's square side follows the dock's width, never its height: the card asks the dock
+    // for the height this content needs (`natural_height`), so a shorter group never reshapes
+    // the face or cuts the strips off under the card that follows.
     match app.ui.color_panel.mode {
         ColorPanelMode::C2 => super::color_c2::show(app, ui),
         ColorPanelMode::HueCube => crate::panels::color_field(app, ui),
@@ -527,6 +531,13 @@ pub(crate) fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let popup = egui::Popup::context_menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     popup.open_memory(open.then_some(egui::SetOpenCommand::Bool(true))).show(|ui| panel_menu(app, ui));
     crate::apply_color::track_focus(ui.ctx());
+    // The height the Color card asks the dock for: the content as drawn, plus the body frame's
+    // margins. Given that much nothing is cut; the dock raises a saved height that is shorter.
+    let pad = {
+        let m = crate::widgets::body_margin(Tokens::get(ui.ctx()).pro);
+        m.top as f32 + m.bottom as f32
+    };
+    app.ui.color_panel.natural_height = (ui.min_rect().bottom() - top).max(0.0) + pad;
 }
 
 /// The width of the Color panel's menu, in points. A right-click on the panel anchors the popup to

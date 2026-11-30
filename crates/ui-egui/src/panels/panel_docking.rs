@@ -10,7 +10,8 @@
 
 use crate::dock::Group;
 use craft_ui::docking::{
-    Action, Column, DockCommand, DockHeights, FloatSpace, Floating, Layout, Location, Node, PanelState, Permissions, Placement, Side, Target, Zone,
+    Action, Column, DockCommand, DockHeights, FloatSpace, Floating, Layout, Location, Node, PanelLimits, PanelState, Permissions, Placement, Side, Target,
+    Zone,
 };
 use craft_ui::layout::{SplitAxis, SplitSize};
 use serde_json::{Map, Value, json};
@@ -1646,6 +1647,14 @@ fn panel_menu(app: &mut PhotocraftApp, ui: &mut egui::Ui, panel: &str) {
     }
 }
 
+impl PanelContent<'_> {
+    /// The Color tab's own height from its last frame, while it is the tab on show: the other
+    /// panels of the strip keep the usual heights.
+    fn color_natural(&self) -> Option<f32> {
+        (self.app.ui.dock_tabs.color == 0).then(|| self.app.ui.color_panel.natural_height).filter(|h| *h > 0.0)
+    }
+}
+
 impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
     /// Draws panel `id`'s body in `ui`: the canvas, or an expanded panel's contents when the
     /// column leaves it at least 200 points.
@@ -1670,8 +1679,24 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
     fn dock_heights(&self, id: &String) -> Option<DockHeights> {
         let group = PANELS.iter().find(|p| p.0 == id)?.2;
         let body = |height: f32| (height - self.strip).max(0.0);
+        // The Color tab keeps its proportions: the face is a square of the dock's width and the
+        // strips under it are fixed, so the group asks for what the panel drew last frame. A
+        // shorter group would cut the content off under the next card.
+        if let Some(natural) = self.color_natural() {
+            let h = natural.max(1.0);
+            return Some(DockHeights::new(h).compact(h).fill(0.0));
+        }
         let fill = if self.fillers.contains(id) { body(group.preferred_fill()).max(1.0) } else { 0.0 };
         Some(DockHeights::new(body(group.default_height())).compact(body(group.compact_height())).fill(fill))
+    }
+    /// The Color group cannot be squeezed under the content its tab drew: the face would lose
+    /// its proportions there, and the strips under it would be cut off.
+    fn limits(&self, id: &String) -> PanelLimits {
+        let mut limits = PanelLimits::default();
+        if id == "color" && let Some(natural) = self.color_natural() {
+            limits.min.y = natural;
+        }
+        limits
     }
     fn panel_menu(&mut self, ui: &mut egui::Ui, id: &String) {
         panel_menu(self.app, ui, id);
