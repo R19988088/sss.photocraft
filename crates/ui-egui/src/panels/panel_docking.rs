@@ -91,8 +91,7 @@ pub(crate) const CANVAS: &str = "canvas";
 
 /// Every other panel may move, float and close; the workspace lock limits them all.
 fn permissions(id: &String) -> Permissions {
-    // No panel of the dock floats: dragging a tab out never tears it into a window of its own.
-    if id == CANVAS { Permissions { accepts_splits: true, ..Permissions::PROTECTED } } else { Permissions { floatable: false, ..Permissions::default() } }
+    if id == CANVAS { Permissions { accepts_splits: true, ..Permissions::PROTECTED } } else { Permissions::default() }
 }
 
 /// The width of the dock column in a layout built from the native dock.
@@ -332,9 +331,6 @@ pub(crate) fn load(saved: &Value) -> Option<(Workspace, Returns)> {
     workspace.saved = workspace.saved.map(beside_canvas);
     let mut returns: Returns = saved.get("dockingReturns").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     returns.retain(|panel, at| registered(panel) && at.floating.is_none() && floats(&workspace.layout, panel));
-    // A workspace saved by an older build could hold panels floating as windows of their own;
-    // it is dropped, and the dock's own arrangement (all docked) is built instead.
-    if !workspace.layout.floating.is_empty() { return None; }
     valid_workspace(&workspace).then_some((workspace, returns))
 }
 
@@ -1374,6 +1370,16 @@ pub(crate) fn rail_on(app: &PhotocraftApp, group: Group) -> bool {
     })
 }
 
+/// Whether this group already stands in the dock column: its tabs are on screen and are not
+/// floating as a card. The rail leaves those out — it lists only what is not in the column.
+pub(crate) fn group_docked(app: &PhotocraftApp, group: Group) -> bool {
+    let Some(workspace) = app.ui.docking.as_ref() else {
+        return group.shown(&app.ui.panels);
+    };
+    let layout = &workspace.layout;
+    PANELS.iter().filter(|p| p.2 == group).any(|p| layout.contains(&p.0.to_owned()) && !floats(layout, p.0))
+}
+
 pub(crate) fn rail_click(app: &mut PhotocraftApp, group: Group) {
     let Some(workspace) = app.ui.docking.as_ref() else { return };
     let layout = &workspace.layout;
@@ -1388,7 +1394,9 @@ pub(crate) fn rail_click(app: &mut PhotocraftApp, group: Group) {
                 group_command(app, &json!({"panel": panel, "operation":"collapse"}))
             }
         } else {
-            dock_command(app, "window.panel.activate", &json!({"panel":panel}))
+            // The rail's icon brings a panel that is not in the dock column out as a small card
+            // of its own, in this window — not as a tab added to the column.
+            dock_command(app, "window.panel.float", &json!({"panel": panel}))
         };
         if let Err(error) = result {
             app.ui.status = error;

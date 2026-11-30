@@ -274,9 +274,10 @@ pub(crate) fn rail_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) 
         ("clock", tl!("History"), Group::History),
         ("brush", tl!("Brushes"), Group::Brushes),
     ];
-    // The rail is the way back to what is not on screen: a panel already in the dock column has
-    // no icon here, so the strip never repeats the column's own tabs.
-    let entries: Vec<(&str, &str, Group)> = all.into_iter().filter(|(_, _, g)| !g.shown(&p)).collect();
+    // The rail is the way to what is not in the dock column: a group already standing there has
+    // no icon, and a group floating as a card keeps its icon (a click closes it again).
+    let docked: Vec<bool> = all.iter().map(|(_, _, g)| crate::panel_docking::group_docked(app, *g)).collect();
+    let entries: Vec<(&str, &str, Group)> = all.into_iter().zip(docked).filter(|(_, docked)| !*docked).map(|(entry, _)| entry).collect();
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("rail-count"), entries.len() as f32));
     for (icon, name, g) in entries {
         // Studio floats Properties outside the dock.
