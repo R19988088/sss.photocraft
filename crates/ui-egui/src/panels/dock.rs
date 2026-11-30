@@ -372,4 +372,7 @@ pub(crate) fn floating_rail(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Toke
     let inner = rect.shrink2(egui::vec2(4.0, 8.0));
     let mut rail_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
     rail_body(app, &mut rail_ui, t);
+    // What the icons take, for the window that floats the rail: its card is that tall.
+    let used = rail_ui.min_rect().size();
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("rail-content"), used));
 }

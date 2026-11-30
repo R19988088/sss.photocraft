@@ -261,9 +261,11 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
             + 8.0
             + if double { bx } else { bx * 2.0 + 3.0 }
             + 6.0;
+        // What stands under the tools (the colour chips), for the window that floats the strip.
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new((id, "toolbar-footer")), footer));
         // As tall as the tools, so the colour chips sit right under them (Photoshop); a column
         // taller than the window scrolls and keeps the chips at the bottom.
-        egui::ScrollArea::vertical()
+        let scroll = egui::ScrollArea::vertical()
             .id_salt("toolbar-columns")
             .auto_shrink([false, true])
             .max_height((ui.available_height() - footer).max(0.0))
@@ -481,6 +483,9 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
                 more_slot_flyout(app, ui, &more, &t, side);
                 reveal_focused_control(ui);
             });
+        // The tools' own size, for the window that floats the toolbar: its card is that size on
+        // the next frame, so the strip is exactly as wide and as tall as the tools in it.
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new((id, "scroll-content")), scroll.content_size));
         ui.add_space(if t.pro { 8.0 } else { 14.0 });
         // Centred in the tool column as it is before the tools scroll: a scroll bar widens the
         // UI it is in, and the chips moved over by its width (#7316).

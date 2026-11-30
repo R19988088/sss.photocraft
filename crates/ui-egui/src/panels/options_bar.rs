@@ -196,6 +196,10 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
                         crate::brush_panel::commit_gesture(app, ui.ctx(), &brush_before, &brush);
                     });
                     reveal_focused_control(ui);
+                    // What the bar's row of controls actually takes, for the window that floats
+                    // it: its card is exactly that wide on the next frame.
+                    let used = ui.min_rect().width();
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new((id, "bar-content")), used));
                 });
             });
         });

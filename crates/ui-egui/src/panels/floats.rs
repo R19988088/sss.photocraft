@@ -50,22 +50,30 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, body_rect: Rect) {
     ensure(app, frame_rect);
     let bounds = frame_rect.shrink(4.0);
 
-    // The toolbox strip: its width is its own column, its height the room the canvas leaves.
+    // The toolbox strip: its width is its own column (the grip is at the top, so it adds no
+    // width), its height what its tools and chips take plus that grip.
     if let Some(mut place) = app.ui.panels.toolbar_float {
-        place[2] = toolbar::toolbar_width(pro, app.ui.panels.toolbar_double) + GRIP;
-        place[3] = (bounds.bottom() - place[1]).max(160.0);
+        place[2] = toolbar::toolbar_width(pro, app.ui.panels.toolbar_double).min(bounds.width());
+        let tools = ctx
+            .data(|d| d.get_temp::<egui::Vec2>(egui::Id::new(("toolbar-float", "scroll-content"))))
+            .map_or(place[3], |tools| {
+                let footer = ctx.data(|d| d.get_temp::<f32>(egui::Id::new(("toolbar-float", "toolbar-footer")))).unwrap_or(0.0);
+                tools.y + footer + 33.0 + GRIP
+            });
+        place[3] = tools.clamp(160.0, bounds.height());
         palette(app, ui, frame_rect, "float-toolbar", &mut place, Handle::Top, |app, ui| {
             toolbar::floating(app, ui);
         });
         app.ui.panels.toolbar_float = Some(place);
     }
 
-    // The tool rail: one column of group icons, as tall as the icons it holds.
+    // The tool rail: one column of group icons, exactly as wide as the dock's own rail and as
+    // tall as the icons drawn in it.
     if let Some(mut place) = app.ui.panels.rail_float {
-        let (rw, rb) = dock::rail_widths(pro);
-        place[2] = rw + GRIP;
-        // Six icons down the column: their own height, the gaps between them, the inset and the grip.
-        place[3] = 6.0 * rb + 5.0 * 4.0 + 16.0 + GRIP;
+        let (rw, _) = dock::rail_widths(pro);
+        place[2] = rw.min(bounds.width());
+        let used = ctx.data(|d| d.get_temp::<egui::Vec2>(egui::Id::new("rail-content")));
+        place[3] = used.map_or(place[3], |used| used.y + 16.0 + GRIP).clamp(60.0, bounds.height());
         palette(app, ui, frame_rect, "float-rail", &mut place, Handle::Top, |app, ui| {
             let tokens = Tokens::get(ui.ctx());
             dock::floating_rail(app, ui, &tokens);
@@ -73,10 +81,15 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, body_rect: Rect) {
         app.ui.panels.rail_float = Some(place);
     }
 
-    // The options bar: its height is the bar's own, its width the room left to the window's edge.
+    // The options bar: its height is the bar's own (the grip is at the left, so it adds no
+    // height), its width what its row of controls takes.
     if let Some(mut place) = app.ui.panels.options_float {
-        place[3] = options_bar::height(pro, narrow) + GRIP;
-        place[2] = (bounds.right() - place[0]).max(260.0);
+        place[3] = options_bar::height(pro, narrow).min(bounds.height());
+        let used = ctx
+            .data(|d| d.get_temp::<f32>(egui::Id::new(("options-bar-float", "bar-content"))))
+            .unwrap_or(place[2]);
+        // The bar's own margins (10 each side), its right gutter and the grip.
+        place[2] = (used + 22.0 + GRIP).clamp(260.0, bounds.width());
         palette(app, ui, frame_rect, "float-options", &mut place, Handle::Left, |app, ui| {
             options_bar::floating(app, ui);
         });
@@ -118,6 +131,8 @@ fn palette(
     ui.painter().rect_filled(rect, 8, t.chrome);
 
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+    // A palette's content stays on its card: nothing of it paints past the rounded edge.
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
     let full = child.max_rect();
     let grip = match handle {
         Handle::Left => Rect::from_min_size(full.min, vec2(GRIP, full.height())),
