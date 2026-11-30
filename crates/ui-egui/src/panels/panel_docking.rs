@@ -828,6 +828,9 @@ fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
     style.text = t.text;
     style.inactive_text = t.text_dim;
     style.border = egui::Stroke::new(1.0, t.card_border);
+    // A side dock sits flush against the canvas: the stock 4 pt gap read as a second edge beside
+    // the column (a dark band before the gap was painted, a pale one after).
+    style.dock_gap = Some(0.0);
     style.accent = t.accent;
     style.right_to_left = crate::direction::is_rtl();
     style.new_dock_zones = true;
@@ -1681,6 +1684,22 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
     }
     fn allow_native(&self, id: &String) -> bool {
         !self.card.contains(id)
+    }
+    /// craft-ui leaves a split's gap to the host, and the window's own clear colour is black: left
+    /// unpainted, the gap read as an extra dark line between the canvas and the dock column. The
+    /// docked gap takes the canvas pasteboard, so the canvas runs up to the column's own border
+    /// instead of ending in a pale band; a floating window's gap keeps its card colour.
+    fn split_separator(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let t = crate::theme::Tokens::get(ui.ctx());
+        let docked = ui.ctx().viewport_id() == egui::ViewportId::ROOT;
+        let fill = if docked { crate::prefs::prefs_ui::pasteboard_color(&*self.app).unwrap_or(t.canvas) } else { t.card };
+        ui.painter().rect_filled(rect, 0.0, fill);
+    }
+    /// No accent bar on a resize seam: between the canvas and the column the pasteboard is the
+    /// only thing there, and a coloured line reads as a stray border (very plain on a drag). A
+    /// divider focused from the keyboard keeps the accent, its only visible focus ring.
+    fn resize_handle_style(&self, default: craft_ui::layout::ResizeHandleStyle) -> craft_ui::layout::ResizeHandleStyle {
+        craft_ui::layout::ResizeHandleStyle { hovered: egui::Color32::TRANSPARENT, dragged: egui::Color32::TRANSPARENT, focused: default.focused }
     }
     fn group_header_width(&self, _panels: &[String], _active: &String, _floating: bool, strip_width: f32) -> f32 {
         // The drag grip beside the ⋯ button.

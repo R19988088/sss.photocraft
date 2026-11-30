@@ -372,32 +372,40 @@ pub(crate) const PREVIEW_SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.5..=2.0;
 
 /// The preset lists' bar: a thin solid groove with a visible thumb, drawn whether or not the pointer
 /// is over the list. The theme's floating bar appeared only while the list scrolled, so the panel did
-/// not read as scrollable; this restores the theme's own bar and thumb colours afterwards.
-fn bar_scroll(ui: &mut egui::Ui) -> (egui::style::ScrollStyle, egui::style::WidgetVisuals, egui::Color32) {
+/// not read as scrollable; the groove stays, but the thumb takes the one scrollbar colour
+/// ([`crate::theme::scroll_handle`]) so it matches every other bar in the app.
+fn bar_scroll(ui: &mut egui::Ui) -> (egui::style::ScrollStyle, [egui::style::WidgetVisuals; 3], egui::Color32) {
     let t = Tokens::get(ui.ctx());
     let scroll = ui.style().spacing.scroll;
-    let inactive = ui.visuals().widgets.inactive;
+    let visuals = [ui.visuals().widgets.inactive, ui.visuals().widgets.hovered, ui.visuals().widgets.active];
     let extreme = ui.visuals().extreme_bg_color;
     ui.style_mut().spacing.scroll = egui::style::ScrollStyle {
         floating: false,
         bar_width: 6.0,
         bar_inner_margin: 2.0,
         bar_outer_margin: 2.0,
+        foreground_color: true,
         dormant_background_opacity: 0.0,
         active_background_opacity: 0.0,
         interact_background_opacity: 0.2,
         ..scroll
     };
     ui.visuals_mut().extreme_bg_color = t.chrome;
-    ui.visuals_mut().widgets.inactive.bg_fill = t.text_faint;
-    (scroll, inactive, extreme)
+    // A solid bar is always opaque, so the shared handle colour carries its own alpha here.
+    let handle = crate::theme::scroll_handle(&t);
+    let v = ui.visuals_mut();
+    for wv in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+        wv.fg_stroke = egui::Stroke::new(1.0, handle);
+    }
+    (scroll, visuals, extreme)
 }
 
 /// Puts the bar styles back after [`bar_scroll`], so rows and the pager keep the theme's colours.
-fn restore_scroll(ui: &mut egui::Ui, saved: (egui::style::ScrollStyle, egui::style::WidgetVisuals, egui::Color32)) {
-    let (scroll, inactive, extreme) = saved;
+fn restore_scroll(ui: &mut egui::Ui, saved: (egui::style::ScrollStyle, [egui::style::WidgetVisuals; 3], egui::Color32)) {
+    let (scroll, visuals, extreme) = saved;
     ui.style_mut().spacing.scroll = scroll;
-    ui.visuals_mut().widgets.inactive = inactive;
+    let v = ui.visuals_mut();
+    [v.widgets.inactive, v.widgets.hovered, v.widgets.active] = visuals;
     ui.visuals_mut().extreme_bg_color = extreme;
 }
 

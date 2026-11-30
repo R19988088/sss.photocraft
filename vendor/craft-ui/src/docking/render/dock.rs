@@ -266,6 +266,14 @@ impl<P: Clone + Eq + Hash + Debug + Send + Sync + 'static> Renderer<'_, P> {
             _ => return false,
         };
         let (dock, rest, room) = dock_rects(side, columns, other, rect, self.style, &*self.content);
+        // The gap between the dock and its sibling is a fitted split gap like any other, but this
+        // path never asked the host to paint it. A host whose window is transparent behind the
+        // dock then showed its clear colour there, as an extra dark line beside the canvas.
+        let (a, b) = if rest.center().x < dock.center().x { (rest.right(), dock.left()) } else { (dock.right(), rest.left()) };
+        let seam = Rect::from_x_y_ranges(a..=b, rect.y_range()).intersect(rect);
+        if seam.width() > 0.0 && seam.height() > 0.0 {
+            self.content.split_separator(ui, seam);
+        }
         path.push(dock_first);
         self.node(ui, other, rest, path, root);
         path.pop();

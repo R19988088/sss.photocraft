@@ -23,6 +23,17 @@ use photocraft_engine::prefs::UiFontSize;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// Opacity of a scrollbar handle at rest, as a fraction of the theme's text colour. Over the
+/// handle (or while dragging it) egui's thin bar goes opaque; the colour itself never changes.
+pub(crate) const SCROLL_HANDLE_OPACITY: f32 = 0.7;
+
+/// The one scrollbar handle colour: the theme's text colour at [`SCROLL_HANDLE_OPACITY`].
+/// Dark on the light themes, light on the dark ones, shared by the panels' bars, the preset
+/// lists' solid bars and the canvas scrollbars.
+pub(crate) fn scroll_handle(t: &Tokens) -> Color32 {
+    t.text.gamma_multiply(SCROLL_HANDLE_OPACITY)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeKind {
     /// Photoshop-style Spectrum dark: flat charcoal panels, tab strips, blue accents (darkest brightness).
@@ -1088,6 +1099,17 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
         // style fades the handle to the same opacity as the track, so the thumb disappears (#4611).
         let mut scroll = egui::style::ScrollStyle::thin();
         if scroll.floating {
+            // The handle takes the theme's foreground ([`scroll_handle`]) instead of the widget
+            // fill: every light theme's `field` is white and every dark theme's is the card's own
+            // grey, so the handle read as a stray hairline on the panel edge rather than a bar.
+            // Dark handles on the light themes, light handles on the dark ones, for every
+            // scrollbar in the app.
+            scroll.foreground_color = true;
+            // At rest the handle is a fraction of the text colour, so it reads as a scrollbar and
+            // not a black rule; over the bar it goes opaque. Same colour in every state and
+            // every panel: only the width grows on hover.
+            scroll.dormant_handle_opacity = SCROLL_HANDLE_OPACITY;
+            scroll.active_handle_opacity = SCROLL_HANDLE_OPACITY;
             // The handle alone, no track: the background stays fully transparent in every state
             // (upstream draws a 0.4 track while hovered).
             scroll.interact_handle_opacity = 1.0;

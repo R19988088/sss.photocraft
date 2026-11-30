@@ -62,6 +62,31 @@ fn scrollbar_thumb_stays_more_visible_than_its_track_in_every_theme() {
     }
 }
 
+/// The handle used to take the widget fill (`field`): white in the light themes and the card's
+/// own grey in the dark ones, so every bar read as a stray hairline on the panel edge. It now
+/// takes the theme's text colour at [`SCROLL_HANDLE_OPACITY`] — dark handles on the light
+/// themes, light handles on the dark ones — the one colour every bar in the app shares.
+#[test]
+fn scrollbar_handles_are_dark_on_light_themes_and_light_on_dark_ones() {
+    for kind in ThemeKind::ALL {
+        let ctx = egui::Context::default();
+        apply(&ctx, kind);
+        let scroll = ctx.style_of(egui::Theme::Light).spacing.scroll;
+        assert!(scroll.foreground_color, "{kind:?}: the handle takes the theme foreground, not the widget fill");
+        assert_eq!(scroll.dormant_handle_opacity, SCROLL_HANDLE_OPACITY, "{kind:?}: opacity at rest");
+        assert_eq!(scroll.active_handle_opacity, SCROLL_HANDLE_OPACITY, "{kind:?}: opacity while the pointer is over the area");
+        let t = Tokens::for_kind(kind);
+        let handle = scroll_handle(&t);
+        let mean = |c: Color32| (f32::from(c.r()) + f32::from(c.g()) + f32::from(c.b())) / 3.0;
+        let (handle_l, card_l) = (mean(handle), mean(t.card));
+        if t.dark() {
+            assert!(handle_l > card_l + 20.0, "{kind:?}: handle {handle:?} is lighter than card {:?}", t.card);
+        } else {
+            assert!(card_l > handle_l + 20.0, "{kind:?}: handle {handle:?} is darker than card {:?}", t.card);
+        }
+    }
+}
+
 /// The desktop app installs fonts and loads the saved UI Font Size in its first frame, while
 /// egui's default fonts are still active. Any size but Small then panicked on the next pass
 /// ("FontFamily::Name("medium") is not bound to any fonts") because the plugin rescaled a
