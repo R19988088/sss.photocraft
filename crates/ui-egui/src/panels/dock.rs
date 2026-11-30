@@ -13,7 +13,7 @@ pub fn dock_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     // The column's height is the window's: the groups take their share of it every frame.
     crate::dock::fit_heights(app, ui.max_rect().height());
-    if app.ui.panels.rail && !t.pro {
+    if app.ui.panels.rail && !t.pro && app.ui.panels.rail_float.is_none() {
         rail(app, ui, &t);
     }
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| crate::panel_docking::show(app, ui));
@@ -30,7 +30,7 @@ pub fn dock_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("dock-edge-rendered-frame"), frame));
     let t = Tokens::get(ui.ctx());
     let (rail_w, _) = rail_widths(t.pro);
-    let rail_shown = app.ui.panels.rail;
+    let rail_shown = app.ui.panels.rail && app.ui.panels.rail_float.is_none();
     let rw = if rail_shown { rail_w } else { 0.0 };
     let content = ui.available_rect_before_wrap();
     // The dock column's own height, so its groups always leave room for the footer at their bottom.
@@ -266,7 +266,7 @@ pub(crate) fn rail_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) 
     ui.painter().line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, t.separator));
     ui.spacing_mut().item_spacing.y = 4.0;
     use crate::dock::Group;
-    let entries: [(&str, &str, Group); 6] = [
+    let all: [(&str, &str, Group); 6] = [
         ("sliders-horizontal", tl!("Properties"), Group::Properties),
         ("navigation", tl!("Navigator"), Group::Navigator),
         ("palette", tl!("Color & Swatches"), Group::Color),
@@ -274,6 +274,10 @@ pub(crate) fn rail_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) 
         ("clock", tl!("History"), Group::History),
         ("brush", tl!("Brushes"), Group::Brushes),
     ];
+    // The rail is the way back to what is not on screen: a panel already in the dock column has
+    // no icon here, so the strip never repeats the column's own tabs.
+    let entries: Vec<(&str, &str, Group)> = all.into_iter().filter(|(_, _, g)| !g.shown(&p)).collect();
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("rail-count"), entries.len() as f32));
     for (icon, name, g) in entries {
         // Studio floats Properties outside the dock.
         let docked = t.pro || g != Group::Properties;

@@ -45,7 +45,8 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, body_rect: Rect) {
     let pro = t.pro;
     let narrow = app.session.prefs().workspace.narrow_options_bar();
     // The dock (colour and layers) never leaves its column: an earlier build could save a place
-    // for it, and that place is dropped here so the dock always draws docked.
+    // for it, and that place is dropped here so the dock always draws docked. The rail beside it
+    // does float — its card holds only the panels that are not on screen.
     app.ui.panels.dock_float = None;
     ensure(app, frame_rect);
     let bounds = frame_rect.shrink(4.0);
@@ -67,18 +68,21 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, body_rect: Rect) {
         app.ui.panels.toolbar_float = Some(place);
     }
 
-    // The tool rail: one column of group icons, exactly as wide as the dock's own rail and as
-    // tall as the icons drawn in it.
+    // The tool rail: one column of the panels that are not on screen — its way of bringing one
+    // up — as wide as the dock's own rail and as tall as the icons drawn in it.
     if let Some(mut place) = app.ui.panels.rail_float {
-        let (rw, _) = dock::rail_widths(pro);
-        place[2] = rw.min(bounds.width());
-        let used = ctx.data(|d| d.get_temp::<egui::Vec2>(egui::Id::new("rail-content")));
-        place[3] = used.map_or(place[3], |used| used.y + 16.0 + GRIP).clamp(60.0, bounds.height());
-        palette(app, ui, frame_rect, "float-rail", &mut place, Handle::Top, |app, ui| {
-            let tokens = Tokens::get(ui.ctx());
-            dock::floating_rail(app, ui, &tokens);
-        });
-        app.ui.panels.rail_float = Some(place);
+        let shown = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("rail-count"))).unwrap_or(1.0);
+        if shown > 0.0 {
+            let (rw, _) = dock::rail_widths(pro);
+            place[2] = rw.min(bounds.width());
+            let used = ctx.data(|d| d.get_temp::<egui::Vec2>(egui::Id::new("rail-content")));
+            place[3] = used.map_or(place[3], |used| used.y + 16.0 + GRIP).clamp(60.0, bounds.height());
+            palette(app, ui, frame_rect, "float-rail", &mut place, Handle::Top, |app, ui| {
+                let tokens = Tokens::get(ui.ctx());
+                dock::floating_rail(app, ui, &tokens);
+            });
+            app.ui.panels.rail_float = Some(place);
+        }
     }
 
     // The options bar: its height is the bar's own (the grip is at the left, so it adds no
