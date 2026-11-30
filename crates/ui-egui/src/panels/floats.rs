@@ -84,7 +84,7 @@ fn keep_owned(app: &PhotocraftApp, ctx: &Context) {
     static LAST: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
     let now = ctx.input(|i| i.time);
     let Ok(mut last) = LAST.lock() else { return };
-    if last.is_some_and(|at| now - at < 1.0) {
+    if last.is_some_and(|at| now - at < 0.15) {
         return;
     }
     *last = Some(now);
@@ -104,6 +104,15 @@ fn keep_owned(app: &PhotocraftApp, ctx: &Context) {
     drop(last);
     if !titles.is_empty() {
         let _ = photocraft_winorder::own_panels(&titles);
+        // The windows these panels get are created by the framework with a frame of the window
+        // system's, and Windows paints that frame's grey caption and 3D border whenever the window
+        // is clicked, activated or moved. Stripped to a plain popup there is nothing to paint; the
+        // call is idempotent, so a pass that finds the styles gone costs one compare per panel.
+        let _ = photocraft_winorder::plain_popups(&titles);
+        // The shape a framed window has, asked for by name: a plain popup is square, and the panel
+        // is meant to sit beside the app's own rounded chrome. The window still draws to its edge;
+        // what the corners show is the compositor's clip.
+        let _ = photocraft_winorder::round_corners(&titles);
     }
 }
 /// Give every panel a place the first time it floats: the strips over the main window's edges, the
@@ -171,19 +180,22 @@ fn window(
         };
         let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink(0.0)));
         content(app, &mut body_ui);
-        // A press on the handle moves the window from this thread: the pointer's own pace, not one
-        // placement per frame of the editor.
+        // A press on the handle hands the move to the window manager: it carries this window with
+        // the pointer in the compositor, at the pointer's pace, and nothing here waits for a frame
+        // of the editor. The panel is a plain popup, so no caption is ever drawn to move by.
         let grip_response = ui.interact(grip, ui.id().with(("float-grip", salt)), egui::Sense::click_and_drag())
             .on_hover_cursor(egui::CursorIcon::Grab);
         if grip_response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
-            if photocraft_winorder::strip_move_begin(title)
-                && let Some(rect) = photocraft_winorder::strip_move_end()
-            {
-                moved = Some(rect);
-            }
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
-        let _ = ViewportCommand::Focus;
     });
+    // Where the move left the window, adopted once the pointer is up: taken only then, so a place
+    // never commands a window that is still being carried.
+    if !ctx.input(|i| i.pointer.any_down())
+        && let Some((x, y, w, h)) = photocraft_winorder::strip_window_rect(title)
+    {
+        moved = Some((x, y, w, h));
+    }
     // The mover answers in physical pixels; the place is kept in points, the unit the next frame's
     // builder takes.
     if let Some((x, y, w, h)) = moved {

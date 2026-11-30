@@ -48,6 +48,24 @@ pub fn is_attached(child: isize) -> bool {
 pub fn own_panels(titles: &[&str]) -> usize {
     platform::own_panels(titles)
 }
+
+/// Ask the desktop compositor for round corners on the app's windows titled `titles` — the shape
+/// Windows 11 gives a framed window, which a plain popup does not get. The window keeps drawing to
+/// its edge; the corners it shows are the ones the compositor clips.
+pub fn round_corners(titles: &[&str]) -> usize {
+    platform::round_corners(titles)
+}
+/// Strip the classic frame (caption, thick frame, menu, minimize/maximize boxes) from the app's own
+/// windows titled `titles`, leaving plain popups. A window that keeps `WS_CAPTION` is painted by
+/// Windows with its own grey title bar and 3D border whenever it is clicked, activated or moved —
+/// the Win95 look on a window that draws its own chrome. Idempotent: a window already stripped is
+/// left alone, which makes it safe to call on a timer.
+///
+/// macOS has no such frame to strip: a borderless `NSWindow` draws its title bar only if it is
+/// asked to, so this is a no-op there.
+pub fn plain_popups(titles: &[&str]) -> usize {
+    platform::plain_popups(titles)
+}
 /// Begin moving the app's own top-level window under the desktop cursor — the strip whose grip
 /// was just pressed, named by `title` — on a thread of its own. From here until the button is
 /// released, that thread places the window on every millisecond of the press, following the
@@ -122,6 +140,25 @@ mod platform {
             return false;
         };
         window(mtm, child_number).is_some_and(|child| child.parentWindow().is_some())
+    }
+
+    /// On macOS a panel window is a normal `NSWindow` above the app's own windows: AppKit orders it
+    /// by level and by the click, and nothing in the window manager has to be told about the main
+    /// window. Panels stay in front because they are raised when clicked, as every window is.
+    pub(super) const fn own_panels(_titles: &[&str]) -> usize {
+        0
+    }
+
+    /// Nothing to strip: a borderless `NSWindow` has no title bar and no frame of AppKit's to
+    /// paint — the panel draws its own.
+    pub(super) const fn plain_popups(_titles: &[&str]) -> usize {
+        0
+    }
+
+    /// AppKit draws every window with the rounded corners the system gives it; there is no
+    /// per-window request to make.
+    pub(super) const fn round_corners(_titles: &[&str]) -> usize {
+        0
     }
 
     pub(super) fn strip_move_begin(_title: &str) -> bool {
@@ -204,6 +241,74 @@ mod platform {
 
     pub(super) fn is_attached(child_number: isize) -> bool {
         window(child_number).is_some_and(|child| owner(&child) != 0)
+    }
+
+    /// See [`crate::plain_popups`].
+    pub(super) fn plain_popups(titles: &[&str]) -> usize {
+        let process = std::process::id();
+        let mut seen = Vec::new();
+        let _ = winsafe::EnumWindows(|window| {
+            if window.IsWindowVisible() && window.GetWindowThreadProcessId().1 == process {
+                seen.push(window.ptr() as isize);
+            }
+            true
+        });
+        let mut restyled = 0;
+        for number in seen {
+            let Some(window) = window(number) else { continue };
+            let Ok(title) = window.GetWindowText() else { continue };
+            if !titles.contains(&title.as_str()) {
+                continue;
+            }
+            // `WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX`
+            const CLASSIC: isize = 0x00C0_0000 | 0x0004_0000 | 0x0008_0000 | 0x0002_0000 | 0x0001_0000;
+            const POPUP: isize = 0x8000_0000;
+            let style = window.GetWindowLongPtr(co::GWLP::STYLE);
+            let plain = (style & !CLASSIC) | POPUP;
+            if plain == style {
+                continue;
+            }
+            // SAFETY: a live window of this process; its style is ours to set.
+            let _ = unsafe { window.SetWindowLongPtr(co::GWLP::STYLE, plain) };
+            // The frame the window no longer has is given up at once, not at the next resize.
+            let _ = window.SetWindowPos(HwndPlace::None, POINT::new(), SIZE::new(), co::SWP::NOMOVE | co::SWP::NOSIZE | co::SWP::NOZORDER | co::SWP::NOACTIVATE | co::SWP::FRAMECHANGED);
+            restyled += 1;
+        }
+        restyled
+    }
+
+    /// `DwmSetWindowAttribute`, from `dwmapi`: the compositor's own answer, not a window message.
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, value: *const core::ffi::c_void, size: u32) -> i32;
+    }
+
+    /// See [`crate::round_corners`]: `DWMWA_WINDOW_CORNER_PREFERENCE` (33) set to
+    /// `DWMWCP_ROUND` (2).
+    pub(super) fn round_corners(titles: &[&str]) -> usize {
+        let process = std::process::id();
+        let mut seen = Vec::new();
+        let _ = winsafe::EnumWindows(|window| {
+            if window.IsWindowVisible() && window.GetWindowThreadProcessId().1 == process {
+                seen.push(window.ptr() as isize);
+            }
+            true
+        });
+        let mut rounded = 0;
+        for number in seen {
+            let Some(window) = window(number) else { continue };
+            let Ok(title) = window.GetWindowText() else { continue };
+            if !titles.contains(&title.as_str()) {
+                continue;
+            }
+            let preference: u32 = 2;
+            // SAFETY: the attribute is a `u32` this call reads; the window is live and ours.
+            let set = unsafe { DwmSetWindowAttribute(number, 33, (&preference as *const u32).cast(), 4) };
+            if set == 0 {
+                rounded += 1;
+            }
+        }
+        rounded
     }
 
     /// The place the last [`strip_move_begin`] left its window, until [`strip_move_end`] takes it.
@@ -340,6 +445,14 @@ mod platform {
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod platform {
     pub(super) fn own_panels(_titles: &[&str]) -> usize {
+        0
+    }
+
+    pub(super) fn plain_popups(_titles: &[&str]) -> usize {
+        0
+    }
+
+    pub(super) fn round_corners(_titles: &[&str]) -> usize {
         0
     }
 
