@@ -360,10 +360,9 @@ fn legacy_layout(app: &PhotocraftApp, all: bool) -> Layout<String> {
         }
         let selected = *group.tab_mut(&mut app.ui.dock_tabs.clone());
         let active = labels.get(selected).and_then(|label| normalize(label)).and_then(|id| panels.iter().position(|p| p == id)).unwrap_or(0);
-        if group == Group::Properties && !pro {
-            floating.push(Floating::single(panels, active, studio_properties_rect(app)).with_id(PROPERTIES_WINDOW));
-            continue;
-        }
+        // The Properties group docks like every other group: no panel of the dock floats as a
+        // card of its own over the canvas.
+        let _ = &mut floating;
         let height = app.ui.dock.heights.contains_key(&group).then(|| app.ui.dock.height(group));
         groups.push(craft_ui::docking::Group { height, ..craft_ui::docking::Group::new(panels, active) });
     }

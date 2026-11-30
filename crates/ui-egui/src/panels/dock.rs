@@ -237,7 +237,7 @@ pub(crate) fn canvas_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 }
 
 /// The icon rail's width and its buttons' size, in points.
-fn rail_widths(pro: bool) -> (f32, f32) {
+pub(crate) fn rail_widths(pro: bool) -> (f32, f32) {
     if pro { (36.0, 28.0) } else { (44.0, 32.0) }
 }
 
@@ -252,7 +252,7 @@ fn rail(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) {
 }
 
 /// The rail's buttons, without the panel that normally holds them.
-fn rail_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) {
+pub(crate) fn rail_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let customized = app.ui.docking.is_some();
     let p = app.ui.panels.clone();
     let (_, rb) = rail_widths(t.pro);
@@ -355,4 +355,17 @@ pub(crate) fn dock_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, group: crate
         Group::Brushes if tab == 0 => crate::brushes_tab::show(app, ui),
         Group::Brushes | Group::ToolPresets => crate::preset_panels::tool_presets_panel(app, ui),
     }
+}
+
+/// The rail's own width, for the window that floats it.
+pub(crate) fn rail_width(pro: bool) -> f32 {
+    rail_widths(pro).0
+}
+
+/// The rail drawn in a window of its own: its icons down the column, as the dock's column has them.
+pub(crate) fn floating_rail(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    let rect = ui.max_rect();
+    let inner = rect.shrink2(egui::vec2(4.0, 8.0));
+    let mut rail_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    rail_body(app, &mut rail_ui, t);
 }

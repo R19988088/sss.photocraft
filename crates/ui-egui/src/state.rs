@@ -95,6 +95,16 @@ pub struct Panels {
     /// or malformed value reads as `Start`, so it never discards the other panel flags.
     #[serde(default, deserialize_with = "toolbar_side_or_default")]
     pub toolbar_side: ToolbarSide,
+    /// Where each floating panel window sits, in screen points [x, y, w, h]; None while that
+    /// panel is drawn in the main window. Set the first time a panel floats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolbar_float: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rail_float: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options_float: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dock_float: Option<[f32; 4]>,
     /// The right-hand panel dock. ⇧Tab hides and shows it, as in Photoshop (#1313).
     #[serde(default = "yes")]
     pub dock: bool,
@@ -158,6 +168,10 @@ impl Default for Panels {
             toolbar_double: false,
             toolbar_side: ToolbarSide::Start,
             dock: true,
+            toolbar_float: None,
+            rail_float: None,
+            options_float: None,
+            dock_float: None,
             hidden_by_tab: None,
             full_screen_chrome: false,
             rail: true,
