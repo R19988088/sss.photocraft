@@ -85,6 +85,34 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, body_rect: Rect) {
         }
     }
 
+    // A panel the rail brought out: one card of its own, held out of the dock's column so the
+    // panel stands in one place only, and inside this window like every other palette.
+    if let Some((mut place, panel)) = app.ui.panels.panel_float.clone() {
+        if place[2] <= 0.0 {
+            place = [frame_rect.center().x - 160.0, frame_rect.center().y - 230.0, 320.0, 460.0];
+        }
+        let mut restore = false;
+        let label = crate::panel_docking::panel_label(&panel);
+        palette(app, ui, frame_rect, "float-panel", &mut place, Handle::Top, |app, ui| {
+            let tokens = Tokens::get(ui.ctx());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(label).size(12.0).color(tokens.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("x").clicked() {
+                        restore = true;
+                    }
+                });
+            });
+            ui.separator();
+            crate::panel_docking::draw_panel(app, ui, &panel);
+        });
+        if restore {
+            app.ui.panels.panel_float = None;
+            crate::panel_docking::restore_panel(app, &panel);
+        } else {
+            app.ui.panels.panel_float = Some((place, panel));
+        }
+    }
     // The options bar: its height is the bar's own (the grip is at the left, so it adds no
     // height), its width what its row of controls takes.
     if let Some(mut place) = app.ui.panels.options_float {
@@ -173,6 +201,21 @@ fn palette(
     place[1] = pos.y;
     place[2] = size.x;
     place[3] = size.y;
+}
+
+/// Bring a panel out of the dock column as a card of its own in this window. A second call puts
+/// it back: one panel, one place.
+pub fn open_panel(app: &mut PhotocraftApp, panel: &str) {
+    if app.ui.panels.panel_float.as_ref().is_some_and(|(_, id)| id == panel) {
+        app.ui.panels.panel_float = None;
+        crate::panel_docking::restore_panel(app, panel);
+        return;
+    }
+    if let Some((_, id)) = app.ui.panels.panel_float.take() {
+        crate::panel_docking::restore_panel(app, &id);
+    }
+    crate::panel_docking::hide_panel(app, panel);
+    app.ui.panels.panel_float = Some(([0.0; 4], panel.to_owned()));
 }
 
 /// Give every palette a place the first time it floats: the strips beside the window's edge. Their

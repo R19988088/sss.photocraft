@@ -227,9 +227,6 @@ pub(crate) fn dock_panel_rect(ctx: &egui::Context) -> egui::Rect {
 pub(crate) fn canvas_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let backdrop = if app.ui.view.hides_chrome() { egui::Color32::BLACK } else { crate::prefs_ui::pasteboard_color(app).unwrap_or(t.canvas) };
-    if app.ui.panels.rail && t.pro {
-        rail(app, ui, &t);
-    }
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(backdrop)).show(ui, |ui| {
         // The status bar floats over the canvas's bottom, laid out before the canvas so the two
         // share the panel's rect and the canvas keeps every point of it.

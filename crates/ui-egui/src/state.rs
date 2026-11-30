@@ -105,6 +105,9 @@ pub struct Panels {
     pub options_float: Option<[f32; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dock_float: Option<[f32; 4]>,
+    /// A panel the rail brought out as a card of its own, in this window: its place and its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_float: Option<([f32; 4], String)>,
     /// The right-hand panel dock. ⇧Tab hides and shows it, as in Photoshop (#1313).
     #[serde(default = "yes")]
     pub dock: bool,
@@ -172,6 +175,7 @@ impl Default for Panels {
             rail_float: None,
             options_float: None,
             dock_float: None,
+        panel_float: None,
             hidden_by_tab: None,
             full_screen_chrome: false,
             rail: true,

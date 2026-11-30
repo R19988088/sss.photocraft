@@ -567,7 +567,7 @@ pub(crate) fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
 
 /// Parse a docking command id and its params as craft-ui's [`DockCommand`] and run it. Panels
 /// may be named by id or label, and `onto` stands for `anchor`.
-fn dock_command(app: &mut PhotocraftApp, id: &str, params: &Value) -> Result<Value, String> {
+pub(crate) fn dock_command(app: &mut PhotocraftApp, id: &str, params: &Value) -> Result<Value, String> {
     let mut fields = match params {
         Value::Null => Map::new(),
         Value::Object(fields) => fields.clone(),
@@ -1142,6 +1142,25 @@ fn fillers(layout: &Layout<String>) -> std::collections::HashSet<String> {
     out
 }
 
+/// Take a panel out of the dock column so the card the rail floats can hold it: the column must
+/// not draw the same panel beside the card.
+/// The name the dock shows on a panel's tab, for the card that holds it instead.
+pub(crate) fn panel_label(panel: &str) -> &'static str {
+    PANELS.iter().find(|p| p.0 == panel).map_or("Panel", |p| p.1)
+}
+
+pub(crate) fn hide_panel(app: &mut PhotocraftApp, panel: &str) {
+    let _ = dock_command(app, "window.panel.close", &json!({"panel": panel}));
+}
+
+/// Put a panel the card held back where the column kept it.
+pub(crate) fn restore_panel(app: &mut PhotocraftApp, panel: &str) {
+    let _ = dock_command(app, "window.panel.activate", &json!({"panel": panel}));
+}
+pub(crate) fn draw_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &str) {
+    body(app, ui, id);
+}
+
 fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &str) {
     let Some((_, label, group)) = PANELS.iter().find(|p| p.0 == id) else { return };
     let pro = crate::theme::Tokens::get(ui.ctx()).pro;
@@ -1396,7 +1415,8 @@ pub(crate) fn rail_click(app: &mut PhotocraftApp, group: Group) {
         } else {
             // The rail's icon brings a panel that is not in the dock column out as a small card
             // of its own, in this window — not as a tab added to the column.
-            dock_command(app, "window.panel.float", &json!({"panel": panel}))
+            crate::panels::floats::open_panel(app, panel);
+            Ok(Value::Null)
         };
         if let Err(error) = result {
             app.ui.status = error;
