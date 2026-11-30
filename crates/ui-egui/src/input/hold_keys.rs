@@ -14,8 +14,9 @@
 //!   Brush moves the layer, ⌘⌥-drag duplicates it first (`move_mods`), and a ⌘-click picks the
 //!   layer under the pointer, as with the Move tool itself; ⌘-arrows nudge ([`cmd_nudges`]). The
 //!   selection tools do their own ⌘ handling in `canvas` (⌘ inside the selection cuts the
-//!   selected pixels, outside it moves the layer, #896), and the Hand, Zoom, Crop, Slice, Path
-//!   Selection, shape, Pen and Type tools keep ⌘ for themselves.
+//!   selected pixels, outside it moves the layer, #896, in every selection mode; ⇧ while ⌘ is
+//!   held only constrains that move, it does not combine selections), and the Hand, Zoom, Crop,
+//!   Slice, Path Selection, shape, Pen and Type tools keep ⌘ for themselves.
 //! - With the Hand tool selected, ⌘ (Ctrl off the Mac) is Zoom In while held and ⌥ (with or
 //!   without ⌘) Zoom Out ([`hand_zoom`], #6434).
 //! - `~` (the backtick key) with the Brush or Pencil: a stroke started while it is held erases,

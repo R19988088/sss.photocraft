@@ -786,16 +786,25 @@ fn covers(sel: &photocraft_raster::Surface, p: [f64; 2]) -> bool {
 /// / Single Column Marquee drag the outline too (#11392); a click without moving, inside the
 /// selection or on a floating piece (dropped first), still selects the line under the pointer
 /// (`finish_gesture`).
+///
+/// Every selection mode takes part, so ⌘ moves the selected pixels with a Quick Selection or
+/// Object Selection drag as it does with a marquee's. ⇧ while ⌘ is held only constrains the move
+/// to one axis (`move_mods::selection_drag_to`); it no longer turns the press back into an
+/// adding or subtracting selection.
 pub fn selection_drag_kind(app: &PhotocraftApp, tool: Tool, p: [f64; 2], mods: egui::Modifiers) -> Option<bool> {
-    // Click-driven selection tools (a press places a point or samples): only ⌘ drags the
-    // selection, and not while a polygon is being drawn.
-    let clicky = matches!(tool, Tool::PolygonLasso | Tool::MagicWand);
-    let marquee = matches!(tool, Tool::RectMarquee | Tool::EllipseMarquee | Tool::SingleRowMarquee | Tool::SingleColumnMarquee);
-    if !(clicky || marquee || tool == Tool::Lasso) || (clicky && !app.ui.polygon.is_empty()) {
+    // A Polygonal Lasso or Magnetic Lasso border being drawn keeps its presses: ⌘ places the
+    // next vertex or fastens the next point there, as without it.
+    if !crate::tool_feedback::is_selection_tool(tool) || !app.ui.polygon.is_empty() || crate::lasso_ui::active(app) {
         return None;
     }
-    // ⌘ cuts, ⌘⌥ copies (`select.float`'s `copy`).
-    let cut = mods.command && !mods.shift;
+    // Click-driven selection tools (a press places a point or samples): only ⌘ drags the
+    // selection.
+    let clicky = matches!(
+        tool,
+        Tool::PolygonLasso | Tool::MagicWand | Tool::MagneticLasso | Tool::QuickSelection | Tool::ObjectSelection
+    );
+    // ⌘ cuts, ⌘⌥ copies (`select.float`'s `copy`); ⇧ is the move's axis lock, not a mode.
+    let cut = mods.command;
     if let Some(f) = app.session.active().and_then(photocraft_engine::float_cmds::floating) {
         // A ⌘ press on the piece's outline (where its ants are) drags it; a plain one drags the
         // outline, dropping the piece where it is first (`filter_event_before_tool`, #11368); one
@@ -833,21 +842,21 @@ pub(crate) fn event_tool(app: &PhotocraftApp, mods: egui::Modifiers) -> Tool {
 
 /// Does a ⌘ (⌘⌥) press with selection tool `tool` at `p` move the whole layer (a duplicate with
 /// ⌥), as the Move tool would? Outside the selection or without one; inside it, ⌘ drags the
-/// selected pixels instead (`selection_drag_kind`).
+/// selected pixels instead (`selection_drag_kind`). Every selection mode, and ⇧ while ⌘ is held
+/// only constrains the move: it does not combine selections.
 pub(crate) fn command_moves_layer(app: &PhotocraftApp, tool: Tool, p: [f64; 2], mods: egui::Modifiers) -> bool {
-    let selection_tool = matches!(tool, Tool::RectMarquee | Tool::EllipseMarquee | Tool::Lasso | Tool::PolygonLasso | Tool::MagicWand);
+    let selection_tool = crate::tool_feedback::is_selection_tool(tool);
     let floating = app.session.active().is_some_and(|st| photocraft_engine::float_cmds::floating(st).is_some());
-    selection_tool && mods.command && !mods.shift && !floating && app.ui.polygon.is_empty() && !inside_selection(app, p)
+    selection_tool && mods.command && !floating && app.ui.polygon.is_empty() && !crate::lasso_ui::active(app) && !inside_selection(app, p)
 }
 
 /// The guide a ⌘ press with `tool` at `p` drags (vertical?, index), as the Move tool's press
 /// would (#2690): ⌘ is the Move tool, and a guide under the pointer comes before the layer or the
-/// selected pixels. The selection tools, and every tool on which ⌘ is the Move tool
+/// selected pixels. Every selection tool, and every tool on which ⌘ is the Move tool
 /// (`hold_keys::cmd_moves`, #6288); the canvas shows the guide cursor where this finds a guide.
 /// Not while a polygon or lasso outline, a stroke, Free Transform or type editing is under way.
 pub(crate) fn command_guide_at(app: &PhotocraftApp, tool: Tool, p: [f64; 2], mods: egui::Modifiers) -> Option<(bool, usize)> {
-    let selection_tool = matches!(tool, Tool::RectMarquee | Tool::EllipseMarquee | Tool::Lasso | Tool::PolygonLasso | Tool::MagicWand);
-    let moves = selection_tool || crate::hold_keys::cmd_moves(tool);
+    let moves = crate::tool_feedback::is_selection_tool(tool) || crate::hold_keys::cmd_moves(tool);
     let idle = app.ui.polygon.is_empty() && !crate::lasso_ui::active(app) && app.ui.transform.is_none() && app.ui.text_edit.is_none() && app.drag.is_none();
     (moves && mods.command && idle).then(|| crate::rulers::guide_at(app, p[0], p[1])).flatten()
 }

@@ -802,6 +802,44 @@ fn shift_constrains_a_floating_selection_drag() {
     app.run("select.drop", json!({})).unwrap();
 }
 
+/// ⇧ pressed together with ⌘ does not turn a selection tool's drag into an adding one: ⌘ is the
+/// Move tool in every selection mode, and ⇧ only constrains that move to one axis (#6231).
+#[test]
+fn cmd_shift_drag_moves_the_selected_pixels_instead_of_adding() {
+    use crate::canvas::{ToolEvent, command_moves_layer, selection_drag_kind, tool_event};
+    let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+    for tool in [
+        Tool::RectMarquee,
+        Tool::EllipseMarquee,
+        Tool::SingleRowMarquee,
+        Tool::SingleColumnMarquee,
+        Tool::Lasso,
+        Tool::PolygonLasso,
+        Tool::MagneticLasso,
+        Tool::MagicWand,
+        Tool::QuickSelection,
+        Tool::ObjectSelection,
+    ] {
+        let (mut app, _layer) = painted();
+        app.ui.tool = tool;
+        // As the canvas sets it each frame: ⌘ is the Move tool for the tools `cmd_moves` names
+        // (the Magnetic Lasso, Quick and Object Selection included), while the five the canvas
+        // handles per press keep themselves in effect.
+        app.tool_override = crate::hold_keys::cmd_moves(tool).then_some(Tool::Move);
+        assert_eq!(selection_drag_kind(&app, tool, [20.0, 20.0], cmd_shift), Some(true), "{tool:?}: ⌘⇧ inside the selection moves the pixels");
+        assert!(command_moves_layer(&app, tool, [50.0, 40.0], cmd_shift), "{tool:?}: ⌘⇧ outside it moves the layer");
+        // The pixels, not the selection: the square floats and moves on the locked axis, and the
+        // marquee drag that would have added the (14, 2) box to it never draws.
+        tool_event(&mut app, ToolEvent::Down { x: 20.0, y: 20.0, pressure: 1.0 }, cmd_shift);
+        tool_event(&mut app, ToolEvent::Move { x: 34.0, y: 22.0, pressure: 1.0 }, cmd_shift);
+        tool_event(&mut app, ToolEvent::Up { x: 34.0, y: 22.0 }, cmd_shift);
+        let offset = photocraft_engine::float_cmds::floating(app.session.active().unwrap()).map(|f| f.offset);
+        assert_eq!(offset, Some((14, 0)), "{tool:?}: the selected pixels moved, ⇧ locked the axis");
+        let sel = app.session.active().unwrap().doc.selection.as_ref().map(|s| s.content_bounds());
+        assert_eq!(sel.map(|r| [r.width(), r.height()]), Some([20, 20]), "{tool:?}: the selection was not added to");
+    }
+}
+
 /// ⌘-drag cuts the selected pixels into a floating piece (`select.float`): shown at the pointer
 /// while dragging, moved again by ⌘-drags, put back by Undo, dropped by Deselect.
 #[test]
@@ -915,6 +953,26 @@ fn hovering_inside_the_selection_shows_the_move_cursor() {
         assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Move, "{tool:?} inside");
         move_to(&mut h, 300.0, 250.0);
         assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::Move, "{tool:?} outside");
+    }
+}
+
+/// ⌘ with a selection tool is the Move tool ready for the drag: the arrow pointer wherever the
+/// pointer is, outside the selection too (a press there moves the layer), and ⇧ keeps it instead
+/// of the marquee's adding one.
+#[test]
+fn holding_command_with_a_marquee_ready_to_move_shows_the_arrow_pointer() {
+    for tool in [Tool::RectMarquee, Tool::EllipseMarquee, Tool::Lasso] {
+        let mut h = harness(tool);
+        press_at(&mut h, 100.0, 80.0, Modifiers::NONE);
+        release_at(&mut h, 200.0, 160.0, Modifiers::NONE);
+        mods(&mut h, Modifiers::COMMAND);
+        move_to(&mut h, 300.0, 250.0);
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "{tool:?}: ⌘ outside moves the layer");
+        move_to(&mut h, 150.0, 120.0);
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "{tool:?}: ⌘ inside cuts the pixels (arrow with scissors)");
+        mods(&mut h, Modifiers::COMMAND | Modifiers::SHIFT);
+        move_to(&mut h, 300.0, 250.0);
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "{tool:?}: ⇧ keeps the move, it does not add");
     }
 }
 
@@ -1108,6 +1166,15 @@ fn selection_cursor_follows_the_modifiers_and_the_floating_piece() {
     assert_eq!(selection_cursor(&app, Tool::RectMarquee, inside, Modifiers::COMMAND), Some(SelCursor::Cut));
     assert_eq!(selection_cursor(&app, Tool::RectMarquee, inside, cmd_alt), Some(SelCursor::Copy));
     assert_eq!(selection_cursor(&app, Tool::RectMarquee, inside, Modifiers::ALT), None, "⌥ alone subtracts");
+    // ⌘ ready to move with a selection tool: the Move tool's arrow outside the selection (⌘⌥ the
+    // duplicate's double arrow), and ⇧ keeps it rather than turning the press into an add.
+    assert_eq!(selection_cursor(&app, Tool::RectMarquee, outside, Modifiers::COMMAND), Some(SelCursor::Layer));
+    assert_eq!(selection_cursor(&app, Tool::RectMarquee, outside, cmd_alt), Some(SelCursor::Copy));
+    assert_eq!(
+        selection_cursor(&app, Tool::RectMarquee, inside, Modifiers::COMMAND | Modifiers::SHIFT),
+        Some(SelCursor::Cut),
+        "⇧ with ⌘ held only constrains the move"
+    );
     assert_eq!(selection_cursor(&app, Tool::Move, inside, none), Some(SelCursor::Cut));
     assert_eq!(selection_cursor(&app, Tool::Move, outside, none), Some(SelCursor::Cut), "the Move tool moves them from anywhere");
     assert_eq!(selection_cursor(&app, Tool::Move, inside, Modifiers::ALT), Some(SelCursor::Copy));

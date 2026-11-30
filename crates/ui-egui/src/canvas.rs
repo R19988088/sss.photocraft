@@ -1728,6 +1728,8 @@ fn draw_canvas_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &C
                 egui::CursorIcon::None
             }
             SelCursor::Piece => egui::CursorIcon::Default,
+            // ⌘ outside the selection moves the whole layer: the Move tool's own arrow.
+            SelCursor::Layer => egui::CursorIcon::Default,
             SelCursor::Cut => {
                 crate::icons::cursor_badge(ui.ctx(), "scissors", p);
                 egui::CursorIcon::Default

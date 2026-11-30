@@ -16,12 +16,16 @@ pub enum SelCursor {
     Piece,
     /// Hollow arrowhead: the selected pixels are being dragged.
     Dragging,
+    /// Plain arrow: ⌘ with a selection tool outside the selection moves the whole layer
+    /// (`command_moves_layer`), the Move tool's pointer before the press.
+    Layer,
 }
 
 /// The cursor at document point `p` with `tool` in effect and `mods` held (`None`: not over a
 /// selection the press would move). The Move tool moves the selected pixels from anywhere
 /// (`move_ui::moves_selected_pixels_with`); a selection tool from inside the selection, or on the
-/// floating piece (`selection_drag_kind`).
+/// floating piece (`selection_drag_kind`). ⌘ with a selection tool is that Move tool wherever the
+/// pointer is (`Layer`): the drag is ready before the press, as in Photoshop.
 pub fn selection_cursor(app: &PhotocraftApp, tool: Tool, p: [f64; 2], mods: egui::Modifiers) -> Option<SelCursor> {
     if let Some(d) = &app.drag {
         return match d.sel_move {
@@ -31,8 +35,22 @@ pub fn selection_cursor(app: &PhotocraftApp, tool: Tool, p: [f64; 2], mods: egui
         };
     }
     let floating = app.session.active().and_then(photocraft_engine::float_cmds::floating).is_some();
+    // ⌘ held with a selection tool, any of them, and no border being drawn: a press moves the
+    // selected pixels inside the selection (cut, ⌥ copies) and the whole layer outside it. ⇧ only
+    // constrains that move now, so it keeps this cursor instead of an adding one.
+    let command_move = tool != Tool::Move
+        && app.session.active().is_some()
+        && crate::tool_feedback::is_selection_tool(tool)
+        && mods.command
+        && app.ui.polygon.is_empty()
+        && !crate::lasso_ui::active(app);
     let pixels = if tool == Tool::Move {
         crate::move_ui::moves_selected_pixels_with(app, tool)
+    } else if command_move {
+        if selection_drag_kind(app, tool, p, mods) != Some(true) {
+            return Some(if mods.alt { SelCursor::Copy } else { SelCursor::Layer });
+        }
+        true
     } else {
         match selection_drag_kind(app, tool, p, mods)? {
             false => return Some(SelCursor::Outline),
