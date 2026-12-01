@@ -13,7 +13,7 @@
 
 use egui::{Rect, UiBuilder, pos2, vec2};
 
-use super::{PhotocraftApp, Tokens, dock, options_bar, toolbar};
+use super::{PhotocraftApp, Tokens, dock, options_bar};
 
 /// The strip along an edge a palette is carried by, in points.
 const GRIP: f32 = 13.0;
@@ -44,29 +44,14 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, body_rect: Rect) {
     let t = Tokens::get(&ctx);
     let pro = t.pro;
     let narrow = app.session.prefs().workspace.narrow_options_bar();
-    // The dock (colour and layers) never leaves its column: an earlier build could save a place
-    // for it, and that place is dropped here so the dock always draws docked. The rail beside it
-    // does float — its card holds only the panels that are not on screen.
+    // Neither the dock nor the toolbox strip floats in this build (the owner's layout): earlier
+    // builds could save a place for them, and that place is dropped here so they always draw
+    // docked. The rail beside the dock does float — its card holds only the panels that are not on
+    // screen.
     app.ui.panels.dock_float = None;
+    app.ui.panels.toolbar_float = None;
     ensure(app, frame_rect);
     let bounds = frame_rect.shrink(4.0);
-
-    // The toolbox strip: its width is its own column (the grip is at the top, so it adds no
-    // width), its height what its tools and chips take plus that grip.
-    if let Some(mut place) = app.ui.panels.toolbar_float {
-        place[2] = toolbar::toolbar_width(pro, app.ui.panels.toolbar_double).min(bounds.width());
-        let tools = ctx
-            .data(|d| d.get_temp::<egui::Vec2>(egui::Id::new(("toolbar-float", "scroll-content"))))
-            .map_or(place[3], |tools| {
-                let footer = ctx.data(|d| d.get_temp::<f32>(egui::Id::new(("toolbar-float", "toolbar-footer")))).unwrap_or(0.0);
-                tools.y + footer + 33.0 + GRIP
-            });
-        place[3] = tools.clamp(160.0, bounds.height());
-        palette(app, ui, frame_rect, "float-toolbar", &mut place, Handle::Top, |app, ui| {
-            toolbar::floating(app, ui);
-        });
-        app.ui.panels.toolbar_float = Some(place);
-    }
 
     // The tool rail: one column of the panels that are not on screen — its way of bringing one
     // up — as wide as the dock's own rail and as tall as the icons drawn in it.

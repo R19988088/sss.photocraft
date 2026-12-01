@@ -190,11 +190,6 @@ pub fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     bar(app, ui, "toolbar");
 }
 
-/// The same palette in a window of its own: its layout state is keyed apart from the main window's.
-pub fn floating(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    bar(app, ui, "toolbar-float");
-}
-
 fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
     let t = Tokens::get(ui.ctx());
     let (_, bx) = toolbar_columns(t.pro);
