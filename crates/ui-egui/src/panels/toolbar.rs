@@ -21,7 +21,7 @@ pub(crate) fn toolbar_width(pro: bool, double: bool) -> f32 {
 pub(crate) const TOOL_SECTIONS: &[&[&[Tool]]] = &[
     // Pinned paint tools. The custom build keeps them at the top and out of Edit › Toolbar,
     // and puts the liquify group in the fourth slot so it is one click away.
-    &[&[Tool::Brush, Tool::Pencil], &[Tool::Eraser], &[Tool::Smudge], &[Tool::Liquify, Tool::Blur, Tool::Sharpen]],
+    &[&[Tool::Brush, Tool::Pencil], &[Tool::Eraser, Tool::BackgroundEraser], &[Tool::Smudge], &[Tool::Liquify, Tool::Blur, Tool::Sharpen]],
     &[&[Tool::Move, Tool::Artboard]],
     &[
         // Selection tools share one slot: the options bar then shows every one of them at once.
@@ -46,8 +46,11 @@ pub(crate) const TOOL_SECTIONS: &[&[&[Tool]]] = &[
         &[Tool::ColorReplacement, Tool::MixerBrush],
         &[Tool::CloneStamp, Tool::PatternStamp],
         &[Tool::HistoryBrush, Tool::ArtHistoryBrush],
-        &[Tool::BackgroundEraser, Tool::MagicEraser],
-        &[Tool::Gradient, Tool::PaintBucket],
+        &[Tool::MagicEraser],
+        // Gradient and Paint Bucket are separate tool buttons in this build (the owner's order),
+        // so neither hides the other behind a flyout.
+        &[Tool::Gradient],
+        &[Tool::PaintBucket],
         &[Tool::Dodge, Tool::Burn, Tool::Sponge],
     ],
     &[

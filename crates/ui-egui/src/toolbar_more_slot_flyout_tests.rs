@@ -17,6 +17,9 @@ fn frame(app: &mut PhotocraftApp, ctx: &egui::Context, time: f64, events: Vec<Ev
 
 fn setup() -> (PhotocraftApp, egui::Context, Pos2) {
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    // The default-hidden tools (the owner's set) would shorten the column, so the "…" button's
+    // slot index below no longer matches: this harness shows every slot.
+    app.session.edit_prefs(|p| p.toolbar.hidden.clear());
     let ctx = egui::Context::default();
     PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
     frame(&mut app, &ctx, 0.0, vec![]);

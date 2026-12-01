@@ -1337,10 +1337,14 @@ mod toolbar_hidden_tests {
     #[test]
     fn hidden_tools_leave_the_toolbar() {
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        // Measure the full toolbar, not the owner's default-hidden subset.
+        app.session.edit_prefs(|p| p.toolbar.hidden.clear());
         let all = tool_buttons(&mut app);
         let slots: usize = TOOL_SECTIONS.iter().map(|section| section.len()).sum();
         hide(&mut app, &Tool::ALL);
-        assert_eq!(tool_buttons(&mut app), all - slots, "every tool slot is gone when every tool is hidden");
+        // The pinned paint section stays put (Edit › Toolbar cannot hide it), so the missing
+        // buttons are every slot but that section's.
+        assert_eq!(tool_buttons(&mut app), all - (slots - TOOL_SECTIONS[0].len()), "every hideable tool slot is gone");
         hide(&mut app, &[Tool::Brush, Tool::Pencil, Tool::MixerBrush, Tool::ColorReplacement]);
         assert_eq!(tool_buttons(&mut app), all - 1, "a slot whose tools are all hidden is gone");
         hide(&mut app, &[Tool::Sponge]);
@@ -1528,6 +1532,10 @@ mod toolbar_tests {
     }
 
     fn toolbar_harness(app: PhotocraftApp) -> egui_kittest::Harness<'static, PhotocraftApp> {
+        // The owner's default-hidden tools (Hand, Zoom, …) would shift the slot indices that
+        // `tool_button` reads; the toolbar tests want every slot.
+        let mut app = app;
+        app.session.edit_prefs(|p| p.toolbar.hidden.clear());
         // 60 fps steps, so two clicks a few frames apart are a double-click.
         let mut h = egui_kittest::Harness::builder().with_size(vec2(800.0, 1400.0)).with_step_dt(1.0 / 60.0).build_ui_state(
             |ui, app: &mut PhotocraftApp| {

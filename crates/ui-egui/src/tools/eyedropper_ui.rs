@@ -1,9 +1,9 @@
-//! The Eyedropper tool's options bar (#1649): Sample Size (Point Sample or an N by N Average),
-//! Sample (which layers) and Show Sampling Ring, as in Photoshop. The values live in
-//! `state::ToolOptions` (`eyedropper_size`, `eyedropper_sample`, `eyedropper_ring`), so the
-//! control channel can read and set them; sampling itself is `document.sampleColor`
-//! (`canvas::eyedropper_color`). The Sample Size is shared with the painting tools' ⌥-click
-//! eyedropper, the dialog eyedroppers and the Info panel, as in Photoshop.
+//! The Eyedropper tool's options bar (#1649): Sample Size (Point Sample or an N by N Average)
+//! and Sample (which layers). The values live in `state::ToolOptions` (`eyedropper_size`,
+//! `eyedropper_sample`, `eyedropper_ring`), so the control channel can read and set them;
+//! sampling itself is `document.sampleColor` (`canvas::eyedropper_color`). The Sample Size is
+//! shared with the painting tools' ⌥-click eyedropper, the dialog eyedroppers and the Info panel,
+//! as in Photoshop.
 
 use crate::PhotocraftApp;
 use crate::theme::Tokens;
@@ -38,23 +38,14 @@ fn opt(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).color(t.text_dim).size(12.0));
 }
 
-/// The options bar for the Eyedropper tool.
+/// The options bar for the Eyedropper tool. The sampling ring's hint line at the far end is gone
+/// in this build (the owner's bar): Sample Size and Sample are the whole bar.
 pub fn options(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let o = &mut app.ui.tool_options;
     opt(ui, tl!("Sample Size:"));
     widgets::dropdown(ui, "eyedropper-size", tl!("Size"), &mut o.eyedropper_size, &size_options(), 130.0);
     opt(ui, tl!("Sample:"));
     widgets::dropdown(ui, "eyedropper-sample", tl!("Source"), &mut o.eyedropper_sample, &layer_options(), 190.0);
-    widgets::checkbox(ui, &mut o.eyedropper_ring, tl!("Show Sampling Ring"));
-    widgets::vline(ui, 22.0);
-    let t = Tokens::get(ui.ctx());
-    ui.label(
-        egui::RichText::new(crate::i18n::fmt(
-            tl!("Click to sample the foreground color  ·  {key}-click for background"),
-            &[("key", &crate::shortcuts::pretty("Alt"))],
-        ))
-        .color(t.text_faint),
-    );
 }
 
 #[cfg(test)]
@@ -170,10 +161,10 @@ mod tests {
     #[test]
     fn tool_options_round_trip_through_serde_with_defaults() {
         let o = crate::state::ToolOptions::default();
-        assert_eq!((o.eyedropper_size, o.eyedropper_sample.as_str(), o.eyedropper_ring), (1, "all", true));
-        // Older saved state without the fields loads with Photoshop's defaults.
+        assert_eq!((o.eyedropper_size, o.eyedropper_sample.as_str(), o.eyedropper_ring), (1, "currentAndBelowNoAdjustments", true));
+        // Older saved state without the fields loads with the owner's default.
         let old: crate::state::ToolOptions = serde_json::from_value(json!({"tolerance": 12.0})).unwrap();
-        assert_eq!((old.eyedropper_size, old.eyedropper_sample.as_str(), old.eyedropper_ring), (1, "all", true));
+        assert_eq!((old.eyedropper_size, old.eyedropper_sample.as_str(), old.eyedropper_ring), (1, "currentAndBelowNoAdjustments", true));
         let mut o = o;
         o.eyedropper_size = 31;
         o.eyedropper_sample = "currentAndBelow".into();
@@ -204,7 +195,7 @@ mod tests {
         );
         PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::Studio);
         h.run_steps(4);
-        for label in ["Sample Size:", "Sample:", "Show Sampling Ring"] {
+        for label in ["Sample Size:", "Sample:"] {
             assert!(h.get_by_label(label).rect().is_positive(), "missing Eyedropper option {label}");
         }
         let combo = |h: &Harness<'static, PhotocraftApp>, i: usize| h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(i).unwrap().click();
@@ -218,9 +209,6 @@ mod tests {
         h.get_by_label("Current Layer").click();
         h.run_steps(3);
         assert_eq!(h.state().ui.tool_options.eyedropper_sample, "current");
-        h.get_by_label("Show Sampling Ring").click();
-        h.run_steps(3);
-        assert!(!h.state().ui.tool_options.eyedropper_ring);
         // A click at (1, 3) now averages the 5×5 around it: rows 1..6 × cols 0..4 hold 6 black.
         click(h.state_mut(), 1.5, 3.5, egui::Modifiers::NONE);
         let want = (255.0f32 * 14.0 / 20.0).round() / 255.0;

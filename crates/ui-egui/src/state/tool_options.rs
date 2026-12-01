@@ -372,7 +372,8 @@ fn one_u32() -> u32 {
 }
 
 fn default_eyedropper_sample() -> String {
-    "all".into()
+    // The owner's default: the current layer and the untouched layers below it.
+    "currentAndBelowNoAdjustments".into()
 }
 
 /// Each tool's Sample All Layers (the Paint Bucket calls it All Layers). Photoshop keeps one per

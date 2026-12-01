@@ -88,20 +88,25 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 let controls_end = {
                     let ui = &mut group_ui;
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    // The Brush Settings toggle lives here now: every tool panel's gear moved off
-                    // the options bars to the title bar (the owner's layout), one control for all.
-                    crate::brush_picker::settings_toggle(app, ui);
-                    if crate::icons::button(ui, "search", 28.0, app.ui.palette_open, &crate::shortcuts::tip_label(app, "Search commands", "edit.search")).clicked()
+                    // The owner's order, read left to right: desaturate, flip, appearance,
+                    // Brush Settings, search — with the far end left a little clear of the
+                    // caption buttons. Laid out from the trailing edge, so the first child
+                    // drawn is the rightmost.
+                    ui.add_space(10.0);
+                    if icons::button_flat(ui, "search", 28.0, app.ui.palette_open, &crate::shortcuts::tip_label(app, "Search commands", "edit.search")).clicked()
                     {
                         app.ui.palette_open = !app.ui.palette_open;
                     }
+                    // The Brush Settings toggle lives here now: every tool panel's gear moved off
+                    // the options bars to the title bar (the owner's layout), one control for all.
+                    crate::brush_picker::settings_toggle(app, ui);
                     let (theme_icon, appearance_label) = match app.session.prefs().interface.appearance_mode {
                         photocraft_engine::prefs::AppearanceMode::Auto => ("monitor", tl!("Auto")),
                         photocraft_engine::prefs::AppearanceMode::Dark => ("moon", tl!("Dark")),
                         photocraft_engine::prefs::AppearanceMode::Light => ("sun", tl!("Light")),
                     };
                     let appearance_tip = format!("{}: {}", tl!("Appearance Mode"), appearance_label);
-                    let button = icons::button(ui, theme_icon, 28.0, false, &appearance_tip);
+                    let button = icons::button_flat(ui, theme_icon, 28.0, false, &appearance_tip);
                     if button.clicked() {
                         crate::prefs_ui::cycle_appearance(app, ui.ctx());
                     }
@@ -114,14 +119,14 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                         // canvas's. Toggling one leaves the other views unmirrored.
                         let active = app.session.active_index();
                         let flip = active.map_or(app.ui.view.flip_horizontal, |i| app.command_flip(i));
-                        if icons::button(ui, "arrow-left-right", 28.0, flip, &flip_tip).clicked() {
+                        if icons::button_flat(ui, "arrow-left-right", 28.0, flip, &flip_tip).clicked() {
                             match active {
                                 Some(i) => app.set_flip(i, !flip),
                                 None => app.ui.view.flip_horizontal = !flip,
                             }
                         }
                         let desat_tip = crate::shortcuts::tip_label(app, "Desaturate Preview (view only)", "view.desaturate");
-                        if icons::button(ui, "contrast", 28.0, app.ui.view.desaturate, &desat_tip).clicked() {
+                        if icons::button_flat(ui, "contrast", 28.0, app.ui.view.desaturate, &desat_tip).clicked() {
                             app.ui.view.desaturate = !app.ui.view.desaturate;
                         }
                     }

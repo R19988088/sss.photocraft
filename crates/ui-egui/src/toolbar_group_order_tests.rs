@@ -16,6 +16,9 @@ const B_KEY: [Tool; 4] = [Tool::Brush, Tool::Pencil, Tool::ColorReplacement, Too
 
 fn app() -> PhotocraftApp {
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    // The default-hidden tools (the owner's set) leave the healing slot without RedEye, which
+    // the pointer-step assertions below walk through: this harness shows every slot.
+    app.session.edit_prefs(|p| p.toolbar.hidden.clear());
     app.run("file.new", json!({"width": 20, "height": 10})).unwrap();
     app.run("layer.new.layer", json!({})).unwrap();
     app

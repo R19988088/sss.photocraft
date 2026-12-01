@@ -244,6 +244,26 @@ pub fn button_with_icon_size_tip(ui: &mut egui::Ui, name: &str, box_size: f32, i
     if tooltip.is_empty() || !show_tip { resp } else { resp.on_hover_text(label) }
 }
 
+/// Square icon button with no idle outline: bare glyph until the pointer reaches it, then the
+/// usual hover fill (the title bar's chrome, whose rounded boxes the owner asked to drop).
+pub fn button_flat(ui: &mut egui::Ui, name: &str, box_size: f32, selected: bool, tooltip: &str) -> Response {
+    let t = Tokens::get(ui.ctx());
+    let style = IconButtonStyle {
+        normal: ButtonVisuals { fill: Color32::TRANSPARENT, stroke: egui::Stroke::NONE, icon: t.icon },
+        hovered: ButtonVisuals { fill: t.hover, stroke: egui::Stroke::NONE, icon: t.text },
+        pressed: None,
+        selected: ButtonVisuals { fill: t.accent_soft, stroke: egui::Stroke::new(1.0, t.accent_border), icon: t.accent_text },
+        corner_radius: t.radius_sm.into(),
+        focus_stroke: egui::Stroke::new(1.0, t.accent),
+    };
+    let label = if tooltip.is_empty() { name } else { tl!(tooltip) };
+    let icon_size = (box_size * 0.52).round();
+    let resp = IconButton::new(label, Vec2::splat(box_size), &style).selected(selected).show(ui, |ui, rect, tint| {
+        paint(ui, rect, name, icon_size, tint);
+    });
+    if tooltip.is_empty() { resp } else { resp.on_hover_text(label) }
+}
+
 /// Rail toggle: "on" gets a quiet filled background and full-strength icon (no accent).
 pub fn rail_button(ui: &mut egui::Ui, name: &str, box_size: f32, on: bool, tooltip: &str) -> Response {
     let t = Tokens::get(ui.ctx());
