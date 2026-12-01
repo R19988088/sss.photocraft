@@ -1,6 +1,4 @@
-use super::brush_controls::{
-    brush_preset_chip, mixer_combination_dropdown, mixer_load_swatch, paint_mode_dropdown, smoothing_field, smoothing_options, tool_mode_dropdown,
-};
+use super::brush_controls::{brush_preset_chip, mixer_combination_dropdown, mixer_load_swatch, paint_mode_dropdown, tool_mode_dropdown};
 use super::properties::{select_and_mask_button, selection_mode_buttons};
 use super::{BlendMode, Color32, PhotocraftApp, RichText, Sense, Tokens, Tool, Value, icons, json, starts_blend_group, widgets};
 use photocraft_paint::BrushSettings;
@@ -78,10 +76,6 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
                 // Include its gutter in the container layout, including right-aligned actions.
                 egui::Frame::NONE.inner_margin(egui::Margin { right: 2, ..Default::default() }).show(ui, |ui| {
                     crate::direction::horizontal_centered(ui, |ui| {
-                        if t.pro {
-                            crate::chrome_ui::home_button(app, ui);
-                            widgets::vline(ui, 22.0);
-                        }
                         // Every tool of the active tool's group stands in the bar, one button each:
                         // Pencil sits beside Brush, Blur and Sharpen beside Liquify, and the whole
                         // marquee family beside a marquee, so no second tool hides in a flyout.
@@ -142,11 +136,11 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
                         // chip, so a tool change swaps the brush with it (Photoshop keeps one per tool).
                         crate::paint_mouse::sync_tool_brush(app);
                         // Brush edits here go through `tools.setBrush`, one journal entry per gesture (Rule 1).
-                        if (tool.is_brushlike() && !matches!(tool, Tool::Brush | Tool::Pencil | Tool::MixerBrush | Tool::Eraser))
+                        if (tool.is_brushlike()
+                            && !matches!(tool, Tool::Brush | Tool::Pencil | Tool::MixerBrush | Tool::Eraser | Tool::Blur | Tool::Sharpen | Tool::Smudge))
                             || tool == Tool::QuickSelection
                         {
                             brush_preset_chip(ui, &app.session.tools.brush, &mut app.ui);
-                            crate::brush_picker::settings_toggle(app, ui);
                             widgets::vline(ui, 22.0);
                         }
                         if matches!(tool, Tool::CloneStamp | Tool::PatternStamp | Tool::HistoryBrush | Tool::Healing | Tool::ArtHistoryBrush) {
@@ -161,13 +155,8 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
                                     brush.mode = m;
                                 }
                             }
-                            if matches!(tool, Tool::CloneStamp | Tool::HistoryBrush) {
-                                let width = if t.pro { 62.0 } else { 66.0 };
-                                percent_field(ui, tl!("Opacity"), &mut brush.opacity, 1.0..=100.0, width);
-                                percent_field(ui, tl!("Flow"), &mut brush.flow, 1.0..=100.0, width);
-                            }
-                            // Art History has no Mode (the engine paints Normal) and no Flow.
-                            if tool == Tool::ArtHistoryBrush {
+                            // Flow is hidden in this build (the owner's bars); Opacity stays.
+                            if matches!(tool, Tool::CloneStamp | Tool::HistoryBrush | Tool::ArtHistoryBrush) {
                                 let width = if t.pro { 62.0 } else { 66.0 };
                                 percent_field(ui, tl!("Opacity"), &mut brush.opacity, 1.0..=100.0, width);
                             }
@@ -176,6 +165,7 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
                         }
                         if crate::eraser_ui::options_bar(app, ui, tool)
                             || crate::retouch_ui::options_bar(app, ui, tool)
+                            || retouch_brush_options(app, ui, tool)
                             || crate::vector_ui::options_bar(app, ui, tool)
                             || crate::analysis_ui::options_bar(app, ui, tool)
                             || crate::slice_ui::options_bar(app, ui, tool)
@@ -215,8 +205,7 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
             // The Brush's own tooltips (#11813); the Eraser keeps its texts.
             let brush = app.ui.tool == Tool::Brush;
             let tip = |r: egui::Response, text: &str| if brush { r.on_hover_text(text) } else { r };
-            // Brush Settings sits directly after the tool icon, the Size field right of it.
-            crate::brush_picker::settings_toggle(app, ui);
+            // The Brush Settings toggle now sits in the title bar (the owner's layout), not here.
             ui.add_enabled_ui(!block, |ui| {
                 opt_label(ui, tl!("Size"));
                 widgets::value_field_integer(ui, &mut b.size, 1.0..=photocraft_engine::paint::MAX_BRUSH_SIZE, "px", 76.0);
@@ -242,40 +231,19 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
                 } else if eraser_percent(ui, tl!("Opacity"), &mut b.opacity) {
                     range_alert(&mut app.ui, ONE_TO_100);
                 }
-                let pressure = pressure_button(ui, b.pressure_opacity, tl!("Always use pressure for opacity"), brush);
-                if tip(pressure, tl!("Always use Pressure for Opacity. When off, Brush Preset controls pressure")).clicked() {
-                    b.pressure_opacity = !b.pressure_opacity;
-                }
             });
-            // A Pencil- or Block-mode Eraser is always full flow, without build-up (Photoshop).
+            // The airbrush toggle stays; Flow and Smoothing are hidden in this build (the owner's
+            // trimmed bars), and so are the pressure switches.
             ui.add_enabled_ui(!block && !crate::eraser_ui::pencil_mode(app, app.ui.tool), |ui| {
-                if brush {
-                    tip(percent_field(ui, tl!("Flow"), &mut b.flow, 1.0..=100.0, 62.0), tl!("Set flow rate for stroke"));
-                } else if eraser_percent(ui, tl!("Flow"), &mut b.flow) {
-                    range_alert(&mut app.ui, ONE_TO_100);
-                }
                 let airbrush = icons::button(ui, "sparkles", 24.0, b.build_up, tl!("Enable airbrush-style build-up effects"));
                 if crate::brush_picker::named(airbrush, "Enable airbrush-style build-up effects").clicked() {
                     b.build_up = !b.build_up;
                 }
             });
-            opt_label(ui, tl!("Smoothing"));
-            if brush {
-                tip(smoothing_field(ui, b, 58.0), tl!("Set smoothing for stroke\nUse higher values to reduce the shakiness of brush strokes"));
-            } else if super::brush_controls::smoothing_field_alerting(ui, b, 58.0).1 {
-                range_alert(&mut app.ui, ZERO_TO_100);
-            }
-            smoothing_options(ui, b, brush);
-            widgets::vline(ui, 22.0);
-            let pressure = pressure_button(ui, b.pressure_size, tl!("Always use pressure for size"), brush);
-            if tip(pressure, tl!("Always use Pressure for Size. When off, Brush Preset controls pressure")).clicked() {
-                b.pressure_size = !b.pressure_size;
-            }
         }
         // Pencil: Photoshop's options (no hardness or flow: the pencil is always hard).
         Tool::Pencil => {
             brush_preset_chip(ui, b, &mut app.ui);
-            crate::brush_picker::settings_toggle(app, ui);
             widgets::vline(ui, 22.0);
             if !t.pro {
                 opt_label(ui, tl!("Size"));
@@ -286,36 +254,14 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
             let held = app.held_erase;
             paint_mode_dropdown(ui, "pencil-mode", b, &mut app.ui.tool_options.pencil_clear, held);
             whole_percent_field(ui, tl!("Opacity"), &mut b.opacity, 1.0..=100.0, if t.pro { 62.0 } else { 66.0 });
-            if t.pro {
-                // Between Opacity and Smoothing, as measured (#11962).
-                let pressure = pressure_button(ui, b.pressure_opacity, tl!("Always use pressure for opacity"), true);
-                if pressure.on_hover_text(tl!("Always use Pressure for Opacity. When off, Brush Preset controls pressure")).clicked() {
-                    b.pressure_opacity = !b.pressure_opacity;
-                }
-            }
-            opt_label(ui, tl!("Smoothing"));
-            smoothing_field(ui, b, if t.pro { 58.0 } else { 66.0 });
+            // Smoothing and the pressure switches are hidden in this build (the owner's bars).
             widgets::vline(ui, 22.0);
             widgets::checkbox(ui, &mut app.ui.tool_options.pencil_auto_erase, tl!("Auto Erase"))
                 .on_hover_text(tl!("Draws background color over foreground colors"));
-            widgets::vline(ui, 22.0);
-            if t.pro {
-                // Between Auto Erase and the Symmetry button the bar adds after this arm (#11962).
-                let pressure = pressure_button(ui, b.pressure_size, tl!("Always use pressure for size"), true);
-                if pressure.on_hover_text(tl!("Always use Pressure for Size. When off, Brush Preset controls pressure")).clicked() {
-                    b.pressure_size = !b.pressure_size;
-                }
-            } else {
-                // The other themes show the Brush's labelled switches; the Pencil gets them too.
-                widgets::toggle(ui, &mut b.pressure_size, tl!("Pressure for Size"))
-                    .on_hover_text(tl!("Always use Pressure for Size. When off, Brush Preset controls pressure"));
-                widgets::toggle(ui, &mut b.pressure_opacity, tl!("Pressure for Opacity"))
-                    .on_hover_text(tl!("Always use Pressure for Opacity. When off, Brush Preset controls pressure"));
-            }
         }
         Tool::Brush | Tool::Eraser => {
-            // Brush Settings sits directly after the tool icon, the Size field right of it.
-            crate::brush_picker::settings_toggle(app, ui);
+            // The Brush Settings toggle sits in the title bar now (the owner's layout); the Size
+            // field comes first in the bar.
             // A Block-mode Eraser has a fixed size, opacity and flow (Photoshop, #2770).
             let block = crate::eraser_ui::block_mode(app, app.ui.tool);
             ui.add_enabled_ui(!block, |ui| {
@@ -341,23 +287,11 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
             ui.add_enabled_ui(!fixed, |ui| percent_field(ui, tl!("Hardness"), &mut b.hardness, 0.0..=100.0, 66.0));
             let opacity = ui.add_enabled_ui(!block, |ui| whole_percent_field(ui, tl!("Opacity"), &mut b.opacity, 1.0..=100.0, 66.0)).inner;
             tip(opacity, tl!("Set opacity for stroke"));
-            let flow = ui.add_enabled_ui(!fixed, |ui| percent_field(ui, tl!("Flow"), &mut b.flow, 1.0..=100.0, 66.0)).inner;
-            tip(flow, tl!("Set flow rate for stroke"));
-            opt_label(ui, tl!("Smoothing"));
-            tip(smoothing_field(ui, b, 66.0), tl!("Set smoothing for stroke\nUse higher values to reduce the shakiness of brush strokes"));
-            widgets::vline(ui, 22.0);
-            tip(
-                widgets::toggle(ui, &mut b.pressure_size, tl!("Pressure for Size")),
-                tl!("Always use Pressure for Size. When off, Brush Preset controls pressure"),
-            );
-            tip(
-                widgets::toggle(ui, &mut b.pressure_opacity, tl!("Pressure for Opacity")),
-                tl!("Always use Pressure for Opacity. When off, Brush Preset controls pressure"),
-            );
+            // Flow and Smoothing are hidden in this build (the owner's trimmed bars), and so are the
+            // pressure switches.
         }
         Tool::MixerBrush => {
             brush_preset_chip(ui, b, &mut app.ui);
-            crate::brush_picker::settings_toggle(app, ui);
             widgets::vline(ui, 22.0);
             mixer_load_swatch(app, ui);
             let m = &mut b.mixer;
@@ -383,6 +317,42 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
         }
         _ => {}
     }
+}
+
+/// The retouching tools that brush with the Brush's own settings, in the owner's trimmed bars:
+/// Blur and Sharpen keep Size, Hardness and Range (Layer / Group / All Layers); the Smudge takes
+/// the Brush's bar itself (Size, Mode, Opacity and the painting symmetry menu). True for them.
+fn retouch_brush_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bool {
+    if !matches!(tool, Tool::Blur | Tool::Sharpen | Tool::Smudge) {
+        return false;
+    }
+    let before = app.session.tools.brush.clone();
+    let mut brush = before.clone();
+    let b = &mut brush;
+    opt_label(ui, tl!("Size"));
+    widgets::value_field_integer(ui, &mut b.size, 1.0..=photocraft_engine::paint::MAX_BRUSH_SIZE, "px", 76.0);
+    widgets::vline(ui, 22.0);
+    if tool == Tool::Smudge {
+        opt_label(ui, tl!("Mode"));
+        let held = app.held_erase;
+        let mut clear = false;
+        paint_mode_dropdown(ui, "smudge-mode", b, &mut clear, held);
+        whole_percent_field(ui, tl!("Opacity"), &mut b.opacity, 1.0..=100.0, 62.0);
+        widgets::vline(ui, 22.0);
+    } else {
+        percent_field(ui, tl!("Hardness"), &mut b.hardness, 0.0..=100.0, 60.0);
+        widgets::vline(ui, 22.0);
+        opt_label(ui, tl!("Scope"));
+        let scope = if tool == Tool::Blur { &mut app.ui.tool_options.blur_scope } else { &mut app.ui.tool_options.sharpen_scope };
+        let opts = [("layer".to_string(), tl!("Layer")), ("group".to_string(), tl!("Group")), ("all".to_string(), tl!("All Layers"))];
+        widgets::dropdown(ui, "retouch-scope", tl!("Scope"), scope, &opts, 116.0);
+    }
+    if tool == Tool::Smudge {
+        widgets::vline(ui, 22.0);
+        crate::symmetry_ui::menu(app, ui);
+    }
+    crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &brush);
+    true
 }
 
 /// Marquee tools: selection mode, feather, anti-alias, style and fixed size.
@@ -913,15 +883,8 @@ fn percent_field(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::op
     r
 }
 
-/// A pressure toggle named `name` (for screen readers and tests); its tooltip is `name`, unless
-/// `own_tip` leaves the tooltip to the caller (the Brush's own texts, #11813).
-fn pressure_button(ui: &mut egui::Ui, on: bool, name: &str, own_tip: bool) -> egui::Response {
-    icons::button_with_icon_size_tip(ui, "circle-dot", 24.0, (24.0f32 * 0.52).round(), on, name, !own_tip)
-}
-
-/// The reference's alerts for an Eraser Opacity or Flow, and Smoothing, typed out of range (#11938).
+/// The reference's alerts for an Eraser Opacity typed out of range (#11938).
 pub const ONE_TO_100: &str = "An integer between 1% and 100% is required. Closest value inserted.";
-pub const ZERO_TO_100: &str = "An integer between 0% and 100% is required. Closest value inserted.";
 
 /// The Eraser's Opacity or Flow: whole percents 1..100 that say when a typed value was past them.
 fn eraser_percent(ui: &mut egui::Ui, label: &str, value: &mut f32) -> bool {

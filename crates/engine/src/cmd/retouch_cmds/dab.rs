@@ -1,4 +1,4 @@
-use super::sampling::{AllLayers, sample_all_layers};
+use super::sampling::{AllLayers, DabSource, dab_source};
 use super::{
     BrushSettings, Document, EngineError, Footprint, IndexedParallelIterator, LayerId, ParallelIterator, ParallelSliceMut, PixelFormat, Rect, Region, Result,
     Session, Smudge, Stroke, StrokePoint, Surface, ToneRange, Value, alpha_index, apply_dab_stroke, bad, damage_json, dodge_burn, flag, from_rgba_into,
@@ -129,7 +129,7 @@ pub(super) enum DabTool {
     Tone { burn: bool, range: ToneRange, exposure: f32, protect: bool },
     Sponge { saturate: bool, vibrance: bool },
     Focus { sharpen: bool, strength: f32, protect: bool, sigma: f32 },
-    Smudge { strength: f32, finger: Option<[f32; 4]>, max_size: f32, pigment: f32 },
+    Smudge { strength: f32, finger: Option<[f32; 4]>, max_size: f32, pigment: f32, mode: photocraft_color::BlendMode },
 }
 
 /// One dab's edit of the working copy.
@@ -200,7 +200,17 @@ impl DabTool {
             }
             "paint.smudge" => {
                 let finger = flag(p, "fingerPainting", false).then_some(s.tools.foreground);
-                (Self::Smudge { strength: num(p, "strength", 50.0).clamp(1.0, 100.0) / 100.0, finger, max_size: stroke.brush.size, pigment: stroke.brush.pigment_mix_strength }, "Smudge Tool")
+                // The options bar's Mode is the tool's own brush's: the carried colour lands in it.
+                (
+                    Self::Smudge {
+                        strength: num(p, "strength", 50.0).clamp(1.0, 100.0) / 100.0,
+                        finger,
+                        max_size: stroke.brush.size,
+                        pigment: stroke.brush.pigment_mix_strength,
+                        mode: stroke.brush.mode,
+                    },
+                    "Smudge Tool",
+                )
             }
             o => return Err(bad(o, "not a sequential-dab tool")),
         })
@@ -255,10 +265,10 @@ impl DabTool {
                     });
                 })
             }
-            Self::Smudge { strength, finger, max_size, pigment } => {
+            Self::Smudge { strength, finger, max_size, pigment, mode } => {
                 let finger_px = finger.map(|fg| photocraft_raster::from_rgba(&fmt, fg));
                 // Premultiplied mixing: transparent pixels carry no colour, so no dark fringes.
-                let mut sm = Smudge::new(strength, finger_px, max_size).with_alpha(alpha_index(&fmt)).with_pigment(pigment);
+                let mut sm = Smudge::new(strength, finger_px, max_size).with_alpha(alpha_index(&fmt)).with_pigment(pigment).with_mode(mode);
                 Box::new(move |work, fp| sm.dab(work, fp))
             }
         }
@@ -270,23 +280,44 @@ impl DabTool {
 pub(super) fn dab_cmd(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     let (stroke, id) = parse_brush(s, p, cmd)?;
     let (tool, label) = DabTool::parse(s, cmd, p, &stroke)?;
-    let all = matches!(tool, DabTool::Focus { .. } | DabTool::Smudge { .. }) && sample_all_layers(p);
+    let source = dab_source(p, cmd)?;
+    let all = matches!(tool, DabTool::Focus { .. } | DabTool::Smudge { .. }) && source != DabSource::Layer;
+    // Painting symmetry: the Smudge's dabs repeat on the reflected paths, as the Brush's stroke
+    // does (the tools that tone or blur keep to the drawn path).
+    let mirrors: Vec<Vec<StrokePoint>> = if cmd == "paint.smudge" {
+        s.active().and_then(|st| st.symmetry.clone()).map(|sym| sym.reflected_passes(&stroke.points)).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     // The live stroke the canvas already drew for exactly this commit (`LiveDab::into_commit`):
     // take its pixels instead of running every dab again (the hitch on release).
-    let live = s.live_commit.take().filter(|l| l.matches(s, cmd, p, &stroke.points));
+    let live = s.live_commit.take().filter(|l| mirrors.is_empty() && l.matches(s, cmd, p, &stroke.points));
     let from_live = live.is_some();
+    let halo = tool.neighborhood().halo();
+    let spacing = stroke.brush.spacing;
     let dmg = run_stroke(s, label, id, p, |pre, surf, sel, lock| {
         if let Some(l) = live {
             *surf = l.surface;
             return Ok(l.bounds);
         }
         let fmt = surf.format();
-        let mut effect = tool.effect(fmt, stroke.brush.spacing);
-        let mut sampler = all.then(|| AllLayers::new(pre, fmt));
-        Ok(apply_dab_stroke(surf, &stroke, sel, lock, tool.neighborhood().halo(), |work, fp| match &mut sampler {
+        let mut effect = tool.effect(fmt, spacing);
+        let mut sampler = all.then(|| AllLayers::new(pre, fmt, source, id));
+        let mut out = apply_dab_stroke(surf, &stroke, sel, lock, halo, |work, fp| match &mut sampler {
             Some(all) => all.dab(work, fp, |w, f| effect(w, f)),
             None => effect(work, fp),
-        }))
+        });
+        for points in mirrors {
+            let mirror = Stroke { brush: stroke.brush.clone(), points };
+            let mut effect = tool.effect(fmt, spacing);
+            let mut sampler = all.then(|| AllLayers::new(pre, fmt, source, id));
+            let dmg = apply_dab_stroke(surf, &mirror, sel, lock, halo, |work, fp| match &mut sampler {
+                Some(all) => all.dab(work, fp, |w, f| effect(w, f)),
+                None => effect(work, fp),
+            });
+            out = out.union(&dmg);
+        }
+        Ok(out)
     })?;
     let mut r = json!({ "damage": damage_json(dmg) });
     if from_live {
@@ -419,8 +450,8 @@ impl LiveDab {
     /// Start a live stroke of `cmd` from its params; their `points` are rendered.
     pub fn begin(s: &Session, cmd: &str, p: &Value) -> Result<Self> {
         has_pixel_layer(s).map_err(EngineError::Other)?;
-        if sample_all_layers(p) {
-            return Err(bad(cmd, "Sample All Layers strokes aren't previewed live"));
+        if dab_source(p, cmd)? != DabSource::Layer {
+            return Err(bad(cmd, "Range strokes over other layers aren't previewed live"));
         }
         let (stroke, id) = parse_brush(s, p, cmd)?;
         let (tool, _) = DabTool::parse(s, cmd, p, &stroke)?;

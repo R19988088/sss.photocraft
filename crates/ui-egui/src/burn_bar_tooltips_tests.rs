@@ -149,7 +149,8 @@ fn hovering_does_not_block_exposure_editing_range_selection_or_protect_tones() {
     }
 }
 
-/// Switch to adjacent tools and verify tooltip dismissal and independent Strength and Exposure values.
+/// Switch to adjacent tools and verify tooltip dismissal (the owner's trimmed bars hide the old
+/// Strength field; Blur and Sharpen show Size, Hardness and Range, the Smudge the Brush's bar).
 #[test]
 fn tool_switching_clears_the_old_tooltip_and_leaves_other_percentage_fields_unchanged() {
     for tool in [Tool::Blur, Tool::Sharpen, Tool::Smudge] {
@@ -158,17 +159,13 @@ fn tool_switching_clears_the_old_tooltip_and_leaves_other_percentage_fields_unch
         h.state_mut().ui.tool = tool;
         h.run_steps(60);
         assert!(h.query_by_label(CONTROLS[1].2).is_none());
-        control(&h, Role::SpinButton, "Strength:").hover();
+        // The trimmed bars' Size field is the first numeric control (its caption is a plain
+        // label, so the field itself carries no "Size" name to look up).
+        let at = h.query_all_by_role(Role::SpinButton).next().expect("the trimmed bar's Size field").rect().center();
+        h.hover_at(at);
         h.run_steps(60);
         assert!(h.query_by_label(CONTROLS[1].2).is_none(), "{tool:?} must not inherit the Exposure tooltip");
-        control(&h, Role::SpinButton, "Strength:").click();
-        h.run_steps(2);
-        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-        h.event(egui::Event::Text("42".into()));
-        h.run_steps(2);
-        h.key_press(egui::Key::Tab);
-        h.run_steps(4);
-        assert_eq!(h.state().ui.tool_options.strength, 42.0);
+        assert!(h.query_by_label("Strength:").is_none(), "{tool:?}: no Strength field in the trimmed bar");
         h.state_mut().ui.tool = Tool::Dodge;
         h.run_steps(4);
         hover(&mut h, CONTROLS[1].0, CONTROLS[1].1, CONTROLS[1].2);

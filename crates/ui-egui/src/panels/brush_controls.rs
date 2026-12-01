@@ -207,7 +207,3 @@ pub(super) fn brush_preset_chip(ui: &mut egui::Ui, b: &photocraft_engine::BrushS
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../smoothing_options_greyed_tests.rs"]
-mod smoothing_options_greyed_tests;

@@ -62,9 +62,17 @@ pub(crate) fn history_brush_params(app: &PhotocraftApp) -> Value {
 pub(crate) fn dab_params(app: &PhotocraftApp, tool: Tool) -> Option<(&'static str, Value)> {
     let o = &app.ui.tool_options;
     Some(match tool {
-        Tool::Blur => ("paint.blur", json!({"strength": o.strength, "sampleAllLayers": o.sample_all.blur})),
-        Tool::Sharpen => ("paint.sharpen", json!({"strength": o.strength, "protectDetail": o.protect_detail, "sampleAllLayers": o.sample_all.sharpen})),
-        Tool::Smudge => ("paint.smudge", json!({"strength": o.strength, "fingerPainting": o.finger_painting, "sampleAllLayers": o.sample_all.smudge})),
+        // Blur and Sharpen: the options bar's Range picks the composite the dabs sample.
+        Tool::Blur => ("paint.blur", json!({"strength": o.strength, "sampleScope": o.blur_scope})),
+        Tool::Sharpen => ("paint.sharpen", json!({"strength": o.strength, "protectDetail": o.protect_detail, "sampleScope": o.sharpen_scope})),
+        // Smudge paints through the Brush's own bar: its opacity and flow shape the stroke.
+        Tool::Smudge => {
+            let b = &app.session.tools.brush;
+            (
+                "paint.smudge",
+                json!({"strength": o.strength, "fingerPainting": o.finger_painting, "opacity": b.opacity * 100.0, "flow": b.flow * 100.0}),
+            )
+        }
         Tool::Dodge | Tool::Burn => (
             if tool == Tool::Dodge { "paint.dodge" } else { "paint.burn" },
             json!({"range": o.tone_range, "exposure": o.exposure, "protectTones": o.protect_tones}),
@@ -613,11 +621,6 @@ fn opt(ui: &mut egui::Ui, text: &str) {
     crate::widgets::scrub_option_label(ui, &label);
 }
 
-fn pct(ui: &mut egui::Ui, label: &str, v: &mut f32) {
-    opt(ui, label);
-    crate::widgets::value_field(ui, v, 1.0..=100.0, "%", 58.0);
-}
-
 const STRUCTURE_RANGE_ALERT: &str = "An integer between 1 and 7 is required. Closest value inserted.";
 const COLOR_RANGE_ALERT: &str = "An integer between 0 and 10 is required. Closest value inserted.";
 const STRUCTURE_TIP: &str = "Adjust how strictly the source structure is preserved";
@@ -776,6 +779,10 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
     {
         return false;
     }
+    // Blur, Sharpen and Smudge take the Brush's own controls in `panels::options_bar`.
+    if matches!(tool, Tool::Blur | Tool::Sharpen | Tool::Smudge) {
+        return false;
+    }
     if tool == Tool::ContentAwareMove {
         content_aware_move_bar(app, ui);
         return true;
@@ -897,18 +904,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
             let opts = [("desaturate".to_string(), tl!("Desaturate")), ("saturate".to_string(), tl!("Saturate"))];
             crate::widgets::dropdown(ui, "sponge-mode", tl!("Mode"), &mut o.sponge_mode, &opts, 110.0);
             crate::widgets::checkbox(ui, &mut o.vibrance, tl!("Vibrance"));
-        }
-        Tool::Blur | Tool::Sharpen | Tool::Smudge => {
-            pct(ui, tl!("Strength:"), &mut o.strength);
-            if let Some(all) = o.sample_all.slot(tool) {
-                crate::widgets::checkbox(ui, all, tl!("Sample All Layers"));
-            }
-            if tool == Tool::Sharpen {
-                crate::widgets::checkbox(ui, &mut o.protect_detail, tl!("Protect Detail"));
-            }
-            if tool == Tool::Smudge {
-                crate::widgets::checkbox(ui, &mut o.finger_painting, tl!("Finger Painting"));
-            }
         }
         Tool::ColorReplacement => {
             // Photoshop's options bar: Mode, Sampling (three icon toggles), Limits, Tolerance, Anti-alias.

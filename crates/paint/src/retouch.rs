@@ -462,6 +462,9 @@ pub struct Smudge {
     /// dab through the pigment LUT (the reference's transport response), not a linear blend; alpha
     /// still comes from the plain premultiplied mix.
     pigment: f32,
+    /// The blend mode the carried colour lands in (the options bar's Mode; Normal is the plain
+    /// lerp towards the carried colour).
+    mode: BlendMode,
 }
 
 impl Smudge {
@@ -472,7 +475,13 @@ impl Smudge {
     }
 
     pub fn new(strength: f32, finger: Option<Vec<f32>>, max_brush_size: f32) -> Self {
-        Self { strength: strength.clamp(0.0, 1.0), finger, radius: Self::sampling_radius(max_brush_size), alpha: None, carry: None, pigment: 0.0 }
+        Self { strength: strength.clamp(0.0, 1.0), finger, radius: Self::sampling_radius(max_brush_size), alpha: None, carry: None, pigment: 0.0, mode: BlendMode::Normal }
+    }
+
+    /// Mix the laid-down carried colour in `mode` (Normal lerps straight towards it).
+    pub fn with_mode(mut self, mode: BlendMode) -> Self {
+        self.mode = mode;
+        self
     }
 
     /// Mix the carried colour into the paint through the pigment LUT, as C3's transport does.
@@ -523,6 +532,7 @@ impl Smudge {
         let alpha = self.alpha.filter(|a| *a < n);
         // Copy out first: `self.carry` stays mutably borrowed for the rest of the dab.
         let pigment = self.pigment;
+        let mode = self.mode;
         let carry = self.carry.get_or_insert_with(|| {
             let mut c = vec![0.0f32; side * side * n];
             match &self.finger {
@@ -575,15 +585,30 @@ impl Smudge {
                                 }
                             }
                         }
-                        mix_premultiplied(px, src, a, k);
+                        // Mode: the carried colour lands in that mode over the pixel, then the same
+                        // premultiplied lerp mixes it in (alpha keeps the plain mix's value).
+                        if mode != BlendMode::Normal && a == 3 && n == 4 {
+                            let bl = photocraft_color::blend::blend_rgb(self.mode, [px[0], px[1], px[2]], [src[0], src[1], src[2]]);
+                            let target = [bl[0], bl[1], bl[2], ca];
+                            mix_premultiplied(px, &target, a, k);
+                        } else {
+                            mix_premultiplied(px, src, a, k);
+                        }
                         Self::pigment_response(pigment, alpha, px, &old, src, k, n);
                     }
                     None => {
                         let mut src = [0.0f32; 4];
                         let m = n.min(4);
                         src[..m].copy_from_slice(&carry[q..q + m]);
-                        for c in 0..n {
-                            px[c] += (src[c] - px[c]) * k;
+                        if mode != BlendMode::Normal && n == 3 {
+                            let bl = photocraft_color::blend::blend_rgb(self.mode, [px[0], px[1], px[2]], [src[0], src[1], src[2]]);
+                            for c in 0..3 {
+                                px[c] += (bl[c] - px[c]) * k;
+                            }
+                        } else {
+                            for c in 0..n {
+                                px[c] += (src[c] - px[c]) * k;
+                            }
                         }
                         if n == 3 {
                             Self::pigment_response(pigment, None, px, &old, &src, k, n);

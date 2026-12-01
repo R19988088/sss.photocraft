@@ -186,10 +186,12 @@ fn options_bar_harness(tool: crate::state::Tool) -> Harness<'static, PhotocraftA
 }
 
 #[test]
-fn clone_stamp_opacity_and_flow_are_journaled_per_gesture() {
+fn clone_stamp_opacity_is_journaled_per_gesture() {
     use egui_kittest::kittest::Queryable;
     let mut h = options_bar_harness(crate::state::Tool::CloneStamp);
-    for (label, field) in [("Opacity", "opacity"), ("Flow", "flow")] {
+    // The owner's trimmed bars hide Flow; the Opacity field stays and still edits the tool's own
+    // brush one command per gesture.
+    for (label, field) in [("Opacity", "opacity")] {
         let n = h.state().session.journal.len();
         let rect = h.get_by_label(label).rect();
         // Scrubbing starts on the label/field strip itself; the custom options bar shows every
@@ -252,15 +254,10 @@ fn options_bar_edits_are_one_set_brush_per_gesture() {
     let (id, p) = j.last().unwrap();
     assert_eq!(id, "tools.setBrush");
     assert_eq!(p["brush"]["opacity"].as_f64().map(|v| v as f32), Some(opacity));
-    // A pressure-button click is its own gesture.
-    let label = h.get_by_label("Pressure for Size").rect();
+    // The pressure switches left the bar (the owner's trimmed bars): the brush's flag still
+    // changes through `tools.setBrush`, as the Brush Settings panel and the control channel do it.
     let was = h.state().session.tools.brush.pressure_size;
-    let at = label.center();
-    h.hover_at(at);
-    h.run();
-    h.drag_at(at);
-    h.run();
-    h.drop_at(at);
+    h.state_mut().run("tools.setBrush", json!({"brush": {"pressureSize": !was}})).unwrap();
     h.run_steps(2);
     assert_eq!(h.state().session.tools.brush.pressure_size, !was);
     assert_eq!(h.state().session.journal.len(), n + 2);
@@ -962,19 +959,24 @@ fn switching_tools_forgets_the_picked_preset() {
 }
 
 #[test]
-fn options_bar_reaches_brush_settings_and_the_preset_library() {
+fn the_brush_settings_toggle_left_the_bar_for_the_title_bar() {
     use egui_kittest::kittest::Queryable;
     let mut h = app_harness();
-    // The bar carries no brush chip any more: its own Size scrub replaces it, and the settings
-    // toggle sits at the tail, after the numeric controls.
-    let toggle = h.get_by_label("Toggle the Brush Settings panel").rect();
-    assert!(toggle.left() > 300.0, "the toggle sits at the bar's tail: {toggle:?}");
-    h.get_by_label("Toggle the Brush Settings panel").click();
+    // The owner's layout: every tool panel's gear moved to the title bar, so the bar's tail is
+    // the numeric controls alone; F5 (the same Window › Brush Settings) still opens the panel.
+    assert!(h.query_by_label("Toggle the Brush Settings panel").is_none(), "no gear in the bar");
+    h.key_press(egui::Key::F5);
     h.run_steps(3);
     assert!(h.state().ui.panels.brush_settings);
-    h.get_by_label("Toggle the Brush Settings panel").click();
+    h.key_press(egui::Key::F5);
     h.run_steps(3);
     assert!(!h.state().ui.panels.brush_settings);
+}
+
+#[test]
+fn the_preset_library_still_works_from_the_canvas_picker() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = app_harness();
     // The picker the canvas' right-click opens still lists the session's presets in groups.
     h.state_mut().ui.brush_picker = Some([300.0, 120.0]);
     h.run_steps(3);
@@ -1247,10 +1249,15 @@ fn wet_edge_section_opens_controls_and_refreshes_the_preview() {
 fn inline_pressure_buttons_commit_and_replay_independently() {
     use egui_kittest::kittest::Queryable;
     let mut h = options_bar_harness(crate::state::Tool::Brush);
+    // The bar's inline pressure switches are hidden in this build (the owner's trimmed bars);
+    // their flags still change through `tools.setBrush`, one command each, and the journal replays.
+    assert!(h.query_by_label("Pressure for Size").is_none(), "no size switch in the bar");
+    assert!(h.query_by_label("Pressure for Opacity").is_none(), "no opacity switch in the bar");
     let initial = h.state().session.tools.brush.clone();
-    for label in ["Pressure for Size", "Pressure for Opacity"] {
+    for (label, flag) in [("Pressure for Size", "pressureSize"), ("Pressure for Opacity", "pressureOpacity")] {
         let n = h.state().session.journal.len();
-        h.get_by_label(label).click();
+        let on = if flag == "pressureSize" { h.state().session.tools.brush.pressure_size } else { h.state().session.tools.brush.pressure_opacity };
+        h.state_mut().run("tools.setBrush", json!({"brush": {flag: !on}})).unwrap();
         h.run_steps(3);
         assert_eq!(h.state().session.journal.len(), n + 1, "{label}: one command");
     }
@@ -1260,7 +1267,7 @@ fn inline_pressure_buttons_commit_and_replay_independently() {
     // The bar carries Size and Opacity switches; Flow pressure lives in the panel.
     assert_eq!(b.pressure_flow, initial.pressure_flow);
     assert_eq!(b.transfer, initial.transfer);
-    h.get_by_label("Pressure for Size").click();
+    h.state_mut().run("tools.setBrush", json!({"brush": {"pressureSize": initial.pressure_size}})).unwrap();
     h.run_steps(3);
     assert_eq!(h.state().session.tools.brush.pressure_size, initial.pressure_size);
     assert_eq!(h.state().session.tools.brush.opacity, initial.opacity);

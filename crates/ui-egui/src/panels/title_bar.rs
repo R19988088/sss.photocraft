@@ -1,12 +1,13 @@
-use super::{PhotocraftApp, Sense, Tokens, icons, theme, vec2, widgets};
+use super::{PhotocraftApp, Sense, Tokens, icons, theme, vec2};
 
 // ----------------------------------------------------------------------------- title bar
 
-/// The app's top bar: brand mark, menus, the document title and the workspace controls. With
+/// The app's top bar: brand mark, menus, the document title and the brush settings, search,
+// appearance and view controls (the workspace switcher is hidden in this build). With
 /// [`PhotocraftApp::custom_titlebar`] (Windows and Linux) it is also the window's title bar, as in
 /// Photoshop on Windows: the caption buttons take its ends (`titlebar`). With the system
 /// title bar (Windows and Linux, `system_title_bar`) the OS draws its own icon and title, so the
-/// in-app bar shows menus and workspace controls only: no brand mark, no centred title.
+/// in-app bar shows menus and these controls only: no brand mark, no centred title.
 pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let custom = app.custom_titlebar;
@@ -87,32 +88,10 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 let controls_end = {
                     let ui = &mut group_ui;
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let mut ws = app.ui.workspace.clone();
-                    let options = crate::workspace_ui::switcher_options(app);
-                    let opts: Vec<(String, &str)> = options.iter().map(|(k, l)| (k.clone(), l.as_str())).collect();
-                    // A narrow bar drops what is also in a menu, the theme toggle first
-                    // (Preferences), then the view previews (View › Flip Horizontal /
-                    // Desaturate Preview), then search (Edit › Search), and narrows the switcher
-                    // (Window › Workspace) before anything runs over.
-                    let room = ui.available_width();
-                    let icons_shown: u8 = if room >= WORKSPACE_MIN + 2.0 * ICON_SLOT {
-                        2
-                    } else if room >= WORKSPACE_MIN + ICON_SLOT {
-                        1
-                    } else {
-                        0
-                    };
-                    // The two view toggles take their own slots; they only show when all four
-                    // icons fit, so the switcher never loses room to them.
-                    let view_icons = room >= WORKSPACE_MIN + 4.0 * ICON_SLOT;
-                    let slots = f32::from(icons_shown) + if view_icons { 2.0 } else { 0.0 };
-                    let ws_width = (room - slots * ICON_SLOT - 6.0).clamp(WORKSPACE_MIN, 130.0);
-                    if room >= WORKSPACE_MIN && widgets::dropdown(ui, "workspace", tl!("Workspace"), &mut ws, &opts, ws_width) {
-                        app.ui.workspace = ws;
-                        crate::menus::apply_workspace(app);
-                    }
-                    if icons_shown >= 1
-                        && icons::button(ui, "search", 28.0, app.ui.palette_open, &crate::shortcuts::tip_label(app, "Search commands", "edit.search")).clicked()
+                    // The Brush Settings toggle lives here now: every tool panel's gear moved off
+                    // the options bars to the title bar (the owner's layout), one control for all.
+                    crate::brush_picker::settings_toggle(app, ui);
+                    if crate::icons::button(ui, "search", 28.0, app.ui.palette_open, &crate::shortcuts::tip_label(app, "Search commands", "edit.search")).clicked()
                     {
                         app.ui.palette_open = !app.ui.palette_open;
                     }
@@ -122,16 +101,14 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                         photocraft_engine::prefs::AppearanceMode::Light => ("sun", tl!("Light")),
                     };
                     let appearance_tip = format!("{}: {}", tl!("Appearance Mode"), appearance_label);
-                    if icons_shown >= 2 {
-                        let button = icons::button(ui, theme_icon, 28.0, false, &appearance_tip);
-                        if button.clicked() {
-                            crate::prefs_ui::cycle_appearance(app, ui.ctx());
-                        }
-                        button.context_menu(|ui| crate::prefs_ui::appearance_context_menu(app, ui));
+                    let button = icons::button(ui, theme_icon, 28.0, false, &appearance_tip);
+                    if button.clicked() {
+                        crate::prefs_ui::cycle_appearance(app, ui.ctx());
                     }
-                    if view_icons {
-                        // View previews, both view-only: nothing in the document changes. Click
-                        // once to turn on, again to turn off (accent while on).
+                    button.context_menu(|ui| crate::prefs_ui::appearance_context_menu(app, ui));
+                    // View previews, both view-only: nothing in the document changes. Click once
+                    // to turn on, again to turn off (accent while on). A narrow bar drops them.
+                    if ui.available_width() >= 2.0 * ICON_SLOT {
                         let flip_tip = crate::shortcuts::tip_label(app, "Flip Horizontal (view only)", "view.flipHorizontal");
                         // The view being worked in: a document window's own flip, else the main
                         // canvas's. Toggling one leaves the other views unmirrored.
@@ -219,9 +196,8 @@ pub(crate) fn title_job(title: &str, font: egui::FontId, color: egui::Color32) -
 /// Minimum space kept between the window title and the menus or controls beside it.
 const TITLE_GAP: f32 = 16.0;
 
-/// The workspace switcher's narrowest width, and one 28 pt title-bar icon with its spacing.
-const WORKSPACE_MIN: f32 = 90.0;
-
+/// One 28 pt title-bar icon with its spacing; the view previews only join when that much room
+/// is left for each of them.
 const ICON_SLOT: f32 = 34.0;
 
 /// Left edge for a title `width` wide: centred on `center` when it fits in the free gap from

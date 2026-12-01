@@ -246,7 +246,7 @@ fn tab_focus_reveals_the_final_narrow_tool_option() {
                         egui_extras::install_image_loaders(ui.ctx());
                         theme::install_fonts(ui.ctx());
                         theme::apply(ui.ctx(), kind);
-                        app.ui.tool = if Tokens::get(ui.ctx()).pro { Tool::Pencil } else { Tool::Brush };
+                        app.ui.tool = Tool::Pencil;
                         app.session.prefs.edit(|prefs| prefs.shortcuts.insert("window.togglePanels".into(), String::new()));
                         ready = true;
                         return;
@@ -257,8 +257,7 @@ fn tab_focus_reveals_the_final_narrow_tool_option() {
                 PhotocraftApp::new(photocraft_engine::Session::new(), Default::default()),
             );
             harness.run_steps(4);
-            let pro = Tokens::get(&harness.ctx).pro;
-            let last_label = if pro { "Auto Erase" } else { "Pressure for Opacity" };
+            let last_label = "Auto Erase";
             // Only the canvas Tab shortcut is cleared, using its public preference;
             // no response is assigned focus programmatically.
             let mut reached = false;
@@ -293,10 +292,10 @@ fn tab_focus_reveals_the_final_narrow_tool_option() {
                 })
                 .expect("the final option remains painted");
             assert!(clip.contains_rect(label), "{kind:?} at {scale}x: Tab leaves the focused final option outside {clip:?}: {label:?}");
-            let previous = if pro { harness.state().ui.tool_options.pencil_auto_erase } else { harness.state().session.tools.brush.pressure_opacity };
+            let previous = harness.state().ui.tool_options.pencil_auto_erase;
             harness.key_press(egui::Key::Space);
             harness.run_steps(3);
-            let current = if pro { harness.state().ui.tool_options.pencil_auto_erase } else { harness.state().session.tools.brush.pressure_opacity };
+            let current = harness.state().ui.tool_options.pencil_auto_erase;
             assert_ne!(current, previous, "{kind:?} at {scale}x: Space must activate the revealed option");
             assert!(harness.state().ui.panels.options_bar, "widget traversal must preserve the options bar");
         }
@@ -472,7 +471,9 @@ fn narrow_tool_options_can_scroll_to_the_last_control() {
                 crate::theme::install_fonts(&ctx);
                 crate::theme::apply(&ctx, kind);
                 let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
-                let (tool, last_label) = if Tokens::get(&ctx).pro { (Tool::Pencil, "Auto Erase") } else { (Tool::Brush, "Pressure for Opacity") };
+                // The owner's trimmed bars: the classic Brush's bar ends on its Opacity caption
+                // (the pressure switches used to close it).
+                let (tool, last_label) = if Tokens::get(&ctx).pro { (Tool::Pencil, "Auto Erase") } else { (Tool::Brush, "Opacity") };
                 app.ui.tool = tool;
                 let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 120.0));
                 let mut output = ctx.run_ui(input_at_scale(screen, scale), |ui| options_bar(&mut app, ui));

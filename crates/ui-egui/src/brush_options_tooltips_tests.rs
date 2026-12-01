@@ -1,11 +1,11 @@
 //! #11813: the Brush options-bar controls carry the reference application's tooltips (also their
-//! accessible descriptions), the Eraser keeps today's texts, and the smoothing options popup has
-//! a "Smoothing Options" title. The Brush and Eraser bars show the Brush Settings toggle and a
-//! Size field (the owner's layout), so their chip's picker texts are not among them.
+//! accessible descriptions), and the Eraser keeps today's texts. The owner's trimmed bars hide
+//! Flow, Smoothing and the pressure switches, and the Brush Settings toggle has moved to the title
+//! bar, so none of those are in the bar any more.
 
 use egui::vec2;
 use egui_kittest::Harness;
-use egui_kittest::kittest::{NodeT, Queryable, by};
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
 use crate::PhotocraftApp;
@@ -34,23 +34,15 @@ fn descriptions(h: &Harness<'static, PhotocraftApp>, label: &str) -> Vec<String>
         return h.query_all_by_role(egui::accesskit::Role::ComboBox).filter_map(of).collect();
     }
     // The fields too are named by the caption before them.
-    if ["Opacity", "Flow", "Smoothing"].contains(&label) {
+    if ["Opacity", "Size", "Hardness"].contains(&label) {
         return h.query_all_by_role(egui::accesskit::Role::SpinButton).filter_map(of).collect();
-    }
-    // The non-Pro pressure switches are unnamed nodes: every description in the bar.
-    if label.starts_with("Pressure for") {
-        return h.query_all(by().predicate(|n| n.description().is_some())).filter_map(of).collect();
     }
     h.query_all_by_label(label).filter_map(of).collect()
 }
 
-const BRUSH: [(&str, &str); 7] = [
+const BRUSH: [(&str, &str); 3] = [
     ("Mode", "Painting Mode"),
     ("Opacity", "Set opacity for stroke"),
-    ("Always use pressure for opacity", "Always use Pressure for Opacity. When off, Brush Preset controls pressure"),
-    ("Flow", "Set flow rate for stroke"),
-    ("Smoothing", "Set smoothing for stroke\nUse higher values to reduce the shakiness of brush strokes"),
-    ("Always use pressure for size", "Always use Pressure for Size. When off, Brush Preset controls pressure"),
     ("Set painting symmetry options", "Set symmetry options for Painting"),
 ];
 
@@ -71,16 +63,8 @@ fn the_eraser_keeps_its_texts() {
     }
 }
 
-/// The non-Pro themes' Brush bar: the same texts where it has the same controls (its pressure
-/// switches are named "Pressure for Size" and "Pressure for Opacity").
-const BRUSH_CLASSIC: [(&str, &str); 6] = [
-    ("Mode", "Painting Mode"),
-    ("Opacity", "Set opacity for stroke"),
-    ("Flow", "Set flow rate for stroke"),
-    ("Smoothing", "Set smoothing for stroke\nUse higher values to reduce the shakiness of brush strokes"),
-    ("Pressure for Size", "Always use Pressure for Size. When off, Brush Preset controls pressure"),
-    ("Pressure for Opacity", "Always use Pressure for Opacity. When off, Brush Preset controls pressure"),
-];
+/// The non-Pro themes' Brush bar: the same texts where it has the same controls.
+const BRUSH_CLASSIC: [(&str, &str); 2] = [("Mode", "Painting Mode"), ("Opacity", "Set opacity for stroke")];
 
 #[test]
 fn the_brush_has_the_reference_tooltips_in_other_themes_too() {
@@ -95,43 +79,22 @@ fn the_brush_has_the_reference_tooltips_in_other_themes_too() {
     }
 }
 
+/// The owner's layout: the Size field first, Mode after it (the Brush Settings toggle left the bar
+/// for the title bar, and the hidden Flow and Smoothing fields are gone).
 #[test]
-fn the_erasers_smoothing_popup_keeps_no_title() {
-    let mut h = bar(Tool::Eraser);
-    h.get_by_label("Set additional smoothing options").click();
-    h.run_steps(3);
-    assert!(h.query_by_label("Pulled String Mode").is_some());
-    assert!(h.query_by_label("Smoothing Options").is_none());
-}
-
-#[test]
-fn the_smoothing_options_popup_has_a_title() {
-    let mut h = bar(Tool::Brush);
-    h.get_by_label("Set additional smoothing options").click();
-    h.run_steps(3);
-    assert!(h.query_by_label("Smoothing Options").is_some());
-    assert!(h.query_by_label("Pulled String Mode").is_some());
-}
-
-/// The owner's layout: the Brush Settings toggle first, its Size field right of it, Mode after.
-#[test]
-fn the_brush_bar_orders_the_settings_toggle_size_field_and_mode() {
+fn the_brush_bar_starts_with_the_size_field_and_mode() {
     for tool in [Tool::Brush, Tool::Eraser] {
         for theme in [ThemeKind::ProMedium, ThemeKind::Classic] {
             let h = bar_in(tool, theme);
-            let toggle = h.get_by_label(crate::i18n::t("Toggle the Brush Settings panel")).rect();
-            // The Pro themes caption the field "Size:" and the others "Size": its role is the
-            // first spin button right of the toggle, Opacity and Flow follow it.
-            let size = h
+            let first = h
                 .get_all_by_role(egui::accesskit::Role::SpinButton)
-                .map(|n| n.rect())
-                .filter(|r| r.left() > toggle.right())
-                .min_by(|a, b| a.left().total_cmp(&b.left()))
-                .expect("the Size field");
+                .map(|n| (n.rect(), n.accesskit_node().label().map(|l| l.to_string())))
+                .min_by(|a, b| a.0.left().total_cmp(&b.0.left()))
+                .expect("a field in the bar");
+            assert!(first.1.as_deref().is_some_and(|l| l.starts_with("Size")), "{tool:?}/{theme:?}: the Size field comes first");
             let modes: Vec<_> = h.get_all_by_role(egui::accesskit::Role::ComboBox).map(|n| n.rect()).collect();
-            assert!(toggle.left() < size.left(), "{tool:?}/{theme:?}: Brush Settings {toggle:?} comes before Size {size:?}");
             assert!(!modes.is_empty(), "{tool:?}/{theme:?}: the Mode dropdown");
-            assert!(modes.iter().all(|m| size.right() <= m.left()), "{tool:?}/{theme:?}: Size {size:?} comes before {modes:?}");
+            assert!(modes.iter().all(|m| first.0.right() <= m.left()), "{tool:?}/{theme:?}: Size {first:?} comes before {modes:?}");
         }
     }
 }

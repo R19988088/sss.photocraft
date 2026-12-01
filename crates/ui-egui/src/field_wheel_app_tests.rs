@@ -16,13 +16,16 @@ fn harness() -> Harness<'static, PhotocraftApp> {
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
         app.run("file.new", json!({"width": 64, "height": 48})).unwrap();
         app.ui.tool = Tool::Brush;
+        // The bar's fields: Opacity at 10 is the one the tests step (Smoothing is hidden in this
+        // build).
+        app.session.tools.brush.opacity = 0.1;
         app
     });
     h.run_steps(8);
     h
 }
 
-/// The value field showing `value`: the options bar's Smoothing is the brush's only one at 10.
+/// The value field showing `value`: the options bar's Opacity is the brush's only one at 10.
 fn field<'a>(h: &'a Harness<'_, PhotocraftApp>, value: &str) -> egui_kittest::Node<'a> {
     h.query_all_by_role(Role::SpinButton).find(|n| n.value().as_deref() == Some(value)).unwrap()
 }
@@ -58,7 +61,7 @@ fn a_focused_field_takes_the_wheel_over_the_canvas() {
     h.run();
     wheel(&mut h, canvas, -2.0, egui::Modifiers::NONE);
     assert_eq!(view(&h), before, "the canvas neither pans nor zooms");
-    assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("8")), "Smoothing stepped from 10 to 8");
+    assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("8")), "Opacity stepped from 10 to 8");
     // ⌥/Alt + wheel is still the view's zoom.
     wheel(&mut h, canvas, 1.0, egui::Modifiers::ALT);
     assert_ne!(view(&h).0, before.0, "Alt + wheel zooms");
@@ -71,15 +74,14 @@ fn the_wheel_over_a_field_steps_it_without_a_click() {
     let before = view(&h);
     let at = field(&h, "10").rect().center();
     wheel(&mut h, at, 1.0, egui::Modifiers::NONE);
-    assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("11")), "Smoothing stepped from 10 to 11");
+    assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("11")), "Opacity stepped from 10 to 11");
     wheel(&mut h, at, 1.0, egui::Modifiers::SHIFT);
     assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("21")), "Shift: ten a notch");
     assert!(!field(&h, "21").is_focused(), "hovering doesn't put the cursor in the field");
     assert_eq!(view(&h), before, "the canvas didn't move");
 }
 
-/// How far a wheel of `delta` lines with `modifiers` over the canvas moves the view, a Smoothing
-/// field focused or not, once egui's smoothed scroll has run out. The field isn't stepped.
+/// How far a wheel of `delta` lines with `modifiers` over the canvas moves the view, an Opacity field focused or not, once egui's smoothed scroll has run out. The field isn't stepped.
 fn canvas_pan(focus: bool, delta: egui::Vec2, modifiers: egui::Modifiers) -> (f32, [f32; 2]) {
     let mut h = harness();
     if focus {

@@ -63,24 +63,82 @@ pub(super) fn sample_all_layers(p: &Value) -> bool {
     flag(p, "sampleAllLayers", false) && targets_pixels(p)
 }
 
-/// Sample All Layers for the sequential-dab tools: each dab's effect runs on a copy of the visible
-/// composite (kept across dabs, so a dab sees the earlier ones), and the result is laid onto the
-/// layer under the dab. An empty layer above the image so picks up the blurred or smudged picture,
-/// and pixels the effect didn't change look as before (they are what was already visible).
+/// Which pixels a sequential-dab tool (Blur, Sharpen, Smudge) samples, the options bar's Range:
+/// the tool's own layer, the group around it, or every visible layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DabSource {
+    Layer,
+    Group,
+    All,
+}
+
+/// A stroke's Range: `sampleScope` (`layer` | `group` | `all`) when it is given, else the older
+/// `sampleAllLayers` flag (the custom build's three-way Range replaced that checkbox).
+pub(super) fn dab_source(p: &Value, cmd: &str) -> Result<DabSource> {
+    let Some(v) = p.get("sampleScope") else {
+        return Ok(if sample_all_layers(p) { DabSource::All } else { DabSource::Layer });
+    };
+    let scope = v.as_str().ok_or_else(|| bad(cmd, "`sampleScope` must be a string"))?;
+    if !targets_pixels(p) {
+        return Ok(DabSource::Layer);
+    }
+    match scope {
+        "layer" => Ok(DabSource::Layer),
+        "group" => Ok(DabSource::Group),
+        "all" => Ok(DabSource::All),
+        o => Err(bad(cmd, format!("unknown sampleScope `{o}` (layer|group|all)"))),
+    }
+}
+
+/// Composite pixels of `rect` with only the target's group branch visible (Range: Group): the
+/// nearest ancestor group of the layer, or the layer alone outside any group. Other branches are
+/// hidden before the render, so a dab samples what that group shows over its own backdrop.
+pub(crate) fn group_region(pre: &Document, id: Option<LayerId>, rect: Rect, fmt: PixelFormat) -> Region {
+    let mut doc = pre.clone();
+    if let Some(id) = id {
+        let roots = crate::cmd::edit_scope::roots(&doc, &[], Some(id), "group");
+        for layer in &mut doc.layers {
+            layer.visible = roots.contains(&layer.id);
+        }
+    }
+    let buf = photocraft_compose::render(&doc, rect);
+    let n = fmt.channels();
+    let mut out = Region::new(rect, n);
+    let mut enc = [0.0f32; 8];
+    for (i, px) in buf.px.iter().enumerate() {
+        from_rgba_into(&fmt, *px, &mut enc);
+        out.data[i * n..(i + 1) * n].copy_from_slice(&enc[..n]);
+    }
+    out
+}
+
+/// Sample All Layers (and the Range's wider scopes) for the sequential-dab tools: each dab's
+/// effect runs on a copy of the visible composite (kept across dabs, so a dab sees the earlier
+/// ones), and the result is laid onto the layer under the dab. An empty layer above the image so
+/// picks up the blurred or smudged picture, and pixels the effect didn't change look as before
+/// (they are what was already visible).
 pub(super) struct AllLayers<'a> {
     pre: &'a Document,
     fmt: PixelFormat,
+    source: DabSource,
+    id: Option<LayerId>,
     visible: Option<Region>,
 }
 
 impl<'a> AllLayers<'a> {
-    pub(super) fn new(pre: &'a Document, fmt: PixelFormat) -> Self {
-        Self { pre, fmt, visible: None }
+    pub(super) fn new(pre: &'a Document, fmt: PixelFormat, source: DabSource, id: Option<LayerId>) -> Self {
+        Self { pre, fmt, source, id, visible: None }
     }
 
     pub(super) fn dab(&mut self, work: &mut Region, fp: &Footprint, effect: impl FnOnce(&mut Region, &Footprint)) {
-        let (pre, fmt) = (self.pre, self.fmt);
-        let visible = self.visible.get_or_insert_with(|| composite_region(pre, None, SampleLayers::All, work.rect, fmt));
+        let (pre, fmt, source, id) = (self.pre, self.fmt, self.source, self.id);
+        let visible = self.visible.get_or_insert_with(|| {
+            if source == DabSource::Group {
+                group_region(pre, id, work.rect, fmt)
+            } else {
+                composite_region(pre, None, SampleLayers::All, work.rect, fmt)
+            }
+        });
         if visible.rect != work.rect || visible.ch != work.ch {
             return effect(work, fp);
         }

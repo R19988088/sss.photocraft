@@ -118,27 +118,24 @@ fn an_entry_kept_while_the_window_is_in_the_background_still_alerts() {
 }
 
 #[test]
-fn pressure_for_size_follows_protect_foreground_color_off_by_default() {
-    let mut h = bar(Tool::BackgroundEraser);
-    assert!(left(&h, "Protect Foreground Color") < left(&h, PRESSURE));
+fn the_pressure_switch_is_gone_from_the_bar() {
+    // The owner's trimmed bars hide every tool's pressure switch; the brush's flag still works
+    // through `tools.setBrush`.
+    let h = bar(Tool::BackgroundEraser);
+    assert!(h.query_by_label(PRESSURE).is_none(), "no pressure switch in the bar");
+    assert!(h.query_all_by_label("Protect Foreground Color").next().is_some(), "the bar keeps its checkbox");
     assert!(!h.state().session.tools.brush.pressure_size, "off by default");
-    h.get_by_label(PRESSURE).click();
-    h.run_steps(2);
-    assert!(h.state().session.tools.brush.pressure_size);
-    h.get_by_label(PRESSURE).click();
-    h.run_steps(2);
-    assert!(!h.state().session.tools.brush.pressure_size);
 }
 
 #[test]
 fn angle_and_pressure_are_the_background_erasers_own() {
     let mut h = bar(Tool::Brush);
-    h.state_mut().run("tools.setBrush", json!({"brush": {"angle": -20.0}})).unwrap();
+    h.state_mut().run("tools.setBrush", json!({"brush": {"angle": -20.0, "pressureSize": false}})).unwrap();
     h.run_steps(2);
     h.state_mut().ui.tool = Tool::BackgroundEraser;
     h.run_steps(3);
     type_angle(&mut h, "30");
-    h.get_by_label(PRESSURE).click();
+    h.state_mut().run("tools.setBrush", json!({"brush": {"pressureSize": true}})).unwrap();
     h.run_steps(2);
     h.state_mut().ui.tool = Tool::Brush;
     h.run_steps(3);
@@ -203,7 +200,7 @@ fn a_click_away_commits_with_the_alert() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     h.event(egui::Event::Text("400".into()));
     h.run_steps(1);
-    h.get_by_label(PRESSURE).click();
+    h.get_by_label("Protect Foreground Color").click();
     h.run_steps(3);
     assert_eq!(h.state().session.tools.brush.angle, 180.0);
     assert_eq!(alerts(&h).len(), 1, "one alert on click-away: {:?}", alerts(&h));

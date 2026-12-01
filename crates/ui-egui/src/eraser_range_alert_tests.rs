@@ -1,6 +1,7 @@
-//! #11938: on the Eraser's bar, Opacity, Flow and Smoothing typed out of range keep the closest
-//! value and show the reference's "Closest value inserted" alert once, with OK; values in range
-//! show none. The Brush's bar (not measured) keeps today's silent clamp.
+//! #11938: on the Eraser's bar, Opacity typed out of range keeps the closest value and shows the
+//! reference's "Closest value inserted" alert once, with OK; values in range show none. The
+//! Brush's bar (not measured) keeps today's silent clamp. The owner's trimmed bar hides Flow and
+//! Smoothing, so those fields no longer alert.
 
 use egui::accesskit::Role;
 use egui::vec2;
@@ -8,7 +9,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
-use super::{ONE_TO_100, ZERO_TO_100};
+use super::ONE_TO_100;
 use crate::PhotocraftApp;
 use crate::state::{DialogKind, Tool};
 
@@ -55,37 +56,15 @@ fn brush(h: &Harness<'static, PhotocraftApp>) -> (f32, f32, f32) {
 }
 
 #[test]
-fn eraser_opacity_flow_and_smoothing_clamp_with_the_alert() {
-    for (label, typed, want, alert) in [
-        ("Opacity", "150", 100.0, ONE_TO_100),
-        ("Opacity", "0", 1.0, ONE_TO_100),
-        ("Flow", "150", 100.0, ONE_TO_100),
-        ("Flow", "0", 1.0, ONE_TO_100),
-        ("Smoothing", "150", 100.0, ZERO_TO_100),
-        ("Smoothing", "-5", 0.0, ZERO_TO_100),
-    ] {
+fn eraser_opacity_clamps_with_the_alert() {
+    for (label, typed, want, alert) in [("Opacity", "150", 100.0, ONE_TO_100), ("Opacity", "0", 1.0, ONE_TO_100)] {
         let mut h = bar(Tool::Eraser);
         type_into(&mut h, label, typed);
-        let (o, f, s) = brush(&h);
-        let got = match label {
-            "Opacity" => o,
-            "Flow" => f,
-            _ => s,
-        };
-        assert_eq!(got, want, "{label} {typed}");
+        assert_eq!(brush(&h).0, want, "{label} {typed}");
         assert_eq!(alerts(&h), [alert], "{label} {typed}: the alert, once");
         ok(&mut h);
         assert!(alerts(&h).is_empty(), "{label} {typed}: OK closes it");
-        let (o, f, s) = brush(&h);
-        assert_eq!(
-            match label {
-                "Opacity" => o,
-                "Flow" => f,
-                _ => s,
-            },
-            want,
-            "{label}: the clamped value is kept"
-        );
+        assert_eq!(brush(&h).0, want, "{label}: the clamped value is kept");
     }
 }
 
@@ -96,19 +75,19 @@ fn values_in_range_show_no_alert_and_the_field_keeps_working() {
     assert_eq!(brush(&h).0, 40.0);
     assert!(alerts(&h).is_empty());
     // After an alert the field still takes the keyboard.
-    type_into(&mut h, "Flow", "150");
+    type_into(&mut h, "Opacity", "150");
     ok(&mut h);
-    type_into(&mut h, "Flow", "55");
-    assert_eq!(brush(&h).1, 55.0);
+    type_into(&mut h, "Opacity", "55");
+    assert_eq!(brush(&h).0, 55.0);
     assert!(alerts(&h).is_empty());
 }
 
 #[test]
 fn the_alert_is_a_dialog_the_control_channel_lists() {
     let mut h = bar(Tool::Eraser);
-    type_into(&mut h, "Smoothing", "150");
+    type_into(&mut h, "Opacity", "150");
     let dialogs = serde_json::to_value(&h.state().ui.dialogs).unwrap();
-    assert!(dialogs.to_string().contains(ZERO_TO_100), "{dialogs}");
+    assert!(dialogs.to_string().contains(ONE_TO_100), "{dialogs}");
 }
 
 #[test]

@@ -692,9 +692,8 @@ fn scope_label(scope: &str) -> &'static str {
     }
 }
 
-/// The options bar: every tool of the strip (Twirl Counterclockwise included), Scope, Size,
-/// Hardness, Pressure, Rate, Reconstruct, the mask buttons, the view options and OK / Cancel.
-/// True when drawn.
+/// The options bar: the three shaping brushes the owner keeps (Move, Expand, Contract), Scope,
+/// Size, Hardness, one Reconstruct button and OK / Cancel. True when drawn.
 pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> bool {
     // A tool chosen elsewhere (a palette click, the control channel) ends the mode as switching
     // to another tool does: the strokes land as one history step.
@@ -723,14 +722,10 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> bool {
     let mut cancel_now = false;
     let mut scope_changed = false;
 
-    // The 11-tool strip, in Photoshop's order (Twirl Counterclockwise is a tool of its own here,
-    // as the old build had it; Alt on Twirl Clockwise still reverses one stroke).
-    for tool in tool_strip() {
-        let tip = if tool == LiquifyTool::LassoMask {
-            tl!("Freeze Lasso: drag to freeze an area, Alt-drag to thaw it (L)").to_string()
-        } else {
-            tl!(tool.label()).to_string()
-        };
+    // The owner's trimmed strip: Move (Forward Warp), Expand (Bloat) and Contract (Pucker). The
+    // other tools keep their letter shortcuts.
+    for tool in [LiquifyTool::ForwardWarp, LiquifyTool::Bloat, LiquifyTool::Pucker] {
+        let tip = tl!(tool.label()).to_string();
         if crate::icons::button(ui, tool_icon(tool), 26.0, s.opts.tool == tool, &tip).on_hover_text(tip).clicked() {
             s.opts.tool = tool;
         }
@@ -749,74 +744,21 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> bool {
     scope_changed = s.scope != scope_before;
     widgets::vline(ui, 22.0);
 
+    ui.label(tl!("Size"));
     let mut size = s.opts.size;
     if widgets::value_field(ui, &mut size, 1.0..=15000.0, "px", 64.0).on_hover_text(tl!("Size")).changed() {
         s.opts.size = size;
     }
+    ui.label(tl!("Hardness"));
     let mut hardness = s.opts.density;
     if widgets::value_field(ui, &mut hardness, 0.0..=100.0, "%", 54.0).on_hover_text(tl!("Hardness")).changed() {
         s.opts.density = hardness;
     }
-    let mut pressure = s.opts.pressure;
-    if widgets::value_field(ui, &mut pressure, 0.0..=100.0, "%", 54.0).on_hover_text(tl!("Pressure")).changed() {
-        s.opts.pressure = pressure;
-    }
-    let mut rate = s.opts.rate;
-    if widgets::value_field(ui, &mut rate, 0.0..=100.0, "%", 54.0).on_hover_text(tl!("Rate")).changed() {
-        s.opts.rate = rate;
-    }
     widgets::vline(ui, 22.0);
-
-    let mut amount = s.opts.reconstruct_amount;
-    if widgets::value_field(ui, &mut amount, 0.0..=100.0, "%", 54.0).on_hover_text(tl!("Reconstruct")).changed() {
-        s.opts.reconstruct_amount = amount;
-    }
+    // Reconstruct: one button, at the amount the tool remembers (100% by default), scaling the
+    // whole field toward zero.
     if widgets::secondary_button(ui, tl!("Reconstruct"), 0.0).on_hover_text(tl!("Scales the whole field toward zero")).clicked() {
         s.global(LiquifyTool::ReconstructAll, Some(f64::from(s.opts.reconstruct_amount)));
-    }
-    if widgets::secondary_button(ui, tl!("Restore All"), 0.0).clicked() {
-        s.restore_all();
-    }
-    widgets::vline(ui, 22.0);
-    if widgets::secondary_button(ui, tl!("None"), 0.0).on_hover_text(tl!("Mask Options: Mask None")).clicked() {
-        s.global(LiquifyTool::ThawAll, None);
-    }
-    if widgets::secondary_button(ui, tl!("Mask All"), 26.0).on_hover_text(tl!("Freeze every pixel")).clicked() {
-        s.global(LiquifyTool::FreezeAll, None);
-    }
-    if widgets::secondary_button(ui, tl!("Invert"), 0.0).clicked() {
-        s.global(LiquifyTool::InvertFreeze, None);
-    }
-    widgets::vline(ui, 22.0);
-
-    widgets::checkbox(ui, &mut s.opts.show_mesh, tl!("Show Mesh"));
-    let mesh = ["Small", "Medium", "Large"];
-    let mut mesh_size = s.opts.mesh_size;
-    widgets::dropdown(
-        ui,
-        "liquify-brush-mesh",
-        tl!("Mesh Size"),
-        &mut mesh_size,
-        &[(0usize, tl!(mesh[0])), (1usize, tl!(mesh[1])), (2usize, tl!(mesh[2]))],
-        82.0,
-    );
-    if mesh_size != s.opts.mesh_size {
-        s.opts.mesh_size = mesh_size;
-    }
-    widgets::checkbox(ui, &mut s.opts.show_mask, tl!("Show Mask"));
-    widgets::checkbox(ui, &mut s.opts.show_backdrop, tl!("Show Backdrop"));
-    if s.opts.show_backdrop {
-        let mut opacity = s.opts.backdrop_opacity;
-        if widgets::value_field(ui, &mut opacity, 0.0..=100.0, "%", 50.0).on_hover_text(tl!("Backdrop Opacity")).changed() {
-            s.opts.backdrop_opacity = opacity;
-        }
-    }
-    widgets::vline(ui, 22.0);
-    if crate::icons::button(ui, "undo-2", 26.0, false, tl!("Undo")).clicked() {
-        s.undo();
-    }
-    if crate::icons::button(ui, "redo-2", 26.0, false, tl!("Redo")).clicked() {
-        s.redo();
     }
 
     // Right-aligned OK / Cancel, the two ends of a Liquify session.
@@ -849,22 +791,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> bool {
     }
     app.distort.liquify_brush = Some(s);
     true
-}
-
-fn tool_strip() -> [LiquifyTool; 11] {
-    [
-        LiquifyTool::ForwardWarp,
-        LiquifyTool::Reconstruct,
-        LiquifyTool::Smooth,
-        LiquifyTool::TwirlCw,
-        LiquifyTool::TwirlCcw,
-        LiquifyTool::Pucker,
-        LiquifyTool::Bloat,
-        LiquifyTool::PushLeft,
-        LiquifyTool::Freeze,
-        LiquifyTool::Thaw,
-        LiquifyTool::LassoMask,
-    ]
 }
 
 // ---- preview ----

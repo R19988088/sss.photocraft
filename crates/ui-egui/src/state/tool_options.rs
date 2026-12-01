@@ -89,6 +89,12 @@ pub struct ToolOptions {
     pub strength: f32,
     pub protect_detail: bool,
     pub finger_painting: bool,
+    /// Blur and Sharpen › Range: the composite the dabs sample, "layer" (the tool's own layer),
+    /// "group" (its group) or "all" (every visible layer).
+    #[serde(default = "layer_scope")]
+    pub blur_scope: String,
+    #[serde(default = "layer_scope")]
+    pub sharpen_scope: String,
     /// Quick Selection enhance edge.
     pub enhance_edge: bool,
     /// Pen: "path" (work path) or "shape" (shape layer).
@@ -311,6 +317,11 @@ fn default_move_target() -> String {
     "layer".into()
 }
 
+/// Blur and Sharpen › Range starts on the tool's own layer, as the old Sample All Layers off did.
+fn layer_scope() -> String {
+    "layer".into()
+}
+
 fn default_pen_path_op() -> String {
     "newLayer".into()
 }
@@ -480,6 +491,8 @@ impl Default for ToolOptions {
             strength: 50.0,
             protect_detail: true,
             finger_painting: false,
+            blur_scope: layer_scope(),
+            sharpen_scope: layer_scope(),
             enhance_edge: false,
             vector_mode: "path".into(),
             pen_path_op: default_pen_path_op(),

@@ -253,8 +253,8 @@ fn retouch_strokes_paint_the_targeted_mask() {
 
 #[test]
 fn sample_all_layers_reaches_the_command() {
-    // #207, #731: the options-bar checkbox reaches the command.
-    for tool in [Tool::SpotHealing, Tool::Remove, Tool::Blur, Tool::Sharpen, Tool::Smudge] {
+    // #207, #731: the options-bar checkbox reaches the command (Spot Healing and Remove).
+    for tool in [Tool::SpotHealing, Tool::Remove] {
         for all in [false, true] {
             let mut app = app();
             stripes(&mut app, 4, "pixels");
@@ -268,38 +268,58 @@ fn sample_all_layers_reaches_the_command() {
 }
 
 #[test]
-fn sample_all_layers_is_each_tools_own() {
-    // #5524: Sample All Layers turned on for another tool (the Magic Wand, say) left Blur and
-    // Smudge copying the composite onto an annotation layer, freezing a sharp patch above the
-    // picture. Photoshop keeps the option per tool, so those strokes leave the empty layer empty.
-    for tool in [Tool::Blur, Tool::Sharpen, Tool::Smudge] {
+fn the_range_reaches_the_blur_and_sharpen_commands() {
+    // The owner's trimmed bars replaced Sample All Layers with Range: Layer / Group / All Layers.
+    for tool in [Tool::Blur, Tool::Sharpen] {
+        for scope in ["layer", "all"] {
+            let mut app = app();
+            stripes(&mut app, 4, "pixels");
+            app.run("layer.new.layer", json!({})).unwrap();
+            if tool == Tool::Blur {
+                app.ui.tool_options.blur_scope = scope.into();
+            } else {
+                app.ui.tool_options.sharpen_scope = scope.into();
+            }
+            drag(&mut app, tool);
+            let a = active(&app).surface().unwrap().rgba(30, 30)[3];
+            assert_eq!(a > 0.0, scope == "all", "{tool:?} Range={scope}: alpha {a}");
+        }
+    }
+}
+
+#[test]
+fn the_smudge_keeps_to_its_own_layer() {
+    // The Smudge takes the Brush's bar, which has no Range: its dabs stay on the tool's layer.
+    let mut app = app();
+    stripes(&mut app, 4, "pixels");
+    app.run("layer.new.layer", json!({})).unwrap();
+    *app.ui.tool_options.sample_all.slot(Tool::Smudge).unwrap() = true;
+    drag(&mut app, Tool::Smudge);
+    let a = active(&app).surface().unwrap().rgba(30, 30)[3];
+    assert_eq!(a, 0.0, "the stored Sample All Layers no longer reaches the Smudge: alpha {a}");
+}
+
+#[test]
+fn the_range_is_each_tools_own() {
+    // #5524's spirit: another tool's Range (All Layers) must not reach this one (Layer), which
+    // would copy the composite onto an empty annotation layer.
+    for (tool, blur, sharpen) in [(Tool::Sharpen, "all", "layer"), (Tool::Blur, "layer", "all")] {
         let mut app = app();
         stripes(&mut app, 4, "pixels");
         app.run("layer.new.layer", json!({})).unwrap();
+        app.ui.tool_options.blur_scope = blur.into();
+        app.ui.tool_options.sharpen_scope = sharpen.into();
+        // Stored Sample All Layers for every tool stays set: the Range no longer reads it.
         let mut others = crate::state::SampleAllLayers::default();
-        for t in [
-            Tool::MagicWand,
-            Tool::QuickSelection,
-            Tool::ObjectSelection,
-            Tool::PaintBucket,
-            Tool::MagicEraser,
-            Tool::SpotHealing,
-            Tool::Patch,
-            Tool::ContentAwareMove,
-            Tool::Remove,
-            Tool::Blur,
-            Tool::Sharpen,
-            Tool::Smudge,
-        ] {
-            if let Some(v) = others.slot(t).filter(|_| t != tool) {
+        for t in [Tool::MagicWand, Tool::QuickSelection, Tool::ObjectSelection, Tool::SpotHealing, Tool::Remove, Tool::Blur, Tool::Sharpen, Tool::Smudge] {
+            if let Some(v) = others.slot(t) {
                 *v = true;
             }
         }
         app.ui.tool_options.sample_all = others;
-        assert!(!app.ui.tool_options.sample_all.get(tool));
         drag(&mut app, tool);
         let a = active(&app).surface().unwrap().rgba(30, 30)[3];
-        assert_eq!(a, 0.0, "{tool:?} sampled all layers through another tool's option");
+        assert_eq!(a, 0.0, "{tool:?} sampled all layers through the other tool's Range: alpha {a}");
     }
 }
 

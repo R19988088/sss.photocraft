@@ -188,11 +188,7 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
             }
             widgets::checkbox(ui, &mut app.ui.tool_options.bg_protect_fg, tl!("Protect Foreground Color"))
                 .on_hover_text(tl!("Do not erase the foreground swatch color"));
-            let name = tl!("Always use pressure for size");
-            let pressure = icons::button_with_icon_size_tip(ui, "circle-dot", 24.0, (24.0f32 * 0.52).round(), brush.pressure_size, name, false);
-            if pressure.on_hover_text(tl!("Always use Pressure for Size. When off, Brush Preset controls pressure")).clicked() {
-                brush.pressure_size = !brush.pressure_size;
-            }
+            // The pressure switch is hidden in this build (the owner's bars).
             crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &brush);
         }
         _ => return false,
