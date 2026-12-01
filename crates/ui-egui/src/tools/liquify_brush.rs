@@ -1,9 +1,10 @@
 //! Liquify as a brush tool: the document itself warps under the pointer, on the canvas, with
 //! Photoshop's whole Liquify tool strip and brush options.
 //!
-//! Strokes are plain data ([`LiquifyStroke`]) replayed on a [`LiquifyField`]; OK runs
-//! `filter.liquify` with them, so the edit is one history step and stays a smart filter on a
-//! smart object. The live preview warps every target layer of a document proxy through the field
+//! Strokes are plain data ([`LiquifyStroke`]) replayed on a [`LiquifyField`]; switching to another
+//! tool runs `filter.liquify` with them, so the edit is one history step and stays a smart filter
+//! on a smart object. The live preview warps every target layer of a document proxy through the
+//! field
 //! and re-composites only the brush rectangle, uploading just those pixels: the rest of the
 //! document stays resident in the canvas' GPU cache, and the proxy follows the view (full
 //! resolution at 100 % and closer). Layer masks linked to the pixels follow the warp, and the
@@ -265,13 +266,7 @@ impl LiquifyBrush {
         }
     }
 
-    fn restore_all(&mut self) {
-        self.strokes.clear();
-        self.redo.clear();
-        self.rebuild_field();
-    }
-
-    /// Replays the kept strokes on a fresh field: undo, Restore All.
+    /// Replays the kept strokes on a fresh field: undo.
     fn rebuild_field(&mut self) {
         self.cur = None;
         self.field = LiquifyField::from_strokes(self.canvas, self.cell, &self.strokes);
@@ -693,7 +688,8 @@ fn scope_label(scope: &str) -> &'static str {
 }
 
 /// The options bar: the three shaping brushes the owner keeps (Move, Expand, Contract), Scope,
-/// Size, Hardness, one Reconstruct button and OK / Cancel. True when drawn.
+/// Size, Hardness and a Reconstruct switch. Leaving the tool commits; there is no OK / Cancel.
+/// True when drawn.
 pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> bool {
     // A tool chosen elsewhere (a palette click, the control channel) ends the mode as switching
     // to another tool does: the strokes land as one history step.
@@ -718,8 +714,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> bool {
         }
     }
     let Some(mut s) = app.distort.liquify_brush.take() else { return true };
-    let mut commit_now = false;
-    let mut cancel_now = false;
     let mut scope_changed = false;
 
     // The owner's trimmed strip: Move (Forward Warp), Expand (Bloat) and Contract (Pucker). The
@@ -746,7 +740,7 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> bool {
 
     ui.label(tl!("Size"));
     let mut size = s.opts.size;
-    if widgets::value_field(ui, &mut size, 1.0..=15000.0, "px", 64.0).on_hover_text(tl!("Size")).changed() {
+    if widgets::value_field_integer(ui, &mut size, 1.0..=15000.0, "px", 64.0).on_hover_text(tl!("Size")).changed() {
         s.opts.size = size;
     }
     ui.label(tl!("Hardness"));
@@ -755,21 +749,17 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> bool {
         s.opts.density = hardness;
     }
     widgets::vline(ui, 22.0);
-    // Reconstruct: one button, at the amount the tool remembers (100% by default), scaling the
-    // whole field toward zero.
-    if widgets::secondary_button(ui, tl!("Reconstruct"), 0.0).on_hover_text(tl!("Scales the whole field toward zero")).clicked() {
-        s.global(LiquifyTool::ReconstructAll, Some(f64::from(s.opts.reconstruct_amount)));
+    // Reconstruct is a switch, not a button (the owner's bars): on, the brush rebuilds the field
+    // under the pointer (the Reconstruct tool, R); off, it warps with the shaping brush again.
+    let mut reconstruct = s.opts.tool == LiquifyTool::Reconstruct;
+    if widgets::switch(ui, &mut reconstruct, tl!("Reconstruct"))
+        .on_hover_text(tl!("Reconstructs the field under the brush instead of warping it"))
+        .changed()
+    {
+        s.opts.tool = if reconstruct { LiquifyTool::Reconstruct } else { LiquifyTool::ForwardWarp };
     }
-
-    // Right-aligned OK / Cancel, the two ends of a Liquify session.
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if widgets::secondary_button(ui, tl!("Cancel"), 0.0).clicked() {
-            cancel_now = true;
-        }
-        if ui.button(tl!("OK")).clicked() {
-            commit_now = true;
-        }
-    });
+    // No OK / Cancel here: leaving the tool commits the strokes as one history step
+    // (`tool_memory::select`), and Escape still cancels. The strip is content only.
 
     if scope_changed {
         s.scope_dirty = true;
@@ -778,16 +768,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> bool {
             s.scope = "layer".into();
             let _ = s.refresh_scope(app);
         }
-    }
-    if commit_now {
-        app.distort.liquify_brush = Some(s);
-        commit(app);
-        return true;
-    }
-    if cancel_now {
-        app.distort.liquify_brush = Some(s);
-        cancel(app);
-        return true;
     }
     app.distort.liquify_brush = Some(s);
     true

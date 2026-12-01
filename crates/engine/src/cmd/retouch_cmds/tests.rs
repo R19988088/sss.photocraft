@@ -484,6 +484,24 @@ fn blur_reduces_local_variance_and_sharpen_increases_it() {
 }
 
 #[test]
+fn range_group_samples_the_groups_own_pixels_alone() {
+    // A red backdrop under a group holding one blue layer: Range: Group must sample the group's
+    // subtree (blue), not the backdrop behind it.
+    let mut s = session(32, 8, 8, "rgb");
+    paint_layer(&mut s, |_, _| [1.0, 0.0, 0.0, 1.0]);
+    let blue = s.execute("layer.new.layer", json!({"name": "Blue"})).unwrap()["layer"].as_u64().unwrap();
+    paint_layer(&mut s, |_, _| [0.0, 0.0, 1.0, 1.0]);
+    s.execute("layer.groupLayers", json!({"name": "G"})).unwrap();
+    let st = s.active().unwrap();
+    let id = LayerId(blue);
+    let fmt = st.doc.layer(id).unwrap().surface().unwrap().format();
+    let rect = st.doc.bounds();
+    let got = super::sampling::group_region(&st.doc, Some(id), rect, fmt);
+    let px = got.px(10, 4);
+    assert!((px[2] - 1.0).abs() < 0.01 && px[0] < 0.01, "the group's blue alone: {px:?}");
+}
+
+#[test]
 fn smudge_moves_colour_along_the_stroke() {
     for depth in DEPTHS {
         let mut s = session(100, 30, depth, "rgb");

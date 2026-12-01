@@ -2,7 +2,7 @@ use super::panel::{chevron_icon, surface};
 use super::scrub::{label_scrub_response, take_label_scrub};
 use super::slider::slider;
 use super::text_field::first_field_id;
-use super::units::{FieldUnits, field_resolution_id, fmt_num, fmt_num_prec, fmt_num2, parse_num_in, plain, unit_of_suffix};
+use super::units::{FieldUnits, field_resolution_id, fmt_num_prec, fmt_num2, parse_num_in, plain, unit_of_suffix};
 use super::{Color32, Rect, Response, Sense, Stroke, StrokeKind, Tokens, Ui, Vec2, pos2, theme, vec2};
 
 /// Monospace numeric field with a dimmed unit suffix, Photoshop style. Drag to scrub. Typed
@@ -393,7 +393,7 @@ fn value_field_box(
                 ui.memory_mut(|m| m.request_focus(resp.id));
             }
             // The text stays selected, as in Photoshop: typing after a step replaces the value.
-            crate::field_tab::select_all(ui.ctx(), resp.id, &if fine { fmt_num2(f64::from(*value)) } else { fmt_num(f64::from(*value)) });
+            crate::field_tab::select_all(ui.ctx(), resp.id, &if fine { fmt_num2(f64::from(*value)) } else { fmt_num_prec(f64::from(*value), 0) });
         }
         resp.mark_changed();
     }
@@ -557,7 +557,10 @@ fn number_edit(
             Some(d) => fmt_num_prec(v, d),
             None if percent => fmt_num_prec(v, 0),
             None if fine => fmt_num2(v),
-            None => fmt_num(v),
+            // The owner's rule: plain values read as whole numbers — no decimal point without
+            // the one (or two, for a small range) the field picks itself. Small ranges keep their
+            // two places: gamma and colour centres are numbers, not counts.
+            None => fmt_num_prec(v, 0),
         };
         if hold_typed { crate::zoom_field::localize(text) } else { text }
     };

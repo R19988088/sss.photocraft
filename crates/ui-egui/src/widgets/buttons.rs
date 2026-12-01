@@ -7,6 +7,13 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     if t.pro {
         return checkbox(ui, on, label);
     }
+    switch(ui, on, label)
+}
+
+/// The iOS-style switch whatever the theme calls for: the bars' mode switches are switches, not
+/// checkboxes and not buttons (the owner's bars).
+pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    let t = Tokens::get(ui.ctx());
     let mut resp = ui
         .horizontal(|ui| {
             let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 17.0), Sense::click());

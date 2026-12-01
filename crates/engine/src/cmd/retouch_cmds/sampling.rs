@@ -90,15 +90,28 @@ pub(super) fn dab_source(p: &Value, cmd: &str) -> Result<DabSource> {
     }
 }
 
-/// Composite pixels of `rect` with only the target's group branch visible (Range: Group): the
-/// nearest ancestor group of the layer, or the layer alone outside any group. Other branches are
-/// hidden before the render, so a dab samples what that group shows over its own backdrop.
+/// Composite pixels of `rect` with only the target's group subtree visible (Range: Group): the
+/// nearest ancestor group of the layer, or the layer alone outside any group. Everything else is
+/// hidden before the render, so a dab samples what that group shows on its own (no backdrop).
 pub(crate) fn group_region(pre: &Document, id: Option<LayerId>, rect: Rect, fmt: PixelFormat) -> Region {
     let mut doc = pre.clone();
     if let Some(id) = id {
-        let roots = crate::cmd::edit_scope::roots(&doc, &[], Some(id), "group");
-        for layer in &mut doc.layers {
-            layer.visible = roots.contains(&layer.id);
+        let roots = crate::cmd::edit_scope::roots(pre, &[], Some(id), "group");
+        let keep: Vec<(Vec<usize>, bool)> = pre
+            .walk()
+            .into_iter()
+            .filter(|(path, _, _)| roots.iter().any(|r| pre.path_of(*r).is_some_and(|root| path.starts_with(&root))))
+            .map(|(path, _, layer)| (path, layer.visible))
+            .collect();
+        for (path, _, _) in pre.walk() {
+            if let Some(layer) = doc.layer_at_mut(&path) {
+                layer.visible = false;
+            }
+        }
+        for (path, visible) in keep {
+            if let Some(layer) = doc.layer_at_mut(&path) {
+                layer.visible = visible;
+            }
         }
     }
     let buf = photocraft_compose::render(&doc, rect);
