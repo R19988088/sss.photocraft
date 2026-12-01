@@ -28,7 +28,10 @@ dead processes (older builds, or a crash between creating and unlinking). It pre
 live-process files, other users' files, symlinks and unrelated names; unavailable process
 enumeration leaves files untouched. PID reuse conservatively retains a stale file, and a
 unique launch nonce avoids a collision. A filesystem that refuses the unlink keeps the name
-until the file is dropped or the next sweep.
+until the file is dropped or the next sweep; on Windows a delete-on-close refused because
+another program held the file without sharing delete (a scanner, a backup agent) leaves it
+there until the next sweep, which runs on Windows too. The 5% reserve is capped at 4 GiB so a
+multi-terabyte disk that is nearly full still makes a usable scratch disk.
 
 The engine owns a shared, stoppable residency supervisor and joins it when its last session
 is dropped. `photocraft-raster` only exposes synchronous measurement and bounded eviction
@@ -39,7 +42,8 @@ macOS only, for purgeable space.
 An unavailable or full scratch disk never loses pixels or turns spilling off for the session.
 A failed scratch write or file creation, or a volume about to run low (free space is checked
 when configuring, every 64 MB of scratch growth and on each retry; spilling stops while less
-than max(1 GiB, 5% of the volume) would stay free), pauses spilling: tiles stay in memory,
+than max(1 GiB, min(5% of the volume, 4 GiB)) would stay free), pauses spilling: tiles stay in
+memory,
 the status bar shows the reason, and History's Memory Usage byte limit applies again from the
 next command, as without a scratch disk. The pause is retried after 1 s, doubling up to 60 s;
 spilling resumes on its own once the directory is usable and has room, and changing

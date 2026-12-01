@@ -240,7 +240,7 @@ pub(crate) fn open_private(dir: &Path) -> std::io::Result<(File, PathBuf, bool)>
         options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
     }
     let file = options.open(&path)?;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     reap_abandoned(dir, &file);
     // Unix: the open handle keeps the inode; nothing is left behind at any exit. A
     // filesystem that refuses the unlink keeps the name until drop or the next reap.
@@ -252,7 +252,7 @@ pub(crate) fn open_private(dir: &Path) -> std::io::Result<(File, PathBuf, bool)>
 }
 
 /// Accept only the names we generate, never other temporary files or directories.
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 fn scratch_pid(name: &str) -> Option<u32> {
     let (pid, nonce) = name.strip_prefix("photocraft-")?.strip_suffix(".scratch")?.split_once('-')?;
     if pid.is_empty() || nonce.is_empty() || !pid.bytes().chain(nonce.bytes()).all(|b| b.is_ascii_digit()) {
@@ -290,6 +290,35 @@ fn reap_with(dir: &Path, uid: u32, live: impl Fn(u32) -> bool) {
         let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
         // Shared /tmp: do not remove other users' files or follow symlinks.
         if meta.file_type().is_file() && meta.uid() == uid {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Windows has no unlink-at-create: the delete-on-close flag is refused whenever another program
+/// holds the file without sharing delete (a scanner, a backup agent, a mounted archive), so a
+/// launch's file can outlive it. Remove the files of processes that are gone, as Unix does; a live
+/// process's file is left alone (its name is in use and the process may still write to it).
+#[cfg(windows)]
+fn reap_abandoned(dir: &Path, _own: &File) {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let Ok(mut system) = System::new() else { return };
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    // Fail closed when process enumeration isn't available. Live files are never removed.
+    if system.process(Pid::from_u32(std::process::id())).is_none() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(scratch_pid) else { continue };
+        if pid == std::process::id() || system.process(Pid::from_u32(pid)).is_some() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        // Never follow a link and never touch a directory.
+        if meta.file_type().is_file() {
             let _ = std::fs::remove_file(path);
         }
     }

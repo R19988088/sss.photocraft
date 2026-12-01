@@ -280,8 +280,11 @@ const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 /// Re-check free space after this much scratch growth.
 const SPACE_CHECK_EVERY: u64 = 64 << 20;
-/// Leave at least max(1 GiB, 5 % of the volume) free for the system and other programs.
+/// Leave at least max(1 GiB, 5 % of the volume) free for the system and other programs, but never
+/// demand more than [`RESERVE_MAX`]: 5 % of a multi-terabyte disk is hundreds of gigabytes, which
+/// would leave a nearly full work disk with no scratch room at all however much it reports free.
 const RESERVE_MIN: u64 = 1 << 30;
+const RESERVE_MAX: u64 = 4 << 30;
 /// How long a caller waits for the scratch folder to answer. A healthy disk answers in far less;
 /// the query goes on after this and its answer still counts when it comes.
 const QUERY_WAIT: Duration = Duration::from_secs(2);
@@ -606,10 +609,16 @@ impl Manager {
     }
 }
 
+/// The free space a scratch volume must keep for the system: 5 % of the volume, but between
+/// [`RESERVE_MIN`] and [`RESERVE_MAX`].
+pub fn scratch_reserve(total: u64) -> u64 {
+    RESERVE_MIN.max((total / 20).min(RESERVE_MAX))
+}
+
 /// Record a volume's answer (`None` = it didn't say) and derive the growth limit from it.
 fn apply_space(c: &mut Config, used: u64, space: Option<(u64, u64)>) {
     M.space_unmeasured.store(space.is_none(), Ordering::Relaxed);
-    c.room = space.map(|(available, total)| used.saturating_add(available.saturating_sub(RESERVE_MIN.max(total / 20))));
+    c.room = space.map(|(available, total)| used.saturating_add(available.saturating_sub(scratch_reserve(total))));
     store_limit(c);
     M.next_space_check.store(used.saturating_add(SPACE_CHECK_EVERY), Ordering::Relaxed);
 }
@@ -750,8 +759,27 @@ fn free_space(dir: &Path) -> Option<(u64, u64)> {
 
 /// The existing volumes the user can pick as a scratch disk: local fixed drives (and removable
 /// ones) on Windows, mounted volumes on macOS, `/` elsewhere on Unix. Paths are roots, so the
-/// preferences table can show and select them without a folder browser.
+/// preferences table can show and select them without a folder browser. A `subst` drive letter is
+/// dropped: it is a folder on another volume, not a disk of its own.
 pub fn scratch_volumes() -> Vec<PathBuf> {
+    // Each root costs a canonicalize, so the table (which asks every frame) reuses the answer for a
+    // few seconds; a drive plugged in meanwhile shows up on the next scan.
+    const TTL: std::time::Duration = std::time::Duration::from_secs(3);
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<PathBuf>)>> = std::sync::Mutex::new(None);
+    if let Ok(cache) = CACHE.lock()
+        && let Some((at, volumes)) = cache.as_ref()
+        && at.elapsed() < TTL
+    {
+        return volumes.clone();
+    }
+    let volumes = scan_volumes();
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((std::time::Instant::now(), volumes.clone()));
+    }
+    volumes
+}
+
+fn scan_volumes() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
         use winsafe::co::DRIVE;
@@ -763,6 +791,7 @@ pub fn scratch_volumes() -> Vec<PathBuf> {
                         let kind = winsafe::GetDriveType(Some(root));
                         kind == DRIVE::FIXED || kind == DRIVE::REMOVABLE || kind == DRIVE::RAMDISK
                     })
+                    .filter(|root| !is_subst(root))
                     .map(PathBuf::from)
                     .collect()
             })
@@ -784,6 +813,17 @@ pub fn scratch_volumes() -> Vec<PathBuf> {
     {
         Vec::new()
     }
+}
+
+/// Whether `root` is a `subst` drive letter: its real path is not the root itself. A root whose
+/// path can't be resolved (an empty card reader) counts as a volume, as before.
+#[cfg(windows)]
+fn is_subst(root: &str) -> bool {
+    let Ok(target) = std::fs::canonicalize(root) else { return false };
+    let target = target.to_string_lossy();
+    let target = target.strip_prefix(r"\\?\").unwrap_or(&target);
+    let clean = |s: &str| s.trim_end_matches(['\\', '/']).to_lowercase();
+    clean(target) != clean(root)
 }
 
 /// Free and total bytes of the volume holding `dir`, the figures the scratch table shows beside

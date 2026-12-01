@@ -786,24 +786,71 @@ fn scratch_is_system(volume: &std::path::Path) -> bool {
     }
 }
 
-/// Free space of the volume holding `path`, or a dash when the system can't measure it. Cached for
-/// three seconds, so the preferences dialog asks each drive once per change instead of every frame.
+/// The last answer about one volume's free space, and whether a question is in flight.
+struct ScratchSpace {
+    asked: std::time::Instant,
+    in_flight: bool,
+    answer: Option<Option<(u64, u64)>>,
+}
+
+/// Answers per volume, so the table asks each disk once per three seconds instead of every frame.
+static SCRATCH_SPACE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, ScratchSpace>>> = std::sync::OnceLock::new();
+const SCRATCH_SPACE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The free space of the volume holding `path`, asked away from the UI thread: a spun-down disk,
+/// an empty card reader or a dead network share can take seconds to answer, and the window must
+/// keep drawing while it does. `None` = still asking, `Some(None)` = the system can't say.
+fn scratch_space(ui: &egui::Ui, dir: &std::path::Path) -> Option<Option<(u64, u64)>> {
+    let now = std::time::Instant::now();
+    let mut cache =
+        SCRATCH_SPACE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = cache.entry(dir.to_path_buf()).or_insert(ScratchSpace { asked: now, in_flight: false, answer: None });
+    let answer = entry.answer;
+    let ask = answer.is_none() || now.duration_since(entry.asked) >= SCRATCH_SPACE_TTL;
+    if !ask || entry.in_flight {
+        // Nothing to ask, or somebody else is already asking: keep showing what we have.
+        return answer;
+    }
+    entry.in_flight = true;
+    drop(cache);
+    let target = dir.to_path_buf();
+    let ctx = ui.ctx().clone();
+    let spawned = std::thread::Builder::new().name("pc-scratch-space".into()).spawn(move || {
+        let space = photocraft_raster::spill::scratch_volume_space(&target);
+        if let Some(cache) = SCRATCH_SPACE.get() {
+            let entry = ScratchSpace { asked: std::time::Instant::now(), in_flight: false, answer: Some(space) };
+            cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(target, entry);
+        }
+        ctx.request_repaint();
+    });
+    if spawned.is_err()
+        && let Some(cache) = SCRATCH_SPACE.get()
+    {
+        let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.get_mut(dir) {
+            entry.in_flight = false;
+        }
+    }
+    answer
+}
+
+/// The room spilling may use on the volume holding `path`, so the number matches what choosing the
+/// disk does; a dash when the system can't measure it. The reserve is kept for the system either
+/// way, so a nearly full disk reads low instead of showing free space it may not use.
 fn scratch_space_text(ui: &egui::Ui, path: &str) -> String {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let key = ui.id().with(("scratch-space", trimmed));
-    let now = ui.input(|i| i.time);
-    if let Some((stamp, text)) = ui.data(|d| d.get_temp::<(f64, String)>(key)) {
-        if now - stamp < 3.0 {
-            return text;
+    let p = if trimmed == "(system temp)" { std::env::temp_dir() } else { std::path::PathBuf::from(trimmed) };
+    match scratch_space(ui, &p) {
+        None => "…".into(),
+        Some(None) => "—".into(),
+        Some(Some((available, total))) => {
+            let room = available.saturating_sub(photocraft_raster::spill::scratch_reserve(total));
+            if room == 0 { format!("{} ({})", crate::chrome_ui::fmt_bytes(available), tl!("low")) } else { crate::chrome_ui::fmt_bytes(room) }
         }
     }
-    let p = if trimmed == "(system temp)" { std::env::temp_dir() } else { std::path::PathBuf::from(trimmed) };
-    let text = photocraft_raster::spill::scratch_volume_space(&p).map(|(available, _)| crate::chrome_ui::fmt_bytes(available)).unwrap_or_else(|| "—".into());
-    ui.data_mut(|d| d.insert_temp(key, (now, text.clone())));
-    text
 }
 
 #[cfg(test)]
