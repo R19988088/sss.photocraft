@@ -220,10 +220,9 @@ pub fn open_panel(app: &mut PhotocraftApp, panel: &str) {
 
 /// Give every palette a place the first time it floats: the strips beside the window's edge. Their
 /// sizes are set from their own metrics as they draw; the values here only seed the place.
+/// The toolbox stays docked in this build (the owner's layout: no floating left strip), so it is
+/// deliberately not seeded here.
 fn ensure(app: &mut PhotocraftApp, main: Rect) {
-    if app.ui.panels.toolbar_float.is_none() && app.ui.panels.toolbar {
-        app.ui.panels.toolbar_float = Some([main.left() + 6.0, main.top() + 74.0, 56.0, 420.0]);
-    }
     if app.ui.panels.rail_float.is_none() && app.ui.panels.rail {
         app.ui.panels.rail_float = Some([main.right() - 34.0, main.top() + 74.0, 28.0, 470.0]);
     }

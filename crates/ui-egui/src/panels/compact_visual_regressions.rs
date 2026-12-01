@@ -19,7 +19,12 @@ fn toolbar_harness_sized(kind: theme::ThemeKind, scale: f32, height: f32) -> egu
                 egui_extras::install_image_loaders(ui.ctx());
                 theme::install_fonts(ui.ctx());
                 theme::apply(ui.ctx(), kind);
-                app.session.prefs.edit(|prefs| prefs.shortcuts.insert("window.togglePanels".into(), String::new()));
+                app.session.prefs.edit(|prefs| {
+                    prefs.shortcuts.insert("window.togglePanels".into(), String::new());
+                    // These tests scroll the whole rail: every tool shown, as before the build's
+                    // default hidden set (DEFAULT_HIDDEN_TOOLS).
+                    prefs.toolbar.hidden.clear();
+                });
                 ready = true;
                 return;
             }

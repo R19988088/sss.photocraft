@@ -1282,11 +1282,21 @@ impl MenuCustomization {
 }
 
 /// Edit › Toolbar: hidden tools and a custom order (tool names as in `ui.set {tool}`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ToolbarCustomization {
     pub hidden: Vec<String>,
     pub order: Vec<String>,
+}
+
+/// The tools this build leaves off the toolbar until Edit › Toolbar turns them back on: the
+/// navigation trio (Hand, Rotate View, Zoom), the sampler/ruler/note/count slot and Red Eye.
+pub const DEFAULT_HIDDEN_TOOLS: &[&str] = &["Hand", "RotateView", "Zoom", "ColorSampler", "Ruler", "Note", "Count", "RedEye"];
+
+impl Default for ToolbarCustomization {
+    fn default() -> Self {
+        Self { hidden: DEFAULT_HIDDEN_TOOLS.iter().map(|name| (*name).to_string()).collect(), order: Vec::new() }
+    }
 }
 
 /// Layer Mask Display Options (double-click the layer mask's row in the Channels panel, or Mask
@@ -1770,8 +1780,15 @@ impl Session {
         let color = v.as_object_mut().and_then(|m| m.remove("colorSettings"));
         let presets = v.as_object_mut().and_then(|m| m.remove("presets"));
         let pigment = self.prefs().painting.pigment_mix_strength;
+        let version = v.get("version").and_then(Value::as_u64).unwrap_or(0);
         let mut invalid = Vec::new();
         let mut prefs: Preferences = read_lenient(v, &[], &mut invalid);
+        // Before version 3 every tool was on the toolbar; this build starts without the
+        // navigation/sampler extras (DEFAULT_HIDDEN_TOOLS). A file from an older version that
+        // never customised the toolbar takes the new default, and a choice made since is kept.
+        if version < 3 && prefs.toolbar.hidden.is_empty() && prefs.toolbar.order.is_empty() {
+            prefs.toolbar = ToolbarCustomization::default();
+        }
         // An Effect Cache the field no longer accepts (above the 32-bit cap, saved before the cap
         // or by a 64-bit build; a hand-edited 0) loads as the nearest value it does. Otherwise
         // Apply from another Preferences tab, which validates every value, would reject it.
