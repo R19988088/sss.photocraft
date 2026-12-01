@@ -227,6 +227,10 @@ fn blend_channel(mode: i32, cb: f32, cs: f32) -> f32 {
                                                                // premultiplied form is in composite)
         default: { return cs; }                                 // Normal, Dissolve, PassThrough
     }
+    // Unreachable, but FXC (D3D12) does not treat a `switch` as returning on every path: without
+    // this it reports X3507 'blend_channel': Not all control paths return a value and drops the
+    // whole compositor to the CPU.
+    return cs;
 }
 
 fn lum(c: vec3<f32>) -> f32 { return 0.3 * c.r + 0.59 * c.g + 0.11 * c.b; }
@@ -271,6 +275,8 @@ fn blend_rgb(mode: i32, cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
             return vec3(blend_channel(mode, cb.r, cs.r), blend_channel(mode, cb.g, cs.g), blend_channel(mode, cb.b, cs.b));
         }
     }
+    // FXC also needs a return after a switch of returns (see blend_channel).
+    return cb;
 }
 
 fn composite(mode: i32, b: vec4<f32>, s: vec4<f32>, opacity: f32) -> vec4<f32> {
@@ -991,6 +997,8 @@ fn adjust(c: vec3<f32>) -> vec3<f32> {
         }
         default: { return c; }
     }
+    // FXC needs a return after a switch of returns (see blend_channel).
+    return c;
 }
 
 // ---- fills ----------------------------------------------------------------------------------

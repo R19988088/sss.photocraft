@@ -36,9 +36,12 @@ impl std::fmt::Display for BuildFailure {
 impl std::error::Error for BuildFailure {}
 
 fn classify_build_diagnostic(diagnostic: &str) -> BuildFailureKind {
-    // FXC's X3507 diagnostic is a concrete shader compilation failure observed when
-    // compiling generated compositor shaders. Do not classify generic validation text.
-    if diagnostic.contains("X3507") { BuildFailureKind::DeterministicShaderCompilation } else { BuildFailureKind::TransientOrUnknown }
+    // FXC sometimes reports a concrete X3507 next to its own internal failure (0x80004005,
+    // "unspecified error"). An internal compiler failure is not proof that the shader is wrong,
+    // so it must not be remembered as deterministic; only a clean X3507 diagnostic is (see the
+    // type's docs).
+    let internal = diagnostic.to_ascii_lowercase().contains("0x80004005") || diagnostic.contains("未指定的错误");
+    if diagnostic.contains("X3507") && !internal { BuildFailureKind::DeterministicShaderCompilation } else { BuildFailureKind::TransientOrUnknown }
 }
 
 impl Compositor {
@@ -633,5 +636,11 @@ mod build_failure_tests {
         assert_eq!(classify_build_diagnostic("Validation Error: invalid bind group"), BuildFailureKind::TransientOrUnknown);
         assert_eq!(classify_build_diagnostic("out of memory"), BuildFailureKind::TransientOrUnknown);
         assert_eq!(classify_build_diagnostic("shader compilation failed"), BuildFailureKind::TransientOrUnknown);
+    }
+
+    #[test]
+    fn an_internal_fxc_crash_is_retried_even_when_it_reports_x3507() {
+        let crash = "FXC D3DCompile error (未指定的错误 (0x80004005)): pc_compose(212): error X3507: 'blend_channel': Not all control paths return a value";
+        assert_eq!(classify_build_diagnostic(crash), BuildFailureKind::TransientOrUnknown);
     }
 }

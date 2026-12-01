@@ -748,6 +748,51 @@ fn free_space(dir: &Path) -> Option<(u64, u64)> {
     known_space(with_purgeable_space(&dir, available, total), total)
 }
 
+/// The existing volumes the user can pick as a scratch disk: local fixed drives (and removable
+/// ones) on Windows, mounted volumes on macOS, `/` elsewhere on Unix. Paths are roots, so the
+/// preferences table can show and select them without a folder browser.
+pub fn scratch_volumes() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        use winsafe::co::DRIVE;
+        winsafe::GetLogicalDriveStrings()
+            .map(|roots| {
+                roots
+                    .into_iter()
+                    .filter(|root| {
+                        let kind = winsafe::GetDriveType(Some(root));
+                        kind == DRIVE::FIXED || kind == DRIVE::REMOVABLE || kind == DRIVE::RAMDISK
+                    })
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut roots = vec![PathBuf::from("/")];
+        if let Ok(entries) = std::fs::read_dir("/Volumes") {
+            roots.extend(entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+        }
+        roots
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        vec![PathBuf::from("/")]
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Vec::new()
+    }
+}
+
+/// Free and total bytes of the volume holding `dir`, the figures the scratch table shows beside
+/// each drive. `None` when the system can't measure it (an empty optical drive, a mount without a
+/// capacity), which the table shows as unknown rather than zero.
+pub fn scratch_volume_space(dir: &Path) -> Option<(u64, u64)> {
+    free_space(dir)
+}
+
 /// A zero total means the system could not say (a failed query, or a mount that reports no
 /// capacity); treating that as an empty disk would pause spilling, so it counts as unknown.
 #[cfg(any(unix, windows))]

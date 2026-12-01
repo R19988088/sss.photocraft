@@ -48,6 +48,12 @@ impl Default for GpuMemo {
     }
 }
 
+/// FXC's own failure code (`0x80004005`, "unspecified error"): the compiler crashed rather than
+/// rejecting the shader, so a saved entry cannot say the next build will fail too.
+fn is_internal_compiler_crash(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("0x80004005") || error.contains("未指定的错误")
+}
+
 impl GpuMemo {
     /// Creates an empty memo using the current schema version.
     pub fn new() -> Self {
@@ -63,6 +69,10 @@ impl GpuMemo {
         if memo.version != GPU_MEMO_VERSION {
             return Err(format!("unsupported GPU memo version {}", memo.version));
         }
+        // FXC's internal failures (0x80004005, "unspecified error") are not evidence that the
+        // shader is broken. Older builds saved them as deterministic, which pinned that machine
+        // to the CPU renderer forever; drop such entries when the memo is read.
+        memo.failures.retain(|entry| !is_internal_compiler_crash(&entry.error));
         if memo.failures.len() > MAX_GPU_MEMO_ENTRIES {
             let excess = memo.failures.len() - MAX_GPU_MEMO_ENTRIES;
             memo.failures.drain(..excess);
@@ -174,5 +184,15 @@ mod tests {
         assert!(GpuMemo::parse("{").is_err());
         assert!(GpuMemo::parse(&" ".repeat(MAX_GPU_MEMO_BYTES + 1)).is_err());
         assert!(GpuMemo::parse(r#"{"version":2,"failures":[]}"#).is_err());
+    }
+
+    #[test]
+    fn internal_fxc_crashes_are_dropped_but_clean_compiler_errors_stay() {
+        let mut memo = GpuMemo::new();
+        memo.remember(key(1), "FXC D3DCompile error (未指定的错误 (0x80004005)): error X3507".into(), "now".into());
+        memo.remember(key(2), "error X3507: loop control variable must be integer".into(), "now".into());
+        let parsed = GpuMemo::parse(&memo.serialize().expect("serializes")).expect("parses");
+        assert!(parsed.get(&key(1)).is_none(), "a compiler crash must not pin the CPU renderer");
+        assert!(parsed.get(&key(2)).is_some(), "a clean X3507 stays deterministic");
     }
 }

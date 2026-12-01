@@ -429,7 +429,6 @@ pub(super) fn section_fields(
     egui::Grid::new(("prefs-grid", section)).num_columns(2).spacing([14.0, 7.0]).show(ui, |ui| field_rows(ui, section, obj, keys, lang));
 }
 
-
 /// Preferences › Tablet: the pen's own page (the reference application's), gathered from
 /// `tools.tabletPressure` and `tools.tabletInput` — the Windows input source, the three response
 /// fields, and a calibration area that records how hard the pen is pressed while dragging in it.
@@ -458,8 +457,14 @@ fn tablet_fields(ui: &mut egui::Ui, obj: &mut Map<String, Value>, pressure_peak:
         obj.insert("optimization".into(), json!(optimized));
     }
     ui.add(
-        egui::Label::new(RichText::new(tl!("Times the pen's samples so each move takes the pressure the pen had at its own moment, and the lift keeps the pressure the pen left with.")).small().color(t.text_dim))
-            .wrap(),
+        egui::Label::new(
+            RichText::new(tl!(
+                "Times the pen's samples so each move takes the pressure the pen had at its own moment, and the lift keeps the pressure the pen left with."
+            ))
+            .small()
+            .color(t.text_dim),
+        )
+        .wrap(),
     );
     ui.add_space(8.0);
     egui::Grid::new("prefs-tablet-grid").num_columns(2).spacing([14.0, 7.0]).show(ui, |ui| {
@@ -657,17 +662,9 @@ fn field_rows(ui: &mut egui::Ui, section: &str, obj: &mut Map<String, Value>, ke
                 ui.label(RichText::new(tl!("Scratch disks")).color(t.text_dim));
                 let mut items = items.clone();
                 ui.vertical(|ui| {
-                    for d in &mut items {
-                        ui.horizontal(|ui| {
-                            let mut on = d.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-                            let mut path = d.get("path").and_then(Value::as_str).unwrap_or("").to_string();
-                            crate::widgets::checkbox(ui, &mut on, tl!("Enabled"));
-                            ui.add(egui::TextEdit::singleline(&mut path).desired_width(240.0)).accessible_name(tl!("Path"));
-                            *d = json!({"enabled": on, "path": path});
-                        });
-                    }
+                    scratch_disks_table(ui, &mut items, &t);
                     if ui.small_button(tl!("Add disk")).clicked() {
-                        items.push(json!({"enabled": true, "path": ""}));
+                        items.push(json!({"enabled": false, "path": ""}));
                     }
                     let scratch = photocraft_raster::spill::stats();
                     if scratch.free_space_unmeasured {
@@ -692,6 +689,121 @@ fn field_rows(ui: &mut egui::Ui, section: &str, obj: &mut Map<String, Value>, ke
         }
         ui.end_row();
     }
+}
+
+/// Scratch Disks: every existing volume as a row, so a drive is picked with a checkbox instead of
+/// typing a path. Configured folders that aren't volume roots (the system temp folder, a custom
+/// directory) keep an editable path row. "Startup" marks the system disk, as Photoshop's table does.
+fn scratch_disks_table(ui: &mut egui::Ui, items: &mut Vec<Value>, t: &Tokens) {
+    let volumes = photocraft_raster::spill::scratch_volumes();
+    egui::Grid::new(ui.id().with("scratch-disks-table")).num_columns(4).spacing([18.0, 6.0]).show(ui, |ui| {
+        for header in [tl!("In use"), tl!("Drive"), tl!("Free space"), tl!("Info")] {
+            ui.label(RichText::new(header).color(t.text_dim));
+        }
+        ui.end_row();
+        for volume in &volumes {
+            let path = volume.display().to_string();
+            let idx = items.iter().position(|d| d.get("path").and_then(Value::as_str).is_some_and(|p| same_scratch_root(p, &path)));
+            let mut on = idx.and_then(|i| items[i].get("enabled")).and_then(Value::as_bool).unwrap_or(false);
+            if crate::widgets::checkbox(ui, &mut on, "").changed() {
+                // Spilling writes to the first enabled disk, so the table is a single choice:
+                // checking a drive releases the previous one instead of silently keeping it as
+                // an unused second entry.
+                if on {
+                    for d in items.iter_mut() {
+                        set_scratch_enabled(d, false);
+                    }
+                    match idx {
+                        Some(i) => set_scratch_enabled(&mut items[i], true),
+                        None => items.push(json!({"enabled": true, "path": path})),
+                    }
+                } else if let Some(i) = idx {
+                    set_scratch_enabled(&mut items[i], false);
+                }
+            }
+            ui.label(&path);
+            ui.label(scratch_space_text(ui, &path));
+            ui.label(if scratch_is_system(volume) { tl!("Startup") } else { "" });
+            ui.end_row();
+        }
+    });
+    // A folder that is not a volume root keeps an editable path, on a row of its own: the table's
+    // drive column is only as wide as "C:\", and a text field squeezed into it would clip.
+    let custom: Vec<(usize, String, bool)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| {
+            let path = d.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            (!volumes.iter().any(|v| same_scratch_root(&path, &v.display().to_string())))
+                .then(|| (i, path, d.get("enabled").and_then(Value::as_bool).unwrap_or(false)))
+        })
+        .collect();
+    for (i, mut path, mut on) in custom {
+        ui.horizontal(|ui| {
+            if crate::widgets::checkbox(ui, &mut on, "").changed() {
+                if on {
+                    for d in items.iter_mut() {
+                        set_scratch_enabled(d, false);
+                    }
+                    set_scratch_enabled(&mut items[i], true);
+                } else {
+                    set_scratch_enabled(&mut items[i], false);
+                }
+            }
+            if ui.add(egui::TextEdit::singleline(&mut path).desired_width(300.0)).accessible_name(tl!("Path")).changed()
+                && let Some(obj) = items[i].as_object_mut()
+            {
+                obj.insert("path".into(), json!(path));
+            }
+            ui.label(scratch_space_text(ui, &path));
+        });
+    }
+}
+
+/// Whether a configured path names the same volume root (`C:\`, `C:` and `c:\` alike).
+fn same_scratch_root(a: &str, b: &str) -> bool {
+    let clean = |s: &str| s.trim().trim_end_matches(['\\', '/']).to_lowercase();
+    !a.trim().is_empty() && clean(a) == clean(b)
+}
+
+fn set_scratch_enabled(item: &mut Value, on: bool) {
+    if let Some(obj) = item.as_object_mut() {
+        obj.insert("enabled".into(), json!(on));
+    }
+}
+
+/// Whether `volume` is the disk the system started from (Photoshop's "Startup" column).
+fn scratch_is_system(volume: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::env::var("SystemDrive")
+            .ok()
+            .is_some_and(|drive| volume.to_string_lossy().trim_end_matches(['\\', '/']).eq_ignore_ascii_case(drive.trim_end_matches(['\\', '/'])))
+    }
+    #[cfg(not(windows))]
+    {
+        volume == std::path::Path::new("/")
+    }
+}
+
+/// Free space of the volume holding `path`, or a dash when the system can't measure it. Cached for
+/// three seconds, so the preferences dialog asks each drive once per change instead of every frame.
+fn scratch_space_text(ui: &egui::Ui, path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let key = ui.id().with(("scratch-space", trimmed));
+    let now = ui.input(|i| i.time);
+    if let Some((stamp, text)) = ui.data(|d| d.get_temp::<(f64, String)>(key)) {
+        if now - stamp < 3.0 {
+            return text;
+        }
+    }
+    let p = if trimmed == "(system temp)" { std::env::temp_dir() } else { std::path::PathBuf::from(trimmed) };
+    let text = photocraft_raster::spill::scratch_volume_space(&p).map(|(available, _)| crate::chrome_ui::fmt_bytes(available)).unwrap_or_else(|| "—".into());
+    ui.data_mut(|d| d.insert_temp(key, (now, text.clone())));
+    text
 }
 
 #[cfg(test)]
