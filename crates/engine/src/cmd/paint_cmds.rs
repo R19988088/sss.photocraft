@@ -1,6 +1,8 @@
 //! Paint helpers: Paint Bucket and Gradient tool.
 
-use photocraft_algo::paint::{FillMode, GradientShape, bucket_fill_inks, bucket_fill_region_inks, paint_gradient};
+use photocraft_algo::lasso_fill::{LassoFillMode, coverage};
+use photocraft_algo::paint::{FillMode, GradientShape, bucket_fill_inks, bucket_fill_region_inks, lasso_fill as paint_lasso_fill, paint_gradient};
+use photocraft_paint::rng::{rand_signed, stream};
 use serde_json::{Value, json};
 
 use crate::commands::{CommandSpec, blend_from_str};
@@ -42,8 +44,8 @@ fn opacity(p: &Value, cmd: &str) -> Result<f32> {
 }
 
 /// The Paint Bucket's `mode`: a blend mode (not Pass Through, a group's) or `clear`.
-fn fill_mode(p: &Value) -> Result<FillMode> {
-    let bad = |msg: String| EngineError::BadParams { cmd: "paint.bucket".into(), msg };
+fn fill_mode(p: &Value, cmd: &str) -> Result<FillMode> {
+    let bad = |msg: String| EngineError::BadParams { cmd: cmd.into(), msg };
     match p.get("mode") {
         None | Some(Value::Null) => Ok(FillMode::Blend(photocraft_color::BlendMode::Normal)),
         Some(Value::String(m)) if m.eq_ignore_ascii_case("clear") => Ok(FillMode::Clear),
@@ -61,7 +63,7 @@ fn bucket(s: &mut Session, p: &Value) -> Result<Value> {
     let (x, y) = (f(p, "x", 0.0).floor() as i32, f(p, "y", 0.0).floor() as i32);
     let (tol, contiguous, aa) = (f(p, "tolerance", 32.0), b(p, "contiguous", true), b(p, "antiAlias", true));
     let opacity = opacity(p, "paint.bucket")?;
-    let mode = fill_mode(p)?;
+    let mode = fill_mode(p, "paint.bucket")?;
     let all = b(p, "sampleAllLayers", false) && crate::channel_cmds::target_of(p) == crate::channel_cmds::Target::Pixels;
     // Other visible layers can define the region, but the fill still writes only to the target.
     let region = if all {
@@ -171,6 +173,99 @@ fn gradient(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// The Lasso Fill's outline: `[[x, y], …]` in document pixels, at least three points.
+fn lasso_points(p: &Value) -> Result<Vec<(f32, f32)>> {
+    let bad = |msg: &str| EngineError::BadParams { cmd: "paint.lassoFill".into(), msg: msg.into() };
+    let a = p.get("points").and_then(Value::as_array).ok_or_else(|| bad("missing points"))?;
+    let mut out = Vec::with_capacity(a.len());
+    for v in a {
+        let pair = v.as_array().filter(|b| b.len() >= 2).ok_or_else(|| bad("points must be [x, y] pairs"))?;
+        let (x, y) = (
+            pair[0].as_f64().ok_or_else(|| bad("points must be [x, y] numbers"))? as f32,
+            pair[1].as_f64().ok_or_else(|| bad("points must be [x, y] numbers"))? as f32,
+        );
+        if x.is_finite() && y.is_finite() {
+            out.push((x, y));
+        }
+    }
+    if out.len() < 3 {
+        return Err(bad("a lasso needs at least three points"));
+    }
+    Ok(out)
+}
+
+fn rgb_to_hsv(c: [f32; 3]) -> [f32; 3] {
+    let mx = c[0].max(c[1]).max(c[2]);
+    let mn = c[0].min(c[1]).min(c[2]);
+    let d = mx - mn;
+    let h = if d <= 0.0 {
+        0.0
+    } else if mx == c[0] {
+        ((c[1] - c[2]) / d).rem_euclid(6.0)
+    } else if mx == c[1] {
+        (c[2] - c[0]) / d + 2.0
+    } else {
+        (c[0] - c[1]) / d + 4.0
+    } / 6.0;
+    [h, if mx > 0.0 { d / mx } else { 0.0 }, mx]
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h6 = h.rem_euclid(1.0) * 6.0;
+    let i = h6.floor();
+    let f = h6 - i;
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
+    match i as i32 {
+        0 => [v, t, p],
+        1 => [q, v, p],
+        2 => [p, v, t],
+        3 => [p, q, v],
+        4 => [t, p, v],
+        _ => [v, p, q],
+    }
+}
+
+/// C3's 柳叶笔 colour jitter, once per stroke: hue ±180°, saturation ±45 and value ±35
+/// (of 255), all scaled by the jitter strength.
+fn jittered_color(c: [f32; 4], amount: f32, seed: u64) -> [f32; 4] {
+    if amount <= 0.0 {
+        return c;
+    }
+    let [h, s, v] = rgb_to_hsv([c[0], c[1], c[2]]);
+    let dh = rand_signed(seed, 0, stream::HUE) * 0.5 * amount;
+    let ds = rand_signed(seed, 0, stream::SAT) * (45.0 / 255.0) * amount;
+    let dv = rand_signed(seed, 0, stream::BRIGHT) * (35.0 / 255.0) * amount;
+    let [r, g, b] = hsv_to_rgb(h + dh, (s + ds).clamp(0.0, 1.0), (v + dv).clamp(0.0, 1.0));
+    [r, g, b, c[3]]
+}
+
+fn lasso_fill(s: &mut Session, p: &Value) -> Result<Value> {
+    let fg = s.tools.foreground;
+    let points = lasso_points(p)?;
+    let mode = match p.get("fillMode").and_then(Value::as_str).unwrap_or("interlace") {
+        "expand" => LassoFillMode::Expand,
+        _ => LassoFillMode::Interlace,
+    };
+    let opacity = opacity(p, "paint.lassoFill")?;
+    let fill_mode = fill_mode(p, "paint.lassoFill")?;
+    let strength = (crate::eraser_cmds::number(p, "paint.lassoFill", "strength", 100.0, 0.0..=100.0)? as f32 / 100.0).clamp(0.0, 1.0);
+    let jitter = (crate::eraser_cmds::number(p, "paint.lassoFill", "colorJitter", 0.0, 0.0..=100.0)? as f32 / 100.0).clamp(0.0, 1.0);
+    let seed = p.get("seed").and_then(Value::as_u64).unwrap_or(0);
+    let c = jittered_color(color(p.get("color"), fg), jitter, seed);
+    let layer = if p.get("layer").is_some() { Some(crate::commands::layer_param(s, p)?) } else { s.active().and_then(|st| st.active_layer) };
+    let filled = s.edit("Lasso Fill", |doc, _| {
+        let sel = doc.selection.clone();
+        let Some(cov) = coverage(&points, doc.bounds(), mode) else {
+            return Ok(false);
+        };
+        let (surf, lock) = crate::channel_cmds::target_surface(doc, layer, p)?;
+        paint_lasso_fill(surf, &cov, opacity, sel.as_ref(), lock, c, fill_mode, strength);
+        surf.prune();
+        Ok(true)
+    })?;
+    Ok(json!({ "filled": filled }))
+}
+
 /// Paint helper command specs.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -182,6 +277,16 @@ pub fn specs() -> Vec<CommandSpec> {
             params: r##"{"x":px,"y":px,"tolerance":0..255=32,"contiguous":bool=true,"antiAlias":bool=true,"sampleAllLayers":bool=false,"contents":"foreground|pattern"="foreground","color":"#rrggbb"=foreground,"pattern":id|name (contents=pattern),"scale":%=100,"angle":deg,"opacity":1..100=100,"mode":"normal|multiply|…|clear (erases the filled area)"="normal","target":"pixels"|"mask"|"filterMask"|"quickMask"|{"channel":i}=Channels panel target}"##,
             enabled: crate::commands::has_paintable,
             run: bucket,
+            journal: true,
+        },
+        CommandSpec {
+            id: "paint.lassoFill",
+            label: "Lasso Fill",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"points":[[x,y],…] (at least 3, document pixels),"fillMode":"interlace|expand"="interlace" (C3's 交错/扩张),"opacity":1..100=100,"mode":"normal|multiply|…|clear"="normal","strength":0..100=100 (blend strength),"colorJitter":0..100=0,"color":"#rrggbb"=foreground,"seed":int=0,"target":"pixels"|"mask"|"filterMask"|"quickMask"|{"channel":i}=Channels panel target}"##,
+            enabled: crate::commands::has_paintable,
+            run: lasso_fill,
             journal: true,
         },
         CommandSpec {

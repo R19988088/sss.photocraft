@@ -770,17 +770,17 @@ fn last_stroke_erases(h: &Harness<'static, PhotocraftApp>) -> Option<bool> {
     last_stroke(h.state())["erase"].as_bool()
 }
 
-/// `~` held with the Brush or the Pencil erases with that tool's own brush (#3439): Photoshop's
+/// C held with the Brush or the Pencil erases with that tool's own brush (#3439): Photoshop's
 /// Clear mode for that stroke, so History names the tool. The tool stays, and the next stroke
 /// without the key paints again.
 #[test]
-fn tilde_held_with_the_brush_or_pencil_erases_with_its_brush() {
+fn the_erase_key_held_with_the_brush_or_pencil_erases_with_its_brush() {
     for (tool, label) in [(Tool::Brush, "Brush Tool"), (Tool::Pencil, "Pencil")] {
         let mut h = harness(tool);
         with_layer(&mut h);
-        key(&mut h, Key::Backtick, true, Modifiers::NONE);
+        key(&mut h, Key::C, true, Modifiers::NONE);
         drag_with(&mut h, Modifiers::NONE, 110.0, 130.0, 150.0, 130.0);
-        key(&mut h, Key::Backtick, false, Modifiers::NONE);
+        key(&mut h, Key::C, false, Modifiers::NONE);
         assert_eq!(last_stroke_erases(&h), Some(true), "{tool:?}");
         assert_eq!(rgba(&h, 130, 130)[3], 0.0, "{tool:?}: erased to transparency");
         assert_eq!(last_stroke(h.state())["mode"], json!("clear"), "{tool:?}");
@@ -791,30 +791,31 @@ fn tilde_held_with_the_brush_or_pencil_erases_with_its_brush() {
     }
 }
 
-/// Other tools ignore `~`: the Mixer Brush and the retouching tools have no erasing stroke.
+/// Other tools ignore the erase key: the Mixer Brush and the retouching tools have no erasing
+/// stroke.
 #[test]
-fn tilde_is_not_an_eraser_for_other_tools() {
+fn the_erase_key_is_not_an_eraser_for_other_tools() {
     let mut h = harness(Tool::Eraser);
     with_layer(&mut h);
     h.state_mut().ui.tool = Tool::CloneStamp;
-    key(&mut h, Key::Backtick, true, Modifiers::NONE);
+    key(&mut h, Key::C, true, Modifiers::NONE);
     assert!(!erase_held(h.state(), &h.ctx));
-    key(&mut h, Key::Backtick, false, Modifiers::NONE);
+    key(&mut h, Key::C, false, Modifiers::NONE);
 }
 
-/// The key is a Tools › Temporary binding: rebound, the new key erases and `~` no longer does.
+/// The key is a Tools › Temporary binding: rebound, the new key erases and the default no longer
+/// does.
 #[test]
 fn rebound_brush_eraser_uses_the_new_key_only() {
     let mut h = harness(Tool::Brush);
     with_layer(&mut h);
     let items = crate::prefs_ui::shortcut_items(h.state());
     let item = items.iter().find(|i| i.0 == "tools.temporary.erase").map(|i| (i.2.clone(), i.3.clone()));
-    assert_eq!(item, Some((vec!["Tools".to_string(), "Temporary".to_string()], Some("`".into()))));
+    assert_eq!(item, Some((vec!["Tools".to_string(), "Temporary".to_string()], Some("C".into()))));
     h.state_mut().run("edit.keyboardShortcuts", json!({"set": {"tools.temporary.erase": "F9"}})).unwrap();
-    key(&mut h, Key::Backtick, true, Modifiers::NONE);
+    // Without F9 held the Brush paints, so the old C binding no longer erases on its own.
     drag_with(&mut h, Modifiers::NONE, 110.0, 130.0, 150.0, 130.0);
-    key(&mut h, Key::Backtick, false, Modifiers::NONE);
-    assert_eq!(last_stroke_erases(&h), Some(false), "` is no longer bound");
+    assert_eq!(last_stroke_erases(&h), Some(false), "no erase key held");
     key(&mut h, Key::F9, true, Modifiers::NONE);
     drag_with(&mut h, Modifiers::NONE, 110.0, 140.0, 150.0, 140.0);
     key(&mut h, Key::F9, false, Modifiers::NONE);
@@ -868,14 +869,14 @@ fn clear_in_the_mode_dropdown_erases_until_another_mode_is_chosen() {
     assert_eq!(last_stroke(h.state())["erase"], json!(false));
 }
 
-/// While `~` is held the Brush's Mode shows Clear, as in Photoshop.
+/// While `C` is held the Brush's Mode shows Clear, as in Photoshop.
 #[test]
-fn the_mode_shows_clear_while_tilde_is_held() {
+fn the_mode_shows_clear_while_the_erase_key_is_held() {
     let mut h = harness(Tool::Brush);
     assert!(!crate::paint_mouse::clears(h.state(), Tool::Brush));
-    key(&mut h, Key::Backtick, true, Modifiers::NONE);
+    key(&mut h, Key::C, true, Modifiers::NONE);
     assert!(crate::paint_mouse::clears(h.state(), Tool::Brush));
-    key(&mut h, Key::Backtick, false, Modifiers::NONE);
+    key(&mut h, Key::C, false, Modifiers::NONE);
     h.run_steps(1);
     assert!(!crate::paint_mouse::clears(h.state(), Tool::Brush));
 }

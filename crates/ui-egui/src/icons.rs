@@ -144,6 +144,7 @@ pub fn tool_icon(t: Tool) -> &'static str {
         Tool::Frame => "frame-placeholder",
         Tool::Gradient => "gradient",
         Tool::PaintBucket => "paint-bucket",
+        Tool::LassoFill => "lasso-fill",
         Tool::Type | Tool::VerticalType => "type",
         Tool::HorizontalTypeMask => "type-mask",
         Tool::VerticalTypeMask => "type-mask-vertical",

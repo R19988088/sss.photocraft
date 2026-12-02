@@ -36,6 +36,18 @@ pub struct ToolOptions {
     pub bucket_blend_mode: photocraft_color::BlendMode,
     /// Paint Bucket › Mode: Clear, which erases the filled area (see `brush_clear`).
     pub bucket_clear: bool,
+    /// Lasso Fill (柳叶笔) › Fill: C3's rule, `"interlace"` (even-odd) or `"expand"` (non-zero).
+    pub lasso_fill_mode: String,
+    pub lasso_fill_opacity: f32,
+    /// Lasso Fill › Mode (any layer mode; Clear is `lasso_fill_clear`).
+    pub lasso_fill_blend_mode: photocraft_color::BlendMode,
+    pub lasso_fill_clear: bool,
+    /// Lasso Fill › Blend strength (0–100 %, C3's `blendStrength`).
+    pub lasso_fill_strength: f32,
+    /// Lasso Fill › Color jitter (0–100 %, C3's `colorJitterStrength`).
+    pub lasso_fill_color_jitter: f32,
+    /// Lasso Fill › Color; `None` follows the foreground colour, as the tool's own swatch does.
+    pub lasso_fill_color: Option<[f32; 4]>,
     /// Type tool: family, style name, size (pt), anti-aliasing and paragraph alignment.
     pub type_font: String,
     pub type_style: String,
@@ -462,6 +474,13 @@ impl Default for ToolOptions {
             bucket_fill_pattern: false,
             bucket_blend_mode: photocraft_color::BlendMode::Normal,
             bucket_clear: false,
+            lasso_fill_mode: "interlace".into(),
+            lasso_fill_opacity: 100.0,
+            lasso_fill_blend_mode: photocraft_color::BlendMode::Normal,
+            lasso_fill_clear: false,
+            lasso_fill_strength: 100.0,
+            lasso_fill_color_jitter: 0.0,
+            lasso_fill_color: None,
             type_font: "Inter".into(),
             type_style: "Regular".into(),
             type_size: 50.0,

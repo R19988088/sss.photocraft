@@ -129,7 +129,7 @@ pub fn brush_tool_mode(tool: Tool, mode: BlendMode) -> BlendMode {
 pub fn tool_modes(tool: Tool) -> Option<Vec<Option<BlendMode>>> {
     let layer = || BlendMode::MENU_MODES.iter().copied().map(Some).collect::<Vec<_>>();
     Some(match tool {
-        Tool::Brush | Tool::Pencil | Tool::PaintBucket => {
+        Tool::Brush | Tool::Pencil | Tool::PaintBucket | Tool::LassoFill => {
             let mut modes = layer();
             let at = modes.iter().position(|m| *m == Some(BlendMode::Dissolve)).map_or(modes.len(), |i| i + 1);
             modes.insert(at, None);
@@ -173,6 +173,8 @@ pub fn tool_mode(app: &mut PhotocraftApp) -> Option<BlendMode> {
         Tool::Pencil if o.pencil_clear => None,
         Tool::PaintBucket if o.bucket_clear => None,
         Tool::PaintBucket => Some(o.bucket_blend_mode),
+        Tool::LassoFill if o.lasso_fill_clear => None,
+        Tool::LassoFill => Some(o.lasso_fill_blend_mode),
         Tool::Gradient => Some(o.gradient_blend_mode),
         _ => {
             crate::paint_mouse::sync_tool_brush(app);
@@ -194,6 +196,13 @@ fn set_tool_mode(app: &mut PhotocraftApp, mode: Option<BlendMode>) {
             app.ui.tool_options.bucket_clear = mode.is_none();
             if let Some(m) = mode {
                 app.ui.tool_options.bucket_blend_mode = m;
+            }
+            return;
+        }
+        Tool::LassoFill => {
+            app.ui.tool_options.lasso_fill_clear = mode.is_none();
+            if let Some(m) = mode {
+                app.ui.tool_options.lasso_fill_blend_mode = m;
             }
             return;
         }
