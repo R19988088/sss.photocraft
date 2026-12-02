@@ -92,7 +92,22 @@ pub(crate) const CANVAS: &str = "canvas";
 
 /// Every other panel may move, float and close; the workspace lock limits them all.
 fn permissions(id: &String) -> Permissions {
-    if id == CANVAS { Permissions { accepts_splits: true, ..Permissions::PROTECTED } } else { Permissions::default() }
+    if id == CANVAS {
+        Permissions { accepts_splits: true, ..Permissions::PROTECTED }
+    } else if pinned(id) {
+        // The Color and Layers cards are the document's main inspectors: moving them is a dock
+        // rearrangement inside this window, never an OS window of their own. A floating window
+        // costs the canvas a separate viewport and made painting visibly stutter.
+        Permissions { floatable: false, ..Permissions::default() }
+    } else {
+        Permissions::default()
+    }
+}
+
+/// Panels that may move between docks but must never leave the main window. Their tab groups
+/// inherit the rule: craft-ui checks every member before floating a group or its window.
+fn pinned(id: &str) -> bool {
+    matches!(id, "color" | "layers")
 }
 
 /// The width of the dock column in a layout built from the native dock.
@@ -303,6 +318,33 @@ fn docked(layout: &Layout<String>) -> Layout<String> {
     Layout { root: layout.root.clone(), floating: Vec::new() }
 }
 
+/// A saved layout can predate the pin (or be written by an older build): put any window holding
+/// a pinned panel back into a dock. `dock_back` uses the saved return place when it still exists;
+/// otherwise the window joins the first docked group, or a split beside the canvas.
+fn dock_pinned_floats(workspace: &mut Workspace, returns: &Returns) {
+    let was_locked = workspace.locked;
+    workspace.locked = false;
+    loop {
+        let panel = workspace.layout.floating.iter().flat_map(|window| window.panels()).find(|panel| pinned(panel)).cloned();
+        let Some(panel) = panel else { break };
+        if dock_back(workspace, returns, &panel).unwrap_or(false) {
+            continue;
+        }
+        let anchor = root_groups(&workspace.layout).into_iter().flatten().find(|panel| !pinned(panel));
+        let to = match anchor {
+            Some(anchor) => Target::At { anchor, placement: Placement::Tab { before: None } },
+            None => Target::At { anchor: CANVAS.to_owned(), placement: Placement::Split(Zone::Right) },
+        };
+        let before = workspace.layout.floating.len();
+        if workspace.apply(Action::MoveWindow { panel, to }, permissions).is_err()
+            || workspace.layout.floating.len() >= before
+        {
+            break;
+        }
+    }
+    workspace.locked = was_locked;
+}
+
 pub(crate) fn normalize(raw: &str) -> Option<&'static str> {
     PANELS.iter().find(|(id, label, _)| id.eq_ignore_ascii_case(raw.trim()) || label.eq_ignore_ascii_case(raw.trim())).map(|p| p.0)
 }
@@ -331,6 +373,7 @@ pub(crate) fn load(saved: &Value) -> Option<(Workspace, Returns)> {
     workspace.layout = beside_canvas(workspace.layout);
     workspace.saved = workspace.saved.map(beside_canvas);
     let mut returns: Returns = saved.get("dockingReturns").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    dock_pinned_floats(&mut workspace, &returns);
     returns.retain(|panel, at| registered(panel) && at.floating.is_none() && floats(&workspace.layout, panel));
     valid_workspace(&workspace).then_some((workspace, returns))
 }
@@ -606,6 +649,11 @@ fn run(app: &mut PhotocraftApp, command: DockCommand<String>) -> Result<Value, S
             workspace.locked = on;
         }
         return Ok(json!({"locked": on}));
+    }
+    if command_panel(&command).is_some_and(|panel| pinned(panel))
+        && matches!(&command, DockCommand::Float { .. } | DockCommand::Window { .. })
+    {
+        return Err("the Color and Layers panels move inside the main window only".into());
     }
     let mut workspace = workspace_of(app)?;
     let mut returns = app.ui.docking_returns.clone();
@@ -937,7 +985,7 @@ pub(crate) fn native_viewports(app: &PhotocraftApp, ctx: &egui::Context) -> Vec<
             .layout
             .floating
             .iter()
-            .filter(|window| window.id != PROPERTIES_WINDOW)
+            .filter(|window| window.id != PROPERTIES_WINDOW && !window.panels().any(|panel| pinned(panel)))
             .map(|window| craft_ui::docking::DockArea::<String>::window_viewport(area_id(), window.id))
             .collect();
     }
@@ -1707,7 +1755,7 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
         id != "color"
     }
     fn allow_native(&self, id: &String) -> bool {
-        !self.card.contains(id)
+        !self.card.contains(id) && !pinned(id)
     }
     /// craft-ui leaves a split's gap to the host, and the window's own clear colour is black: left
     /// unpainted, the gap read as an extra dark line between the canvas and the dock column. The
@@ -1733,6 +1781,7 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
         let t = crate::theme::Tokens::get(ui.ctx());
         let collapsed = panels.iter().all(|id| self.collapsed.contains(id));
         let locked = self.app.session.prefs().workspace_locked;
+        let pinned_group = panels.iter().any(|id| pinned(id));
         // The reference application's grip: a short bar beside ⋯ that drags the whole group (and
         // floats it when dragged onto the canvas). It is drawn here; the drag itself is craft-ui's.
         let height = ui.available_height().min(28.0);
@@ -1754,7 +1803,7 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
                 self.commands.push(("window.panel.group", json!({"panel":active,"operation":if collapsed {"expand"} else {"collapse"}})));
                 ui.close();
             }
-            if ui.add_enabled(!locked, egui::Button::new(if floating { tl!("Dock Panel") } else { tl!("Float Panel") })).clicked() {
+            if ui.add_enabled(!locked && (floating || !pinned_group), egui::Button::new(if floating { tl!("Dock Panel") } else { tl!("Float Panel") })).clicked() {
                 self.commands.push((if floating { "window.panel.dock" } else { "window.panel.float" }, json!({"panel":active})));
                 ui.close();
             }

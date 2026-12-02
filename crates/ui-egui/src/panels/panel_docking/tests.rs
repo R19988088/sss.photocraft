@@ -6,6 +6,14 @@ fn app() -> PhotocraftApp {
     PhotocraftApp::new(photocraft_engine::Session::new(), Default::default())
 }
 
+/// A floating layout fixture for renderer tests. The product commands refuse to float a pinned
+/// card, so this bypasses them; the window still has no native viewport (`allow_native`).
+fn float_fixture(app: &mut PhotocraftApp, panel: &str, rect: [f32; 4]) {
+    let mut workspace = workspace_of(app).expect("a workspace");
+    workspace.apply(Action::Float { panel: panel.to_owned(), rect }, |_| Permissions::default()).expect("float fixture");
+    commit(app, workspace, app.ui.docking_returns.clone());
+}
+
 fn lay(app: &PhotocraftApp) -> &Layout<String> {
     &app.ui.docking.as_ref().expect("a customized workspace").layout
 }
@@ -51,6 +59,33 @@ fn panel_commands_group_split_reorder_float_and_restore_without_duplicate_owners
     let restored: crate::state::UiState = serde_json::from_value(saved).unwrap();
     assert_eq!(restored.docking, app.ui.docking);
     assert_eq!(restored.docking_returns, app.ui.docking_returns);
+}
+
+#[test]
+fn color_and_layers_only_move_inside_the_main_window() {
+    let mut app = app();
+    // The first docking operation turns the native dock into a customized workspace.
+    app.run("window.panel.move", json!({"panel": "swatches", "anchor": "layers", "zone": "top"})).unwrap();
+    for panel in ["color", "layers"] {
+        let error = app.run("window.panel.float", json!({"panel": panel})).expect_err("the panel is pinned");
+        assert!(error.contains("main window only"), "{error}");
+        assert!(!lay(&app).floating.iter().any(|window| window.contains(&panel.to_owned())), "{panel} must stay docked");
+    }
+    assert!(!permissions(&"color".to_owned()).floatable);
+    assert!(!permissions(&"layers".to_owned()).floatable);
+    assert!(permissions(&"swatches".to_owned()).floatable, "the rest of the Color group keeps its float");
+}
+
+#[test]
+fn docked_floats_with_a_pinned_panel_return_to_the_dock() {
+    let mut app = app();
+    let mut workspace = legacy_workspace(&app);
+    let rect = [40.0, 50.0, 330.0, 410.0];
+    workspace.apply(Action::Float { panel: "color".to_owned(), rect }, |_| Permissions::default()).expect("float color");
+    assert!(workspace.layout.floating.iter().any(|window| window.contains(&"color".to_owned())));
+    dock_pinned_floats(&mut workspace, &Returns::new());
+    assert!(workspace.layout.floating.iter().all(|window| !window.contains(&"color".to_owned())));
+    assert!(workspace.layout.contains(&"color".to_owned()));
 }
 
 #[test]
@@ -240,23 +275,34 @@ fn a_panel_never_laid_out_opens_in_its_default_group_and_side() {
 fn a_tab_dropped_on_the_canvas_floats_there_and_redocks() {
     let mut h = harness(app(), vec2(1280.0, 800.0));
     let canvas = canvas_rect(&h);
-    let source = tab_rect(&h, "layers").center();
+    let source = tab_rect(&h, "properties").center();
     let target = egui::pos2(canvas.left() + canvas.width() / 6.0, canvas.center().y);
     drag(&mut h, source, target);
     let layout = lay(h.state());
     assert!(valid(layout));
-    assert!(!canvas_side(layout).contains(&"layers".to_string()) && !in_dock_column(layout, "layers"), "{layout:?}");
-    assert!(layout.floating.iter().any(|window| window.panels().eq(["layers".to_string()].iter())), "{layout:?}");
-    assert!(tab_rect(&h, "layers").expand(4.0).contains(target), "the tab stays under the pointer");
+    assert!(!canvas_side(layout).contains(&"properties".to_string()) && !in_dock_column(layout, "properties"), "{layout:?}");
+    assert!(layout.floating.iter().any(|window| window.panels().eq(["properties".to_string()].iter())), "{layout:?}");
+    assert!(tab_rect(&h, "properties").expand(4.0).contains(target), "the tab stays under the pointer");
 
-    let source = tab_rect(&h, "layers").center();
-    let destination = tab_rect(&h, "properties").center();
+    let source = tab_rect(&h, "properties").center();
+    let destination = tab_rect(&h, "layers").center();
     drag(&mut h, source, destination);
     let layout = lay(h.state());
-    let mut members = group_members(layout, "layers");
-    members.sort();
-    assert_eq!(members, ["adjustments", "layers", "properties"]);
-    assert!(in_dock_column(layout, "layers") && valid(layout));
+    assert!(in_dock_column(layout, "properties") && valid(layout), "{layout:?}");
+}
+
+#[test]
+fn layers_tab_dropped_on_the_canvas_stays_in_the_main_window() {
+    let mut app = app();
+    app.run("window.panel.move", json!({"panel": "swatches", "anchor": "layers", "zone": "top"})).unwrap();
+    let mut h = harness(app, vec2(1280.0, 800.0));
+    let canvas = canvas_rect(&h);
+    let source = tab_rect(&h, "layers").center();
+    let target = egui::pos2(canvas.left() + canvas.width() / 6.0, canvas.center().y);
+    drag(&mut h, source, target);
+    let layout = lay(h.state());
+    assert!(in_dock_column(layout, "layers"), "{layout:?}");
+    assert!(layout.floating.iter().all(|window| !window.contains(&"layers".to_owned())), "{layout:?}");
 }
 
 #[test]
@@ -751,7 +797,7 @@ fn explicit_reveal_activates_existing_tab_and_expands_custom_group() {
 #[test]
 fn c2_color_field_and_hue_strip_keep_their_proportions_in_a_tall_group() {
     let mut app = app();
-    app.run("window.panel.float", json!({"panel":"color","x":40,"y":60,"width":320,"height":560})).unwrap();
+    float_fixture(&mut app, "color", [40.0, 60.0, 320.0, 560.0]);
     assert!(app.ui.docking.is_some());
     let h = harness(app, vec2(1280.0, 800.0));
     let drags: Vec<egui::Rect> =
@@ -847,27 +893,27 @@ fn customized_panel_menus_and_rail_remain_reachable_after_float_and_restore() {
     assert!(menu.query_all_by_label("New Swatch…").count() > 0);
 }
 
-/// A floated Color panel's menu still picks its mode (#6000): the shared docking renderer has
-/// its own panel menu, separate from the legacy dock's.
+/// The Color panel's menu still picks its mode (#6000) in the main window; the card is pinned
+/// there, so this is the menu path that exists.
 #[test]
-fn floated_color_panel_menu_offers_the_mode_picker() {
-    let mut app = app();
-    app.run("window.panel.float", json!({"panel":"color","x":20,"y":40})).unwrap();
-    let mut h = harness(app, vec2(1280.0, 800.0));
-    let floating = floating_rect(&h, "color");
-    let button = h.query_all_by_label("Panel menu").find(|node| floating.contains_rect(node.rect())).unwrap().rect().center();
-    h.hover_at(button);
-    for pressed in [true, false] {
-        h.event(Event::PointerButton { pos: button, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-        h.run_steps(1);
-    }
-    h.run_steps(2);
-    // The floating panel's menu lists Photoshop's faces like the docked one, C2 checked first.
-    assert!(h.query_all_by_label("✔ C2 Color").count() > 0);
-    assert!(h.query_all_by_label("   HSB Sliders").count() > 0);
-    h.get_by_label("   HSB Sliders").click();
-    h.run_steps(2);
-    assert!(h.state().ui.color_panel.hsb_strip);
+fn color_panel_menu_offers_the_mode_picker() {
+    let mut ready = false;
+    let mut menu = Harness::builder().build_ui_state(
+        move |ui, app: &mut PhotocraftApp| {
+            if !ready {
+                PhotocraftApp::setup_context(ui.ctx(), crate::theme::ThemeKind::ProMedium);
+                ready = true;
+            }
+            panel_menu(app, ui, "color");
+        },
+        app(),
+    );
+    menu.run_steps(2);
+    assert!(menu.query_all_by_label("✔ C2 Color").count() > 0);
+    assert!(menu.query_all_by_label("   HSB Sliders").count() > 0);
+    menu.get_by_label("   HSB Sliders").click();
+    menu.run_steps(2);
+    assert!(menu.state().ui.color_panel.hsb_strip);
 }
 
 #[test]
