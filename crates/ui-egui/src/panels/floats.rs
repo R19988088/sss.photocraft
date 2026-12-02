@@ -13,14 +13,11 @@
 
 use egui::{Rect, UiBuilder, pos2, vec2};
 
+use super::panel_docking::{FLOAT_SHADOW_MARGIN, float_shadow, float_stroke};
 use super::{PhotocraftApp, Tokens, dock, options_bar};
 
 /// The strip along an edge a palette is carried by, in points.
 const GRIP: f32 = 13.0;
-
-/// How far a palette's shadow reaches past its edge, in points: small, the way a card lies on the
-/// canvas — not the frame's own shadow of the window system.
-const SHADOW_BLUR: u8 = 6;
 
 /// Which edge a palette carries its handle on.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,7 +48,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, body_rect: Rect) {
     app.ui.panels.dock_float = None;
     app.ui.panels.toolbar_float = None;
     ensure(app, frame_rect);
-    let bounds = frame_rect.shrink(4.0);
+    let bounds = frame_rect.shrink(FLOAT_SHADOW_MARGIN);
 
     // The tool rail: one column of the panels that are not on screen — its way of bringing one
     // up — as wide as the dock's own rail and as tall as the icons drawn in it.
@@ -128,7 +125,7 @@ fn palette(
     let ctx = ui.ctx().clone();
     let t = Tokens::get(&ctx);
     let id = egui::Id::new((salt, "palette"));
-    let bounds = frame_rect.shrink(4.0);
+    let bounds = frame_rect.shrink(FLOAT_SHADOW_MARGIN);
     // A palette is as large as the window lets it be: never wider than the surface it lies on.
     let mut size = vec2(place[2], place[3]);
     size.x = size.x.min(bounds.width());
@@ -138,14 +135,9 @@ fn palette(
 
     // The same layer and the same pass as the docked panels: a palette is the same panel in another
     // place, not another window and not another layer.
-    let shadow = egui::epaint::Shadow {
-        offset: [0, 2],
-        blur: SHADOW_BLUR,
-        spread: 0,
-        color: egui::Color32::from_black_alpha(60),
-    };
-    ui.painter().add(shadow.as_shape(rect, 8));
-    ui.painter().rect_filled(rect, 8, t.chrome);
+    ui.painter().add(float_shadow(&t).as_shape(rect, 4));
+    ui.painter().rect_filled(rect, 4, t.chrome);
+    ui.painter().rect_stroke(rect, 4, float_stroke(&t), egui::StrokeKind::Inside);
 
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
     // A palette's content stays on its card: nothing of it paints past the rounded edge.
@@ -156,7 +148,7 @@ fn palette(
         Handle::Top => Rect::from_min_size(full.min, vec2(full.width(), GRIP)),
     };
     // A strip of the card's own colour with three dots, the palette's own pattern.
-    child.painter().rect_filled(grip.shrink(2.0), 3, t.card);
+    child.painter().rect_filled(grip.shrink(2.0), 3, t.dock);
     for n in 0..3 {
         let at = match handle {
             Handle::Left => pos2(grip.center().x, grip.center().y + (n as f32 - 1.0) * 5.0),

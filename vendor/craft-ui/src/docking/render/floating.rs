@@ -155,7 +155,11 @@ impl<P: Clone + Eq + Hash + Debug + Send + Sync + 'static> Renderer<'_, P> {
         let movable = window.panels().all(|p| self.permissions(p).movable);
         let closable = self.style.close_button && window.panels().all(|p| self.permissions(p).closable);
         let (move_label, close_label) = (self.style.move_window_label.clone(), self.style.close_window_label.clone());
+        let minimize_label = self.style.minimize_label.clone();
         let mut bar = TitleBar::new(self.id.with(("move-group", Some(first))), &move_label).movable(movable);
+        if !window.minimized {
+            bar = bar.minimize(&minimize_label);
+        }
         if closable {
             bar = bar.close(&close_label);
         }
@@ -187,6 +191,12 @@ impl<P: Clone + Eq + Hash + Debug + Send + Sync + 'static> Renderer<'_, P> {
         }
         if response.bar.double_clicked() {
             self.output.actions.push(Action::SetMinimized { panel: first.clone(), minimized: !window.minimized });
+        }
+        if let Some(minimize) = response.minimize {
+            self.register_interaction(ui.ctx(), minimize.id);
+            if minimize.clicked() {
+                self.output.actions.push(Action::SetMinimized { panel: first.clone(), minimized: true });
+            }
         }
         if let Some(close) = response.close {
             self.register_interaction(ui.ctx(), close.id);

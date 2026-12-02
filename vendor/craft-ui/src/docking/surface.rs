@@ -50,6 +50,12 @@ pub struct DockStyle {
     pub min_tab_width: f32,
     /// Painted under every floating window, so it stays opaque when the panel colors are not.
     pub floating_background: Color32,
+    /// Title bar of every floating window: darker than [`Self::floating_background`], as a panel's
+    /// own top strip is.
+    pub floating_title_background: Color32,
+    /// Soft edge under every floating window, drawn by the frame itself so its size follows the
+    /// card after the frame's own minimum-size clamp.
+    pub floating_shadow: egui::epaint::Shadow,
     pub floating_stroke: Stroke,
     /// Painted over a native floating window while [`DockArea::input_blocked`] is on.
     pub blocked_dim: Color32,
@@ -202,6 +208,8 @@ impl DockStyle {
             move_group_to_label: "Move Group To".into(),
             drag_bar_width: 40.0,
             floating_background: visuals.window_fill,
+            floating_title_background: visuals.extreme_bg_color,
+            floating_shadow: visuals.window_shadow,
             floating_stroke: visuals.window_stroke,
             blocked_dim: visuals.panel_fill.gamma_multiply(0.6),
             title_height: super::chrome::TITLE_HEIGHT,

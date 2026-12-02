@@ -75,8 +75,11 @@ impl<P: Clone + Eq + Hash + Debug + Send + Sync + 'static> Renderer<'_, P> {
         }
         let movable = panels.iter().all(|p| self.permissions(p).movable);
         let strip = Rect::from_min_max(rect.min, pos2(rect.right(), (rect.top() + self.style.tab_height).min(rect.bottom())));
-        ui.painter().rect_filled(strip, 0.0, self.style.tab_background);
         let floating = matches!(kind, GroupKind::Floating { .. });
+        // A floating title strip continues the window's dark bar; a docked one uses the dock's
+        // own tab strip so its seam with the column stays visible.
+        let strip_fill = if floating { self.style.floating_title_background } else { self.style.tab_background };
+        ui.painter().rect_filled(strip, 0.0, strip_fill);
         // Laid out left to right, then mirrored in a right-to-left layout: tabs from the right
         // edge, the header (the host's ≡) at the left.
         let mirror = |r: Rect| {

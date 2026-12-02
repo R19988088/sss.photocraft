@@ -70,6 +70,25 @@ const FLOAT_AREA: egui::Rect = egui::Rect::from_min_max(egui::pos2(376.0, 116.0)
 const GROUP_HEADER_WIDTH: f32 = 52.0;
 const FLOAT_SIZE: egui::Vec2 = egui::vec2(300.0, 400.0);
 
+/// Room a floating card leaves for its shadow on every edge. A card clamped to the edge of the
+/// editor would show only the shadow's inner half; keeping this much space makes the whole soft
+/// edge visible, as a window floating over the canvas.
+pub(crate) const FLOAT_SHADOW_MARGIN: f32 = 24.0;
+
+/// The one shadow every floating card uses: a soft, neutral edge a few points around the card,
+/// like a palette lying on the canvas, never a hard black band cut off by the window.
+pub(crate) fn float_shadow(t: &crate::theme::Tokens) -> egui::epaint::Shadow {
+    let alpha = if t.kind.is_dark() { 48 } else { 36 };
+    egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: egui::Color32::from_black_alpha(alpha) }
+}
+
+/// The hairline around a floating card. It is darker than the card, the way the reference's
+/// `#535353` face sits inside a `#383838` edge; on light themes the theme's own dark border.
+pub(crate) fn float_stroke(t: &crate::theme::Tokens) -> egui::Stroke {
+    let color = if t.kind.is_dark() { t.card.gamma_multiply(0.68) } else { t.card_border };
+    egui::Stroke::new(1.0, color)
+}
+
 fn area_id() -> egui::Id {
     egui::Id::unique("photocraft-panel-docking")
 }
@@ -681,7 +700,7 @@ fn run(app: &mut PhotocraftApp, command: DockCommand<String>) -> Result<Value, S
     if let Some(panel) = panel.as_ref().filter(|_| !closes(&command)) {
         ensure(app, &mut workspace, panel)?;
     }
-    let space = FloatSpace::new(FLOAT_AREA);
+    let space = FloatSpace::new(FLOAT_AREA.shrink(FLOAT_SHADOW_MARGIN));
     let rtl = crate::direction::is_rtl();
     let closed = match &command {
         DockCommand::Dock { panel, anchor: None, side: None, zone: None, group: false, column: false, .. } if dock_back(&mut workspace, &returns, panel)? => {
@@ -878,6 +897,12 @@ fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
     style.title_bar_docks = true;
     style.min_pane = 0.0;
     style.background = t.card;
+    // A floating card reads as the same Photoshop panel as the docked one: #535 body and a #424
+    // title bar, with a light hairline edge instead of the dock's dark seam.
+    style.floating_background = t.card;
+    style.floating_title_background = t.dock;
+    style.floating_shadow = float_shadow(&t);
+    style.floating_stroke = float_stroke(&t);
     // Studio themes leave the strip transparent over the dock's card; a floating group has no
     // card behind it, so the canvas showed through its titles (#4509).
     style.tab_background = if t.tab_strip.a() == 0 { t.card } else { t.tab_strip };
@@ -900,8 +925,10 @@ fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
     let color_min = (app.ui.dock_tabs.color == 0).then(|| app.ui.color_panel.natural_height).filter(|h| *h > 0.0);
     let mut dock = craft_ui::docking::DockArea::new(area)
         .locked(locked)
+        .native_windows(false)
         .auto_collapse_iconic(app.session.prefs().workspace.auto_collapse_icon_panels)
-        .input_blocked(modal_open(app, ui.ctx()));
+        .input_blocked(modal_open(app, ui.ctx()))
+        .float_bounds(ui.ctx().content_rect().shrink(FLOAT_SHADOW_MARGIN));
     if let Some(panel) = &reveal {
         dock = dock.raise_panel(panel.clone());
     }
@@ -911,8 +938,6 @@ fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
     }
     let mut commands = Vec::new();
     let strip = style.tab_height;
-    // The floating groups' shadows go under the frame `craft_ui` draws for them.
-    floating_shadows(app, ui.ctx());
     let card: std::collections::HashSet<String> =
         layout.floating.iter().filter(|window| window.id == PROPERTIES_WINDOW).flat_map(|window| window.panels().cloned()).collect();
     record::clear_bodies(ui.ctx());
@@ -1291,34 +1316,6 @@ pub(crate) mod record {
     /// Outside tests nothing is noted.
     #[cfg(not(test))]
     pub(crate) fn dock_panel_rect(_: &egui::Context, _: egui::Rect) {}
-}
-
-/// Screen rects of the in-window floating panel groups, in the order the layout lists them.
-/// Their drop shadows are drawn by the app: `craft_ui::docking::FloatingFrame` fills the window
-/// but paints no shadow, so a floating group would sit flat on the canvas.
-fn floating_rects(app: &PhotocraftApp) -> Vec<egui::Rect> {
-    let layout = app.ui.docking.as_ref().map_or_else(|| legacy(app), |workspace| workspace.layout.clone());
-    layout
-        .floating
-        .iter()
-        .filter_map(|window| {
-            let [x, y, w, h] = window.rect;
-            (w > 0.0 && h > 0.0).then(|| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)))
-        })
-        .collect()
-}
-
-/// Draw the floating groups' drop shadows under their windows, in the same layer the
-/// `craft_ui` frame draws them (inside that frame's paint index this is already the pass
-/// before its own `rect_filled`).
-pub(crate) fn floating_shadows(app: &PhotocraftApp, ctx: &egui::Context) {
-    let t = crate::theme::Tokens::get(ctx);
-    for rect in floating_rects(app) {
-        let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique(("floating-shadow", rect.min.x as i32, rect.min.y as i32)));
-        let painter = ctx.layer_painter(layer);
-        let shadow = egui::Shadow { offset: [0, 3], blur: 9, spread: 0, color: t.shadow.linear_multiply(0.30) };
-        painter.add(shadow.as_shape(rect, 0));
-    }
 }
 
 /// Where tests find panels and docking controls as drawn last frame.

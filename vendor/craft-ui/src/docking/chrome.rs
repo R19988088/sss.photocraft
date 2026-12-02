@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use egui::{
-    Color32, Context, FontId, Galley, Id, Key, LayerId, Order, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetText, pos2, vec2,
+    Color32, Context, FontId, Galley, Id, Key, LayerId, Order, Pos2, Rect, Response, Sense, Shadow, Stroke, StrokeKind, Ui, Vec2, WidgetText, pos2, vec2,
 };
 
 use super::{DockStyle, PanelLimits, resize::AnchoredResize};
@@ -28,6 +28,8 @@ pub struct ChromeStyle {
     /// Painted under the contents, so the window stays opaque when the contents are not.
     pub background: Color32,
     pub stroke: Stroke,
+    /// Soft edge under the whole frame, not just under its opaque fill.
+    pub shadow: Shadow,
     pub title_background: Color32,
     pub text: Color32,
     pub weak_text: Color32,
@@ -50,6 +52,7 @@ impl ChromeStyle {
         Self {
             background: visuals.window_fill,
             stroke: visuals.window_stroke,
+            shadow: visuals.window_shadow,
             title_background: visuals.extreme_bg_color,
             text: visuals.text_color(),
             weak_text: visuals.weak_text_color(),
@@ -64,7 +67,8 @@ impl ChromeStyle {
         Self {
             background: style.floating_background,
             stroke: style.floating_stroke,
-            title_background: style.tab_background,
+            shadow: style.floating_shadow,
+            title_background: style.floating_title_background,
             text: style.text,
             weak_text: style.inactive_text,
             accent: style.accent,
@@ -203,6 +207,9 @@ impl<'a> FloatingFrame<'a> {
     pub fn show<R>(self, ctx: &Context, style: &ChromeStyle, add_contents: impl FnOnce(&mut Ui, Rect) -> R) -> FrameResponse<R> {
         let bounds = self.bounds.unwrap_or_else(|| ctx.content_rect());
         let rect = clamp(self.rect, bounds);
+        // Under the frame's own shapes on the same layer: a layer painter is clipped to the
+        // viewport, so the soft edge can extend past the card instead of being cut at its rect.
+        ctx.layer_painter(Self::layer(self.id)).add(style.shadow.as_shape(rect, 0.0));
         let area = egui::Area::new(self.id)
             .fade_in(false)
             .order(Order::Middle)
@@ -222,7 +229,7 @@ impl<'a> FloatingFrame<'a> {
                 rect
             };
             let inner = add_contents(ui, contents);
-            ui.painter().rect_stroke(rect, 0.0, style.stroke, StrokeKind::Outside);
+            ui.painter().rect_stroke(rect, 0.0, style.stroke, StrokeKind::Inside);
             let (resized, resize_started, handles) = if self.resizable { self.handles(ui, rect, bounds, style) } else { (None, None, Vec::new()) };
             FrameResponse { inner, rect, layer: Self::layer(self.id), resized, resize_started, handles }
         });
@@ -362,6 +369,7 @@ pub struct TitleBar<'a> {
     move_label: &'a str,
     title: Option<WidgetText>,
     menu: Option<&'a str>,
+    minimize: Option<&'a str>,
     close: Option<&'a str>,
     /// The ×'s hit area and glyph, where the caller places them.
     close_at: Option<(Rect, Rect)>,
@@ -373,6 +381,7 @@ pub struct TitleResponse {
     /// Drag to move; double-click is the caller's (docking minimizes every group).
     pub bar: Response,
     pub menu: Option<Response>,
+    pub minimize: Option<Response>,
     pub close: Option<Response>,
 }
 
@@ -380,7 +389,7 @@ impl<'a> TitleBar<'a> {
     /// `id` is the bar's own; the buttons use `id.with("menu")` and `id.with("close")`.
     /// `move_label` names the bar for accessibility.
     pub fn new(id: Id, move_label: &'a str) -> Self {
-        Self { id, move_label, title: None, menu: None, close: None, close_at: None, movable: true }
+        Self { id, move_label, title: None, menu: None, minimize: None, close: None, close_at: None, movable: true }
     }
 
     /// Text at the leading edge, cut with '…' to fit.
@@ -392,6 +401,12 @@ impl<'a> TitleBar<'a> {
     /// Show a ▾ button with this accessibility label.
     pub fn menu(mut self, label: &'a str) -> Self {
         self.menu = Some(label);
+        self
+    }
+
+    /// Show a « button with this accessibility label; it sits left of the ×.
+    pub fn minimize(mut self, label: &'a str) -> Self {
+        self.minimize = Some(label);
         self
     }
 
@@ -440,11 +455,15 @@ impl<'a> TitleBar<'a> {
             Some((hit, _)) => mirror(hit),
             None => Rect::from_center_size(pos2(rect.right() - 10.0, rect.center().y), vec2(side, side)),
         });
-        let menu_right = close_rect.map_or(rect.right() - 3.0, |close| close.left() - 2.0);
+        let minimize_right = close_rect.map_or(rect.right() - 10.0, |close| close.left() - 2.0);
+        let minimize_rect = self
+            .minimize
+            .map(|_| Rect::from_center_size(pos2(minimize_right - side * 0.5, rect.center().y), vec2(side, side)));
+        let menu_right = minimize_rect.map_or(close_rect.map_or(rect.right() - 3.0, |close| close.left() - 2.0), |minimize| minimize.left() - 2.0);
         let menu_rect = self.menu.map(|_| Rect::from_min_max(pos2(menu_right - side, rect.top()), pos2(menu_right, rect.bottom())));
-        let buttons = menu_rect.or(close_rect).map_or(rect.right(), |r| r.left());
+        let buttons = menu_rect.or(minimize_rect).or(close_rect).map_or(rect.right(), |r| r.left());
         let bar_rect = mirror(Rect::from_min_max(rect.min, pos2(buttons.max(rect.left()), rect.bottom())));
-        let (close_rect, menu_rect) = (close_rect.map(mirror), menu_rect.map(mirror));
+        let (close_rect, minimize_rect, menu_rect) = (close_rect.map(mirror), minimize_rect.map(mirror), menu_rect.map(mirror));
         let bar = ui.interact(bar_rect, self.id, Sense::click_and_drag());
         let bar = if self.movable { bar.on_hover_cursor(egui::CursorIcon::Grab) } else { bar };
         bar.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), self.move_label));
@@ -468,6 +487,16 @@ impl<'a> TitleBar<'a> {
             painter.add(egui::Shape::convex_polygon(vec![c + vec2(-3.5, -1.5), c + vec2(3.5, -1.5), c + vec2(0.0, 2.5)], stroke.color, Stroke::NONE));
             response
         });
+        let minimize = minimize_rect.zip(self.minimize).map(|(minimize_rect, label)| {
+            let (response, stroke) = button(ui, minimize_rect, "minimize", label);
+            let c = minimize_rect.center();
+            // A double chevron pointing to the leading edge: the panel folds back into its dock.
+            painter.line_segment([c + vec2(-3.0, -3.0), c + vec2(-1.0, 0.0)], stroke);
+            painter.line_segment([c + vec2(-1.0, 0.0), c + vec2(-3.0, 3.0)], stroke);
+            painter.line_segment([c + vec2(0.5, -3.0), c + vec2(2.5, 0.0)], stroke);
+            painter.line_segment([c + vec2(2.5, 0.0), c + vec2(0.5, 3.0)], stroke);
+            response
+        });
         let close = close_rect.zip(self.close).map(|(close_rect, label)| {
             let (response, stroke) = button(ui, close_rect, "close", label);
             let r = self.close_at.map_or_else(|| Rect::from_center_size(close_rect.center(), Vec2::splat((side * 0.5).max(4.0))), |(_, glyph)| glyph);
@@ -475,7 +504,7 @@ impl<'a> TitleBar<'a> {
             painter.line_segment([r.right_top(), r.left_bottom()], stroke);
             response
         });
-        TitleResponse { bar, menu, close }
+        TitleResponse { bar, menu, minimize, close }
     }
 }
 
