@@ -887,18 +887,37 @@ pub fn feather_reach(radius: f32) -> usize {
     crate::selection_blur::feather_reach(radius)
 }
 
+/// How a closed outline decides which side is inside. Even-odd alternates on every crossing
+/// (C3's interlace 柳叶笔); NonZero keeps every region whose winding number is not zero (C3's
+/// expand 柳叶笔).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillRule {
+    EvenOdd,
+    NonZero,
+}
+
 /// Anti-aliased polygon (even-odd) coverage over `area`: exact horizontal
 /// coverage, 4 sub-rows per pixel row (or 1 when not anti-aliased). Bands of
 /// rows are filled in parallel, and each sub-row tests only the edges that
 /// cross it (an active edge list over the edges sorted by their top).
 pub fn polygon(points: &[(f32, f32)], area: Rect, anti_alias: bool) -> Vec<f32> {
-    polygon_window(points, area, area, anti_alias)
+    polygon_rule(points, area, anti_alias, FillRule::EvenOdd)
+}
+
+/// [`polygon`] with an explicit fill rule.
+pub fn polygon_rule(points: &[(f32, f32)], area: Rect, anti_alias: bool, rule: FillRule) -> Vec<f32> {
+    polygon_window_rule(points, area, area, anti_alias, rule)
 }
 
 /// Rasterizes only `window` intersected with `canvas`, retaining the coordinate arithmetic of
 /// [`polygon`] over the whole canvas. Keeping that origin avoids rounding changes in fractional
 /// edge coverage when a feathered lasso uses a smaller working mask.
 pub fn polygon_window(points: &[(f32, f32)], canvas: Rect, window: Rect, anti_alias: bool) -> Vec<f32> {
+    polygon_window_rule(points, canvas, window, anti_alias, FillRule::EvenOdd)
+}
+
+/// [`polygon_window`] with an explicit fill rule.
+pub fn polygon_window_rule(points: &[(f32, f32)], canvas: Rect, window: Rect, anti_alias: bool, rule: FillRule) -> Vec<f32> {
     let area = window.intersect(&canvas);
     let (w, h) = (area.width() as usize, area.height() as usize);
     let mut m = vec![0.0f32; w * h];
@@ -910,27 +929,46 @@ pub fn polygon_window(points: &[(f32, f32)], canvas: Rect, window: Rect, anti_al
     let dy = (i64::from(area.y0) - i64::from(canvas.y0)) as usize;
     let sample_y = |py: usize, s: usize| canvas.y0 as f32 + (dy + py) as f32 + (s as f32 + 0.5) / sub as f32;
     // A sub-row at y crosses the edge a→b iff top <= y < bottom; horizontal and NaN edges
-    // never cross one.
+    // never cross one. `dir` is the crossing's winding direction (+1 downward, -1 upward).
     struct Edge {
         top: f32,
         bottom: f32,
         a: (f32, f32),
         b: (f32, f32),
+        dir: f32,
     }
     let mut edges: Vec<Edge> = points
         .iter()
         .zip(points.iter().cycle().skip(1))
         .filter_map(|(&a, &b)| {
             if a.1 < b.1 {
-                Some(Edge { top: a.1, bottom: b.1, a, b })
+                Some(Edge { top: a.1, bottom: b.1, a, b, dir: 1.0 })
             } else if b.1 < a.1 {
-                Some(Edge { top: b.1, bottom: a.1, a, b })
+                Some(Edge { top: b.1, bottom: a.1, a, b, dir: -1.0 })
             } else {
                 None
             }
         })
         .collect();
     edges.sort_by(|p, q| p.top.total_cmp(&q.top));
+    // Adds one horizontal coverage span to a row. `x0`/`x1` are canvas coordinates.
+    fn add_span(row: &mut [f32], x0: f32, x1: f32, dx: usize, w: usize, canvas_x0: f32, anti_alias: bool, sub: usize) {
+        let (x0, x1) = ((x0 - canvas_x0).max(0.0), (x1 - canvas_x0).min(w as f32));
+        if x1 <= x0 {
+            return;
+        }
+        let (c0, c1) = ((x0.floor() as usize).saturating_sub(dx), (x1.ceil() as usize).saturating_sub(dx).min(w));
+        for (cx, v) in row.iter_mut().enumerate().take(c1).skip(c0) {
+            let cx = cx + dx;
+            let cov = if anti_alias {
+                ((cx + 1) as f32).min(x1) - (cx as f32).max(x0)
+            } else {
+                let c = cx as f32 + 0.5;
+                if c >= x0 && c < x1 { 1.0 } else { 0.0 }
+            };
+            *v += cov.max(0.0) / sub as f32;
+        }
+    }
     const BAND: usize = 64;
     par_rows(&mut m, w, BAND, |bi, rows| {
         let py0 = bi * BAND;
@@ -939,7 +977,7 @@ pub fn polygon_window(points: &[(f32, f32)], canvas: Rect, window: Rect, anti_al
         let band_edges = edges.get(..reach).unwrap_or_default();
         let mut pending = band_edges.iter().filter(|e| e.bottom > first).peekable();
         let mut active: Vec<&Edge> = Vec::new();
-        let mut xs: Vec<f32> = Vec::new();
+        let mut crossings: Vec<(f32, f32)> = Vec::new();
         for (r, row) in rows.chunks_exact_mut(w).enumerate() {
             for s in 0..sub {
                 // Sub-row ys never decrease, so an edge whose bottom is passed stays out.
@@ -951,24 +989,27 @@ pub fn polygon_window(points: &[(f32, f32)], canvas: Rect, window: Rect, anti_al
                 if active.is_empty() {
                     continue;
                 }
-                xs.clear();
-                xs.extend(active.iter().map(|&&Edge { a, b, .. }| a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0)));
-                xs.sort_by(|a, b| a.total_cmp(b));
-                for span in xs.as_chunks::<2>().0 {
-                    let (x0, x1) = ((span[0] - canvas.x0 as f32).max(0.0), (span[1] - canvas.x0 as f32).min(canvas.width() as f32));
-                    if x1 <= x0 {
-                        continue;
+                crossings.clear();
+                crossings.extend(active.iter().map(|&&Edge { a, b, dir, .. }| (a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0), dir)));
+                crossings.sort_by(|p, q| p.0.total_cmp(&q.0));
+                match rule {
+                    FillRule::EvenOdd => {
+                        for span in crossings.as_chunks::<2>().0 {
+                            add_span(row, span[0].0, span[1].0, dx, w, canvas.x0 as f32, anti_alias, sub);
+                        }
                     }
-                    let (c0, c1) = ((x0.floor() as usize).saturating_sub(dx), (x1.ceil() as usize).saturating_sub(dx).min(w));
-                    for (cx, v) in row.iter_mut().enumerate().take(c1).skip(c0) {
-                        let cx = cx + dx;
-                        let cov = if anti_alias {
-                            ((cx + 1) as f32).min(x1) - (cx as f32).max(x0)
-                        } else {
-                            let c = cx as f32 + 0.5;
-                            if c >= x0 && c < x1 { 1.0 } else { 0.0 }
-                        };
-                        *v += cov.max(0.0) / sub as f32;
+                    FillRule::NonZero => {
+                        let mut winding = 0.0f32;
+                        let mut start = 0.0f32;
+                        for &(x, dir) in &crossings {
+                            let before = winding;
+                            winding += dir;
+                            if before == 0.0 && winding != 0.0 {
+                                start = x;
+                            } else if before != 0.0 && winding == 0.0 {
+                                add_span(row, start, x, dx, w, canvas.x0 as f32, anti_alias, sub);
+                            }
+                        }
                     }
                 }
             }

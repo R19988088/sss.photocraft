@@ -2206,9 +2206,12 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     let border = app.session.prefs().interface.canvas_border;
     // Default-mode Crop changes its camera during input. Live painting must also process the
     // current pointer samples before preparing the image, or every dab appears a frame late.
+    // Lasso Fill is not a live stroke, but its release commits the cached mask during input:
+    // the document has to be composed after that, or the frame that drops the preview still
+    // shows the old pixels and the fill flashes in one frame later.
     // Under a dialog the image keeps its place below the dialog's own overlays (Refine Edge).
     let crop_camera = primary && crate::crop_mode::moves_image(app);
-    let paint_after_input = crop_camera || (primary && app.ui.dialogs.is_empty() && strokes_live(app.ui.tool));
+    let paint_after_input = crop_camera || (primary && app.ui.dialogs.is_empty() && (strokes_live(app.ui.tool) || app.ui.tool == Tool::LassoFill));
     let paint_input = CanvasPaintInput {
         ctx: &ctx,
         rect,
@@ -2296,7 +2299,8 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     // ⌘ held: this frame's gestures go to the Move tool (`PhotocraftApp::active_tool`). The Hand
     // and Zoom never reach `tool_event`, so only the Move needs the state machine to know.
     app.tool_override = (temporary == Some(crate::hold_keys::Temporary::Move)).then_some(Tool::Move);
-    // `~` held: a Brush or Pencil stroke that starts now erases (`tool_event`'s `Down`).
+    // `C` held: a Brush or Pencil stroke that starts now erases (`tool_event`'s `Down`); the
+    // Lasso Fill fills its outline with Clear.
     app.held_erase = crate::hold_keys::erase_held(app, &ctx);
     // Zoom direction: the temporary zoom key decides, else ⌥ (Zoom tool), held or latched in
     // Window › Modifier Keys (the way around a desktop that takes Alt+click, `alt_grab`).

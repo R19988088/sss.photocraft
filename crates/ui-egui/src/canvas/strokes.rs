@@ -597,6 +597,7 @@ pub(crate) fn freehand_tool(tool: Tool) -> bool {
             | Tool::Burn
             | Tool::Sponge
             | Tool::Lasso
+            | Tool::LassoFill
             | Tool::MagneticLasso
             | Tool::Patch
             | Tool::ContentAwareMove

@@ -505,6 +505,28 @@ fn selection_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
             widgets::checkbox(ui, &mut app.ui.tool_options.contiguous, tl!("Contiguous"));
             widgets::checkbox(ui, &mut app.ui.tool_options.sample_all.paint_bucket, tl!("All Layers"));
         }
+        Tool::LassoFill => {
+            opt_label(ui, tl!("Fill"));
+            let mut expand = u8::from(app.ui.tool_options.lasso_fill_mode == "expand");
+            if widgets::dropdown(ui, "lasso-fill-shape", tl!("Shape"), &mut expand, &[(0u8, tl!("Interlace")), (1, tl!("Expand"))], 92.0) {
+                app.ui.tool_options.lasso_fill_mode = if expand == 1 { "expand" } else { "interlace" }.into();
+            }
+            opt_label(ui, tl!("Mode"));
+            if let Some(modes) = crate::blend_keys::tool_modes(tool) {
+                let o = &mut app.ui.tool_options;
+                let current = if o.lasso_fill_clear { None } else { Some(o.lasso_fill_blend_mode) };
+                if let Some(m) = tool_mode_dropdown(ui, "lasso-fill-mode", &modes, current) {
+                    o.lasso_fill_clear = m.is_none();
+                    if let Some(m) = m {
+                        o.lasso_fill_blend_mode = m;
+                    }
+                }
+            }
+            opt_label(ui, tl!("Opacity"));
+            widgets::value_field(ui, &mut app.ui.tool_options.lasso_fill_opacity, 1.0..=100.0, "%", 62.0);
+            opt_label(ui, tl!("Color Jitter"));
+            widgets::value_field(ui, &mut app.ui.tool_options.lasso_fill_color_jitter, 0.0..=100.0, "%", 62.0);
+        }
         Tool::Gradient => {
             // Live "Gradient" (a Gradient Fill layer) or "Classic gradient" (pixels).
             let mut classic = app.ui.tool_options.gradient_classic;
@@ -664,6 +686,7 @@ fn is_selection_options_tool(tool: Tool) -> bool {
             | Tool::MagneticLasso
             | Tool::MagicWand
             | Tool::PaintBucket
+            | Tool::LassoFill
             | Tool::Gradient
             | Tool::PerspectiveCrop
             | Tool::Crop

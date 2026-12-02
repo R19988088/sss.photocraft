@@ -911,9 +911,16 @@ fn handle_escape_and_view_keys(app: &mut PhotocraftApp, ctx: &egui::Context) {
 /// first eligible tool in toolbar order. Pressing the key of the current group cycles within it.
 /// With the Shift-switch preference, only ⇧+key cycles. Returns true when a tool key was handled.
 fn select_tool_by_key(app: &mut PhotocraftApp, ctx: &egui::Context, pressed: &impl Fn(Key) -> bool) -> bool {
+    // The erase key (C, C3's transparent colour) belongs to the stroke while a stroke tool is
+    // in use: it must not also pick the Crop tool, whose default key is C. Other tool letters
+    // still switch.
+    let erase = crate::hold_keys::erases_while_held(app.ui.tool) && crate::hold_keys::erase_held(app, ctx);
     let shift_switch = app.session.prefs().tools.use_shift_key_for_tool_switch;
     for t in Tool::ALL {
         if !crate::tool_shortcuts::uses_default(app, t) {
+            continue;
+        }
+        if erase && t.key() == 'C' {
             continue;
         }
         let Some(k) = crate::spring_tools::key_of(t.key()) else { continue };

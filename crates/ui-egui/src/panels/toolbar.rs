@@ -21,7 +21,7 @@ pub(crate) fn toolbar_width(pro: bool, double: bool) -> f32 {
 pub(crate) const TOOL_SECTIONS: &[&[&[Tool]]] = &[
     // Pinned paint tools. The custom build keeps them at the top and out of Edit › Toolbar,
     // and puts the liquify group in the fourth slot so it is one click away.
-    &[&[Tool::Brush, Tool::Pencil], &[Tool::Eraser, Tool::BackgroundEraser], &[Tool::Smudge], &[Tool::Liquify, Tool::Blur, Tool::Sharpen]],
+    &[&[Tool::Brush, Tool::Pencil], &[Tool::Eraser, Tool::BackgroundEraser], &[Tool::Smudge], &[Tool::Liquify, Tool::Blur, Tool::Sharpen], &[Tool::LassoFill]],
     &[&[Tool::Move, Tool::Artboard]],
     &[
         // Selection tools share one slot: the options bar then shows every one of them at once.
