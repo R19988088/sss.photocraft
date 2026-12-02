@@ -19,8 +19,8 @@
 //!   Slice, Path Selection, shape, Pen and Type tools keep ⌘ for themselves.
 //! - With the Hand tool selected, ⌘ (Ctrl off the Mac) is Zoom In while held and ⌥ (with or
 //!   without ⌘) Zoom Out ([`hand_zoom`], #6434).
-//! - `~` (the backtick key) with the Brush or Pencil: a stroke started while it is held erases,
-//!   with that tool's own brush ([`erase_held`], #3439).
+//! - `C` with the Brush, Pencil or Lasso Fill: a stroke started while it is held erases, with
+//!   that tool's own brush ([`erase_held`], #3439); the Lasso Fill fills its outline with Clear.
 //!
 //! The current tool is never changed, so releasing the key gives the previous tool back. A
 //! temporary tool that started a drag lasts until the button is released, as in Photoshop.
@@ -206,15 +206,15 @@ pub fn held_tool(app: &PhotocraftApp, ctx: &egui::Context) -> Option<Temporary> 
     held.or(hand).or(cmd_move.then_some(Temporary::Move))
 }
 
-/// The binding id of the Brush and Pencil erase key (`prefs::TEMPORARY_TOOLS`).
+/// The binding id of the erase key (Brush, Pencil and Lasso Fill; `prefs::TEMPORARY_TOOLS`).
 const ERASE: &str = "tools.temporary.erase";
 
 /// Tools whose strokes the erase key turns into erasing strokes with their own brush.
 pub fn erases_while_held(t: Tool) -> bool {
-    matches!(t, Tool::Brush | Tool::Pencil)
+    matches!(t, Tool::Brush | Tool::Pencil | Tool::LassoFill)
 }
 
-/// Is the erase key (`~` by default) held with a tool that [`erases_while_held`]? Never while a
+/// Is the erase key (`C` by default) held with a tool that [`erases_while_held`]? Never while a
 /// text field has the keyboard.
 pub fn erase_held(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
     erases_while_held(app.ui.tool) && !ctx.text_edit_focused() && binding_of(app, ERASE).is_some_and(|sc| ctx.input(|i| held(i, &sc)))

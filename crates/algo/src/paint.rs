@@ -64,10 +64,15 @@ pub fn sample_stops(stops: &[(f32, [f32; 4])], t: f32) -> [f32; 4] {
 }
 
 /// Composites `color(i)` over `area` of the surface with per-pixel coverage.
+///
+/// `strength` below 1 mixes the blend mode's result back toward the source colour, as C3's
+/// 柳叶笔 "blend strength" does (`mix(color, blendRGB(color, dst), strength)`), and then
+/// composites in Normal; at 1 the mode is applied directly, which is the same result.
 fn composite_area(
     s: &mut Surface,
     area: Rect,
     mode: FillMode,
+    strength: f32,
     coverage: impl Fn(i32, i32) -> f32 + Sync,
     color: impl Fn(i32, i32) -> [f32; 4] + Sync,
     lock_transparency: bool,
@@ -97,9 +102,24 @@ fn composite_area(
                 let i = ((y - r.y0) as usize * w + (x - r.x0) as usize) * n;
                 let px = &mut region[i..i + n];
                 let d = photocraft_raster::to_rgba(&fmt, px);
+                let c = color(x, y);
                 let o = match mode {
-                    FillMode::Blend(m) if lock_transparency => blend::composite_atop(m, d, color(x, y), k),
-                    FillMode::Blend(m) => blend::composite(m, d, color(x, y), k),
+                    FillMode::Blend(m) if strength < 1.0 => {
+                        let b = blend::blend_rgb(m, [d[0], d[1], d[2]], [c[0], c[1], c[2]]);
+                        let mixed = [
+                            c[0] + (b[0] - c[0]) * strength,
+                            c[1] + (b[1] - c[1]) * strength,
+                            c[2] + (b[2] - c[2]) * strength,
+                            c[3],
+                        ];
+                        if lock_transparency {
+                            blend::composite_atop(BlendMode::Normal, d, mixed, k)
+                        } else {
+                            blend::composite(BlendMode::Normal, d, mixed, k)
+                        }
+                    }
+                    FillMode::Blend(m) if lock_transparency => blend::composite_atop(m, d, c, k),
+                    FillMode::Blend(m) => blend::composite(m, d, c, k),
                     // Locked transparency keeps the alpha, so Clear leaves the pixel as it is.
                     FillMode::Clear if lock_transparency => d,
                     FillMode::Clear => [d[0], d[1], d[2], d[3] * (1.0 - k.min(1.0))],
@@ -150,6 +170,7 @@ pub fn paint_gradient(
         s,
         area,
         FillMode::Blend(blend_mode),
+        1.0,
         |x, y| opacity * selection.map_or(1.0, |m| m.sample_channel(x, y, 0)),
         |x, y| {
             let t = tool_gradient_t(shape, from, to, x as f32 + 0.5, y as f32 + 0.5);
@@ -259,7 +280,33 @@ pub fn bucket_fill_region_inks(
 ) {
     // Composite only over the filled region's box.
     let b = region.bbox;
-    composite_area(s, b, mode, |x, y| region.at(x, y) * opacity * selection.map_or(1.0, |m| m.sample_channel(x, y, 0)), src, lock_transparency, inks);
+    composite_area(s, b, mode, 1.0, |x, y| region.at(x, y) * opacity * selection.map_or(1.0, |m| m.sample_channel(x, y, 0)), src, lock_transparency, inks);
+}
+
+/// C3's 柳叶笔 (lasso fill): paints the outline's rasterized coverage, respecting the selection
+/// and Lock Transparent Pixels. `opacity` multiplies the coverage; `mode` is the fill's blend
+/// mode or Clear (the transparent colour); `strength` is C3's blend strength (0–1).
+#[allow(clippy::too_many_arguments)]
+pub fn lasso_fill(
+    s: &mut Surface,
+    coverage: &crate::lasso_fill::Coverage,
+    opacity: f32,
+    selection: Option<&Surface>,
+    lock_transparency: bool,
+    color: [f32; 4],
+    mode: FillMode,
+    strength: f32,
+) {
+    composite_area(
+        s,
+        coverage.area(),
+        mode,
+        strength.clamp(0.0, 1.0),
+        |x, y| coverage.at(x, y) * opacity * selection.map_or(1.0, |m| m.sample_channel(x, y, 0)),
+        |_, _| color,
+        lock_transparency,
+        None,
+    );
 }
 
 #[cfg(test)]

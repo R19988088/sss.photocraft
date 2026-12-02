@@ -86,6 +86,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("house", include_bytes!("../../../assets/icons/house.svg")),
     ("image", include_bytes!("../../../assets/icons/image.svg")),
     ("info", include_bytes!("../../../assets/icons/info.svg")),
+    ("lasso-fill", include_bytes!("../../../assets/icons/lasso-fill.svg")),
     ("lasso", include_bytes!("../../../assets/icons/lasso.svg")),
     ("lasso-magnetic", include_bytes!("../../../assets/icons/lasso-magnetic.svg")),
     ("lasso-select", include_bytes!("../../../assets/icons/lasso-select.svg")),

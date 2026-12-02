@@ -223,6 +223,7 @@ pub fn option_keys(tool: Tool) -> &'static [&'static str] {
         Tool::MagicEraser => reset!(tolerance, anti_alias, contiguous, magic_eraser_opacity),
         Tool::Gradient => reset!(gradient_style, gradient_reverse, gradient_dither, gradient_classic, gradient_blend_mode, fill_opacity),
         Tool::PaintBucket => reset!(bucket_fill_pattern, bucket_blend_mode, bucket_clear, fill_opacity, tolerance, anti_alias, contiguous),
+        Tool::LassoFill => reset!(lasso_fill_mode, lasso_fill_opacity, lasso_fill_blend_mode, lasso_fill_clear, lasso_fill_color_jitter),
         Tool::Type | Tool::VerticalType | Tool::HorizontalTypeMask | Tool::VerticalTypeMask => {
             reset!(type_font, type_style, type_size, type_aa, type_align, type_direction, type_style_defaults)
         }

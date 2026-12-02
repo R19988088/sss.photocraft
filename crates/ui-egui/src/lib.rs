@@ -42,6 +42,7 @@ pub mod icons;
 pub mod jobs_ui;
 pub(crate) mod last_brush;
 pub mod levels_clipping;
+mod lasso_fill_ui;
 pub mod links;
 pub mod memory_warning;
 pub mod menu_catalog;
@@ -424,6 +425,8 @@ pub struct PhotocraftApp {
     secondary_erase: bool,
     /// The Brush or Pencil erase key is held this frame (`hold_keys::erase_held`, #3439).
     held_erase: bool,
+    /// The Lasso Fill drag's fill preview (lasso_fill_ui).
+    pub(crate) lasso_fill_preview: lasso_fill_ui::PreviewState,
     /// While a batch of recovered pointer samples is replayed, defer the live-stroke update to one
     /// call for the whole frame (see `canvas::canvas_view`).
     defer_live_stroke: bool,
