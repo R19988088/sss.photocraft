@@ -10,8 +10,7 @@
 
 use crate::dock::Group;
 use craft_ui::docking::{
-    Action, Column, DockCommand, DockHeights, FloatSpace, Floating, Layout, Location, Node, PanelLimits, PanelState, Permissions, Placement, Side, Target,
-    Zone,
+    Action, Column, DockCommand, DockHeights, FloatSpace, Floating, Layout, Location, Node, PanelLimits, PanelState, Permissions, Placement, Side, Target, Zone,
 };
 use craft_ui::layout::{SplitAxis, SplitSize};
 use serde_json::{Map, Value, json};
@@ -336,13 +335,27 @@ fn dock_pinned_floats(workspace: &mut Workspace, returns: &Returns) {
             None => Target::At { anchor: CANVAS.to_owned(), placement: Placement::Split(Zone::Right) },
         };
         let before = workspace.layout.floating.len();
-        if workspace.apply(Action::MoveWindow { panel, to }, permissions).is_err()
-            || workspace.layout.floating.len() >= before
-        {
+        if workspace.apply(Action::MoveWindow { panel, to }, permissions).is_err() || workspace.layout.floating.len() >= before {
             break;
         }
     }
     workspace.locked = was_locked;
+}
+
+/// This build never hands a panel to the OS. A workspace saved by one that did keeps a `native`
+/// rect per floating window; clear it so the card is drawn from its in-window rect on every load.
+fn clear_native_windows(workspace: &mut Workspace) {
+    let mut clear = |layout: &mut Layout<String>| {
+        for window in &mut layout.floating {
+            window.native = None;
+            window.monitor = None;
+            window.monitor_size = None;
+        }
+    };
+    clear(&mut workspace.layout);
+    if let Some(saved) = &mut workspace.saved {
+        clear(saved);
+    }
 }
 
 pub(crate) fn normalize(raw: &str) -> Option<&'static str> {
@@ -374,6 +387,7 @@ pub(crate) fn load(saved: &Value) -> Option<(Workspace, Returns)> {
     workspace.saved = workspace.saved.map(beside_canvas);
     let mut returns: Returns = saved.get("dockingReturns").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     dock_pinned_floats(&mut workspace, &returns);
+    clear_native_windows(&mut workspace);
     returns.retain(|panel, at| registered(panel) && at.floating.is_none() && floats(&workspace.layout, panel));
     valid_workspace(&workspace).then_some((workspace, returns))
 }
@@ -650,11 +664,16 @@ fn run(app: &mut PhotocraftApp, command: DockCommand<String>) -> Result<Value, S
         }
         return Ok(json!({"locked": on}));
     }
-    if command_panel(&command).is_some_and(|panel| pinned(panel))
-        && matches!(&command, DockCommand::Float { .. } | DockCommand::Window { .. })
-    {
+    if command_panel(&command).is_some_and(|panel| pinned(panel)) && matches!(&command, DockCommand::Float { .. } | DockCommand::Window { .. }) {
         return Err("the Color and Layers panels move inside the main window only".into());
     }
+    // "Window" used to hand a dock panel to the OS as a separate window. Those windows made the
+    // canvas stutter, so every panel now floats inside this window, like the brush options bar:
+    // a card over the canvas carried by its handle, never a second viewport.
+    let command = match command {
+        DockCommand::Window { panel, .. } => DockCommand::Float { panel, x: None, y: None, width: None, height: None, group: false, column: false },
+        command => command,
+    };
     let mut workspace = workspace_of(app)?;
     let mut returns = app.ui.docking_returns.clone();
     let panel = command_panel(&command).cloned();
@@ -684,17 +703,6 @@ fn run(app: &mut PhotocraftApp, command: DockCommand<String>) -> Result<Value, S
                 column: false,
             };
             sized.apply(&mut workspace, rtl, &space, permissions).map_err(|e| e.to_string())?
-        }
-        DockCommand::Window { panel, native } if native.unwrap_or(true) => {
-            if workspace.layout.floating.iter().any(|window| window.id == PROPERTIES_WINDOW && window.contains(panel)) {
-                return Err("the Properties card stays over the canvas; float the panel out of it first".into());
-            }
-            if let Ok(location) = workspace.layout.location(panel)
-                && location.floating.is_none()
-            {
-                returns.insert(panel.clone(), location);
-            }
-            command.apply(&mut workspace, rtl, &space, permissions).map_err(|e| e.to_string())?
         }
         command => command.apply(&mut workspace, rtl, &space, permissions).map_err(|e| e.to_string())?,
     };
@@ -974,21 +982,10 @@ pub(crate) fn modal_open(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
         || !ctx.memory(|memory| memory.is_above_modal_layer(egui::LayerId::background()))
 }
 
-/// The viewports of the floating windows that may have OS windows of their own. Where egui
-/// embeds viewports, and on the web, every floating window stays in the main window.
+/// The viewports of the floating windows that may have OS windows of their own. This build keeps
+/// every panel float inside the main window (the brush options bar's model): floating a panel must
+/// not cost the canvas a second viewport and the stutter that came with it.
 pub(crate) fn native_viewports(app: &PhotocraftApp, ctx: &egui::Context) -> Vec<egui::ViewportId> {
-    #[cfg(not(target_arch = "wasm32"))]
-    if !ctx.embed_viewports()
-        && let Some(workspace) = &app.ui.docking
-    {
-        return workspace
-            .layout
-            .floating
-            .iter()
-            .filter(|window| window.id != PROPERTIES_WINDOW && !window.panels().any(|panel| pinned(panel)))
-            .map(|window| craft_ui::docking::DockArea::<String>::window_viewport(area_id(), window.id))
-            .collect();
-    }
     let _ = (app, ctx);
     Vec::new()
 }
@@ -1755,7 +1752,9 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
         id != "color"
     }
     fn allow_native(&self, id: &String) -> bool {
-        !self.card.contains(id) && !pinned(id)
+        // No panel gets an OS window: floats render in the main pass, as the brush bar does.
+        let _ = id;
+        false
     }
     /// craft-ui leaves a split's gap to the host, and the window's own clear colour is black: left
     /// unpainted, the gap read as an extra dark line between the canvas and the dock column. The
@@ -1803,7 +1802,10 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
                 self.commands.push(("window.panel.group", json!({"panel":active,"operation":if collapsed {"expand"} else {"collapse"}})));
                 ui.close();
             }
-            if ui.add_enabled(!locked && (floating || !pinned_group), egui::Button::new(if floating { tl!("Dock Panel") } else { tl!("Float Panel") })).clicked() {
+            if ui
+                .add_enabled(!locked && (floating || !pinned_group), egui::Button::new(if floating { tl!("Dock Panel") } else { tl!("Float Panel") }))
+                .clicked()
+            {
                 self.commands.push((if floating { "window.panel.dock" } else { "window.panel.float" }, json!({"panel":active})));
                 ui.close();
             }
