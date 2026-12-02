@@ -1297,6 +1297,37 @@ fn handle_canvas_tool_stroke(
                 timed.push((anchor, Some(newest.1)));
                 positions.clear();
             }
+            // A mouse has no pen packets, but the platform's cursor sampler reads it between
+            // Windows' coalesced pointer events: use those positions for the Lasso Fill so a
+            // fast outline keeps the same distance-only sampling as a slow one.
+            if tool == Tool::LassoFill && timed.is_empty() {
+                let pointer: Vec<([f32; 2], f64)> = app.stylus.pointer_track();
+                let span = pointer.first().zip(pointer.last()).map_or(0.0, |(a, b)| ((a.0[0] - b.0[0]).powi(2) + (a.0[1] - b.0[1]).powi(2)).sqrt());
+                let anchor = positions.last().copied().or_else(|| ui.input(|i| i.pointer.latest_pos()));
+                let inner = ctx.input(|i| i.viewport().inner_rect);
+                if pointer.len() >= 2 && span >= MIN_PEN_TRACK_PX && (inner.is_some() || anchor.is_some()) {
+                    let scale = ctx.pixels_per_point().max(1e-3) as f32;
+                    let newest = pointer[pointer.len() - 1];
+                    for (p, at) in &pointer[..pointer.len() - 1] {
+                        let at_pointer = match inner {
+                            // `GetCursorPos` is physical screen pixels: place it in the window
+                            // exactly, as the file-drop cursor service does.
+                            Some(inner) => egui::pos2(p[0] / scale - inner.min.x, p[1] / scale - inner.min.y),
+                            None => {
+                                let anchor = anchor.unwrap();
+                                egui::pos2(anchor.x + (p[0] - newest.0[0]) / scale, anchor.y + (p[1] - newest.0[1]) / scale)
+                            }
+                        };
+                        timed.push((at_pointer, Some(*at)));
+                    }
+                    let newest_at_pointer = match inner {
+                        Some(inner) => egui::pos2(newest.0[0] / scale - inner.min.x, newest.0[1] / scale - inner.min.y),
+                        None => anchor.unwrap(),
+                    };
+                    timed.push((newest_at_pointer, Some(newest.1)));
+                    positions.clear();
+                }
+            }
         }
         let spread: Vec<(egui::Pos2, Option<f64>)> = positions.into_iter().map(|p| (p, None)).collect();
         timed.extend(spread);

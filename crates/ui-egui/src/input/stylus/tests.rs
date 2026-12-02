@@ -168,6 +168,21 @@ fn the_feed_queues_every_sample_in_order_and_keeps_the_latest() {
 }
 
 #[test]
+fn the_mouse_sampler_queues_positions_in_order_and_drains_once() {
+    let feed = StylusFeed::default();
+    for p in [[10.0, 20.0], [30.0, 40.0], [50.0, 60.0]] {
+        feed.push_pointer(p);
+    }
+    let drained: Vec<_> = feed.drain_pointer().into_iter().map(|(p, _)| p).collect();
+    assert_eq!(drained, vec![[10.0, 20.0], [30.0, 40.0], [50.0, 60.0]]);
+    assert!(feed.drain_pointer().is_empty(), "drained once");
+    for i in 0..FEED_QUEUE + 10 {
+        feed.push_pointer([i as f32, 0.0]);
+    }
+    assert_eq!(feed.drain_pointer().len(), FEED_QUEUE, "a stalled UI keeps the newest positions");
+}
+
+#[test]
 fn the_tablet_optimization_is_off_by_default_and_a_frames_moves_then_split_by_index() {
     // Off (Preferences › Tablet › Tablet optimization), the earlier pairing: a frame's `n` moves
     // split its `m` samples evenly by index, whatever times the pen reported them at.

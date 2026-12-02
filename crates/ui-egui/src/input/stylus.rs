@@ -91,6 +91,11 @@ struct FeedState {
     /// A native backend (WinTab) supplies this pen's samples, so winit's own copy of the same
     /// stroke (the touch force Windows Ink reports) would double-report its pressure.
     native: bool,
+    /// Every mouse position a platform sampler read since the canvas last drained them, oldest
+    /// first, with the time it came. Windows coalesces `WM_MOUSEMOVE`, so a fast stroke arrives
+    /// as a handful of endpoints; reading the cursor on its own thread recovers the positions
+    /// between them (the Lasso Fill's denser outline).
+    pointer_queue: VecDeque<([f32; 2], f64)>,
 }
 
 /// Shared state a platform backend writes pen samples into. Cloning shares it. Each sample both
@@ -148,6 +153,21 @@ impl StylusFeed {
     /// [`pen_clock_ms`]).
     pub fn drain(&self) -> Vec<(PenSample, f64)> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).queue.drain(..).collect()
+    }
+
+    /// Records a mouse position a platform sampler read (screen pixels, physical): the canvas
+    /// lays a Lasso Fill along these when the pen reports no positions (a mouse).
+    pub fn push_pointer(&self, pos: [f32; 2]) {
+        let mut g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.pointer_queue.len() >= FEED_QUEUE {
+            g.pointer_queue.pop_front();
+        }
+        g.pointer_queue.push_back((pos, pen_clock_ms()));
+    }
+
+    /// The mouse positions pushed since the last drain, oldest first, each with the time it came.
+    pub fn drain_pointer(&self) -> Vec<([f32; 2], f64)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).pointer_queue.drain(..).collect()
     }
 }
 
@@ -232,6 +252,9 @@ pub struct Stylus {
     /// This frame's pen samples, oldest first, each with the time it came (on [`Self::clock_ms`]'s
     /// clock).
     frame: Vec<TimedSample>,
+    /// This frame's mouse positions, from a platform sampler reading the cursor between
+    /// coalesced pointer events, each with the frame's time.
+    pointer_frame: Vec<([f32; 2], f64)>,
     /// The last pen sample of an earlier frame: where this frame's moves interpolate from when the
     /// pen reported nothing new (the frame it lifts in, a frame the driver's queue starved).
     prev: Option<TimedSample>,
@@ -304,6 +327,7 @@ impl Default for Stylus {
             touch_pen: false,
             lifted: false,
             frame: Vec::new(),
+            pointer_frame: Vec::new(),
             prev: None,
             current: None,
             held: None,
@@ -380,6 +404,7 @@ impl Stylus {
         }
         let now = self.clock_ms;
         let drained = self.feed.drain();
+        self.pointer_frame = self.feed.drain_pointer().into_iter().map(|(pos, _)| (pos, now)).collect();
         if self.optimized {
             // The feed's clock and the canvas's are both monotonic milliseconds: the newest
             // sample is this frame's, so align once and keep the alignment.
@@ -511,6 +536,14 @@ impl Stylus {
     /// position (the pointer's moves are then the only source, as before).
     pub fn pen_track(&self) -> Vec<([f32; 2], f64)> {
         self.frame.iter().filter_map(|s| s.sample.pos.map(|p| (p, s.at))).collect()
+    }
+
+    /// This frame's mouse positions (virtual-screen pixels, `x` right and `y` down) with the
+    /// time each came, oldest first, from the platform's own cursor sampler: the pointer moves
+    /// Windows coalesces into a few endpoints, recovered between them so a fast Lasso Fill does
+    /// not become a few long chords.
+    pub fn pointer_track(&self) -> Vec<([f32; 2], f64)> {
+        self.pointer_frame.clone()
     }
 
     /// The current pen sample, `None` for a mouse (and for any pen while Use Tablet Pressure is

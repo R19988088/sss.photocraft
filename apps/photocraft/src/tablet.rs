@@ -12,6 +12,11 @@
 //! force is the fallback for a driver that gives no such context
 //! ([`install_wintab`], [`StylusFeed::set_native`]).
 //!
+//! Windows coalesces `WM_MOUSEMOVE` while the UI is busy: a fast Lasso Fill would arrive as a
+//! handful of endpoints and fill as long chords. [`spawn_mouse_track`] reads the cursor on its
+//! own thread while the left button is down and queues those positions in the same feed, so the
+//! canvas can lay the outline along the path the mouse actually moved.
+//!
 //! Wayland compositors give a pen only to clients that bind the tablet protocol
 //! (`zwp_tablet_v2`), which winit 0.30 doesn't (and binding it on winit's connection needs
 //! `unsafe`, see the crate docs): there the pen does nothing in the window, not even move the
@@ -34,6 +39,33 @@ pub fn pen_sample(s: Sample) -> PenSample {
 #[allow(dead_code)]
 pub fn sink(feed: StylusFeed) -> impl Fn(Option<Sample>) + Send + 'static {
     move |s| feed.set(s.map(pen_sample))
+}
+
+/// Starts a small thread that reads the mouse cursor while its left button is down. Windows
+/// coalesces `WM_MOUSEMOVE` under load, so a fast Lasso Fill reaches the app as a handful of
+/// endpoints and becomes long chords; the cursor itself still moves smoothly, and this recovers
+/// the positions between the coalesced events (one every millisecond, stamped by the feed).
+#[cfg(target_os = "windows")]
+pub fn spawn_mouse_track(feed: &StylusFeed) {
+    use std::time::Duration;
+
+    let feed = feed.clone();
+    let spawned = std::thread::Builder::new().name("mouse-track".into()).spawn(move || {
+        loop {
+            let down = winsafe::GetAsyncKeyState(winsafe::co::VK::LBUTTON);
+            if down {
+                if let Ok(pt) = winsafe::GetCursorPos() {
+                    feed.push_pointer([pt.x as f32, pt.y as f32]);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("mouse-track thread: {e}");
+    }
 }
 
 /// Install the Windows pointer message hooks (main thread; keep the result until the event loop

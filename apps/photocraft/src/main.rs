@@ -711,6 +711,8 @@ fn main() -> eframe::Result {
             if let Some(poll) = tablet::install_wintab(cc, &app.stylus.feed) {
                 app.services.tablet_poll = Some(poll);
             }
+            #[cfg(target_os = "windows")]
+            tablet::spawn_mouse_track(&app.stylus.feed);
             #[cfg(target_os = "linux")]
             tablet::spawn_x11(&app.stylus.feed, display);
             app.services.right_button_down = tablet::right_button_service();
