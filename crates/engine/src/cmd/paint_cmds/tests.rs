@@ -129,6 +129,50 @@ fn bucket_sample_all_layers_keeps_selection_opacity_and_history() {
     }
 }
 
+/// C3's 柳叶笔: a closed outline fills inside only, at the chosen opacity, through the selection,
+/// and Clear erases again. The two fill rules differ where the outline crosses itself.
+#[test]
+fn lasso_fill_fills_inside_at_opacity_through_the_selection_and_clears() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 20, "height": 10, "background": "transparent"})).unwrap();
+    let square = json!([[2, 2], [8, 2], [8, 6], [2, 6], [2, 2]]);
+    s.execute("paint.lassoFill", json!({"points": square, "color": "#ff0000"})).unwrap();
+    let p = px(&s, 5, 4);
+    assert!((p[0] - 1.0).abs() < 0.01 && p[3] > 0.99, "inside: {p:?}");
+    assert_eq!(px(&s, 1, 4), vec![0.0; 4], "left of the outline");
+    assert_eq!(px(&s, 5, 7), vec![0.0; 4], "below the outline");
+    assert_eq!(s.active().unwrap().history.undo_label(), Some("Lasso Fill"));
+
+    // 50 %: half of the colour lands on the opaque first fill; alpha stays 1.
+    s.execute("paint.lassoFill", json!({"points": square, "color": "#00ff00", "opacity": 50})).unwrap();
+    let p = px(&s, 5, 4);
+    assert!((p[0] - 0.5).abs() < 0.01 && (p[1] - 0.5).abs() < 0.01 && p[3] > 0.99, "half opaque over the first fill: {p:?}");
+
+    // The selection clips the fill; Clear takes the covered pixels back to transparent.
+    s.execute("select.rect", json!({"x": 0, "y": 0, "width": 20, "height": 5})).unwrap();
+    s.execute("paint.lassoFill", json!({"points": square, "color": "#0000ff"})).unwrap();
+    assert_eq!(px(&s, 5, 7), vec![0.0; 4], "outside the selection");
+    assert!(px(&s, 5, 3)[2] > 0.9, "blue inside the selection: {:?}", px(&s, 5, 3));
+    s.execute("paint.lassoFill", json!({"points": square, "mode": "clear"})).unwrap();
+    assert_eq!(px(&s, 5, 3)[3], 0.0, "Clear erases the covered pixels");
+}
+
+#[test]
+fn lasso_fill_interlace_leaves_a_hole_where_expand_fills_it() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 20, "height": 20, "background": "transparent"})).unwrap();
+    // A {5/2} star around (10, 10): the centre is covered twice.
+    let mut star = Vec::new();
+    for k in 0..5 {
+        let a = std::f32::consts::TAU * (2 * k) as f32 / 5.0 - std::f32::consts::FRAC_PI_2;
+        star.push(json!([10.0 + 8.0 * a.cos(), 10.0 + 8.0 * a.sin()]));
+    }
+    s.execute("paint.lassoFill", json!({"points": star, "fillMode": "interlace", "color": "#ffffff"})).unwrap();
+    assert_eq!(px(&s, 10, 10)[3], 0.0, "interlace leaves the centre empty");
+    s.execute("paint.lassoFill", json!({"points": star, "fillMode": "expand", "color": "#ffffff"})).unwrap();
+    assert!(px(&s, 10, 10)[3] > 0.99, "expand fills the centre: {:?}", px(&s, 10, 10));
+}
+
 #[test]
 fn bucket_sample_all_layers_pattern_uses_the_same_region() {
     let (mut s, _) = bucket_layers(8);
