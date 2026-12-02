@@ -14,6 +14,12 @@ pub struct Drag {
     /// A Brush or Pencil stroke in Photoshop's Clear mode (`paint_mouse::clears`, #3439): it
     /// erases, sent as `"mode": "clear"` so History names the tool rather than the Eraser.
     pub clear: bool,
+    /// A Lasso Fill stroke started while the erase key was held: it outputs the transparent
+    /// colour (C3's outputsEraser), decided at the press.
+    pub transparent: bool,
+    /// C3's 柳叶笔 resolves the colour jitter once, at the press: the preview and the commit
+    /// paint the same stroke colour.
+    pub lasso_color: Option<[f32; 4]>,
     /// ⇧ constraint of a painting stroke (stroke_constraint.rs).
     pub constrain: Option<crate::stroke_constraint::Axis>,
     /// A ⇧-click line from the previous stroke's end. Smoothing doesn't apply to it, so it ends
@@ -60,6 +66,8 @@ impl Drag {
             modifiers,
             erase,
             clear: false,
+            transparent: false,
+            lasso_color: None,
             constrain: None,
             line: false,
             live: modifiers,

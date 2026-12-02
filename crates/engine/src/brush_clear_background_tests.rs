@@ -1,6 +1,6 @@
 //! #11897: the Brush's chosen Clear on the Background paints as Normal. The options bar turns
 //! Clear off at the press there (`clear_off_on_background` in ui-egui), so the engine never sees
-//! it; a `"mode": "clear"` stroke that does reach the Background is a held `~`, which keeps
+//! it; a `"mode": "clear"` stroke that does reach the Background is a held `C`, which keeps
 //! erasing to the background colour. On a pixel layer Clear still erases, and the Eraser on the
 //! Background still paints the background colour.
 
@@ -34,7 +34,7 @@ fn clear_stroke() -> Value {
     json!({"points": [[10, 10], [30, 10]], "size": 8, "hardness": 1.0, "erase": true, "mode": "clear"})
 }
 
-/// A held `~` on the Background erases to the background colour, as before #11897.
+/// A held `C` on the Background erases to the background colour, as before #11897.
 #[test]
 fn a_clear_stroke_on_the_background_still_paints_the_background_colour() {
     let mut s = session();

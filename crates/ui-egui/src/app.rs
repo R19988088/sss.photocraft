@@ -73,6 +73,7 @@ impl PhotocraftApp {
             magnetic: Default::default(),
             secondary_erase: false,
             held_erase: false,
+            lasso_fill_preview: Default::default(),
             defer_live_stroke: false,
             press_stroke: false,
             last_stroke_end: None,

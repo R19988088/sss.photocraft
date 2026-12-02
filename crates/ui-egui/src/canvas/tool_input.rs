@@ -15,6 +15,8 @@ pub enum ToolEvent {
 }
 
 /// The body of a `Move` for every tool: tracked position, ⇧ constraint, the moving layer, and so
+/// C3's 柳叶笔 stroke spacing, in document pixels (`LassoFillSession.spacing`).
+const LASSO_POINT_SPACING: f64 = 4.0;
 /// on. It does not feed the live stroke, so the canvas can push a whole frame's recovered samples
 /// and update the live stroke once (see `canvas_view`).
 fn tool_move(app: &mut PhotocraftApp, x: f64, y: f64, pressure: f32, mods: egui::Modifiers) {
@@ -42,7 +44,25 @@ fn tool_move(app: &mut PhotocraftApp, x: f64, y: f64, pressure: f32, mods: egui:
         // ⇧: a selection-tool drag of the selection locks to multiples of 45° (#6231). The Move
         // tool's own drags were already locked by `move_mods::filter_event`.
         let [x, y] = crate::move_mods::selection_drag_to(d, [x, y], mods.shift && tool != Tool::Move);
-        let moved = d.points.last().is_none_or(|p| (p[0] - x).abs() + (p[1] - y).abs() > 0.25);
+        // C3's 柳叶笔 samples the stroke every 4 document pixels (`LassoFillSession`): a fast
+        // move emits every step along the segment, so the outline does not grow faceted.
+        if d.tool == Tool::LassoFill {
+            let [lx, ly] = d.points.last().map_or(d.start, |p| [p[0], p[1]]);
+            let (dx, dy) = (x - lx, y - ly);
+            let length = (dx * dx + dy * dy).sqrt();
+            if length >= LASSO_POINT_SPACING {
+                let (ux, uy) = (dx / length, dy / length);
+                let mut step = LASSO_POINT_SPACING;
+                while step <= length + 1e-9 {
+                    d.points.push([lx + ux * step, ly + uy * step, pressure as f64]);
+                    step += LASSO_POINT_SPACING;
+                }
+                app.stylus.record_point();
+            }
+            return;
+        }
+        let min_step = 0.25;
+        let moved = d.points.last().is_none_or(|p| (p[0] - x).abs() + (p[1] - y).abs() > min_step);
         // A held pen repeats its point now and then, so the stroke's time keeps advancing.
         let held = app.stylus.last_point_ms().is_some_and(|t| app.stylus.clock_ms - t >= HOLD_REPEAT_MS)
             && app.live_stroke.as_ref().is_some_and(|l| l.stroke.wants_time());
@@ -379,7 +399,7 @@ fn mixer_press_failed(app: &mut PhotocraftApp, message: String) {
 
 /// The Brush's chosen Clear paints as Normal on the Background, and its Mode then reads Normal
 /// (#11897): at the press of a Brush stroke on the Background's own pixels, Clear (chosen in the
-/// options bar, not a held `~`) is turned off, so the stroke is sent as Normal. A Background whose
+/// options bar, not a held `C`) is turned off, so the stroke is sent as Normal. A Background whose
 /// pixels are locked refuses the stroke, so Clear stays chosen there.
 fn clear_off_on_background(app: &mut PhotocraftApp, tool: Tool) {
     let on_background = app.session.active().is_some_and(|st| {
@@ -547,6 +567,18 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
                     crate::eraser_ui::click(app, tool, x, y);
                     return;
                 }
+                Tool::LassoFill => {
+                    // C3's 柳叶笔: the press starts the outline; the release fills it. The colour
+                    // jitter is resolved once here, so the preview and the commit agree.
+                    let mut d = Drag::new(Tool::LassoFill, [x, y], vec![[x, y, pressure as f64]], mods, false);
+                    d.transparent = app.held_erase;
+                    d.lasso_color = Some(crate::lasso_fill_ui::next_stroke_color(
+                        app.session.tools.foreground,
+                        app.ui.tool_options.lasso_fill_color_jitter,
+                    ));
+                    app.drag = Some(d);
+                    return;
+                }
                 Tool::PaintBucket => {
                     let o = app.ui.tool_options.clone();
                     let contents = if o.bucket_fill_pattern { "pattern" } else { "foreground" };
@@ -586,7 +618,7 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
             }
             crate::paint_mouse::sync_tool_brush(app);
             clear_off_on_background(app, tool);
-            // Clear mode (`~` held, or chosen in the options bar) erases with the tool's own brush.
+            // Clear mode (`C` held, or chosen in the options bar) erases with the tool's own brush.
             let clear = crate::paint_mouse::clears(app, tool);
             let erase = std::mem::take(&mut app.secondary_erase) || tool == Tool::Eraser || clear;
             // A 1 px pencil line depends on the pixels, not where inside the pixel the click
@@ -743,6 +775,7 @@ fn hidden_target(app: &PhotocraftApp, tool: Tool) -> Option<&'static str> {
         // allows over a hidden layer; only the classic one paints the target itself.
         Tool::Gradient if !app.ui.tool_options.gradient_classic => return None,
         // Every painting command follows the same target (layer, mask or channel) as a stroke.
+        Tool::LassoFill => "paint.lassoFill",
         t if t.is_brushlike() || matches!(t, Tool::Gradient | Tool::PaintBucket | Tool::MagicEraser) => "paint.stroke",
         _ => return None,
     };
