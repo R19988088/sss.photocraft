@@ -491,10 +491,10 @@ impl<'a> TitleBar<'a> {
             let (response, stroke) = button(ui, minimize_rect, "minimize", label);
             let c = minimize_rect.center();
             // A double chevron pointing to the leading edge: the panel folds back into its dock.
-            painter.line_segment([c + vec2(-3.0, -3.0), c + vec2(-1.0, 0.0)], stroke);
-            painter.line_segment([c + vec2(-1.0, 0.0), c + vec2(-3.0, 3.0)], stroke);
-            painter.line_segment([c + vec2(0.5, -3.0), c + vec2(2.5, 0.0)], stroke);
-            painter.line_segment([c + vec2(2.5, 0.0), c + vec2(0.5, 3.0)], stroke);
+            painter.line_segment([c + vec2(1.0, -3.0), c + vec2(-1.0, 0.0)], stroke);
+            painter.line_segment([c + vec2(-1.0, 0.0), c + vec2(1.0, 3.0)], stroke);
+            painter.line_segment([c + vec2(3.5, -3.0), c + vec2(1.5, 0.0)], stroke);
+            painter.line_segment([c + vec2(1.5, 0.0), c + vec2(3.5, 3.0)], stroke);
             response
         });
         let close = close_rect.zip(self.close).map(|(close_rect, label)| {

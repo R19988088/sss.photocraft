@@ -79,13 +79,13 @@ pub(crate) const FLOAT_SHADOW_MARGIN: f32 = 24.0;
 /// like a palette lying on the canvas, never a hard black band cut off by the window.
 pub(crate) fn float_shadow(t: &crate::theme::Tokens) -> egui::epaint::Shadow {
     let alpha = if t.kind.is_dark() { 48 } else { 36 };
-    egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: egui::Color32::from_black_alpha(alpha) }
+    egui::epaint::Shadow { offset: [0, 2], blur: 8, spread: 0, color: egui::Color32::from_black_alpha(alpha) }
 }
 
 /// The hairline around a floating card. It is darker than the card, the way the reference's
 /// `#535353` face sits inside a `#383838` edge; on light themes the theme's own dark border.
 pub(crate) fn float_stroke(t: &crate::theme::Tokens) -> egui::Stroke {
-    let color = if t.kind.is_dark() { t.card.gamma_multiply(0.68) } else { t.card_border };
+    let color = if t.kind.is_dark() { egui::Color32::from_rgb(56, 56, 56) } else { t.card_border };
     egui::Stroke::new(1.0, color)
 }
 
