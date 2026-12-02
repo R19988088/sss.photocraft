@@ -31,6 +31,8 @@ pub enum Tool {
     MagicEraser,
     Gradient,
     PaintBucket,
+    /// C3's 柳叶笔: a lasso whose outline fills as it is drawn.
+    LassoFill,
     Type,
     VerticalType,
     /// Horizontal Type Mask: types a selection in the shape of the glyphs, no type layer.
@@ -83,7 +85,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 70] = [
+    pub const ALL: [Tool; 71] = [
         Tool::Move,
         Tool::Artboard,
         Tool::RectMarquee,
@@ -134,6 +136,7 @@ impl Tool {
         Tool::Burn,
         Tool::Sponge,
         Tool::Liquify,
+        Tool::LassoFill,
         Tool::QuickSelection,
         Tool::ObjectSelection,
         Tool::Pen,
@@ -187,6 +190,7 @@ impl Tool {
             Tool::Frame => "Frame Tool",
             Tool::Gradient => "Gradient Tool",
             Tool::PaintBucket => "Paint Bucket Tool",
+            Tool::LassoFill => "Lasso Fill Tool",
             Tool::Type => "Horizontal Type Tool",
             Tool::VerticalType => "Vertical Type Tool",
             Tool::HorizontalTypeMask => "Horizontal Type Mask Tool",
@@ -289,13 +293,15 @@ impl Tool {
             Tool::HistoryBrush | Tool::ArtHistoryBrush => 'Y',
             Tool::Blur | Tool::Sharpen | Tool::Smudge => '\0',
             Tool::Liquify => '\0',
+            // C3's 柳叶笔 has no Photoshop key; C is its transparent colour.
+            Tool::LassoFill => '\0',
             // In the Marquee flyout, but M cycles only the Rectangular and Elliptical Marquee.
             Tool::SingleRowMarquee | Tool::SingleColumnMarquee => '\0',
             Tool::Dodge | Tool::Burn | Tool::Sponge => 'O',
             Tool::QuickSelection | Tool::ObjectSelection => 'W',
             Tool::Pen | Tool::FreeformPen | Tool::CurvaturePen => 'P',
             // In the Pen flyout, but P never reaches them.
-            Tool::AddAnchorPoint | Tool::DeleteAnchorPoint | Tool::ConvertPoint => ' ',
+            Tool::AddAnchorPoint | Tool::DeleteAnchorPoint | Tool::ConvertPoint => '\0',
             Tool::PathSelection | Tool::DirectSelection => 'A',
             Tool::Rectangle | Tool::EllipseShape | Tool::Triangle | Tool::Polygon | Tool::Star | Tool::Line | Tool::CustomShape => 'U',
         }
@@ -320,6 +326,7 @@ impl Tool {
             Tool::RotateView => "🧭",
             Tool::Zoom => "🔍",
             Tool::Liquify => "⤢",
+            Tool::LassoFill => "🍃",
             _ => "•",
         }
     }

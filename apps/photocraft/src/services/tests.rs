@@ -319,11 +319,23 @@ fn every_save_dialog_leads_with_its_own_extension() {
     assert_eq!(save_filters("Untitled")[0].0, "PSD Document", "no extension keeps the default");
 }
 
+/// C3's SSSP is openable and listed in Save As, first for an .sssp document (#C3).
+#[test]
+fn sssp_is_offered_in_open_and_save_dialogs() {
+    let filters = save_filters("art.sssp");
+    assert_eq!(filters[0].0, "C3 Project (SSSP)", "an .sssp document starts on its own type: {filters:?}");
+    assert_eq!(filters[0].1, vec!["sssp".to_string()]);
+    let opened = open_filters();
+    let sssp = opened.iter().find(|(name, _)| *name == "C3 Project (SSSP)").map(|(_, exts)| exts).unwrap_or_else(|| panic!("no SSSP filter: {opened:?}"));
+    assert!(sssp.iter().any(|e| e.eq_ignore_ascii_case("sssp")), "{sssp:?}");
+    assert!(opened[0].1.iter().any(|e| e.eq_ignore_ascii_case("sssp")), "All Formats covers .sssp: {:?}", opened[0]);
+}
+
 /// Every flat format Save As offers is one PhotoCraft writes, and ICO is among them (#4357).
 #[test]
 fn save_as_offers_only_writable_formats_including_ico() {
     // Layered formats, and PDF, are written by `photocraft-io`, not a codec.
-    let layered = ["psd", "psb", "pcraft", "ora", "pdf"];
+    let layered = ["psd", "psb", "pcraft", "ora", "pdf", "sssp"];
     for (name, exts) in SAVE_FILTERS {
         for ext in exts.iter().filter(|e| !layered.contains(e)) {
             let format = photocraft_codecs::from_extension(ext).unwrap_or_else(|| panic!("{name}: .{ext} is no known format"));
