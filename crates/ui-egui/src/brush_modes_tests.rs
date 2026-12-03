@@ -68,6 +68,28 @@ fn the_two_switches_toggle_independently() {
 }
 
 #[test]
+fn a_mode_adds_its_options_to_the_right_without_moving_the_brush_controls() {
+    let app = app();
+    let mut h = Harness::builder().with_size(vec2(1600.0, 300.0)).build_ui_state(|ui, app| crate::panels::options_bar(app, ui), app);
+    PhotocraftApp::setup_context(&h.ctx, ThemeKind::ProMedium);
+    h.run_steps(4);
+    let size_before = h.get_by_label("Size:").rect();
+    let opacity_before = h.get_by_label("Opacity:").rect();
+    h.get_by_label("Color Replacement").click();
+    h.run_steps(2);
+    assert!(h.state().ui.tool_options.brush_replace_mode);
+    // The Brush's own Size and Opacity stay exactly where they were: the replacement's options
+    // are appended past the switches, not put in the Mode's place.
+    let size_after = h.get_by_label("Size:").rect();
+    let opacity_after = h.get_by_label("Opacity:").rect();
+    assert!((size_after.left() - size_before.left()).abs() < 0.5, "Size moved from {size_before:?} to {size_after:?}");
+    assert!((opacity_after.left() - opacity_before.left()).abs() < 0.5, "Opacity moved from {opacity_before:?} to {opacity_after:?}");
+    let switch = h.get_by_label("Color Replacement").rect();
+    let tolerance = h.get_by_label("Tolerance:").rect();
+    assert!(tolerance.left() > switch.right(), "the replacement options start right of the switch ({switch:?} then {tolerance:?})");
+}
+
+#[test]
 fn the_history_switch_paints_from_the_history_source() {
     let mut app = app();
     app.ui.tool_options.brush_history_mode = true;

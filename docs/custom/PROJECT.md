@@ -145,8 +145,10 @@
   `paint.historyReplace`（新命令：只在与取样色匹配的像素上，用颜色替换的混合模式写入历史记录源像素，
   即「历史记录画笔 + 颜色替换」的叠加；实现在 `photocraft-paint/src/replace.rs` 的
   `history_replacement_effect`，与颜色替换共用 `matching_weights`）。
-- 选项栏：替换开启时用颜色替换的 Mode / 取样 / Limits / 容差 / Anti-alias 取代画笔的绘画 Mode；
-  历史开启时追加「源：…」标签。快捷键 B 只到 Brush / Pencil / Mixer Brush，Y 只到 Art History Brush；
+- 选项栏：画笔本身的 Size / Mode / Opacity / 对称 / 两个开关位置固定；替换开启时颜色替换的
+  Mode / 取样 / Limits / 容差 / Anti-alias **追加在两个开关的右侧**，历史开启时「源：…」同样追加在右侧，
+  不取代绘画 Mode，也不移动任何已有控件（规范：涉及颜色属性与不透明度时只向右增加）。
+  快捷键 B 只到 Brush / Pencil / Mixer Brush，Y 只到 Art History Brush；
   两个旧工具仍保留在 `Tool::ALL` 里（旧文件、`ui.set` 兼容），但没有工具栏槽位与快捷键。
 - 测试：`brush_modes_tests.rs`（开关独立、三种描边命令、双开像素、Reset Tool）、
   `replace.rs::history_replacement_restores_the_source_only_where_colours_match` 与 engine 的同名命令测试。

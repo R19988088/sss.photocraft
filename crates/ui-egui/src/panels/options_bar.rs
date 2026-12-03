@@ -187,6 +187,9 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
                         // (the owner's layout): History Brush and Color Replacement.
                         if tool == Tool::Brush {
                             brush_mode_switches(app, ui);
+                            // Their options are appended past the switches: switching a mode on
+                            // adds controls to the right, it never moves what is already there.
+                            brush_mode_options(app, ui);
                         }
                         crate::brush_panel::commit_gesture(app, ui.ctx(), &brush_before, &brush);
                     });
@@ -217,15 +220,8 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
             });
             widgets::vline(ui, 22.0);
             // The Eraser has no blend mode: its Mode is Brush, Pencil or Block (#2662).
-            // The Eraser has no blend mode: its Mode is Brush, Pencil or Block (#2662). The Brush
-            // with its Color Replacement switch shows the replacement's own Mode and its
-            // sampling, limits, tolerance and anti-alias instead.
             if app.ui.tool == Tool::Eraser {
                 crate::eraser_ui::mode_dropdown(ui, &mut app.ui.tool_options.eraser_mode);
-            } else if app.ui.tool_options.brush_replace_mode {
-                if crate::retouch_ui::color_replacement_options(&mut app.ui.tool_options, ui) {
-                    crate::eraser_ui::open_range_alert(app);
-                }
             } else {
                 opt_label(ui, tl!("Mode"));
                 let held = app.held_erase;
@@ -252,11 +248,6 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
                     b.build_up = !b.build_up;
                 }
             });
-            // Which state the Brush's History switch paints from, as the History Brush's bar says.
-            if app.ui.tool == Tool::Brush && app.ui.tool_options.brush_history_mode {
-                widgets::vline(ui, 22.0);
-                crate::retouch_ui::history_source_label(&app.session, ui);
-            }
         }
         // Pencil: Photoshop's options (no hardness or flow: the pencil is always hard).
         Tool::Pencil => {
@@ -291,12 +282,6 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
             let tip = |r: egui::Response, text: &str| if brush { r.on_hover_text(text) } else { r };
             if app.ui.tool == Tool::Eraser {
                 crate::eraser_ui::mode_dropdown(ui, &mut app.ui.tool_options.eraser_mode);
-            } else if app.ui.tool_options.brush_replace_mode {
-                // The Brush's Color Replacement switch: the replacement's own options instead of
-                // the paint Mode.
-                if crate::retouch_ui::color_replacement_options(&mut app.ui.tool_options, ui) {
-                    crate::eraser_ui::open_range_alert(app);
-                }
             } else {
                 opt_label(ui, tl!("Mode"));
                 let held = app.held_erase;
@@ -310,10 +295,6 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
             ui.add_enabled_ui(!fixed, |ui| percent_field(ui, tl!("Hardness"), &mut b.hardness, 0.0..=100.0, 66.0));
             let opacity = ui.add_enabled_ui(!block, |ui| whole_percent_field(ui, tl!("Opacity"), &mut b.opacity, 1.0..=100.0, 66.0)).inner;
             tip(opacity, tl!("Set opacity for stroke"));
-            if app.ui.tool == Tool::Brush && app.ui.tool_options.brush_history_mode {
-                widgets::vline(ui, 22.0);
-                crate::retouch_ui::history_source_label(&app.session, ui);
-            }
             // Flow and Smoothing are hidden in this build (the owner's trimmed bars), and so are the
             // pressure switches.
         }
@@ -738,6 +719,23 @@ fn brush_mode_switches(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         if resp.clicked() {
             *on = !*on;
         }
+    }
+}
+
+/// The options a Brush mode adds: they go to the right of the switches, past every control that
+/// was already in the bar, so turning a mode on never shifts Size, Mode or Opacity (#owner).
+fn brush_mode_options(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    let replace = app.ui.tool_options.brush_replace_mode;
+    let history = app.ui.tool_options.brush_history_mode;
+    if replace {
+        widgets::vline(ui, 22.0);
+        if crate::retouch_ui::color_replacement_options(&mut app.ui.tool_options, ui) {
+            crate::eraser_ui::open_range_alert(app);
+        }
+    }
+    if history {
+        widgets::vline(ui, 22.0);
+        crate::retouch_ui::history_source_label(&app.session, ui);
     }
 }
 
