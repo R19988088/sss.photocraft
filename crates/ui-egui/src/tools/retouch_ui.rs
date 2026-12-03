@@ -818,6 +818,12 @@ fn protect_tones_checkbox(ui: &mut egui::Ui, on: &mut bool) -> (egui::Response, 
 /// Anti-alias. Shared by the Color Replacement tool and the Brush's Color Replacement switch.
 /// Returns whether the typed tolerance was out of range (the caller shows the alert).
 pub(crate) fn color_replacement_options(o: &mut crate::state::ToolOptions, ui: &mut egui::Ui) -> bool {
+    color_replacement_mode(o, ui, 100.0);
+    color_replacement_extra_options(o, ui)
+}
+
+/// The replacement's own Mode, which takes the Brush's Mode slot while its switch is on.
+pub(crate) fn color_replacement_mode(o: &mut crate::state::ToolOptions, ui: &mut egui::Ui, width: f32) {
     opt(ui, tl!("Mode:"));
     let modes = [
         ("hue".to_string(), tl!("Hue")),
@@ -825,12 +831,16 @@ pub(crate) fn color_replacement_options(o: &mut crate::state::ToolOptions, ui: &
         ("color".to_string(), tl!("Color")),
         ("luminosity".to_string(), tl!("Luminosity")),
     ];
-    crate::widgets::dropdown(ui, "color-replacement-mode", tl!("Mode"), &mut o.cr_mode, &modes, 100.0);
+    crate::widgets::dropdown(ui, "color-replacement-mode", tl!("Mode"), &mut o.cr_mode, &modes, width);
     // The reference application's tooltips (#11930), on the dropdowns' buttons by the ids their
     // combo boxes take.
     if let Some(mode) = ui.ctx().read_response(ui.make_persistent_id(egui::IdSalt::new("color-replacement-mode"))) {
         mode.on_hover_text(tl!("Painting Mode"));
     }
+}
+
+/// Sampling, Limits, Tolerance and Anti-alias: what the Brush appends to the right of its switches.
+pub(crate) fn color_replacement_extra_options(o: &mut crate::state::ToolOptions, ui: &mut egui::Ui) -> bool {
     crate::widgets::vline(ui, 22.0);
     ui.spacing_mut().item_spacing.x = 2.0;
     for (k, icon, tip) in [

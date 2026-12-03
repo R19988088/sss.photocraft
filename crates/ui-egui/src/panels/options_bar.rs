@@ -222,6 +222,10 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
             // The Eraser has no blend mode: its Mode is Brush, Pencil or Block (#2662).
             if app.ui.tool == Tool::Eraser {
                 crate::eraser_ui::mode_dropdown(ui, &mut app.ui.tool_options.eraser_mode);
+            } else if app.ui.tool_options.brush_replace_mode {
+                // The replacement's Mode takes this slot only while the switch is on; the
+                // dropdown is the paint Mode's width so Opacity does not move.
+                crate::retouch_ui::color_replacement_mode(&mut app.ui.tool_options, ui, 96.0);
             } else {
                 opt_label(ui, tl!("Mode"));
                 let held = app.held_erase;
@@ -282,6 +286,8 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
             let tip = |r: egui::Response, text: &str| if brush { r.on_hover_text(text) } else { r };
             if app.ui.tool == Tool::Eraser {
                 crate::eraser_ui::mode_dropdown(ui, &mut app.ui.tool_options.eraser_mode);
+            } else if app.ui.tool_options.brush_replace_mode {
+                crate::retouch_ui::color_replacement_mode(&mut app.ui.tool_options, ui, 96.0);
             } else {
                 opt_label(ui, tl!("Mode"));
                 let held = app.held_erase;
@@ -728,8 +734,7 @@ fn brush_mode_options(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let replace = app.ui.tool_options.brush_replace_mode;
     let history = app.ui.tool_options.brush_history_mode;
     if replace {
-        widgets::vline(ui, 22.0);
-        if crate::retouch_ui::color_replacement_options(&mut app.ui.tool_options, ui) {
+        if crate::retouch_ui::color_replacement_extra_options(&mut app.ui.tool_options, ui) {
             crate::eraser_ui::open_range_alert(app);
         }
     }
