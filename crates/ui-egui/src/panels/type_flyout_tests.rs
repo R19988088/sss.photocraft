@@ -298,9 +298,12 @@ fn red_eye_is_in_the_j_flyout() {
 }
 
 #[test]
-fn art_history_is_in_the_y_flyout() {
-    let y = TOOL_SECTIONS.iter().flat_map(|section| section.iter()).find(|slot| slot.contains(&Tool::HistoryBrush)).expect("Y group");
-    assert_eq!(*y, [Tool::HistoryBrush, Tool::ArtHistoryBrush]);
+fn art_history_is_in_the_y_slot_alone() {
+    // The History Brush is the Brush's History switch now: only the Art History Brush has a Y
+    // button, in a slot of its own (nothing to hold open for a flyout).
+    let y = TOOL_SECTIONS.iter().flat_map(|section| section.iter()).find(|slot| slot.contains(&Tool::ArtHistoryBrush)).expect("Y group");
+    assert_eq!(*y, [Tool::ArtHistoryBrush]);
+    assert_eq!(Tool::HistoryBrush.key(), '\0');
 }
 
 #[test]
@@ -340,7 +343,7 @@ fn long_press_clone_stamp_selects_pattern_stamp() {
 }
 
 #[test]
-fn long_press_brush_selects_color_replacement() {
+fn long_press_brush_selects_pencil() {
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
     let ctx = egui::Context::default();
     PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
@@ -348,13 +351,10 @@ fn long_press_brush_selects_color_replacement() {
     frame(&mut app, &ctx, 0.1, vec![]);
     let index = TOOL_SECTIONS.iter().flat_map(|section| section.iter()).position(|slot| slot.contains(&Tool::Brush)).unwrap();
     let slot = TOOL_SECTIONS.iter().flat_map(|section| section.iter()).nth(index).copied().unwrap();
-    // The custom build pins brush and pencil in the top section; Color Replacement and the
-    // Mixer Brush keep their own slot below.
+    // The custom build pins brush and pencil in the top section; the Color Replacement is the
+    // Brush's mode switch now, so the flyout holds only the two painting tools.
     assert_eq!(slot, &[Tool::Brush, Tool::Pencil]);
-    let mix_index = TOOL_SECTIONS.iter().flat_map(|section| section.iter()).position(|slot| slot.contains(&Tool::ColorReplacement)).unwrap();
-    assert_eq!(TOOL_SECTIONS.iter().flat_map(|section| section.iter()).nth(mix_index).copied(), Some(&[Tool::ColorReplacement, Tool::MixerBrush][..]));
-    // The long press opens the flyout of the slot that holds Color Replacement.
-    let index = mix_index;
+    assert!(TOOL_SECTIONS.iter().all(|section| section.iter().all(|slot| !slot.contains(&Tool::ColorReplacement))));
     let bx = if Tokens::get(&ctx).pro { 30.0 } else { 36.0 };
     let mut buttons: Vec<Rect> = ctx.viewport(|v| {
         v.prev_pass
@@ -374,12 +374,11 @@ fn long_press_brush_selects_color_replacement() {
     frame(&mut app, &ctx, 1.45, vec![]);
     let key = egui::Id::unique(("tool-slot", index));
     let menu = ctx.memory(|m| m.area_rect(key.with("flyout"))).unwrap();
-    // The first of the slot's two 26-point rows (Color Replacement is listed first).
-    let row = egui::pos2(menu.left() + 65.0, menu.top() + 20.0);
+    // The second of the slot's two rows (Brush is listed first).
+    let row = egui::pos2(menu.left() + 65.0, menu.top() + 39.0 + 8.0);
     frame(&mut app, &ctx, 2.0, vec![egui::Event::PointerMoved(row), pointer(row, true)]);
     frame(&mut app, &ctx, 2.05, vec![pointer(row, false)]);
-    assert_eq!(app.ui.tool, Tool::ColorReplacement);
-    assert_eq!(crate::icons::tool_icon(Tool::ColorReplacement), "brush-replace");
+    assert_eq!(app.ui.tool, Tool::Pencil);
 }
 
 #[test]
@@ -399,13 +398,15 @@ fn pro_toolbar_glyphs_fill_two_thirds_of_the_button() {
 }
 
 #[test]
-fn long_press_y_button_selects_art_history() {
+fn y_button_selects_art_history() {
+    // The History Brush is the Brush's History switch: the Y button is the Art History Brush
+    // alone, a plain click (no flyout to hold open).
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
     let ctx = egui::Context::default();
     PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
     frame(&mut app, &ctx, 0.0, vec![]);
     frame(&mut app, &ctx, 0.1, vec![]);
-    let index = TOOL_SECTIONS.iter().flat_map(|section| section.iter()).position(|slot| slot.contains(&Tool::HistoryBrush)).unwrap();
+    let index = TOOL_SECTIONS.iter().flat_map(|section| section.iter()).position(|slot| slot.contains(&Tool::ArtHistoryBrush)).unwrap();
     let bx = if Tokens::get(&ctx).pro { 30.0 } else { 36.0 };
     let mut buttons: Vec<Rect> = ctx.viewport(|v| {
         v.prev_pass
@@ -420,15 +421,8 @@ fn long_press_y_button_selects_art_history() {
     let at = buttons[index].center();
     let pointer = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     frame(&mut app, &ctx, 1.0, vec![egui::Event::PointerMoved(at), pointer(at, true)]);
-    frame(&mut app, &ctx, 1.36, vec![]);
-    assert_eq!(ctx.data(|d| d.get_temp::<(egui::Id, Rect)>(egui::Id::unique("tool-flyout"))).map(|(id, _)| id), Some(egui::Id::unique(("tool-slot", index))));
-    frame(&mut app, &ctx, 1.4, vec![pointer(at, false)]);
-    frame(&mut app, &ctx, 1.45, vec![]);
-    let key = egui::Id::unique(("tool-slot", index));
-    let menu = ctx.memory(|m| m.area_rect(key.with("flyout"))).unwrap();
-    let row = egui::pos2(menu.left() + 65.0, menu.top() + 39.0 + 8.0);
-    frame(&mut app, &ctx, 2.0, vec![egui::Event::PointerMoved(row), pointer(row, true)]);
-    frame(&mut app, &ctx, 2.05, vec![pointer(row, false)]);
+    frame(&mut app, &ctx, 1.05, vec![pointer(at, false)]);
+    frame(&mut app, &ctx, 1.1, vec![]);
     assert_eq!(app.ui.tool, Tool::ArtHistoryBrush);
 }
 

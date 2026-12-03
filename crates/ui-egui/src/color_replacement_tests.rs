@@ -261,6 +261,6 @@ fn ui_set_selects_it_and_inspect_reports_it() {
     let _ = crate::control::handle(&mut a, &ctx, &req);
     assert_eq!(a.ui.tool, Tool::ColorReplacement);
     assert_eq!(crate::control::inspect(&a, &ctx)["tool"], "ColorReplacement");
-    assert_eq!(Tool::ColorReplacement.key(), 'B');
+    assert_eq!(Tool::ColorReplacement.key(), '\0', "it is the Brush's Color Replacement switch now, not a B tool");
     assert_eq!(Tool::ColorReplacement.label(), "Color Replacement Tool");
 }

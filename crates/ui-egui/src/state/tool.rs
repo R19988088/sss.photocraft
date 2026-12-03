@@ -276,7 +276,10 @@ impl Tool {
         match self {
             Tool::Move | Tool::Artboard => 'V',
             Tool::RectMarquee | Tool::EllipseMarquee => 'M',
-            Tool::Brush | Tool::Pencil | Tool::MixerBrush | Tool::ColorReplacement => 'B',
+            Tool::Brush | Tool::Pencil | Tool::MixerBrush => 'B',
+            // The Color Replacement and the History Brush are Brush modes now, not tools of their
+            // own: B and Y reach the Brush and the Art History Brush only.
+            Tool::ColorReplacement => '\0',
             Tool::Eraser | Tool::BackgroundEraser | Tool::MagicEraser => 'E',
             Tool::Eyedropper | Tool::ColorSampler | Tool::Ruler | Tool::Note | Tool::Count => 'I',
             Tool::Lasso | Tool::PolygonLasso | Tool::MagneticLasso => 'L',
@@ -290,7 +293,8 @@ impl Tool {
             Tool::Zoom => 'Z',
             Tool::Remove | Tool::SpotHealing | Tool::Healing | Tool::Patch | Tool::ContentAwareMove | Tool::RedEye => 'J',
             Tool::CloneStamp | Tool::PatternStamp => 'S',
-            Tool::HistoryBrush | Tool::ArtHistoryBrush => 'Y',
+            Tool::HistoryBrush => '\0',
+            Tool::ArtHistoryBrush => 'Y',
             Tool::Blur | Tool::Sharpen | Tool::Smudge => '\0',
             Tool::Liquify => '\0',
             // C3's 柳叶笔 has no Photoshop key; C is its transparent colour.

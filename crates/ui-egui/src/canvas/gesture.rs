@@ -85,7 +85,10 @@ fn finish(app: &mut PhotocraftApp, mut d: Drag, click: Option<bool>) {
     // A live retouching preview ends here; the commit below replaces it (the Clone Stamp's,
     // History Brush's and sequential-dab tools' with the pixels it already drew).
     offer_live_retouch(app, &d);
-    if live_retouch_command(d.tool).is_some() || crate::retouch_ui::dab_params(app, d.tool).is_some() || d.tool == Tool::ColorReplacement {
+    if live_retouch_command(d.tool).is_some()
+        || crate::retouch_ui::dab_params(app, d.tool).is_some()
+        || crate::retouch_ui::brush_mode(app, d.tool) != crate::retouch_ui::BrushMode::Normal
+    {
         app.live_stroke = None;
     }
     // The stroke is over: flush the tablet response's delay line, so the next stroke starts clean.

@@ -305,6 +305,42 @@ fn live_color_replacement_matches_the_commit() {
     }
 }
 
+/// The Brush's two switches at once: `paint.historyReplace` restores the History source's pixels,
+/// but only where the pre-stroke colour matches and through the replacement's blend, so the red
+/// opening state's hue comes back over the blue half and the red half is left alone. A live stroke
+/// shows the same pixels as the commit.
+#[test]
+fn history_replacement_restores_the_source_only_where_colours_match() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 80, "height": 40, "background": "#ff0000"})).unwrap();
+    s.execute("select.rect", json!({"x": 40, "y": 0, "width": 40, "height": 40})).unwrap();
+    s.execute("edit.fill", json!({"color": "#0000ff"})).unwrap();
+    s.execute("select.deselect", json!({})).unwrap();
+    let left = rgba(&s, 20, 20);
+    assert!(left[0] > 0.5 && left[2] < 0.2, "{left:?}");
+    let opts = |points: &[[f64; 2]]| {
+        json!({"points": points, "size": 20, "hardness": 100, "mode": "color", "tolerance": 30, "limits": "discontiguous", "target": "pixels"})
+    };
+    let mut live = live_history_replacement(&s, &opts(&[[50.0, 20.0]])).unwrap();
+    live.push(&[StrokePoint::new(60.0, 20.0, 1.0)]).unwrap();
+    let shown = live.doc.clone();
+    s.execute("paint.historyReplace", opts(&[[50.0, 20.0], [60.0, 20.0]])).unwrap();
+    let id = s.active().unwrap().active_layer.unwrap();
+    let (a, b) = (shown.layer(id).unwrap().surface().unwrap(), s.active().unwrap().doc.layer(id).unwrap().surface().unwrap());
+    let mut worst = 0.0f32;
+    for y in 0..40 {
+        for x in 0..80 {
+            let (got, want) = (a.rgba(x, y), b.rgba(x, y));
+            worst = (0..4).map(|c| (got[c] - want[c]).abs()).fold(worst, f32::max);
+        }
+    }
+    assert!(worst <= 2.0 / 255.0 + 1e-6, "live and commit differ by {worst}");
+    let replaced = b.rgba(60, 20);
+    assert!(replaced[0] > replaced[2], "the red source's hue replaced the blue: {replaced:?}");
+    let untouched = b.rgba(20, 20);
+    assert!((untouched[0] - left[0]).abs() < 1e-3 && (untouched[2] - left[2]).abs() < 1e-3, "red is outside the tolerance: {untouched:?}");
+    assert!(s.active().unwrap().history.entries().last().is_some_and(|n| n.as_str() == "History Brush"), "the step is named after the History Brush");}
+
 /// Color Replacement recolours layer pixels only: a mask, channel or Quick Mask target is
 /// refused (it would otherwise recolour the layer behind the user's back).
 #[test]

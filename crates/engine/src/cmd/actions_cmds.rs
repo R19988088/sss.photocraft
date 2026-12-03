@@ -589,6 +589,7 @@ pub(crate) fn tool_stroke(id: &str) -> bool {
             | "paint.cloneStamp"
             | "paint.healingBrush"
             | "paint.historyBrush"
+            | "paint.historyReplace"
             | "paint.artHistoryBrush"
             | "paint.patternStamp"
             | "paint.backgroundEraser"

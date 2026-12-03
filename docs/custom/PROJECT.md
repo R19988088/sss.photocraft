@@ -135,6 +135,22 @@
   已不存在，面板打开该笔刷所在的分组。
 - 分页后跨分组拖动只能在当前分组的标题上放下（移到该组末尾）；跨分组整理用 Brush Preset picker。
 
+### 2.7 画笔的历史记录 / 颜色替换开关（2026-12-03）
+
+- 工具栏不再有独立的「颜色替换」和「历史记录画笔」按钮：两者改为 **画笔选项栏最右侧**（对称 ♡ 之后）
+  的两个独立开关按钮，图标沿用原来的 `brush-replace` / `history-brush`；两个开关**允许同时打开**。
+- 开关存在 `ToolOptions::brush_history_mode` / `brush_replace_mode`（serde 默认 false，旧文件与旧预设不受影响）；
+  Reset Tool 会把它们连同颜色替换的设置一起复位。
+- 画笔描边按开关分发：历史 → `paint.historyBrush`；替换 → `paint.colorReplacement`；双开 →
+  `paint.historyReplace`（新命令：只在与取样色匹配的像素上，用颜色替换的混合模式写入历史记录源像素，
+  即「历史记录画笔 + 颜色替换」的叠加；实现在 `photocraft-paint/src/replace.rs` 的
+  `history_replacement_effect`，与颜色替换共用 `matching_weights`）。
+- 选项栏：替换开启时用颜色替换的 Mode / 取样 / Limits / 容差 / Anti-alias 取代画笔的绘画 Mode；
+  历史开启时追加「源：…」标签。快捷键 B 只到 Brush / Pencil / Mixer Brush，Y 只到 Art History Brush；
+  两个旧工具仍保留在 `Tool::ALL` 里（旧文件、`ui.set` 兼容），但没有工具栏槽位与快捷键。
+- 测试：`brush_modes_tests.rs`（开关独立、三种描边命令、双开像素、Reset Tool）、
+  `replace.rs::history_replacement_restores_the_source_only_where_colours_match` 与 engine 的同名命令测试。
+
 ---
 
 ## 3. 进度
@@ -168,6 +184,7 @@
 | 便携包 `dist\photocraft-0.24.0-windows-x64-portable-panels-d2.zip`（含显示模式菜单） | ✅ | 2026-11-14 |
 | 颜色面板菜单改为窄版两页（第一页十种显示模式，第二页混合强度/复制/色谱，底部圆点翻页） | ✅ | 未提交（工作区） |
 | 便携包 `dist\photocraft-0.24.0-windows-x64-portable-panels-d3.zip`（含两页窄菜单） | ✅ | 2026-11-14 |
+| 画笔的历史记录 / 颜色替换两开关（选项栏右侧，可同开；工具栏移除两个独立工具） | ✅ | 2026-12-03 |
 
 **pm.lut 底层细节**（对照 `sssp_c3/backup/minimal_20261020_131735`，Swift/Metal 的 C3）：
 

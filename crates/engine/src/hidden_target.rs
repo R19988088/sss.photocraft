@@ -33,6 +33,7 @@ const GATED: &[&str] = &[
     "paint.sharpen",
     "paint.smudge",
     "paint.historyBrush",
+    "paint.historyReplace",
     "paint.artHistoryBrush",
     "layer.translate",
 ];

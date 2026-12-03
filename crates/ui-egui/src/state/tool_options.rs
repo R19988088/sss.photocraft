@@ -267,6 +267,15 @@ pub struct ToolOptions {
     /// Not a blend mode, so it is kept beside the brush's `mode` rather than in it.
     #[serde(default)]
     pub brush_clear: bool,
+    /// Brush › History Brush mode: the Brush paints from the History source (the History Brush
+    /// folded into the Brush as one of its two independent mode switches).
+    #[serde(default)]
+    pub brush_history_mode: bool,
+    /// Brush › Color Replacement mode: the Brush recolours the colours its strokes start on (the
+    /// Color Replacement folded into the Brush as its other mode switch). Both switches can be on
+    /// at once, which restores the History source through the replacement's blend mode instead.
+    #[serde(default)]
+    pub brush_replace_mode: bool,
     /// Pencil › Mode: Clear (see `brush_clear`).
     #[serde(default)]
     pub pencil_clear: bool,
@@ -571,6 +580,8 @@ impl Default for ToolOptions {
             hand_scroll_all: false,
             pencil_auto_erase: false,
             brush_clear: false,
+            brush_history_mode: false,
+            brush_replace_mode: false,
             pencil_clear: false,
             eraser_mode: default_eraser_mode(),
             mixer_combination: 0,

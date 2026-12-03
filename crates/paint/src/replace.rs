@@ -77,6 +77,79 @@ fn dist(a: &[f32; 4], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
 }
 
+/// The per-pixel weights of a dab's rectangle `r`: 1 where the pre-stroke colour matches `sampled`
+/// within `rs`'s tolerance (with its soft anti-aliased falloff unless Find Edges), 0 elsewhere, and
+/// the [Limits](Limits) rule applied (Contiguous and Find Edges keep only the region connected to
+/// the dab's centre).
+fn matching_weights(pre: &Surface, fp: &Footprint, r: Rect, rs: &ReplaceSettings, sampled: [f32; 3]) -> Vec<f32> {
+    let (w, h) = (r.width() as usize, r.height() as usize);
+    let mut pre_px = vec![[0.0f32; 4]; w * h];
+    pre.read_rgba_into(r, &mut pre_px);
+    let tol = rs.tolerance.clamp(0.0, 1.0);
+    let soft = rs.anti_alias && rs.limits != Limits::FindEdges;
+    let mut weight = vec![0.0f32; w * h];
+    for y in r.y0..r.y1 {
+        for x in r.x0..r.x1 {
+            if fp.at(x, y) <= 0.0 {
+                continue;
+            }
+            // Match against the pre-stroke colours, so pixels recoloured by earlier dabs of this
+            // stroke still count as the sampled colour.
+            let c = pre_px[(y - r.y0) as usize * w + (x - r.x0) as usize];
+            if c[3] <= 0.0 {
+                continue;
+            }
+            let d = dist(&c, sampled);
+            weight[(y - r.y0) as usize * w + (x - r.x0) as usize] = if d > tol {
+                0.0
+            } else if soft && tol > 0.0 {
+                // Soft falloff over the last quarter of the tolerance.
+                ((tol - d) / (tol * 0.25)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+        }
+    }
+    if rs.limits != Limits::Discontiguous {
+        // Keep only the region connected to the centre (4-connected flood fill).
+        let (cx, cy) = (fp.dab.center.x.floor() as i32, fp.dab.center.y.floor() as i32);
+        let mut keep = vec![false; w * h];
+        let start = (cx.clamp(r.x0, r.x1 - 1), cy.clamp(r.y0, r.y1 - 1));
+        let si = (start.1 - r.y0) as usize * w + (start.0 - r.x0) as usize;
+        if weight[si] > 0.0 {
+            let mut stack = vec![si];
+            keep[si] = true;
+            while let Some(i) = stack.pop() {
+                let (x, y) = (i % w, i / w);
+                let mut nb = |j: usize| {
+                    if !keep[j] && weight[j] > 0.0 {
+                        keep[j] = true;
+                        stack.push(j);
+                    }
+                };
+                if x > 0 {
+                    nb(i - 1);
+                }
+                if x + 1 < w {
+                    nb(i + 1);
+                }
+                if y > 0 {
+                    nb(i - w);
+                }
+                if y + 1 < h {
+                    nb(i + w);
+                }
+            }
+        }
+        for (wv, k) in weight.iter_mut().zip(&keep) {
+            if !k {
+                *wv = 0.0;
+            }
+        }
+    }
+    weight
+}
+
 /// Replace colours along a stroke. Returns the damaged rectangle.
 pub fn apply_color_replacement(target: &mut Surface, stroke: &Stroke, rs: &ReplaceSettings, selection: Option<&Surface>, lock_transparency: bool) -> Rect {
     let effect = color_replacement_effect(target.clone(), rs.clone());
@@ -104,19 +177,7 @@ pub fn color_replacement_effect(pre: Surface, rs: ReplaceSettings) -> impl FnMut
         let l = photocraft_color::convert::srgb_to_lab(fg);
         [(l[1] + 128.0) / 255.0, (l[2] + 128.0) / 255.0]
     };
-    let tol = rs.tolerance.clamp(0.0, 1.0);
-    let soft = rs.anti_alias && rs.limits != Limits::FindEdges;
     let mut once: Option<[f32; 3]> = None;
-    let match_w = move |d: f32| -> f32 {
-        if d > tol {
-            0.0
-        } else if soft && tol > 0.0 {
-            // Soft falloff over the last quarter of the tolerance.
-            ((tol - d) / (tol * 0.25)).clamp(0.0, 1.0)
-        } else {
-            1.0
-        }
-    };
     move |work: &mut Region, fp: &Footprint| {
         let (cx, cy) = (fp.dab.center.x.floor() as i32, fp.dab.center.y.floor() as i32);
         let sampled = match rs.sampling {
@@ -134,61 +195,8 @@ pub fn color_replacement_effect(pre: Surface, rs: ReplaceSettings) -> impl FnMut
         if r.is_empty() {
             return;
         }
-        let (w, h) = (r.width() as usize, r.height() as usize);
-        let mut pre_px = vec![[0.0f32; 4]; w * h];
-        pre.read_rgba_into(r, &mut pre_px);
-        // Per-pixel match weight.
-        let mut weight = vec![0.0f32; w * h];
-        for y in r.y0..r.y1 {
-            for x in r.x0..r.x1 {
-                if fp.at(x, y) <= 0.0 {
-                    continue;
-                }
-                // Match against the pre-stroke colours, so pixels recoloured by earlier dabs of
-                // this stroke still count as the sampled colour.
-                let c = pre_px[(y - r.y0) as usize * w + (x - r.x0) as usize];
-                if c[3] <= 0.0 {
-                    continue;
-                }
-                weight[(y - r.y0) as usize * w + (x - r.x0) as usize] = match_w(dist(&c, sampled));
-            }
-        }
-        if rs.limits != Limits::Discontiguous {
-            // Keep only the region connected to the centre (4-connected flood fill).
-            let mut keep = vec![false; w * h];
-            let start = (cx.clamp(r.x0, r.x1 - 1), cy.clamp(r.y0, r.y1 - 1));
-            let si = (start.1 - r.y0) as usize * w + (start.0 - r.x0) as usize;
-            if weight[si] > 0.0 {
-                let mut stack = vec![si];
-                keep[si] = true;
-                while let Some(i) = stack.pop() {
-                    let (x, y) = (i % w, i / w);
-                    let mut nb = |j: usize| {
-                        if !keep[j] && weight[j] > 0.0 {
-                            keep[j] = true;
-                            stack.push(j);
-                        }
-                    };
-                    if x > 0 {
-                        nb(i - 1);
-                    }
-                    if x + 1 < w {
-                        nb(i + 1);
-                    }
-                    if y > 0 {
-                        nb(i - w);
-                    }
-                    if y + 1 < h {
-                        nb(i + w);
-                    }
-                }
-            }
-            for (wv, k) in weight.iter_mut().zip(&keep) {
-                if !k {
-                    *wv = 0.0;
-                }
-            }
-        }
+        let weight = matching_weights(&pre, fp, r, &rs, sampled);
+        let w = r.width() as usize;
         let mut enc = [0.0f32; 8];
         for y in r.y0..r.y1 {
             for x in r.x0..r.x1 {
@@ -200,6 +208,80 @@ pub fn color_replacement_effect(pre: Surface, rs: ReplaceSettings) -> impl FnMut
                 if lab_color {
                     px[1] += (fg_ab[0] - px[1]) * k;
                     px[2] += (fg_ab[1] - px[2]) * k;
+                    continue;
+                }
+                let c = to_rgba(&fmt, px);
+                let b = blend_rgb(mode, [c[0], c[1], c[2]], fg);
+                let o = [c[0] + (b[0] - c[0]) * k, c[1] + (b[1] - c[1]) * k, c[2] + (b[2] - c[2]) * k, c[3]];
+                from_rgba_into(&fmt, o, &mut enc);
+                px.copy_from_slice(&enc[..n]);
+            }
+        }
+    }
+}
+
+/// The History Brush and the Color Replacement together: replace colours along a stroke with the
+/// History source's pixels instead of a flat colour, and only where the pre-stroke colour matches
+/// the sampled colour ([ReplaceSettings]). Returns the damaged rectangle.
+pub fn apply_history_replacement(target: &mut Surface, stroke: &Stroke, rs: &ReplaceSettings, source: &Surface, selection: Option<&Surface>, lock_transparency: bool) -> Rect {
+    let effect = history_replacement_effect(target.clone(), source.clone(), rs.clone());
+    apply_dab_stroke(target, stroke, selection, lock_transparency, 0, effect)
+}
+
+/// One combined dab's edit of a working copy: [`color_replacement_effect`] with the replacement
+/// colour read per pixel from `source` (the History source) rather than a single colour. Shared by
+/// [`apply_history_replacement`] and live previews that run the dabs as they come, so both write
+/// the same pixels.
+pub fn history_replacement_effect(pre: Surface, source: Surface, rs: ReplaceSettings) -> impl FnMut(&mut Region, &Footprint) {
+    let fmt = pre.format();
+    let n = fmt.channels();
+    let mode = match rs.mode {
+        ReplaceMode::Hue => BlendMode::Hue,
+        ReplaceMode::Saturation => BlendMode::Saturation,
+        ReplaceMode::Color => BlendMode::Color,
+        ReplaceMode::Luminosity => BlendMode::Luminosity,
+    };
+    let lab_color = fmt.mode == photocraft_color::ColorMode::Lab && fmt.sample == photocraft_color::SampleType::U8 && rs.mode == ReplaceMode::Color;
+    let mut once: Option<[f32; 3]> = None;
+    move |work: &mut Region, fp: &Footprint| {
+        let (cx, cy) = (fp.dab.center.x.floor() as i32, fp.dab.center.y.floor() as i32);
+        let sampled = match rs.sampling {
+            Sampling::Continuous => {
+                let c = pre.rgba(cx, cy);
+                [c[0], c[1], c[2]]
+            }
+            Sampling::Once => *once.get_or_insert_with(|| {
+                let c = pre.rgba(cx, cy);
+                [c[0], c[1], c[2]]
+            }),
+            Sampling::BackgroundSwatch => [rs.background[0], rs.background[1], rs.background[2]],
+        };
+        let r = fp.rect.intersect(&work.rect);
+        if r.is_empty() {
+            return;
+        }
+        let weight = matching_weights(&pre, fp, r, &rs, sampled);
+        let (w, h) = (r.width() as usize, r.height() as usize);
+        let mut src_px = vec![[0.0f32; 4]; w * h];
+        source.read_rgba_into(r, &mut src_px);
+        let mut enc = [0.0f32; 8];
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                let k = fp.at(x, y) * weight[(y - r.y0) as usize * w + (x - r.x0) as usize];
+                if k <= 0.0 {
+                    continue;
+                }
+                let s = src_px[(y - r.y0) as usize * w + (x - r.x0) as usize];
+                // A transparent History pixel has no colour to give the blend.
+                if s[3] <= 0.0 {
+                    continue;
+                }
+                let fg = [s[0], s[1], s[2]];
+                let px = work.px_mut(x, y);
+                if lab_color {
+                    let l = photocraft_color::convert::srgb_to_lab(fg);
+                    px[1] += ((l[1] + 128.0) / 255.0 - px[1]) * k;
+                    px[2] += ((l[2] + 128.0) / 255.0 - px[2]) * k;
                     continue;
                 }
                 let c = to_rgba(&fmt, px);
@@ -260,6 +342,28 @@ mod tests {
             let b = s.rgba(60, 20);
             assert!((b[2] - 0.5).abs() < 1e-3 && (b[0] - 0.1).abs() < 1e-3, "{mode:?} {b:?}");
         }
+    }
+
+    #[test]
+    fn history_replacement_restores_the_source_only_where_colours_match() {
+        let fmt = PixelFormat::RGBA32F;
+        let mut s = setup(fmt);
+        let mut src = Surface::new(fmt);
+        src.fill_rect(Rect::new(0, 0, 80, 40), &[1.0, 0.1, 0.1, 1.0]);
+        let rs = ReplaceSettings {
+            mode: ReplaceMode::Color,
+            sampling: Sampling::Once,
+            limits: Limits::Discontiguous,
+            tolerance: 0.1,
+            ..Default::default()
+        };
+        apply_history_replacement(&mut s, &stroke(), &rs, &src, None, false);
+        // Green matches the sampled colour and takes the source's hue at its own luminosity.
+        let left = s.rgba(20, 20);
+        assert!(left[0] > 0.5 && left[1] < 0.4, "left should take the source hue {left:?}");
+        // Blue is outside the tolerance: the red source leaves it alone.
+        let right = s.rgba(60, 20);
+        assert!((right[0] - 0.1).abs() < 1e-3 && (right[2] - 0.5).abs() < 1e-3, "right untouched {right:?}");
     }
 
     #[test]

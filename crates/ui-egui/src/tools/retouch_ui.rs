@@ -47,6 +47,39 @@ pub(crate) fn clone_params(app: &PhotocraftApp) -> Option<Value> {
     Some(p)
 }
 
+/// The Brush's two mode switches, on the Brush's own strokes: the plain Brush, the History source
+/// as its paint (the History Brush), recolouring the colours the stroke starts on (the Color
+/// Replacement), or both at once (the History source restored through the replacement's blend).
+/// The two tools still map to their modes, for old files that select them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BrushMode {
+    Normal,
+    History,
+    ColorReplace,
+    HistoryReplace,
+}
+
+/// The mode a stroke of `tool` paints with.
+pub(crate) fn brush_mode(app: &PhotocraftApp, tool: Tool) -> BrushMode {
+    match tool {
+        Tool::Brush => match (app.ui.tool_options.brush_history_mode, app.ui.tool_options.brush_replace_mode) {
+            (true, true) => BrushMode::HistoryReplace,
+            (true, false) => BrushMode::History,
+            (false, true) => BrushMode::ColorReplace,
+            (false, false) => BrushMode::Normal,
+        },
+        Tool::HistoryBrush => BrushMode::History,
+        Tool::ColorReplacement => BrushMode::ColorReplace,
+        _ => BrushMode::Normal,
+    }
+}
+
+/// `paint.historyReplace` params: the Color Replacement's settings and target; the History source
+/// is read by the engine. Shared by the live preview and the commit.
+pub(crate) fn history_replacement_params(app: &PhotocraftApp) -> Value {
+    color_replacement_params(app)
+}
+
 /// History Brush params for the live preview and the commit (without `points` and `target`): the
 /// options bar's Mode, which is the tool's own brush's.
 pub(crate) fn history_brush_params(app: &PhotocraftApp) -> Value {
@@ -149,6 +182,15 @@ pub fn finish_stroke(app: &mut PhotocraftApp, tool: Tool, points: &[[f64; 3]], m
             ("paint.remove", remove_params(&o, crate::canvas::paint_target(app).as_str() == Some("pixels")))
         }
         Tool::MixerBrush => ("paint.mixerBrush", json!({})),
+        // The Brush's History and Color Replacement switches: its stroke goes to the matching
+        // retouching command (both on: the History source through the replacement's blend). The
+        // plain Brush is not finished here.
+        Tool::Brush => match brush_mode(app, tool) {
+            BrushMode::History => ("paint.historyBrush", history_brush_params(app)),
+            BrushMode::ColorReplace => ("paint.colorReplacement", color_replacement_params(app)),
+            BrushMode::HistoryReplace => ("paint.historyReplace", history_replacement_params(app)),
+            BrushMode::Normal => return false,
+        },
         Tool::ColorReplacement => ("paint.colorReplacement", color_replacement_params(app)),
         Tool::PatternStamp => ("paint.patternStamp", pattern_stamp_params(app, points)),
         Tool::Healing | Tool::CloneStamp => {
@@ -772,6 +814,78 @@ fn protect_tones_checkbox(ui: &mut egui::Ui, on: &mut bool) -> (egui::Response, 
     (resp, label_resp.id)
 }
 
+/// Color Replacement's options: Mode, Sampling (three icon toggles), Limits, Tolerance and
+/// Anti-alias. Shared by the Color Replacement tool and the Brush's Color Replacement switch.
+/// Returns whether the typed tolerance was out of range (the caller shows the alert).
+pub(crate) fn color_replacement_options(o: &mut crate::state::ToolOptions, ui: &mut egui::Ui) -> bool {
+    opt(ui, tl!("Mode:"));
+    let modes = [
+        ("hue".to_string(), tl!("Hue")),
+        ("saturation".to_string(), tl!("Saturation")),
+        ("color".to_string(), tl!("Color")),
+        ("luminosity".to_string(), tl!("Luminosity")),
+    ];
+    crate::widgets::dropdown(ui, "color-replacement-mode", tl!("Mode"), &mut o.cr_mode, &modes, 100.0);
+    // The reference application's tooltips (#11930), on the dropdowns' buttons by the ids their
+    // combo boxes take.
+    if let Some(mode) = ui.ctx().read_response(ui.make_persistent_id(egui::IdSalt::new("color-replacement-mode"))) {
+        mode.on_hover_text(tl!("Painting Mode"));
+    }
+    crate::widgets::vline(ui, 22.0);
+    ui.spacing_mut().item_spacing.x = 2.0;
+    for (k, icon, tip) in [
+        ("continuous", "pipette", "Sampling: Continuous"),
+        ("once", "circle-dot", "Sampling: Once"),
+        ("backgroundSwatch", "square", "Sampling: Background Swatch"),
+    ] {
+        if crate::brush_picker::named(crate::icons::button(ui, icon, 24.0, o.cr_sampling == k, tl!(tip)), tip).clicked() {
+            o.cr_sampling = k.into();
+        }
+    }
+    ui.spacing_mut().item_spacing.x = 8.0;
+    crate::widgets::vline(ui, 22.0);
+    opt(ui, tl!("Limits:"));
+    let limits = [
+        ("discontiguous".to_string(), tl!("Discontiguous")),
+        ("contiguous".to_string(), tl!("Contiguous")),
+        ("findEdges".to_string(), tl!("Find Edges")),
+    ];
+    crate::widgets::dropdown(ui, "color-replacement-limits", tl!("Limits:"), &mut o.cr_limits, &limits, 110.0);
+    if let Some(limits) = ui.ctx().read_response(ui.make_persistent_id(egui::IdSalt::new("color-replacement-limits"))) {
+        limits.on_hover_text(tl!("Determines the spread of replaced color"));
+    }
+    opt(ui, tl!("Tolerance:"));
+    // Whole numbers 1..=100 with the reference's alert, as the Background Eraser's (#11930).
+    let out_of_range =
+        crate::eraser_ui::whole_tolerance_field(ui, &mut o.cr_tolerance, "color-replacement-tolerance-typed", tl!("Tolerance for choosing related colors"));
+    crate::widgets::checkbox(ui, &mut o.cr_anti_alias, tl!("Anti-alias")).on_hover_text(tl!("Anti-alias brush application"));
+    out_of_range
+}
+
+/// The History Brush's source label ("Source: …"), or why there is none. Shared by the History
+/// Brush tool and the Brush's History switch.
+pub(crate) fn history_source_label(s: &photocraft_engine::Session, ui: &mut egui::Ui) {
+    let label = s.active().and_then(|st| match photocraft_engine::history_source_cmds::source(st)? {
+        photocraft_engine::history_source_cmds::HistorySource::Snapshot(id) => {
+            let snap = st.snapshots.iter().find(|snap| snap.id == id)?;
+            Some(crate::i18n::fmt(tl!("Source: {name}"), &[("name", &snap.name)]))
+        }
+        photocraft_engine::history_source_cmds::HistorySource::State(idx) => {
+            let entries = st.history.entries();
+            let name = if idx < entries.len() { entries.get(idx).cloned() } else { st.history.redo_labels().nth(idx - entries.len()).map(str::to_string) }?;
+            if idx == 0 && name == "Open" {
+                Some(tl!("Paints from the document's opening state").to_string())
+            } else {
+                Some(crate::i18n::fmt(tl!("Source: {name}"), &[("name", &name)]))
+            }
+        }
+    });
+    match label {
+        Some(text) => opt(ui, &text),
+        None => opt(ui, tl!("The History Brush source was deleted: set a new source in the History panel")),
+    }
+}
+
 /// Options bar for the retouching and smart-selection tools. Returns false for other tools.
 pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bool {
     if !tool.is_brushlike() && !matches!(tool, Tool::QuickSelection | Tool::ObjectSelection | Tool::Patch | Tool::ContentAwareMove | Tool::RedEye)
@@ -906,78 +1020,11 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
             crate::widgets::checkbox(ui, &mut o.vibrance, tl!("Vibrance"));
         }
         Tool::ColorReplacement => {
-            // Photoshop's options bar: Mode, Sampling (three icon toggles), Limits, Tolerance, Anti-alias.
-            opt(ui, tl!("Mode:"));
-            let modes = [
-                ("hue".to_string(), tl!("Hue")),
-                ("saturation".to_string(), tl!("Saturation")),
-                ("color".to_string(), tl!("Color")),
-                ("luminosity".to_string(), tl!("Luminosity")),
-            ];
-            crate::widgets::dropdown(ui, "color-replacement-mode", tl!("Mode"), &mut o.cr_mode, &modes, 100.0);
-            // The reference application's tooltips (#11930), on the dropdowns' buttons by the ids their
-            // combo boxes take.
-            if let Some(mode) = ui.ctx().read_response(ui.make_persistent_id(egui::IdSalt::new("color-replacement-mode"))) {
-                mode.on_hover_text(tl!("Painting Mode"));
-            }
-            crate::widgets::vline(ui, 22.0);
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (k, icon, tip) in [
-                ("continuous", "pipette", "Sampling: Continuous"),
-                ("once", "circle-dot", "Sampling: Once"),
-                ("backgroundSwatch", "square", "Sampling: Background Swatch"),
-            ] {
-                if crate::brush_picker::named(crate::icons::button(ui, icon, 24.0, o.cr_sampling == k, tl!(tip)), tip).clicked() {
-                    o.cr_sampling = k.into();
-                }
-            }
-            ui.spacing_mut().item_spacing.x = 8.0;
-            crate::widgets::vline(ui, 22.0);
-            opt(ui, tl!("Limits:"));
-            let limits = [
-                ("discontiguous".to_string(), tl!("Discontiguous")),
-                ("contiguous".to_string(), tl!("Contiguous")),
-                ("findEdges".to_string(), tl!("Find Edges")),
-            ];
-            crate::widgets::dropdown(ui, "color-replacement-limits", tl!("Limits:"), &mut o.cr_limits, &limits, 110.0);
-            if let Some(limits) = ui.ctx().read_response(ui.make_persistent_id(egui::IdSalt::new("color-replacement-limits"))) {
-                limits.on_hover_text(tl!("Determines the spread of replaced color"));
-            }
-            opt(ui, tl!("Tolerance:"));
-            // Whole numbers 1..=100 with the reference's alert, as the Background Eraser's (#11930).
-            let out_of_range = crate::eraser_ui::whole_tolerance_field(
-                ui,
-                &mut o.cr_tolerance,
-                "color-replacement-tolerance-typed",
-                tl!("Tolerance for choosing related colors"),
-            );
-            crate::widgets::checkbox(ui, &mut o.cr_anti_alias, tl!("Anti-alias")).on_hover_text(tl!("Anti-alias brush application"));
-            if out_of_range {
+            if color_replacement_options(o, ui) {
                 crate::eraser_ui::open_range_alert(app);
             }
         }
-        Tool::HistoryBrush => {
-            let label = app.session.active().and_then(|st| match photocraft_engine::history_source_cmds::source(st)? {
-                photocraft_engine::history_source_cmds::HistorySource::Snapshot(id) => {
-                    let s = st.snapshots.iter().find(|s| s.id == id)?;
-                    Some(crate::i18n::fmt(tl!("Source: {name}"), &[("name", &s.name)]))
-                }
-                photocraft_engine::history_source_cmds::HistorySource::State(idx) => {
-                    let entries = st.history.entries();
-                    let name =
-                        if idx < entries.len() { entries.get(idx).cloned() } else { st.history.redo_labels().nth(idx - entries.len()).map(str::to_string) }?;
-                    if idx == 0 && name == "Open" {
-                        Some(tl!("Paints from the document's opening state").to_string())
-                    } else {
-                        Some(crate::i18n::fmt(tl!("Source: {name}"), &[("name", &name)]))
-                    }
-                }
-            });
-            match label {
-                Some(text) => opt(ui, &text),
-                None => opt(ui, tl!("The History Brush source was deleted: set a new source in the History panel")),
-            }
-        }
+        Tool::HistoryBrush => history_source_label(&app.session, ui),
         Tool::ArtHistoryBrush => {
             opt(ui, tl!("Style"));
             let styles = [

@@ -35,6 +35,9 @@ mod remove;
 pub use content_aware_move::{ContentAwarePreview, preview as content_aware_move_preview};
 pub use patch::preview as patch_preview;
 
+/// The History Brush's source surface, for the Brush's History + Color Replacement mode.
+pub(crate) use heal::history_source;
+
 fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
 }
@@ -240,7 +243,7 @@ pub use dab::LiveDab;
 use dab::dab_cmd;
 #[cfg(test)]
 use heal::proximity_source_patch;
-use heal::{heal_region, healing_brush, history_brush, history_source, spot_healing};
+use heal::{heal_region, healing_brush, history_brush, spot_healing};
 use sampling::sample;
 pub(crate) use sampling::{SampleLayers, composite_region};
 

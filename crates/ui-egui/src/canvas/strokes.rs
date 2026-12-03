@@ -381,12 +381,27 @@ pub(super) fn begin_live_stroke(app: &PhotocraftApp) -> Option<LiveStroke> {
         let points = app.stylus.stroke_points(&d.points);
         let p = stroke_params(app, d, points.get(..1)?);
         EngineStroke::Mixer(Box::new(photocraft_engine::brush_cmds::mixer_live::LiveMixer::begin(&app.session, &p).ok()?))
-    } else if d.tool == Tool::ColorReplacement {
+    } else if crate::retouch_ui::brush_mode(app, d.tool) == crate::retouch_ui::BrushMode::HistoryReplace {
+        // The Brush with both switches: the params `retouch_ui::finish_stroke` commits.
+        let mut p = crate::retouch_ui::history_replacement_params(app);
+        p["points"] = json!(d.points);
+        p["target"] = paint_target(app);
+        unsmoothed_line(&mut p, d.line);
+        EngineStroke::Dab(Box::new(photocraft_engine::brush_cmds::live_history_replacement(&app.session, &p).ok()?))
+    } else if crate::retouch_ui::brush_mode(app, d.tool) == crate::retouch_ui::BrushMode::ColorReplace {
         // The params `retouch_ui::finish_stroke` commits.
         let mut p = crate::retouch_ui::color_replacement_params(app);
         p["points"] = json!(d.points);
         unsmoothed_line(&mut p, d.line);
         EngineStroke::Dab(Box::new(photocraft_engine::brush_cmds::live_color_replacement(&app.session, &p).ok()?))
+    } else if crate::retouch_ui::brush_mode(app, d.tool) == crate::retouch_ui::BrushMode::History {
+        // The Brush's History switch (or the History Brush tool): the params
+        // `retouch_ui::finish_stroke` commits.
+        let mut p = crate::retouch_ui::history_brush_params(app);
+        p["points"] = json!(d.points);
+        p["target"] = paint_target(app);
+        unsmoothed_line(&mut p, d.line);
+        EngineStroke::Retouch(Box::new(photocraft_engine::retouch_cmds::LiveRetouch::begin(&app.session, "paint.historyBrush", &p).ok()?))
     } else if let Some((cmd, mut p)) = crate::retouch_ui::dab_params(app, d.tool) {
         // The params `retouch_ui::finish_stroke` commits; Sample All Layers isn't previewed.
         p["points"] = json!(d.points);
@@ -510,7 +525,8 @@ pub(crate) fn live_retouch_points(app: &PhotocraftApp) -> Option<Vec<photocraft_
 /// stroke again.
 pub(super) fn offer_live_retouch(app: &mut PhotocraftApp, d: &Drag) {
     let dab = crate::retouch_ui::dab_params(app, d.tool).is_some();
-    if !dab && !matches!(d.tool, Tool::CloneStamp | Tool::HistoryBrush) {
+    let retouch = matches!(d.tool, Tool::CloneStamp | Tool::HistoryBrush) || crate::retouch_ui::brush_mode(app, d.tool) == crate::retouch_ui::BrushMode::History;
+    if !dab && !retouch {
         return;
     }
     let Some(LiveStroke { stroke, fed, .. }) = app.live_stroke.take() else { return };

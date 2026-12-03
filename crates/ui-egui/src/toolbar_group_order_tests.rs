@@ -10,9 +10,10 @@ use crate::state::Tool;
 
 const HEALING: [Tool; 6] = [Tool::SpotHealing, Tool::Remove, Tool::Healing, Tool::Patch, Tool::ContentAwareMove, Tool::RedEye];
 const BRUSH: [Tool; 2] = [Tool::Brush, Tool::Pencil];
-const PAINT_GROUP: [Tool; 2] = [Tool::ColorReplacement, Tool::MixerBrush];
+/// The Mixer Brush now stands alone: the Color Replacement is the Brush's mode switch.
+const PAINT_GROUP: [Tool; 1] = [Tool::MixerBrush];
 /// Every tool on the B key, in toolbar order: the pinned slot first, then the paint slot.
-const B_KEY: [Tool; 4] = [Tool::Brush, Tool::Pencil, Tool::ColorReplacement, Tool::MixerBrush];
+const B_KEY: [Tool; 3] = [Tool::Brush, Tool::Pencil, Tool::MixerBrush];
 
 fn app() -> PhotocraftApp {
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
@@ -56,9 +57,14 @@ fn the_healing_slot_lists_spot_healing_first() {
 }
 
 #[test]
-fn the_brush_slot_lists_color_replacement_before_mixer_brush() {
+fn the_brush_slot_lists_brush_first_and_the_mode_tools_have_no_slot() {
     assert_eq!(slot_with(Tool::Brush), &BRUSH, "the custom build pins brush and pencil");
-    assert_eq!(slot_with(Tool::ColorReplacement), &PAINT_GROUP, "Color Replacement stays before the Mixer Brush");
+    assert_eq!(slot_with(Tool::MixerBrush), &PAINT_GROUP, "the Mixer Brush stands alone");
+    // The Color Replacement and the History Brush are the Brush's two mode switches, so no
+    // toolbar slot holds them (they stay in `Tool::ALL` for old files and menus).
+    for gone in [Tool::ColorReplacement, Tool::HistoryBrush] {
+        assert!(TOOL_SECTIONS.iter().all(|section| section.iter().all(|slot| !slot.contains(&gone))), "{gone:?} must not be a toolbar tool");
+    }
 }
 
 #[test]
@@ -76,9 +82,11 @@ fn j_on_fresh_settings_selects_spot_healing() {
 
 #[test]
 fn tool_all_orders_the_two_pairs_like_the_slots() {
+    // The healing slot keeps its order in `Tool::ALL`; the removed tools keep their enum places but
+    // no longer carry a shortcut key of their own.
     let pos = |t: Tool| Tool::ALL.iter().position(|x| *x == t).unwrap();
     assert!(pos(Tool::SpotHealing) < pos(Tool::Remove));
-    assert!(pos(Tool::ColorReplacement) < pos(Tool::MixerBrush));
+    assert_eq!((Tool::ColorReplacement.key(), Tool::HistoryBrush.key()), ('\0', '\0'));
 }
 
 #[test]
@@ -98,9 +106,9 @@ fn shift_j_follows_the_reference_sequence() {
 
 #[test]
 fn shift_b_follows_the_reference_sequence() {
-    // ⇧B steps every B tool: the pinned Brush/Pencil slot, then Color Replacement and Mixer.
+    // ⇧B steps every B tool: the pinned Brush/Pencil slot, then the Mixer Brush.
     let want: Vec<Tool> = B_KEY.iter().chain(&B_KEY[..1]).copied().collect();
-    assert_eq!(shift_sequence(Key::B, 5), want);
+    assert_eq!(shift_sequence(Key::B, 4), want);
 }
 
 fn frame(app: &mut PhotocraftApp, ctx: &egui::Context, time: f64, events: Vec<egui::Event>) {

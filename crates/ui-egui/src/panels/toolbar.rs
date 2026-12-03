@@ -50,9 +50,11 @@ pub(crate) const TOOL_SECTIONS: &[&[&[Tool]]] = &[
     ],
     &[
         &[Tool::SpotHealing, Tool::Remove, Tool::Healing, Tool::Patch, Tool::ContentAwareMove, Tool::RedEye],
-        &[Tool::ColorReplacement, Tool::MixerBrush],
+        &[Tool::MixerBrush],
         &[Tool::CloneStamp, Tool::PatternStamp],
-        &[Tool::HistoryBrush, Tool::ArtHistoryBrush],
+        // The History Brush and the Color Replacement are the Brush's two mode switches now,
+        // not tool buttons of their own.
+        &[Tool::ArtHistoryBrush],
         // Gradient and Paint Bucket are separate tool buttons in this build (the owner's order),
         // so neither hides the other behind a flyout.
         &[Tool::Gradient],

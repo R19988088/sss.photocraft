@@ -9,7 +9,9 @@
 use photocraft_doc::LayerContent;
 use photocraft_geom::Rect;
 use photocraft_paint::mixer::{MixerSettings, MixerState};
-use photocraft_paint::replace::{Limits, ReplaceMode, ReplaceSettings, Sampling, apply_color_replacement, color_replacement_effect};
+use photocraft_paint::replace::{
+    Limits, ReplaceMode, ReplaceSettings, Sampling, apply_color_replacement, apply_history_replacement, color_replacement_effect, history_replacement_effect,
+};
 use photocraft_paint::tile::PREVIEW_SIDE;
 use photocraft_paint::{
     BrushPreset, BrushSettings, GrayTile, Pattern, PresetCaptures, StoredTile, Stroke, StrokePoint, StrokeRenderer, TipShape, render_stroke,
@@ -880,10 +882,18 @@ fn color_replacement_setup(s: &Session, p: &Value) -> Result<(Stroke, ReplaceSet
     }
     let pts = parse_points(p, cmd)?;
     let brush = resolve_brush(s, p, cmd)?;
+    let rs = replace_settings(s, p, cmd, &brush)?;
+    let id = layer_id(s, p)?;
+    Ok((Stroke { brush, points: pts }, rs, id))
+}
+
+/// The Color Replacement settings both replacement commands share: `mode`, `sampling`, `limits`,
+/// `tolerance` and `antiAlias`, with the brush colour as the replacement colour.
+fn replace_settings(s: &Session, p: &Value, cmd: &str, brush: &BrushSettings) -> Result<ReplaceSettings> {
     fn parse<T: serde::de::DeserializeOwned>(p: &Value, cmd: &str, k: &str) -> Result<Option<T>> {
         p.get(k).cloned().map(serde_json::from_value).transpose().map_err(|e| bad(cmd, format!("`{k}`: {e}")))
     }
-    let rs = ReplaceSettings {
+    Ok(ReplaceSettings {
         mode: parse(p, cmd, "mode")?.unwrap_or(ReplaceMode::Color),
         sampling: parse(p, cmd, "sampling")?.unwrap_or(Sampling::Continuous),
         limits: parse(p, cmd, "limits")?.unwrap_or(Limits::Contiguous),
@@ -892,7 +902,33 @@ fn color_replacement_setup(s: &Session, p: &Value) -> Result<(Stroke, ReplaceSet
         anti_alias: flag(p, "antiAlias", true),
         color: brush.color,
         background: s.tools.background,
-    };
+    })
+}
+
+/// `paint.historyReplace`'s stroke, settings and layer: the Color Replacement half's settings and
+/// its full-colour limits, with the History Brush's source (read at commit time).
+fn history_replacement_setup(s: &Session, p: &Value) -> Result<(Stroke, ReplaceSettings, photocraft_doc::LayerId)> {
+    const CMD: &str = "paint.historyReplace";
+    if let Some(st) = s.active() {
+        use photocraft_color::{ColorMode, SampleType};
+        let why = match (st.doc.mode, st.doc.depth) {
+            (ColorMode::Indexed, _) => Some("it does not work with Indexed Color images (convert image to RGB Color mode to edit)."),
+            (ColorMode::Bitmap, _) | (ColorMode::Grayscale, SampleType::U8 | SampleType::U16) => Some("it only works in full color modes."),
+            (ColorMode::Rgb, SampleType::F32) => Some("it does not work with 32 bit per channel images (convert image to 8 or 16 bit per channel to edit)."),
+            _ => None,
+        };
+        if let Some(why) = why {
+            return Err(EngineError::Other(format!("Could not use the History Brush's Color Replacement mode because {why}")));
+        }
+    }
+    if let Some(t) = p.get("target").filter(|t| t.as_str() != Some("pixels"))
+        && crate::color_channels::explicit(p, s.active().map_or(0, |st| crate::channel_cmds::color_count(&st.doc)))?.is_none()
+    {
+        return Err(bad(CMD, format!("the History Brush's Color Replacement mode paints layer pixels only (`target` {t} is not \"pixels\")")));
+    }
+    let pts = parse_points(p, CMD)?;
+    let brush = resolve_brush(s, p, CMD)?;
+    let rs = replace_settings(s, p, CMD, &brush)?;
     let id = layer_id(s, p)?;
     Ok((Stroke { brush, points: pts }, rs, id))
 }
@@ -919,6 +955,39 @@ pub fn live_color_replacement(s: &Session, p: &Value) -> Result<crate::retouch_c
     let (stroke, rs, id) = color_replacement_setup(s, p)?;
     crate::retouch_cmds::LiveDab::with_effect(s, "paint.colorReplacement", p, stroke, Some(id), 0, |pre| Box::new(color_replacement_effect(pre.clone(), rs)))?
         .with_tail_preview()
+}
+
+/// The History state (and recorded step) name of a History-Brush-plus-Color-Replacement edit: the
+/// History Brush restores, so the step is named after it.
+pub const HISTORY_REPLACEMENT_STEP: &str = "History Brush";
+
+/// `paint.historyReplace`: the History Brush and the Color Replacement at once. Restores the
+/// History source's pixels, but only where the pre-stroke colour matches the sampled colour and
+/// through the Color Replacement's blend mode, so the shape of the old pixels comes back only on
+/// the colours the replacement would have picked.
+fn history_replacement(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "paint.historyReplace";
+    let (stroke, rs, id) = history_replacement_setup(s, p)?;
+    let source = crate::retouch_cmds::history_source(s, Some(id), p, CMD)?;
+    let dmg = s.edit(HISTORY_REPLACEMENT_STEP, |doc, _| {
+        let sel = doc.selection.clone();
+        let lock = doc.effective_locks(id).transparency;
+        let surf = paint_surface(doc, id, &json!({}))?;
+        Ok(apply_history_replacement(surf, &stroke, &rs, &source, sel.as_ref(), lock))
+    })?;
+    Ok(damage_json(s, dmg))
+}
+
+/// A `paint.historyReplace` stroke shown while it is drawn: the same params and source, and the
+/// same replacement per dab as the commit, so the preview at the last point is the committed result.
+pub fn live_history_replacement(s: &Session, p: &Value) -> Result<crate::retouch_cmds::LiveDab> {
+    const CMD: &str = "paint.historyReplace";
+    let (stroke, rs, id) = history_replacement_setup(s, p)?;
+    let src = crate::retouch_cmds::history_source(s, Some(id), p, CMD)?;
+    crate::retouch_cmds::LiveDab::with_effect(s, CMD, p, stroke, Some(id), 0, move |pre| {
+        Box::new(history_replacement_effect(pre.clone(), src.clone(), rs.clone()))
+    })?
+    .with_tail_preview()
 }
 
 fn brush_json(b: &BrushSettings) -> Value {
@@ -1415,6 +1484,14 @@ pub fn specs() -> Vec<CommandSpec> {
             r##"{"points":[…],"brush":{…}?,"size":px?,"mode":"hue|saturation|color|luminosity"="color","sampling":"continuous|once|backgroundSwatch"="continuous","limits":"contiguous|discontiguous|findEdges"="contiguous","tolerance":1..100=30,"antiAlias":bool=true,"color":"#rrggbb"?=foreground,"target":"pixels"="pixels","seed":u64?}"##,
             crate::commands::has_paintable,
             color_replacement,
+            true
+        ),
+        spec!(
+            "paint.historyReplace",
+            "History Brush",
+            r##"{"points":[…],"brush":{…}?,"size":px?,"mode":"hue|saturation|color|luminosity"="color","sampling":"continuous|once|backgroundSwatch"="continuous","limits":"contiguous|discontiguous|findEdges"="contiguous","tolerance":1..100=30,"antiAlias":bool=true,"state":row?,"snapshot":id?,"seed":u64?} (the History Brush and the Color Replacement together: restores the History source's pixels where the pre-stroke colour matches, through the replacement's blend mode)"##,
+            crate::commands::has_paintable,
+            history_replacement,
             true
         ),
         spec!("brush.presets.list", "List Brush Presets", r##"{"full":bool=false}"##, always, presets_list, false),
