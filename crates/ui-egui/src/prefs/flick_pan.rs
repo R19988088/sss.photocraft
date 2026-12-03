@@ -10,14 +10,17 @@ use egui::{Context, Id, Vec2};
 
 /// Pointer movement this recent (seconds) sets the release velocity.
 const WINDOW: f64 = 0.08;
-/// Time constant of the exponential friction (seconds): a fast flick stops in under a second.
-const TAU: f32 = 0.18;
+/// Time constant of the exponential friction (seconds).
+const TAU: f32 = 0.16;
 /// A release slower than this (screen points per second) does not glide.
-const MIN_START: f32 = 150.0;
+const MIN_START: f32 = 60.0;
 /// The glide stops below this speed.
 const MIN_SPEED: f32 = 15.0;
 /// Fastest glide (screen points per second); a hostile or glitchy delta can't fling the view away.
 const MAX_SPEED: f32 = 6000.0;
+/// How far a glide may carry the view past the release, at most (screen points): the owner wants a
+/// short, smooth settle — a small block — after dragging the canvas, not a long flight (C3's feel).
+const MAX_DISTANCE: f32 = 140.0;
 /// Longest frame step the glide integrates; a stalled frame doesn't jump the view.
 const MAX_DT: f32 = 0.1;
 
@@ -73,11 +76,18 @@ impl Flick {
     }
 
     /// The drag ended at `now`: start gliding if `enabled` and the pointer was still moving fast
-    /// enough. Returns whether a glide started.
+    /// enough. A flick's velocity is capped so the glide travels [`MAX_DISTANCE`] at most. Returns
+    /// whether a glide started.
     pub fn release(&mut self, now: f64, enabled: bool) -> bool {
         self.dragging = false;
-        let v = self.release_velocity(now);
+        let mut v = self.release_velocity(now);
         self.samples.clear();
+        // v·τ is the glide's length: keep it inside the small settle the owner asked for.
+        let fastest = MAX_DISTANCE / TAU;
+        let speed = v.length();
+        if speed > fastest {
+            v = v * (fastest / speed);
+        }
         self.velocity = (enabled && v.length() >= MIN_START).then_some(v);
         self.velocity.is_some()
     }
@@ -177,9 +187,9 @@ mod tests {
             frames += 1;
             assert!(frames < 200, "stops");
         }
-        // About 1 s of glide at most, covering about v·τ.
+        // A short settle: a few dozen frames, covering at most MAX_DISTANCE.
         assert!((20..=70).contains(&frames), "{frames} frames");
-        assert!(total > 150.0 && total < 1200.0 * TAU + 1.0, "{total}");
+        assert!(total > 100.0 && total <= MAX_DISTANCE + 1.0, "{total}");
         assert!(!f.gliding());
     }
 
@@ -188,8 +198,8 @@ mod tests {
         let (mut f, now) = flung(20.0);
         assert!(!f.release(now, false));
         assert_eq!(f.step(DT), None);
-        let (mut f, now) = flung(1.0);
-        assert!(!f.release(now, true), "60 pt/s is a stop, not a flick");
+        let (mut f, now) = flung(0.8);
+        assert!(!f.release(now, true), "48 pt/s is a stop, not a flick");
     }
 
     #[test]

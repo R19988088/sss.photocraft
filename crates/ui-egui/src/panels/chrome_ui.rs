@@ -248,6 +248,17 @@ fn status_message(app: &PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) {
     ui.label(RichText::new(&app.ui.status).color(if is_err { t.warning } else { t.text_faint }));
 }
 
+/// The latest status message as a plain one-line label: the floating status bar keeps only the
+/// view controls at its end (the owner removed the information group), and the message still needs
+/// to be seen.
+pub(crate) fn status_message_label(app: &PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    if app.ui.status.is_empty() {
+        return;
+    }
+    let is_err = app.ui.status_error || app.ui.status.starts_with("Couldn");
+    ui.add(egui::Label::new(RichText::new(&app.ui.status).color(if is_err { t.warning } else { t.text_faint })).truncate());
+}
+
 /// Home button at the very start of Photoshop 2026's options bar: toggles the Home (start)
 /// screen over the open documents, which stay open.
 pub fn home_button(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
@@ -430,23 +441,30 @@ mod tests {
         assert!(h.state().perf.gpu_fallback.is_none());
     }
 
+    /// The Pro information line (the owner removed it from the floating status bar, so this body
+    /// is what the app's zoom field and its unit readout were built from) still follows a ruler
+    /// preference change at once.
     #[test]
     fn status_bar_updates_dimensions_after_a_ruler_preference_change() {
         use egui_kittest::{Harness, kittest::Queryable};
         let mut failures = Vec::new();
         for theme in [crate::theme::ThemeKind::Pro, crate::theme::ThemeKind::ProMedium] {
             for width in [800.0, 1200.0] {
-                let builder = Harness::builder().with_size(vec2(width, 600.0)).with_max_steps(64);
-                let mut h = builder.build_eframe(move |cc| {
-                    PhotocraftApp::setup_context(&cc.egui_ctx, theme);
-                    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
-                    app.run("prefs.set", json!({"path": "interface.theme", "value": theme.id()})).unwrap();
-                    app.ui.theme = theme;
-                    app
-                });
-                h.state_mut().run("file.new", json!({"width": 1920, "height": 1080, "resolution": 72})).unwrap();
-                h.state_mut().sync_views();
-                h.run_steps(4);
+                let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+                app.run("prefs.set", json!({"path": "interface.theme", "value": theme.id()})).unwrap();
+                app.ui.theme = theme;
+                app.run("file.new", json!({"width": 1920, "height": 1080, "resolution": 72})).unwrap();
+                app.sync_views();
+                let mut h = Harness::builder().with_size(vec2(width, 40.0)).build_ui_state(
+                    |ui, app: &mut PhotocraftApp| {
+                        if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                            super::status_bar_pro(app, ui);
+                        }
+                    },
+                    app,
+                );
+                PhotocraftApp::setup_context(&h.ctx, theme);
+                h.run_steps(3);
                 assert_eq!(h.state().ui.theme, theme, "the fixture renders the requested theme");
                 assert!(h.query_by_label("1920 px x 1080 px (72 ppi)").is_some());
                 h.state_mut().run("prefs.set", json!({"path": "unitsAndRulers.rulers", "value": "inches"})).unwrap();

@@ -1,4 +1,4 @@
-use super::{PhotocraftApp, Sense, Tokens, icons, theme, vec2};
+use super::{PhotocraftApp, Sense, Tokens, icons, theme, vec2, widgets};
 
 // ----------------------------------------------------------------------------- title bar
 
@@ -93,6 +93,10 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     // caption buttons. Laid out from the trailing edge, so the first child
                     // drawn is the rightmost.
                     ui.add_space(10.0);
+                    // The active document's zoom, at the far end: a number field that scrubs
+                    // sideways like the brush size's, moved up from the status bar (owner's
+                    // layout; the tab keeps its own "@ 50%").
+                    zoom_field(app, ui, &t);
                     if icons::button_flat(ui, "search", 28.0, app.ui.palette_open, &crate::shortcuts::tip_label(app, "Search commands", "edit.search")).clicked()
                     {
                         app.ui.palette_open = !app.ui.palette_open;
@@ -157,6 +161,25 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     crate::zoom_field::set_title_bar_rect(ui.ctx(), bar.response.rect);
     if custom {
         crate::titlebar::caption_buttons(app, ui, bar.response.rect);
+    }
+}
+
+/// The active document's zoom at the title bar's far end, beside the window buttons: the same
+/// number field as the brush size's (drag sideways to scrub), with the zoom field's typed-entry
+/// rules (`zoom_field`). It used to sit at the bottom of the document window; the owner moved it up
+/// when that information bar went away.
+fn zoom_field(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    let Some(i) = app.session.active_index() else { return };
+    let view = app.command_view(i).cloned().unwrap_or_default();
+    let mut pct = view.zoom * 100.0;
+    let height = if t.pro { 22.0 } else { 24.0 };
+    let field = widgets::compact_wrapping_value_field(ui, &mut pct, crate::zoom_levels::percent_range(&view), "%", vec2(64.0, height))
+        .accessible_name(tl!("Zoom"));
+    if field.changed() {
+        let animated = app.session.prefs().general.animated_zoom;
+        if let Some(view) = app.command_view_mut(i) {
+            crate::zoom_levels::set_from_field(view, field.dragged() || field.drag_started(), pct, animated);
+        }
     }
 }
 

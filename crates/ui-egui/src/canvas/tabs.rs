@@ -649,8 +649,8 @@ fn pro_tabs(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> TabStrip {
         // as the bar it came from; the others float on the canvas.
         if sel {
             ui.painter().rect_filled(r, 0.0, t.chrome);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(r, 0.0, t.hover.gamma_multiply(0.35));
+        } else {
+            inactive_tab(ui, r, &t, resp.hovered());
         }
         if dragging.is_some_and(|p| r.contains(p)) {
             drag_over = Some(doc);
@@ -690,8 +690,8 @@ fn pro_tabs(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> TabStrip {
         let sel = app.jobs.focus == Some(*job);
         if sel {
             ui.painter().rect_filled(r, 0.0, t.chrome);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(r, 0.0, t.hover.gamma_multiply(0.35));
+        } else {
+            inactive_tab(ui, r, &t, resp.hovered());
         }
         ui.painter().line_segment([r.right_top(), r.right_bottom()], Stroke::new(1.0, t.separator));
         crate::jobs_ui::tab_underline(ui, r, *frac, &t);
@@ -748,6 +748,25 @@ fn pro_tabs(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> TabStrip {
         app.ui.status_error = true;
     }
     TabStrip { rect: strip, tabs: doc_tabs }
+}
+
+/// An inactive document tab: the strip's colour at 60 % over a soft shadow (the frosted-glass
+/// look the owner asked for), with a 1 pt edge, so it reads as a card floating on the canvas.
+fn inactive_tab(ui: &egui::Ui, r: Rect, t: &crate::theme::Tokens, hovered: bool) {
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 1],
+        blur: 6,
+        spread: 0,
+        color: Color32::from_black_alpha(if t.pro { 64 } else { 40 }),
+    };
+    ui.painter().add(shadow.as_shape(r, 0.0));
+    let base = t.chrome;
+    let alpha = (f32::from(base.a()) * 0.6).round() as u8;
+    ui.painter().rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha));
+    if hovered {
+        ui.painter().rect_filled(r, 0.0, t.hover.gamma_multiply(0.35));
+    }
+    ui.painter().rect_stroke(r, 0.0, Stroke::new(1.0, t.card_border), egui::StrokeKind::Inside);
 }
 
 /// Where the document tabs were drawn (opening files' tabs aren't slots): a file dropped on the
