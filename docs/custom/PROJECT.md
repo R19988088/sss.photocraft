@@ -154,6 +154,22 @@
 - 测试：`brush_modes_tests.rs`（开关独立、三种描边命令、双开像素、Reset Tool）、
   `replace.rs::history_replacement_restores_the_source_only_where_colours_match` 与 engine 的同名命令测试。
 
+### 2.8 D 工作区的固定面板与标题栏屏幕模式（2026-12-03）
+
+- D 工作区是固定的绘画布局，不再作为可随意拆分的起点：
+  - 工具栏不显示 Hand / Rotate View 与 Zoom 两组（即使 `toolbar.hidden` 为空也强制隐藏；其他工作区不受影响）。
+  - Window 菜单不列出画笔、通道、颜色、图层、路径、属性、色板、工具预设八项
+    （`workspace_ui::D_FIXED_MENU_IDS`），其余工作区照常列出。
+  - 对应的三张右侧卡片（Color / Layers / Brushes）不允许关闭：`window.panel.close`、
+    `window.panel.group {operation:"close"}`、`Close Others` 都被拒绝；面板标签的右键菜单与
+    组标题的 ⋯ 菜单不再显示 Close / Close Tab Group 行。
+- 标题栏：屏幕模式按钮（`app-window`）从工具栏 footer 移到放大镜（search）左面；
+  它与 Brush Settings 图标的间距由 6 点增至 12 点（2 倍）。工具栏 footer 只留 Quick Mask。
+- 测试：`every_theme_has_the_screen_mode_button_in_the_title_bar`、
+  `the_default_workspace_hides_hand_and_zoom_even_when_unhidden`、
+  `the_default_workspace_leaves_its_fixed_panels_out_of_the_window_menu`、
+  `the_default_workspace_refuses_to_close_its_fixed_panels`。
+
 ---
 
 ## 3. 进度
@@ -188,6 +204,7 @@
 | 颜色面板菜单改为窄版两页（第一页十种显示模式，第二页混合强度/复制/色谱，底部圆点翻页） | ✅ | 未提交（工作区） |
 | 便携包 `dist\photocraft-0.24.0-windows-x64-portable-panels-d3.zip`（含两页窄菜单） | ✅ | 2026-11-14 |
 | 画笔的历史记录 / 颜色替换两开关（选项栏右侧，可同开；工具栏移除两个独立工具） | ✅ | 2026-12-03 |
+| D 工作区固定面板（隐藏 Hand/Zoom、八项菜单不出现在 Window、三张卡片不可关闭）+ 屏幕模式移入标题栏 | ✅ | 2026-12-03 |
 
 **pm.lut 底层细节**（对照 `sssp_c3/backup/minimal_20261020_131735`，Swift/Metal 的 C3）：
 

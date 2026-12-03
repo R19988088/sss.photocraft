@@ -124,6 +124,64 @@ pub(super) fn visible_sections(hidden: &[String]) -> Vec<Vec<(usize, Vec<Tool>)>
     sections
 }
 
+/// The screen-mode button: a click cycles Standard / Full Screen With Menu Bar / Full Screen,
+/// a right-click or a click held for 0.35 s lists the three modes. It lives in the title bar,
+/// left of the search button (the owner's layout).
+pub(crate) fn screen_mode_button(app: &mut PhotocraftApp, ui: &mut egui::Ui, box_size: f32) {
+    let ctx = ui.ctx().clone();
+    // Greyed out while Cycle is unavailable (no document in Standard, #9349): its list would
+    // offer nothing else either.
+    let cycle_enabled = crate::view_cmds::is_enabled(app, "view.screenMode.cycle").unwrap_or(true);
+    let sm = ui
+        .add_enabled_ui(cycle_enabled, |ui| icons::button_flat(ui, "app-window", box_size, false, "Change Screen Mode  (F)"))
+        .inner;
+
+    // Right-click, or click and hold like the tool flyouts (#4444), lists the modes, like
+    // Photoshop's flyout. The release that ends a hold doesn't cycle the mode.
+    let held_id = sm.id.with("held");
+    let was_held = ui.data(|d| d.get_temp::<bool>(held_id)).unwrap_or(false);
+    let held_for = sm.is_pointer_button_down_on().then(|| ui.input(|i| i.pointer.press_start_time().map(|t0| i.time - t0))).flatten();
+    if let Some(seconds) = held_for
+        && seconds < 0.35
+    {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(0.35 - seconds));
+    }
+    let long_press = !was_held && held_for.is_some_and(|seconds| seconds >= 0.35);
+    if long_press {
+        ui.data_mut(|d| d.insert_temp(held_id, true));
+    } else if was_held && !sm.is_pointer_button_down_on() {
+        ui.data_mut(|d| d.remove::<bool>(held_id));
+    }
+    let cycle = sm.clicked() && !was_held;
+    if cycle {
+        let _ = crate::menus::invoke(app, &ctx, "view.screenMode.cycle", json!({}));
+    }
+    let open = if sm.secondary_clicked() || long_press {
+        Some(egui::SetOpenCommand::Bool(true))
+    } else if cycle {
+        Some(egui::SetOpenCommand::Bool(false))
+    } else {
+        None
+    };
+    // The release ending the hold counts as a click; it mustn't close the list it opened.
+    let close = if was_held || long_press { egui::PopupCloseBehavior::IgnoreClicks } else { egui::PopupCloseBehavior::CloseOnClick };
+    egui::Popup::menu(&sm).open_memory(open).close_behavior(close).at_pointer_fixed().show(|ui| {
+        ui.set_min_width(220.0);
+        for (id, label) in [
+            ("view.screenMode.standard", tl!("Standard Screen Mode")),
+            ("view.screenMode.fullScreenWithMenuBar", tl!("Full Screen Mode With Menu Bar")),
+            ("view.screenMode.fullScreen", tl!("Full Screen Mode")),
+        ] {
+            let on = crate::view_cmds::checked(app, id).unwrap_or(false);
+            let enabled = crate::view_cmds::is_enabled(app, id).unwrap_or(true);
+            if ui.add_enabled(enabled, egui::Button::selectable(on, label)).clicked() {
+                let _ = crate::menus::invoke(app, &ctx, id, json!({}));
+                ui.close();
+            }
+        }
+    });
+}
+
 /// A primary-button gesture started on this tool; open only after it leaves its hit area.
 /// Using pointer origin rather than `Response::dragged` also works for click-only icon buttons.
 pub(super) fn tool_flyout_drag_open(button: Rect, origin: Option<Pos2>, pointer: Option<Pos2>, primary_down: bool) -> bool {
@@ -202,7 +260,13 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
     let t = Tokens::get(ui.ctx());
     let (_, bx) = toolbar_columns(t.pro);
     let m = if t.pro { 5i8 } else { 7i8 };
-    let sections = visible_sections(&app.session.prefs().toolbar.hidden);
+    // The D workspace is a painting layout: its Hand / Rotate View and Zoom groups stay off,
+    // whatever the toolbar customisation says, so the column holds the editing tools alone.
+    let mut hidden = app.session.prefs().toolbar.hidden.clone();
+    if app.ui.workspace == crate::menus::workspace_ui::DEFAULT {
+        hidden.extend(["Hand".to_string(), "RotateView".to_string(), "Zoom".to_string()]);
+    }
+    let sections = visible_sections(&hidden);
     // Two columns when the header chevron asks for them; a column that doesn't fit scrolls.
     let double = app.ui.panels.toolbar_double;
     let w = toolbar_width(t.pro, double);
@@ -515,60 +579,7 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
             {
                 let _ = crate::menus::invoke(app, &ctx, "select.editInQuickMaskMode", json!({}));
             }
-            // Greyed out while Cycle is unavailable (no document in Standard, #9349): its
-            // list would offer nothing else either.
-            let cycle_enabled = crate::view_cmds::is_enabled(app, "view.screenMode.cycle").unwrap_or(true);
-            let sm = ui
-                .add_enabled_ui(cycle_enabled, |ui| {
-                    icons::button_with_icon_size_tip(ui, "app-window", bx, (bx * 0.52).round(), false, tl!("Change Screen Mode  (F)"), tool_tips)
-                })
-                .inner;
-            paint_toolbar_flyout_indicator(ui, &t, &sm, side);
-
-            // Right-click, or click and hold like the tool flyouts (#4444), lists the modes,
-            // like Photoshop's flyout. The release that ends a hold doesn't cycle the mode.
-            let held_id = sm.id.with("held");
-            let was_held = ui.data(|d| d.get_temp::<bool>(held_id)).unwrap_or(false);
-            let held_for = sm.is_pointer_button_down_on().then(|| ui.input(|i| i.pointer.press_start_time().map(|t0| i.time - t0))).flatten();
-            if let Some(seconds) = held_for
-                && seconds < 0.35
-            {
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(0.35 - seconds));
-            }
-            let long_press = !was_held && held_for.is_some_and(|seconds| seconds >= 0.35);
-            if long_press {
-                ui.data_mut(|d| d.insert_temp(held_id, true));
-            } else if was_held && !sm.is_pointer_button_down_on() {
-                ui.data_mut(|d| d.remove::<bool>(held_id));
-            }
-            let cycle = sm.clicked() && !was_held;
-            if cycle {
-                let _ = crate::menus::invoke(app, &ctx, "view.screenMode.cycle", json!({}));
-            }
-            let open = if sm.secondary_clicked() || long_press {
-                Some(egui::SetOpenCommand::Bool(true))
-            } else if cycle {
-                Some(egui::SetOpenCommand::Bool(false))
-            } else {
-                None
-            };
-            // The release ending the hold counts as a click; it mustn't close the list it opened.
-            let close = if was_held || long_press { egui::PopupCloseBehavior::IgnoreClicks } else { egui::PopupCloseBehavior::CloseOnClick };
-            egui::Popup::menu(&sm).open_memory(open).close_behavior(close).at_pointer_fixed().show(|ui| {
-                ui.set_min_width(220.0);
-                for (id, label) in [
-                    ("view.screenMode.standard", tl!("Standard Screen Mode")),
-                    ("view.screenMode.fullScreenWithMenuBar", tl!("Full Screen Mode With Menu Bar")),
-                    ("view.screenMode.fullScreen", tl!("Full Screen Mode")),
-                ] {
-                    let on = crate::view_cmds::checked(app, id).unwrap_or(false);
-                    let enabled = crate::view_cmds::is_enabled(app, id).unwrap_or(true);
-                    if ui.add_enabled(enabled, egui::Button::selectable(on, label)).clicked() {
-                        let _ = crate::menus::invoke(app, &ctx, id, json!({}));
-                        ui.close();
-                    }
-                }
-            });
+            // The screen-mode control moved up to the title bar (the owner's layout).
         });
     });
 }

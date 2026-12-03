@@ -76,6 +76,24 @@ fn color_and_layers_only_move_inside_the_main_window() {
     assert!(permissions(&"swatches".to_owned()).floatable, "the rest of the Color group keeps its float");
 }
 
+/// The D workspace keeps its three right-dock cards open: no close command takes a panel out.
+#[test]
+fn the_default_workspace_refuses_to_close_its_fixed_panels() {
+    let mut app = app();
+    app.ui.workspace = crate::menus::workspace_ui::DEFAULT.into();
+    // The first docking operation turns the native dock into a customized workspace.
+    app.run("window.panel.move", json!({"panel": "swatches", "anchor": "layers", "zone": "top"})).unwrap();
+    let before = lay(&app).clone();
+    for panel in ["brushes", "channels", "color", "layers", "paths", "properties", "swatches", "toolPresets"] {
+        let error = app.run("window.panel.close", json!({"panel": panel})).expect_err("D keeps the panel open");
+        assert!(error.contains("D workspace"), "{panel}: {error}");
+        assert_eq!(lay(&app), &before, "{panel}: the layout is untouched");
+        let error = app.run("window.panel.group", json!({"panel": panel, "operation": "close"})).expect_err("D keeps the group open");
+        assert!(error.contains("D workspace"), "{panel} group: {error}");
+        assert_eq!(lay(&app), &before, "{panel} group: the layout is untouched");
+    }
+}
+
 #[test]
 fn docked_floats_with_a_pinned_panel_return_to_the_dock() {
     let mut app = app();

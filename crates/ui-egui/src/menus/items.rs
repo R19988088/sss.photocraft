@@ -215,6 +215,10 @@ pub fn menu_items(app: &PhotocraftApp) -> Vec<MenuItem> {
     }
     // Edit › Keyboard Shortcuts overrides, Edit › Menus hidden items and colours.
     let prefs = app.session.prefs();
+    // The D workspace's right-dock panels are fixed: its Window menu never offers to close them.
+    if app.ui.workspace == crate::menus::workspace_ui::DEFAULT {
+        items.retain(|i| !crate::menus::workspace_ui::D_FIXED_MENU_IDS.contains(&i.id.as_str()));
+    }
     if !prefs.shortcuts.is_empty() {
         for it in &mut items {
             if prefs.shortcuts.contains_key(&it.id) {

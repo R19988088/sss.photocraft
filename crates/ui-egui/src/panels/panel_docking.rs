@@ -606,6 +606,18 @@ fn closes(command: &DockCommand<String>) -> bool {
     )
 }
 
+/// The D workspace never closes its right-dock cards. `Close Others` would take them with it,
+/// so that command is refused there as a whole.
+fn closes_d_fixed(app: &PhotocraftApp, command: &DockCommand<String>) -> bool {
+    if !closes(command) {
+        return false;
+    }
+    if matches!(command, DockCommand::CloseOthers { .. }) {
+        return app.ui.workspace == crate::menus::workspace_ui::DEFAULT;
+    }
+    command_panel(command).is_some_and(|panel| crate::menus::workspace_ui::d_keeps_panel_open(app, panel))
+}
+
 pub(crate) fn command(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     if id == "window.panel.group" {
         return Some(group_command(app, params));
@@ -682,6 +694,9 @@ fn run(app: &mut PhotocraftApp, command: DockCommand<String>) -> Result<Value, S
             workspace.locked = on;
         }
         return Ok(json!({"locked": on}));
+    }
+    if closes_d_fixed(app, &command) {
+        return Err("the D workspace keeps Brushes, Color and Layers open".into());
     }
     if command_panel(&command).is_some_and(|panel| pinned(panel)) && matches!(&command, DockCommand::Float { .. } | DockCommand::Window { .. }) {
         return Err("the Color and Layers panels move inside the main window only".into());
@@ -1490,6 +1505,9 @@ fn group_command(app: &mut PhotocraftApp, params: &Value) -> Result<Value, Strin
     if app.session.prefs().workspace_locked {
         return Err("workspace is locked".into());
     }
+    if operation == "close" && crate::menus::workspace_ui::d_keeps_panel_open(app, &panel) {
+        return Err("the D workspace keeps Brushes, Color and Layers open".into());
+    }
     let mut workspace = workspace_of(app)?;
     let members = group_members(&workspace.layout, panel);
     if members.is_empty() {
@@ -1751,6 +1769,10 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
         panel_menu(self.app, ui, id);
     }
     fn tab_menu_tail(&self, id: &String) -> bool {
+        // The D workspace's right-dock cards are fixed: no stock Float / Move / Close rows.
+        if crate::menus::workspace_ui::d_keeps_panel_open(self.app, id) {
+            return false;
+        }
         // The Color panel floats by dragging its tab and closes from the Window menu, so the
         // stock Float / Move to group / Close / group rows would only repeat those gestures; its
         // menu is the host's alone (craft-ui's `tab_menu_tail`, `vendor/craft-ui/VENDOR.md`).
@@ -1785,6 +1807,8 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
         let t = crate::theme::Tokens::get(ui.ctx());
         let collapsed = panels.iter().all(|id| self.collapsed.contains(id));
         let locked = self.app.session.prefs().workspace_locked;
+        // D's right-dock cards are fixed: no Close Tab Group row, closed through no command.
+        let d_fixed = self.app.ui.workspace == crate::menus::workspace_ui::DEFAULT && crate::menus::workspace_ui::d_fixed_group(panels);
         let pinned_group = panels.iter().any(|id| pinned(id));
         // The reference application's grip: a short bar beside ⋯ that drags the whole group (and
         // floats it when dragged onto the canvas). It is drawn here; the drag itself is craft-ui's.
@@ -1826,10 +1850,12 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
                     }
                 }
             }
-            ui.separator();
-            if ui.add_enabled(!locked, egui::Button::new(tl!("Close Tab Group"))).clicked() {
-                self.commands.push(("window.panel.group", json!({"panel":active,"operation":"close"})));
-                ui.close();
+            if !d_fixed {
+                ui.separator();
+                if ui.add_enabled(!locked, egui::Button::new(tl!("Close Tab Group"))).clicked() {
+                    self.commands.push(("window.panel.group", json!({"panel":active,"operation":"close"})));
+                    ui.close();
+                }
             }
         });
     }

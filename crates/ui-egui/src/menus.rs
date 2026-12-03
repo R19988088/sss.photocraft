@@ -306,6 +306,24 @@ mod window_documents_tests {
         assert_eq!(bar.find(&panel.id).map(|i| i.label.clone()), Some(translated_menu_label(de, panel)), "Window › Layers is still translated");
     }
 
+    /// The D workspace's right-dock panels are fixed: its Window menu never offers them, while
+    /// every other workspace still lists them.
+    #[test]
+    fn the_default_workspace_leaves_its_fixed_panels_out_of_the_window_menu() {
+        let mut app = app(0);
+        app.ui.workspace = crate::menus::workspace_ui::DEFAULT.to_string();
+        let ids: Vec<String> = menu_items(&app).into_iter().map(|i| i.id).collect();
+        for id in crate::menus::workspace_ui::D_FIXED_MENU_IDS {
+            assert!(!ids.iter().any(|listed| listed == id), "{id} must not be in D's Window menu");
+        }
+
+        app.ui.workspace = "Essentials".into();
+        let ids: Vec<String> = menu_items(&app).into_iter().map(|i| i.id).collect();
+        for id in crate::menus::workspace_ui::D_FIXED_MENU_IDS {
+            assert!(ids.iter().any(|listed| listed == id), "{id} comes back in Essentials");
+        }
+    }
+
     /// The rows go through the control channel's `ui.menu.invoke`, like a click.
     #[test]
     fn control_can_choose_a_document_from_the_window_menu() {

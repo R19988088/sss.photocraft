@@ -101,6 +101,10 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     {
                         app.ui.palette_open = !app.ui.palette_open;
                     }
+                    // Screen Mode moved up from the toolbar footer (the owner's layout): left of
+                    // the search button. The extra 6 points double its gap to Brush Settings.
+                    crate::panels::screen_mode_button(app, ui, 28.0);
+                    ui.add_space(6.0);
                     // The Brush Settings toggle lives here now: every tool panel's gear moved off
                     // the options bars to the title bar (the owner's layout), one control for all.
                     crate::brush_picker::settings_toggle(app, ui);

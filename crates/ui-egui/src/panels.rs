@@ -124,6 +124,7 @@ use toolbar::{
     visible_sections,
 };
 pub use toolbar::{paint_toolbar_flyout_indicator, toolbar};
+pub(crate) use toolbar::screen_mode_button;
 
 fn c32(c: [f32; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, (c[3] * 255.0) as u8)
@@ -1352,6 +1353,17 @@ mod toolbar_hidden_tests {
     }
 
     #[test]
+    fn the_default_workspace_hides_hand_and_zoom_even_when_unhidden() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.edit_prefs(|p| p.toolbar.hidden.clear());
+        let all = tool_buttons(&mut app);
+        app.ui.workspace = crate::menus::workspace_ui::DEFAULT.into();
+        assert_eq!(tool_buttons(&mut app), all - 2, "the Hand / Rotate View and Zoom groups leave D's toolbar");
+        app.ui.workspace = "Essentials".into();
+        assert_eq!(tool_buttons(&mut app), all, "another workspace keeps them when they are unhidden");
+    }
+
+    #[test]
     fn a_slot_keeps_only_its_visible_tools_and_its_index() {
         let sections = visible_sections(&["Sponge".to_string(), "Move".to_string(), "Artboard".to_string()]);
         assert_eq!(sections.len(), TOOL_SECTIONS.len() - 1, "the Move section has no tools left");
@@ -1470,41 +1482,37 @@ mod toolbar_tests {
             );
             PhotocraftApp::setup_context(&h.ctx, kind);
             h.run_steps(2);
-            for label in ["Edit Toolbar…", "Edit in Quick Mask Mode  (Q)", "Change Screen Mode  (F)"] {
+            for label in ["Edit Toolbar…", "Edit in Quick Mask Mode  (Q)"] {
                 assert!(h.query_by_label(label).is_some(), "{kind:?}: no {label:?} button");
             }
+            assert!(h.query_by_label("Change Screen Mode  (F)").is_none(), "{kind:?}: Screen Mode moved to the title bar");
         }
     }
 
-    // Regression test for #2241: Quick Mask and Screen Mode ignored the two-column toolbar and
-    // stayed stacked in one column; in two columns they sit side by side.
     #[test]
-    fn quick_mask_and_screen_mode_follow_the_toolbar_columns() {
-        for theme in [crate::theme::ThemeKind::Pro, crate::theme::ThemeKind::Studio, crate::theme::ThemeKind::Classic] {
+    fn every_theme_has_the_screen_mode_button_in_the_title_bar() {
+        for kind in crate::theme::ThemeKind::ALL {
             let app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
-            let mut h = egui_kittest::Harness::builder().with_size(vec2(800.0, 1400.0)).build_ui_state(
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1100.0, 40.0)).build_ui_state(
                 |ui, app: &mut PhotocraftApp| {
                     if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
-                        toolbar(app, ui);
+                        crate::panels::title_bar(app, ui);
                     }
                 },
                 app,
             );
-            PhotocraftApp::setup_context(&h.ctx, theme);
+            PhotocraftApp::setup_context(&h.ctx, kind);
+            h.state_mut().custom_titlebar = true;
             h.run_steps(2);
-            let modes = |h: &egui_kittest::Harness<'_, PhotocraftApp>| {
-                (h.get_by_label("Edit in Quick Mask Mode  (Q)").rect(), h.get_by_label("Change Screen Mode  (F)").rect())
-            };
-            let (quick, screen) = modes(&h);
-            assert_eq!(quick.left(), screen.left(), "{theme:?}: one column stacks them");
-            assert!(screen.top() >= quick.bottom(), "{theme:?}: Screen Mode below Quick Mask: {quick:?} {screen:?}");
-
-            h.get_by_label("Toolbar").click();
-            h.run_steps(2);
-            assert!(h.state().ui.panels.toolbar_double, "{theme:?}");
-            let (quick, screen) = modes(&h);
-            assert_eq!(quick.top(), screen.top(), "{theme:?}: two columns put them on one row: {quick:?} {screen:?}");
-            assert!(screen.left() >= quick.right(), "{theme:?}: Screen Mode beside Quick Mask: {quick:?} {screen:?}");
+            let screen = h.get_by_label("Change Screen Mode  (F)").rect();
+            let search_label = crate::shortcuts::tip_label(h.state(), "Search commands", "edit.search");
+            let search = h.get_by_label(&search_label).rect();
+            assert!(screen.right() <= search.left(), "{kind:?}: Screen Mode sits left of Search: {screen:?} {search:?}");
+            let settings = h.get_by_label("Toggle the Brush Settings panel").rect();
+            assert!(
+                (screen.left() - settings.right() - 12.0).abs() <= 1.0,
+                "{kind:?}: the Brush Settings gap is twice the 6-point spacing: {screen:?} {settings:?}"
+            );
         }
     }
 

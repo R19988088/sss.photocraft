@@ -137,6 +137,33 @@ const PRESETS: [&str; 7] = ["D", "Essentials", "Photography", "Painting", "Pixel
 /// a launch without a remembered layout applies, and what a new install starts in.
 pub const DEFAULT: &str = "D";
 
+/// The panels the default template keeps open: Color / Swatches / Properties, Layers / Channels /
+/// Paths and Brushes / Tool Presets. In the D workspace the Window menu leaves them out and their
+/// tab groups cannot be closed: D is the fixed authoring layout, not a rearrangement starting point.
+pub(crate) const D_FIXED_PANELS: &[&str] = &["color", "swatches", "properties", "layers", "channels", "paths", "brushes", "toolPresets"];
+
+/// The Window › panel commands for [`D_FIXED_PANELS`], hidden while D is the workspace.
+pub(crate) const D_FIXED_MENU_IDS: &[&str] = &[
+    "window.panel.color",
+    "window.panel.swatches",
+    "window.panel.properties",
+    "window.panel.layers",
+    "window.panel.channels",
+    "window.panel.paths",
+    "window.panel.brushes",
+    "window.panel.toolPresets",
+];
+
+/// Whether the D workspace keeps `panel` open (and out of the Window menu).
+pub(crate) fn d_keeps_panel_open(app: &PhotocraftApp, panel: &str) -> bool {
+    app.ui.workspace == DEFAULT && D_FIXED_PANELS.contains(&panel)
+}
+
+/// Whether a dock group holds one of D's fixed panels: the Color, Layers and Brushes cards.
+pub(crate) fn d_fixed_group(panels: &[String]) -> bool {
+    panels.iter().any(|panel| D_FIXED_PANELS.contains(&panel.as_str()))
+}
+
 /// Run a shell command, or open its dialog. `None` when `id` isn't ours.
 pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     if id == "view.thirtyTwoBitPreviewOptions" && no_params(params) {
