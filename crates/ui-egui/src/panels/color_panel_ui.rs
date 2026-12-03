@@ -533,11 +533,21 @@ pub(crate) fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     crate::apply_color::track_focus(ui.ctx());
     // The height the Color card asks the dock for: the content as drawn, plus the body frame's
     // margins. Given that much nothing is cut; the dock raises a saved height that is shorter.
-    let pad = {
-        let m = crate::widgets::body_margin(Tokens::get(ui.ctx()).pro);
-        m.top as f32 + m.bottom as f32
+    let margin = crate::widgets::body_margin(Tokens::get(ui.ctx()).pro);
+    let pad = margin.top as f32 + margin.bottom as f32;
+    // A dock column that scrolls spends the scrollbar's width out of the body. That narrows the
+    // face's square, lowers its height, and can make the column fit again, which removes the
+    // scrollbar and starts the round trip: at some window widths the Color card would grow and
+    // shrink every frame. Ask for the height the square has at the full column width instead, so
+    // the scrollbar's presence can no longer decide the height that decides the scrollbar.
+    let actual = ui.available_width();
+    let stable = app.ui.color_panel.column_width - margin.left as f32 - margin.right as f32;
+    let scrollbar_slack = if stable > actual && stable - actual <= 16.0 {
+        (crate::panels::palette_picker_side(stable) - crate::panels::palette_picker_side(actual)).max(0.0)
+    } else {
+        0.0
     };
-    app.ui.color_panel.natural_height = (ui.min_rect().bottom() - top).max(0.0) + pad;
+    app.ui.color_panel.natural_height = (ui.min_rect().bottom() - top).max(0.0) + pad + scrollbar_slack;
 }
 
 /// The width of the Color panel's menu, in points. A right-click on the panel anchors the popup to

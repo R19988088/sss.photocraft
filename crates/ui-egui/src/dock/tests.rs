@@ -1015,3 +1015,40 @@ fn a_workspace_from_a_newer_version_shows_the_default_and_stays_saved() {
     let docking = &app.session.prefs().panel_layout["docking"];
     assert_eq!(docking["version"], json!(craft_ui::docking::Workspace::<String>::VERSION), "a changed layout replaces it: {docking}");
 }
+
+#[test]
+fn color_panel_keeps_its_height_while_the_window_narrows() {
+    // A dock column that scrolls narrows its body by the scrollbar, which used to shrink the
+    // Color card's square and height, let the column fit again, and repeat every frame: between
+    // about 440 and 500 points the group and its face visibly stepped up and down.
+    for dock in [290.0, 255.0] {
+        let (app, _, _) = app_with_layers();
+        let mut h = harness(app, vec2(1200.0, 900.0), ThemeKind::ProMedium);
+        crate::panel_docking::set_dock_width(h.state_mut(), dock);
+        h.run_steps(6);
+        for w in (420..=1200).step_by(4) {
+            h.set_size(vec2(w as f32, 900.0));
+            h.run_steps(8);
+            h.run_steps(1);
+            let a = (
+                probe::native_group_rect(h.state(), &h.ctx, Group::Color).map(|r| (r.top(), r.height())),
+                h.state().ui.color_panel.natural_height,
+            );
+            h.run_steps(1);
+            let b = (
+                probe::native_group_rect(h.state(), &h.ctx, Group::Color).map(|r| (r.top(), r.height())),
+                h.state().ui.color_panel.natural_height,
+            );
+            let settled = match (a.0, b.0) {
+                (Some(a), Some(b)) => (a.0 - b.0).abs() < 0.1 && (a.1 - b.1).abs() < 0.1,
+                (None, None) => true,
+                _ => false,
+            };
+            assert!(
+                settled && (a.1 - b.1).abs() < 0.1,
+                "the Color card changed between frames at window {w}, dock {dock}: {a:?} then {b:?}"
+            );
+        }
+    }
+}
+

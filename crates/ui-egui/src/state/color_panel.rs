@@ -46,6 +46,14 @@ pub struct ColorPanelState {
     /// under the group that follows. Read back next frame, never saved.
     #[serde(skip)]
     pub natural_height: f32,
+    /// The width of the dock column holding the Color tab last frame, chrome included, recorded
+    /// before its scrollbar can take any of it. A column that scrolls narrows the body by the
+    /// scrollbar, which shrinks the face's square and therefore its height; the dock would then
+    /// stop scrolling and undo that, and the two states would trade the panel back and forth.
+    /// The body asks for the height the square would have at this full width instead. Read back
+    /// next frame, never saved.
+    #[serde(skip)]
+    pub column_width: f32,
 }
 
 impl Default for ColorPanelState {
@@ -58,6 +66,7 @@ impl Default for ColorPanelState {
             lab_strip: false,
             recent: recent_default(),
             natural_height: 0.0,
+            column_width: 0.0,
         }
     }
 }

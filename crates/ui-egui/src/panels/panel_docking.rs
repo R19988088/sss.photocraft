@@ -1726,6 +1726,14 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
             egui::Frame::NONE.inner_margin(crate::widgets::body_margin(pro)).show(ui, |ui| body(self.app, ui, id));
         }
     }
+    /// Keeps the Color tab's full column width, so the height its square asks for does not
+    /// shrink when the column's scrollbar comes and goes (`ColorPanelState::column_width`).
+    fn column_rect(&mut self, _ctx: &egui::Context, column: &Column<String>, rect: egui::Rect, _side: Side) {
+        if column.iconic || !column.groups.iter().any(|group| group.panels.iter().any(|panel| panel == "color")) {
+            return;
+        }
+        self.app.ui.color_panel.column_width = rect.width();
+    }
     fn dock_heights(&self, id: &String) -> Option<DockHeights> {
         let group = PANELS.iter().find(|p| p.0 == id)?.2;
         let body = |height: f32| (height - self.strip).max(0.0);
