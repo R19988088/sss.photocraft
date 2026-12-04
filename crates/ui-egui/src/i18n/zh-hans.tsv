@@ -3641,3 +3641,20 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Liquify closed: the document changed. Open Liquify again to start over.	液化已关闭：文档已更改。请重新打开液化再操作。
 	Preferences can't be saved	首选项无法保存
 	The recovered document is no longer open	恢复的文档已不再打开
+
+# Mixer Brush: the Useful mixer brush combinations dropdown (the `mixerBrush` context, so the
+# Wet group reads 潮湿 and not the Wet field's 湿润)
+
+mixerBrush	Custom	自定义
+mixerBrush	Dry	干燥
+mixerBrush	Dry, Light Load	干燥，浅描
+mixerBrush	Dry, Heavy Load	干燥，深描
+mixerBrush	Moist	湿润
+mixerBrush	Moist, Light Mix	湿润，浅混合
+mixerBrush	Moist, Heavy Mix	湿润，深混合
+mixerBrush	Wet	潮湿
+mixerBrush	Wet, Light Mix	潮湿，浅混合
+mixerBrush	Wet, Heavy Mix	潮湿，深混合
+mixerBrush	Very Wet	非常潮湿
+mixerBrush	Very Wet, Light Mix	非常潮湿，浅混合
+mixerBrush	Very Wet, Heavy Mix	非常潮湿，深混合

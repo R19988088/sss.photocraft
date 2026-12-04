@@ -1347,6 +1347,8 @@ mod toolbar_hidden_tests {
         // buttons are every slot but that section's.
         assert_eq!(tool_buttons(&mut app), all - (slots - TOOL_SECTIONS[0].len()), "every hideable tool slot is gone");
         hide(&mut app, &[Tool::Brush, Tool::Pencil, Tool::MixerBrush, Tool::ColorReplacement]);
+        assert_eq!(tool_buttons(&mut app), all, "the pinned paint slots cannot be hidden");
+        hide(&mut app, &[Tool::ArtHistoryBrush]);
         assert_eq!(tool_buttons(&mut app), all - 1, "a slot whose tools are all hidden is gone");
         hide(&mut app, &[Tool::Sponge]);
         assert_eq!(tool_buttons(&mut app), all, "a slot with a visible tool stays");

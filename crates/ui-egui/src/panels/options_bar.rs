@@ -1,4 +1,4 @@
-use super::brush_controls::{brush_preset_chip, mixer_combination_dropdown, mixer_load_swatch, paint_mode_dropdown, tool_mode_dropdown};
+use super::brush_controls::{brush_preset_chip, mixer_combination_dropdown, paint_mode_dropdown, tool_mode_dropdown};
 use super::properties::{select_and_mask_button, selection_mode_buttons};
 use super::{BlendMode, Color32, PhotocraftApp, RichText, Sense, Tokens, Tool, Value, icons, json, starts_blend_group, widgets};
 use photocraft_paint::BrushSettings;
@@ -305,9 +305,11 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
             // pressure switches.
         }
         Tool::MixerBrush => {
-            brush_preset_chip(ui, b, &mut app.ui);
+            // The Brush's standard Size control, and no Current Brush Load colour swatch (the
+            // owner's bar): the Mixer Brush's own size is what the bar shows first.
+            opt_label(ui, tl!("Size"));
+            widgets::value_field_integer(ui, &mut b.size, 1.0..=photocraft_engine::paint::MAX_BRUSH_SIZE, "px", 76.0);
             widgets::vline(ui, 22.0);
-            mixer_load_swatch(app, ui);
             let m = &mut b.mixer;
             for (icon, on, tip) in [
                 ("brush", &mut m.load_after_stroke, tl!("Load the brush after each stroke")),

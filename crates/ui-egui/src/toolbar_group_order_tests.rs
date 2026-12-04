@@ -10,9 +10,10 @@ use crate::state::Tool;
 
 const HEALING: [Tool; 6] = [Tool::SpotHealing, Tool::Remove, Tool::Healing, Tool::Patch, Tool::ContentAwareMove, Tool::RedEye];
 const BRUSH: [Tool; 2] = [Tool::Brush, Tool::Pencil];
-/// The Mixer Brush now stands alone: the Color Replacement is the Brush's mode switch.
+/// The Mixer Brush now stands alone, right under the Brush: the Color Replacement is the Brush's
+/// mode switch.
 const PAINT_GROUP: [Tool; 1] = [Tool::MixerBrush];
-/// Every tool on the B key, in toolbar order: the pinned slot first, then the paint slot.
+/// Every tool on the B key, in toolbar order: the pinned Brush/Pencil slot, then the Mixer Brush.
 const B_KEY: [Tool; 3] = [Tool::Brush, Tool::Pencil, Tool::MixerBrush];
 
 fn app() -> PhotocraftApp {

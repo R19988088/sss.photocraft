@@ -1,4 +1,4 @@
-use super::{Align2, BlendMode, Color32, PhotocraftApp, Rect, Sense, Stroke, StrokeKind, Tokens, c32, icons, json, pos2, starts_blend_group, vec2, widgets};
+use super::{Align2, BlendMode, Color32, Rect, Sense, Tokens, icons, pos2, starts_blend_group, vec2, widgets};
 
 /// A painting tool's Mode dropdown over `modes` (`None` is Clear); the wheel over it steps the
 /// mode. Returns the mode picked this frame. A list of every blend mode draws the Layers panel's
@@ -108,14 +108,19 @@ const MIXER_COMBINATION_GROUPS: [usize; 4] = [1, 4, 7, 10];
 
 /// Mixer Brush: the Useful mixer brush combinations dropdown (#11946). Picking an entry sets Wet,
 /// Load and Mix together (Flow stays) and keeps showing it, also after a value is typed; Custom
-/// sets nothing. `picked` is the entry shown.
+/// sets nothing. `picked` is the entry shown. The labels are translated in the `mixerBrush` context
+/// so the Wet group reads 潮湿, not the Wet field's 湿润 (the owner's Chinese standard).
 pub(super) fn mixer_combination_dropdown(
     ui: &mut egui::Ui,
     picked: &mut usize,
     m: &mut photocraft_engine::paint::mixer::MixerSettings,
 ) -> Option<egui::Response> {
     const ID: &str = "mixer-combination";
-    let opts: Vec<(usize, &str)> = MIXER_COMBINATIONS.iter().enumerate().map(|(i, (label, _))| (i, *label)).collect();
+    let opts: Vec<(usize, &str)> = MIXER_COMBINATIONS
+        .iter()
+        .enumerate()
+        .map(|(i, (label, _))| (i, crate::i18n::tr_ctx(crate::i18n::current(), "mixerBrush", label)))
+        .collect();
     let mut shown = (*picked).min(MIXER_COMBINATIONS.len() - 1);
     let chosen =
         widgets::dropdown_wheel_grouped(ui, ID, tl!("Useful mixer brush combinations"), &mut shown, &opts, 132.0, |i| MIXER_COMBINATION_GROUPS.contains(i)).0;
@@ -131,47 +136,6 @@ pub(super) fn mixer_combination_dropdown(
 #[cfg(test)]
 #[path = "../mixer_blend_combination_tests.rs"]
 mod mixer_blend_combination_tests;
-
-/// Mixer Brush: the Current Brush Load swatch shows the paint the next stroke starts with (an
-/// empty swatch when the brush is clean). Its menu holds Load Brush and Clean Brush.
-pub(super) fn mixer_load_swatch(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    let t = Tokens::get(ui.ctx());
-    let (r, _) = ui.allocate_exact_size(vec2(40.0, 26.0), Sense::hover());
-    let resp = ui.interact(r, ui.scope_id().with("mixer-brush-load"), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(r, t.radius_sm, t.hover);
-    }
-    let chip = Rect::from_min_size(pos2(r.left() + 4.0, r.center().y - 8.0), vec2(16.0, 16.0));
-    let p = ui.painter();
-    match app.session.tools.mixer.next_load(app.session.tools.foreground) {
-        Some(c) => {
-            p.rect_filled(chip, 2.0, c32(c));
-        }
-        None => {
-            p.rect_filled(chip, 2.0, t.field);
-            p.line_segment([chip.left_bottom(), chip.right_top()], Stroke::new(1.0, t.text_faint));
-        }
-    }
-    p.rect_stroke(chip, 2.0, Stroke::new(1.0, t.field_border), StrokeKind::Outside);
-    icons::paint(ui, Rect::from_center_size(pos2(r.right() - 9.0, r.center().y), vec2(10.0, 10.0)), "chevron-down", 9.0, t.text_faint);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Current Brush Load")));
-    let resp = resp.on_hover_text(tl!("Current Brush Load"));
-    let mut run = None;
-    egui::Popup::menu(&resp).show(|ui| {
-        if ui.button(tl!("Load Brush")).clicked() {
-            run = Some("brush.mixer.load");
-        }
-        if ui.button(tl!("Clean Brush")).clicked() {
-            run = Some("brush.mixer.clean");
-        }
-    });
-    if let Some(id) = run
-        && let Err(e) = app.run(id, json!({}))
-    {
-        app.ui.status = e;
-        app.ui.status_error = true;
-    }
-}
 
 /// Options-bar brush chip: a click shows or hides Photoshop's Brush Preset picker below it (size,
 /// hardness, the preset library), the one a right-click on the canvas opens.

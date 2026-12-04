@@ -23,11 +23,17 @@ pub(crate) const TOOL_SECTIONS: &[&[&[Tool]]] = &[
     // and puts the liquify group in the fourth slot so it is one click away.
     &[
         &[Tool::Brush, Tool::Pencil],
+        // The Mixer Brush stands right under the Brush (the owner's order).
+        &[Tool::MixerBrush],
         // The magic eraser is no separate button: it sits beside the two erasers, in their panel.
         &[Tool::Eraser, Tool::BackgroundEraser, Tool::MagicEraser],
         &[Tool::Smudge],
         &[Tool::Liquify, Tool::Blur, Tool::Sharpen],
         &[Tool::LassoFill],
+        // Gradient and Paint Bucket sit right under the 柳叶笔 (the owner's order); each is its
+        // own button, so neither hides the other behind a flyout.
+        &[Tool::Gradient],
+        &[Tool::PaintBucket],
     ],
     &[&[Tool::Move, Tool::Artboard]],
     &[
@@ -50,15 +56,10 @@ pub(crate) const TOOL_SECTIONS: &[&[&[Tool]]] = &[
     ],
     &[
         &[Tool::SpotHealing, Tool::Remove, Tool::Healing, Tool::Patch, Tool::ContentAwareMove, Tool::RedEye],
-        &[Tool::MixerBrush],
         &[Tool::CloneStamp, Tool::PatternStamp],
         // The History Brush and the Color Replacement are the Brush's two mode switches now,
         // not tool buttons of their own.
         &[Tool::ArtHistoryBrush],
-        // Gradient and Paint Bucket are separate tool buttons in this build (the owner's order),
-        // so neither hides the other behind a flyout.
-        &[Tool::Gradient],
-        &[Tool::PaintBucket],
         &[Tool::Dodge, Tool::Burn, Tool::Sponge],
     ],
     &[
