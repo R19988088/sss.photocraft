@@ -1323,16 +1323,18 @@ impl LaneTransport {
         let needed = rect.inflate(2);
         if d.mix_strength > 0.0 {
             if self.takes_backend(ctx) {
-                // 64 MB of working pixels each way is the most one backend frame may pin on the
-                // GPU, so the queued dabs are handed over in chunks that fit.
-                let area = self.pending_area.union(&rect.inflate(2));
+                // The backend reads the dab plus the travel distance behind it; 64 MB of working
+                // pixels each way is the most one frame may pin on the GPU, so the queued dabs are
+                // handed over in chunks that fit.
+                let plan_fp = Footprint { dab: *d, index: 0, rect, cov: Vec::new() };
+                let plan = self.mix_state.feedback_plan(&plan_fp);
+                let reach = plan.shift[0].abs().max(plan.shift[1].abs()).ceil() as i32 + 2;
+                let area = self.pending_area.union(&rect.inflate(reach));
                 if i64::from(area.width()) * i64::from(area.height()) * 16 > 64 * 1024 * 1024 {
                     self.flush_pending(ctx);
                 }
                 // The backend carries the coverage itself, so the CPU footprint stays empty here: a
                 // copy of the dab's mask is 13 MB at 900 px, and the backend already needs one.
-                let plan = Footprint { dab: *d, index: 0, rect, cov: Vec::new() };
-                let (keep, scale, has_previous) = self.mix_state.feedback_plan(&plan);
                 let m = &ctx.brush.mix_settings;
                 self.pending.push(Pending {
                     dab: *d,
@@ -1343,13 +1345,14 @@ impl LaneTransport {
                         mix_strength: d.mix_strength,
                         concentration: m.concentration,
                         output_strength: m.output_strength,
-                        keep,
-                        scale,
-                        has_previous,
+                        keep: plan.keep,
+                        scale: plan.scale,
+                        has_previous: plan.has_previous,
+                        shift: plan.shift,
                         coverage: mask.to_vec(),
                     },
                 });
-                self.pending_area = self.pending_area.union(&rect.inflate(2));
+                self.pending_area = self.pending_area.union(&rect.inflate(reach));
             } else {
                 // A CPU dab has to see what the dabs before it left: the backend's frame runs first.
                 self.flush_pending(ctx);
@@ -1372,16 +1375,11 @@ impl LaneTransport {
     }
 
     /// Whether the transport backend can take this lane's dabs at all: V1 only (the backend
-    /// reproduces the reference's carrier feedback), no pigment branch, and pixels wide enough.
-    ///
-    /// Off: mixing runs the lane the 0.23.5 brushes mixed with — every dab's paint taken up on the
-    /// CPU (`Transport::smudge_dab`) over the region the dabs actually cover. The backend hands a
-    /// dab's whole square to a rect-strength pass, and what it leaves beside the dab's own shape
-    /// reads as squares of the layer under the stroke (white patches in a smudge, dark ones where
-    /// two carriers met). The CPU lane is the one the early brushes proved out, and its cost is a
-    /// dab's own footprint, not a readback.
-    fn takes_backend(&self, _ctx: &BrushContext) -> bool {
-        false
+    /// reproduces C3's displacement + carrier tint), no pigment branch, and pixels wide enough —
+    /// the backend itself refuses narrow formats and the CPU lays those dabs instead.
+    fn takes_backend(&self, ctx: &BrushContext) -> bool {
+        let m = &ctx.brush.mix_settings;
+        m.smudge_enabled && m.algorithm == crate::transport::MixAlgorithm::V1 && ctx.brush.pigment_mix_strength <= 0.0
     }
 
     /// Run this frame's queued dabs on the transport backend (or, when it refuses, on the CPU),
@@ -1396,19 +1394,28 @@ impl LaneTransport {
                 let mut td = p.td;
                 let cov = std::mem::take(&mut td.coverage);
                 let footprint = Footprint { dab: p.dab, index: 0, rect: td.rect, cov };
-                self.fit(ctx, &td.rect.inflate(2));
-                self.region.grow_to(&self.mix, td.rect.inflate(2));
-                self.mix_state.feedback_dab_planned(&mut self.region, &footprint, td.keep, td.scale, td.has_previous);
+                let reach = td.shift[0].abs().max(td.shift[1].abs()).ceil() as i32 + 2;
+                let plan = crate::transport::FeedbackPlan {
+                    keep: td.keep,
+                    scale: td.scale,
+                    has_previous: td.has_previous,
+                    shift: td.shift,
+                };
+                self.fit(ctx, &td.rect.inflate(reach));
+                self.region.grow_to(&self.mix, td.rect.inflate(reach));
+                self.mix_state.feedback_dab_planned(&mut self.region, &footprint, plan);
             }
             return;
         };
         let pending = std::mem::take(&mut self.pending);
         self.pending_area = Rect::EMPTY;
         // The backend reads the whole frame's area at once: the working pixels must hold every dab's
-        // square (and the previous carrier's, which sits inside them).
+        // square, the travel distance behind it, and the previous carrier (which sits inside the
+        // square).
         let mut area = Rect::EMPTY;
         for p in &pending {
-            area = area.union(&p.td.rect.inflate(2));
+            let reach = p.td.shift[0].abs().max(p.td.shift[1].abs()).ceil() as i32 + 2;
+            area = area.union(&p.td.rect.inflate(reach));
         }
         self.fit(ctx, &area);
         self.region.grow_to(&self.mix, area);
@@ -1427,7 +1434,13 @@ impl LaneTransport {
                 let mut td = p.td;
                 let cov = std::mem::take(&mut td.coverage);
                 let footprint = Footprint { dab: p.dab, index: 0, rect: td.rect, cov };
-                self.mix_state.feedback_dab_planned(&mut self.region, &footprint, td.keep, td.scale, td.has_previous);
+                let plan = crate::transport::FeedbackPlan {
+                    keep: td.keep,
+                    scale: td.scale,
+                    has_previous: td.has_previous,
+                    shift: td.shift,
+                };
+                self.mix_state.feedback_dab_planned(&mut self.region, &footprint, plan);
             }
         }
     }

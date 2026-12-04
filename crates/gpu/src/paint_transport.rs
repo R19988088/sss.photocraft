@@ -32,6 +32,7 @@ struct Params {
     rect: [u32; 4],
     center: [f32; 4],
     flow: [f32; 4],
+    shift: [f32; 4],
     misc: [u32; 4],
 }
 
@@ -49,6 +50,12 @@ struct Buffers {
     /// One frame's params and coverages, each dab at its own offset.
     params: wgpu::Buffer,
     coverage: wgpu::Buffer,
+    /// Host-side coverage scratch, reused between frames so a 900 px dab's 3 MB mask is not
+    /// allocated and dropped every flush.
+    coverage_host: Vec<f32>,
+    /// Readback target, kept between frames (a mapped-at-size allocation per frame used to cost
+    /// more than the compute itself on big smudges).
+    staging: Option<(wgpu::Buffer, u64)>,
     stride_px: u64,
     dabs_cap: usize,
 }
@@ -85,6 +92,8 @@ impl Buffers {
                 mapped_at_creation: false,
             }),
             coverage: storage_buffer(device, "pc_transport_coverage", 4 * MAX_DABS as u64 * 16),
+            coverage_host: Vec::new(),
+            staging: None,
             stride_px: 16,
             dabs_cap: MAX_DABS,
         }
@@ -115,6 +124,22 @@ impl Buffers {
             self.dabs_cap = self.dabs_cap.max(dabs);
             self.coverage = storage_buffer(device, "pc_transport_coverage", 4 * self.stride_px * self.dabs_cap as u64);
         }
+    }
+
+    /// Grow the one readback buffer to the frame's size and keep it for the next frame.
+    fn ensure_staging(&mut self, device: &wgpu::Device, want: u64) {
+        if self.staging.as_ref().is_some_and(|(_, size)| *size >= want) {
+            return;
+        }
+        self.staging = Some((
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pc_transport_staging"),
+                size: want.max(64),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            want,
+        ));
     }
 }
 
@@ -230,35 +255,45 @@ impl DabTransport for GpuTransport {
         if state.buffers.is_none() {
             state.buffers = Some(Buffers::new(&self.device, region, side));
         }
+        let staging_size = (w as u64) * (h as u64) * 16;
+        let mut staging = None;
+        let mut coverage_host = Vec::new();
         if let Some(buffers) = state.buffers.as_mut() {
             buffers.fit(&self.device, region, side, stride_px, frame.dabs.len());
+            buffers.ensure_staging(&self.device, staging_size);
+            staging = buffers.staging.as_ref().map(|(buffer, _)| buffer.clone());
+            coverage_host = std::mem::take(&mut buffers.coverage_host);
         }
         let profile = std::env::var_os("PC_TRANSPORT_DEBUG").is_some();
         let t_upload = profile.then(std::time::Instant::now);
         let final_flip = {
             let state: &State = state;
             let Some(buffers) = state.buffers.as_ref() else { return false };
+            let Some(staging) = staging.as_ref() else { return false };
             let n = frame.dabs.len();
             self.queue.write_buffer(&buffers.layer[buffers.layer_cur], 0, bytemuck::cast_slice(frame.pixels.as_slice()));
 
             // Every dab's uniforms and coverage go up in one go, each at its own offset: nothing is
             // written between the passes, so the frame is a single submit.
             let carries = buffers.carrier_valid;
-            let mut params = vec![Params { region: [0; 4], rect: [0; 4], center: [0.0; 4], flow: [0.0; 4], misc: [0; 4] }; n];
-            let mut coverage = vec![0.0f32; buffers.stride_px as usize * n];
+            let mut params = vec![Params { region: [0; 4], rect: [0; 4], center: [0.0; 4], flow: [0.0; 4], shift: [0.0; 4], misc: [0; 4] }; n];
+            coverage_host.clear();
+            coverage_host.resize(buffers.stride_px as usize * n, 0.0);
             for (i, dab) in frame.dabs.iter().enumerate() {
                 params[i] = Params {
                     region: [frame.region.x0 as u32, frame.region.y0 as u32, w as u32, h as u32],
                     rect: [dab.rect.x0 as u32, dab.rect.y0 as u32, dab.rect.x1 as u32, dab.rect.y1 as u32],
                     center: [dab.center[0] as f32, dab.center[1] as f32, dab.radius, side as f32],
                     flow: [dab.keep, dab.scale, dab.mix_strength * dab.concentration * dab.output_strength, if dab.has_previous && carries { 1.0 } else { 0.0 }],
+                    shift: [dab.shift[0], dab.shift[1], dab.mix_strength, 0.0],
                     misc: [4, 3, side, side],
                 };
                 let at = i * buffers.stride_px as usize;
-                coverage[at..at + dab.coverage.len()].copy_from_slice(&dab.coverage);
+                let len = dab.coverage.len().min(buffers.stride_px as usize);
+                coverage_host[at..at + len].copy_from_slice(&dab.coverage[..len]);
             }
             self.queue.write_buffer(&buffers.params, 0, bytemuck::cast_slice(&params));
-            self.queue.write_buffer(&buffers.coverage, 0, bytemuck::cast_slice(&coverage));
+            self.queue.write_buffer(&buffers.coverage, 0, bytemuck::cast_slice(&coverage_host));
             let t_record = profile.then(std::time::Instant::now);
 
             let mut layer_cur = buffers.layer_cur;
@@ -287,13 +322,7 @@ impl DabTransport for GpuTransport {
                 carrier_have = 1 - carrier_have;
             }
             let size = pixels * 16;
-            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("pc_transport_staging"),
-                size,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            encoder.copy_buffer_to_buffer(&buffers.layer[layer_cur], 0, &staging, 0, size);
+            encoder.copy_buffer_to_buffer(&buffers.layer[layer_cur], 0, staging, 0, size);
             let index = self.queue.submit([encoder.finish()]);
             let t_submit = profile.then(std::time::Instant::now);
             staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
@@ -335,6 +364,7 @@ impl DabTransport for GpuTransport {
             buffers.layer_cur = final_flip.0;
             buffers.carrier_have = final_flip.1;
             buffers.carrier_valid = final_flip.2;
+            buffers.coverage_host = coverage_host;
         }
         true
     }
@@ -351,7 +381,7 @@ mod tests {
 
     #[test]
     fn params_fit_their_slot() {
-        assert_eq!(std::mem::size_of::<Params>(), 80);
+        assert_eq!(std::mem::size_of::<Params>(), 96);
         assert!(std::mem::size_of::<Params>() as u64 <= PARAMS_SIZE);
     }
 }

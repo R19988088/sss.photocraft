@@ -5,6 +5,17 @@ use serde::{Deserialize, Serialize};
 use crate::brush::{BrushSettings, Dynamic};
 use crate::retouch::{Footprint, Region};
 
+/// What one dab's carrier feedback needs from the retention bookkeeping. `shift` is the dab's
+/// actual travel in document pixels (C3's `smudgeDisplacementOffset`: direction × movement), the
+/// distance the layer under the brush is carried this dab.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct FeedbackPlan {
+    pub keep: f32,
+    pub scale: f32,
+    pub has_previous: bool,
+    pub shift: [f32; 2],
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MixAlgorithm {
@@ -148,31 +159,41 @@ impl Transport {
     /// V1's `keep` and carrier scale for this dab, advancing the bookkeeping a per-dab transport
     /// would (the previous centre and the carrier's radius) without touching any pixels: what a
     /// backend that owns the pixels itself needs to reproduce the reference's retention.
-    pub(crate) fn feedback_plan(&mut self, fp: &Footprint) -> (f32, f32, bool) {
+    pub(crate) fn feedback_plan(&mut self, fp: &Footprint) -> FeedbackPlan {
         let radius = fp.dab.radius.max(0.5);
         let center = fp.dab.center;
-        let spatial_step = self.previous.map_or(0.0, |p| (center.x - p.x).hypot(center.y - p.y) as f32 / (radius * 2.0).max(1.0));
-        let keep = (0.2 + 0.75 * fp.dab.mix_length).powf((spatial_step * 4.0).max(0.08));
+        let movement = self.previous.map_or((0.0, 0.0), |p| (center.x - p.x, center.y - p.y));
+        let distance = movement.0.hypot(movement.1);
+        let spatial_step = distance / f64::from(radius * 2.0).max(1.0);
+        let keep = (0.2 + 0.75 * fp.dab.mix_length).powf((spatial_step * 4.0).max(0.08) as f32);
         let keep = keep.clamp(0.0, 1.0);
         let has_previous = self.previous.is_some();
         let scale = if self.carrier_radius > 0.0 { self.carrier_radius / radius } else { 1.0 };
+        // C3's displacement is exactly the distance the pointer travelled this dab; the
+        // `max(1, 2r)` denominator only shortens it for sub-pixel brushes.
+        let shift = if distance > 0.0001 {
+            let factor = spatial_step * f64::from(radius) * 2.0 / distance;
+            [(movement.0 * factor) as f32, (movement.1 * factor) as f32]
+        } else {
+            [0.0, 0.0]
+        };
         self.previous = Some(center);
         self.carrier_radius = radius;
-        (keep, scale, has_previous)
+        FeedbackPlan { keep, scale, has_previous, shift }
     }
 
     /// V1: the reference's carrier feedback. Each dab refreshes the carrier from the layer
     /// under it, keeping `keep` of the previous carrier (so paint trails as the stroke moves),
-    /// then lays that carrier over the destination through the dab's coverage.
+    /// then moves the layer by the dab's actual travel and tints it with the carrier.
     fn feedback_dab(&mut self, work: &mut Region, fp: &Footprint) {
-        let (keep, scale, has_previous) = self.feedback_plan(fp);
-        self.feedback_dab_planned(work, fp, keep, scale, has_previous);
+        let plan = self.feedback_plan(fp);
+        self.feedback_dab_planned(work, fp, plan);
     }
 
     /// [`feedback_dab`](Self::feedback_dab) with the retention already planned, for a caller that
     /// ran [`feedback_plan`](Self::feedback_plan) itself (a GPU frame that has to fall back to the
     /// CPU here).
-    pub(crate) fn feedback_dab_planned(&mut self, work: &mut Region, fp: &Footprint, keep: f32, scale: f32, has_previous: bool) {
+    pub(crate) fn feedback_dab_planned(&mut self, work: &mut Region, fp: &Footprint, plan: FeedbackPlan) {
         let radius = fp.dab.radius.max(0.5);
         let side = ((radius * 2.0).ceil() as i32).max(1);
         let local = photocraft_geom::Rect::new(0, 0, side, side);
@@ -186,7 +207,7 @@ impl Transport {
         // The reference's retention grows with the mixing length and the distance travelled
         // (`pow(0.2 + 0.75*length, max(0.08, spatialStep*4))`), so a longer length drags more; it
         // and the carrier's scale are planned by the caller now (`feedback_plan`).
-        let previous_carrier = if has_previous { self.carrier.as_ref().map(|c| (c, scale)) } else { None };
+        let previous_carrier = if plan.has_previous { self.carrier.as_ref().map(|c| (c, plan.scale)) } else { None };
         let side_u = side as usize;
         let dbg = debug_transport();
         let t0 = dbg.then(std::time::Instant::now);
@@ -197,6 +218,12 @@ impl Transport {
             let dy = row as f64 + 0.5 - f64::from(side) * 0.5;
             for x in 0..side_u {
                 let dx = x as f64 + 0.5 - f64::from(side) * 0.5;
+                // C3's carrier is the dab's disc: outside it the carrier is empty, so its colour
+                // never leaks into the square's corners when the next dab samples it.
+                if dx.abs() > f64::from(radius) || dy.abs() > f64::from(radius) {
+                    out[x * n..(x + 1) * n].fill(0.0);
+                    continue;
+                }
                 let mut sampled = [0.0f32; MAX_CH];
                 sample_into(work, center.x + dx - 0.5, center.y + dy - 0.5, &mut sampled);
                 premultiplied_into(&mut sampled[..n], alpha);
@@ -217,7 +244,7 @@ impl Transport {
                 let pixel = &mut out[x * n..(x + 1) * n];
                 if retains {
                     for (out, (f, p)) in pixel.iter_mut().zip(fresh[..n].iter().zip(&previous[..n])) {
-                        *out = f + (*p - *f) * keep;
+                        *out = f + (*p - *f) * plan.keep;
                     }
                 } else {
                     pixel.copy_from_slice(&fresh[..n]);
@@ -241,20 +268,41 @@ impl Transport {
         let t1 = dbg.then(std::time::Instant::now);
         let build_ms = t1.map_or(0.0, |t| (t - t0.unwrap()).as_secs_f64() * 1000.0);
         let next_ref = &next;
-        let (concentration, output_strength, pigment) = (self.settings.concentration, self.settings.output_strength, self.pigment);
+        let (shift_x, shift_y) = (f64::from(plan.shift[0]), f64::from(plan.shift[1]));
+        let moves = shift_x.abs() + shift_y.abs() > 0.0001;
+        // C3's displacement reads the layer as it stood before this dab, so the moved sample
+        // never feeds back into itself. The snapshot is the dab's destination inflated by the
+        // travel distance: one copy instead of a second full carrier pass.
+        let mut snapshot_ref: Option<&Region> = None;
+        if moves {
+            let source = rect.inflate(shift_x.abs().max(shift_y.abs()).ceil() as i32 + 2);
+            let mut snapshot = std::mem::replace(&mut self.pickup_source, Region::empty());
+            snapshot.crop_into(work, source);
+            self.pickup_source = snapshot;
+            snapshot_ref = Some(&self.pickup_source);
+        }
+        let mix_strength = fp.dab.mix_strength;
         let lay_row = |row: usize, out: &mut [f32]| {
             let y = work_rect.y0 + row as i32;
             if y < rect.y0 || y >= rect.y1 {
                 return;
             }
+            let mut moved = [0.0f32; MAX_CH];
             let mut carried = [0.0f32; MAX_CH];
             for x in rect.x0..rect.x1 {
                 let local_x = f64::from(x) + 0.5 - center.x + f64::from(side) * 0.5 - 0.5;
                 let local_y = f64::from(y) + 0.5 - center.y + f64::from(side) * 0.5 - 0.5;
-                sample_into(next_ref, local_x, local_y, &mut carried);
-                let coverage = (fp.at(x, y) * fp.dab.mix_strength * concentration * output_strength).clamp(0.0, 1.0);
                 let base = (x - work_rect.x0) as usize * n;
-                over_carried(&mut out[base..base + n], &carried[..n], alpha, coverage, pigment);
+                let coverage = (fp.at(x, y) * mix_strength).clamp(0.0, 1.0);
+                if let Some(snapshot) = snapshot_ref {
+                    sample_into(snapshot, f64::from(x) - shift_x, f64::from(y) - shift_y, &mut moved);
+                } else {
+                    moved[..n].copy_from_slice(&out[base..base + n]);
+                }
+                displacement_transport(&mut out[base..base + n], &moved[..n], alpha, coverage);
+                // The carrier only tints the moved colour; it never lays down its own alpha.
+                sample_into(next_ref, local_x, local_y, &mut carried);
+                displacement_tint(&mut out[base..base + n], &carried[..n], alpha, coverage);
             }
         };
         if dab_rows_parallel(work_width) {
@@ -655,7 +703,108 @@ fn premultiplied_into(pixel: &mut [f32], alpha: Option<usize>) {
     }
 }
 
-fn over_carried(destination: &mut [f32], carried: &[f32], alpha: Option<usize>, coverage: f32, pigment: f32) {    let da = alpha.map_or(1.0, |a| destination[a]);
+/// `smoothstep(0, 0.02, x)` from C3's displacement weight: below the first 2 % the move fades in
+/// instead of teleporting a whole carrier.
+fn displacement_ramp(x: f32) -> f32 {
+    let t = (x / 0.02).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// C3's `displacementTransportResult`, on premultiplied pixels. Moves the layer's colour by the
+/// dab's travel while keeping coverage stable: opaque pixels follow the moved sample, partially
+/// transparent pixels keep their alpha and only shift their colour, and empty pixels can only be
+/// filled to the moved sample's coverage (never above half without existing paint).
+fn displacement_transport(destination: &mut [f32], moved: &[f32], alpha: Option<usize>, amount: f32) {
+    let amount = amount.clamp(0.0, 1.0);
+    if amount <= 0.0001 {
+        return;
+    }
+    let n = destination.len().min(MAX_CH).min(moved.len());
+    let weight = amount * displacement_ramp(amount);
+    let Some(a) = alpha.filter(|a| *a < n) else {
+        for c in 0..n {
+            destination[c] += (moved[c] - destination[c]) * weight;
+        }
+        return;
+    };
+    let da = destination[a];
+    let ma = moved[a];
+    let mixed_a = da + (ma - da) * weight;
+    let mut mixed = [0.0f32; MAX_CH];
+    for c in 0..n {
+        mixed[c] = destination[c] + (moved[c] - destination[c]) * weight;
+    }
+    mixed[a] = mixed_a;
+    // Half-transparent paint is a glazed shape: keep its alpha, move only its straight colour.
+    if da > 0.002 && da < 0.5 {
+        for c in 0..n {
+            if c != a {
+                let ds = destination[c] / da;
+                let ms = if ma > 0.01 { moved[c] / ma } else { ds };
+                mixed[c] = (ds + (ms - ds) * weight) * da;
+            }
+        }
+        mixed[a] = da;
+        destination[..n].copy_from_slice(&mixed[..n]);
+        return;
+    }
+    let carried_cap = if da > 0.002 { da.min(1.0) } else { 1.0 };
+    let coverage = (ma.min(carried_cap) * displacement_ramp(amount)).clamp(0.0, 1.0);
+    let ceiling = da.max(coverage);
+    if mixed[a] > ceiling + 0.0001 {
+        let sa = mixed[a].max(1e-6);
+        for c in 0..n {
+            if c != a {
+                mixed[c] = mixed[c] / sa * ceiling;
+            }
+        }
+        mixed[a] = ceiling;
+    } else if da <= 0.002 && mixed[a] + 0.0001 < coverage {
+        if coverage <= 0.5 {
+            let sa = mixed[a].max(1e-6);
+            for c in 0..n {
+                if c != a {
+                    mixed[c] = mixed[c] / sa * coverage;
+                }
+            }
+            mixed[a] = coverage;
+        } else {
+            return;
+        }
+    }
+    destination[..n].copy_from_slice(&mixed[..n]);
+}
+
+/// C3's `displacementTint`: pull the moved colour toward the carrier's straight colour. Coverage
+/// (alpha) is left exactly as the transport found it — the carrier is a colour source, not paint.
+fn displacement_tint(destination: &mut [f32], carried: &[f32], alpha: Option<usize>, weight: f32) {
+    let n = destination.len().min(MAX_CH).min(carried.len());
+    let weight = weight.clamp(0.0, 1.0);
+    if weight <= 0.0 {
+        return;
+    }
+    let Some(a) = alpha.filter(|a| *a < n) else {
+        for c in 0..n {
+            destination[c] += (carried[c] - destination[c]) * weight;
+        }
+        return;
+    };
+    let da = destination[a];
+    let ca = carried[a];
+    if da <= 0.0001 || ca <= 0.0001 {
+        return;
+    }
+    for c in 0..n {
+        if c != a {
+            let ds = destination[c] / da;
+            let cs = (carried[c] / ca).clamp(0.0, 1.0);
+            destination[c] = (ds + (cs - ds) * weight) * da;
+        }
+    }
+}
+
+fn over_carried(destination: &mut [f32], carried: &[f32], alpha: Option<usize>, coverage: f32, pigment: f32) {
+    let da = alpha.map_or(1.0, |a| destination[a]);
     let sa = alpha.map_or(1.0, |a| carried[a]) * coverage;
     if sa <= 0.0 {
         return;
@@ -732,18 +881,31 @@ mod tests {
         }
         r
     }
+    fn pattern_region() -> Region {
+        // Opaque red left of x=6, blue right: a moved dab must carry the boundary with it.
+        let mut r = Region::new(Rect::new(0, 0, 20, 5), 4);
+        for y in 0..5 {
+            for x in 0..20 {
+                r.px_mut(x, y).copy_from_slice(if x < 6 { &[1., 0., 0., 1.] } else { &[0., 0., 1., 1.] });
+            }
+        }
+        r
+    }
+    fn wide_footprint(x: f64, index: usize) -> Footprint {
+        let dab = Dab { mix_strength: 0.6, mix_length: 0.5, blur_strength: 0.0, ..Dab::round(Point::new(x, 2.0), 3.0, 1.0) };
+        crate::retouch::footprint(&dab, index, 1.0)
+    }
     #[test]
-    fn v1_carries_paint_forward_and_v2_carries_color_without_erasing() {
-        // V1 is the reference's carrier feedback: it drags the colour under the dab along the
-        // stroke, so blue paint reaches past where it was drawn.
+    fn v1_displaces_the_pattern_forward_and_v2_carries_color_without_erasing() {
+        // C3's displacement: a dab at 8 that travelled 4 px reads the layer 4 px behind it, so the
+        // red/blue boundary at x=6 lands at x=10.
         let b = BrushSettings { mix_settings: BrushMixSettings { enabled: true, strength: 0.6, ..Default::default() }, ..Default::default() };
         let mut transport = Transport::new(&b, Some(3));
-        let mut a = paint_region();
-        for (i, x) in [2., 5., 8.].into_iter().enumerate() {
-            transport.dab(&mut a, &footprint(x, i));
-        }
-        assert!(a.px(6, 2)[3] > 0.0, "the carrier drags paint past the last dab: {:?}", a.px(6, 2));
-        assert!((a.px(6, 2)[2] - 1.0).abs() < 0.01, "and it is the same blue: {:?}", a.px(6, 2));
+        let mut a = pattern_region();
+        transport.dab(&mut a, &wide_footprint(4., 0));
+        transport.dab(&mut a, &wide_footprint(8., 1));
+        assert!(a.px(9, 2)[0] > 0.3, "the red side moved right with the dab: {:?}", a.px(9, 2));
+        assert!(a.px(11, 2)[2] > 0.3, "and the blue side follows: {:?}", a.px(11, 2));
         let mut b = b;
         b.mix_settings.algorithm = MixAlgorithm::V2;
         let mut transport = Transport::new(&b, Some(3));
@@ -754,6 +916,30 @@ mod tests {
         assert_eq!(a.px(2, 2)[3], 1.);
         assert!(a.px(4, 2)[2] > 0.99);
     }
+    #[test]
+    fn v1_plans_the_exact_dab_travel_for_displacement() {
+        // C3's `smudgeDisplacementOffset`: the layer under a dab moves by the distance the
+        // pointer travelled, not by the carrier's retention radius.
+        let b = BrushSettings { mix_settings: BrushMixSettings { enabled: true, strength: 0.8, ..Default::default() }, ..Default::default() };
+        let mut transport = Transport::new(&b, Some(3));
+        let first = transport.feedback_plan(&footprint(4., 0));
+        assert_eq!(first.shift, [0.0, 0.0], "the first dab has not travelled yet");
+        let second = transport.feedback_plan(&footprint(8., 1));
+        assert_eq!(second.shift, [4.0, 0.0], "a 4 px move displaces the layer by 4 px");
+        // The move blends colour without inventing coverage: an empty destination takes the moved
+        // sample's straight colour at the sample's own alpha.
+        let mut dst = [0.0, 0.0, 0.0, 0.0];
+        let moved = [0.2, 0.1, 0.0, 0.6];
+        displacement_transport(&mut dst, &moved, Some(3), 1.0);
+        assert!((dst[3] - 0.6).abs() < 1e-5, "{dst:?}");
+        assert!((dst[0] - 0.2).abs() < 1e-5, "{dst:?}");
+        // An opaque destination follows the moved colour exactly at full amount.
+        let mut dst = [0.7, 0.2, 0.1, 1.0];
+        let moved = [0.1, 0.5, 0.3, 1.0];
+        displacement_transport(&mut dst, &moved, Some(3), 1.0);
+        assert!((dst[0] - 0.1).abs() < 1e-5 && (dst[1] - 0.5).abs() < 1e-5, "{dst:?}");
+    }
+
     #[test]
     fn mixing_master_and_internal_switches_gate_effects_without_resetting_strengths() {
         let mut b = BrushSettings { mix_settings: BrushMixSettings { strength: 0.8, blur_strength: 1.0, ..Default::default() }, ..Default::default() };

@@ -145,9 +145,12 @@ fn main() {
         }
     };
     let (device, queue) = pollster::block_on(adapter.request_device(&eframe::wgpu::DeviceDescriptor::default())).expect("device");
-    set_process_mask_batch(photocraft_gpu::masker_slot(device.clone(), queue.clone()));
-    if std::env::var_os("PC_TRANSPORT_GPU").is_some() {
-        set_process_transport(photocraft_gpu::transport_slot(device.clone(), queue.clone()));
+    let mask = photocraft_gpu::masker_slot(device.clone(), queue.clone());
+    let transport = std::env::var_os("PC_TRANSPORT_GPU")
+        .map(|_| photocraft_gpu::transport_slot(device.clone(), queue.clone()));
+    set_process_mask_batch(mask.clone());
+    if let Some(slot) = &transport {
+        set_process_transport(slot.clone());
     }
     println!("{} — size {size}, spacing {:.0}%, {w}x{h}", adapter.get_info().name, spacing * 100.0);
     let only = std::env::args().nth(3).unwrap_or_default();
@@ -164,9 +167,15 @@ fn main() {
             times.len()
         );
         if compare {
+            // The CPU reference is both masks and transport on the CPU: the GPU mask alone
+            // changes the coverage the transport sees, so it has to be off too.
             set_process_mask_batch(Default::default());
+            set_process_transport(Default::default());
             let cpu = stroke(&b, w, h);
-            set_process_mask_batch(photocraft_gpu::masker_slot(device.clone(), queue.clone()));
+            set_process_mask_batch(mask.clone());
+            if let Some(slot) = &transport {
+                set_process_transport(slot.clone());
+            }
             let (a, c) = (gpu.target, cpu.target);
             let full = Rect::new(0, 0, w, h);
             let (x, y) = (a.try_read_region(full).unwrap(), c.try_read_region(full).unwrap());

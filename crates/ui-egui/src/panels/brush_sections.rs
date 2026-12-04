@@ -173,6 +173,29 @@ fn signed_pct(ui: &mut egui::Ui, label: &str, v: &mut f32, min: f32, max: f32) -
     changed
 }
 
+/// Percent field over a raw reference range, shown as 0..100 % like the mixing and blur
+/// strengths. C3's panel normalises every range with `percent1000`, so a wet-edge strength of
+/// 2.0 reads 100 %, a width or softness of 5.0 reads 100 %.
+fn scaled_pct(ui: &mut egui::Ui, label: &str, v: &mut f32, raw_max: f32) -> bool {
+    let mut p = (*v / raw_max * 100.0).round();
+    let changed = numeric_row(ui, label, None, &mut p, None, 0.0..=100.0, "%");
+    if changed {
+        *v = (p.round() / 100.0 * raw_max).clamp(0.0, raw_max);
+    }
+    changed
+}
+
+/// [`scaled_pct`] with the section's minimum, both on the same 0..100 % scale.
+fn scaled_pct_row(ui: &mut egui::Ui, label: &str, minimum: &mut f32, value: &mut f32, raw_max: f32) -> bool {
+    let (mut pmin, mut p) = (*minimum / raw_max * 100.0, *value / raw_max * 100.0);
+    let changed = numeric_row(ui, label, Some(&mut pmin), &mut p, None, 0.0..=100.0, "%");
+    if changed {
+        *minimum = (pmin.round() / 100.0 * raw_max).clamp(0.0, raw_max);
+        *value = (p.round() / 100.0 * raw_max).clamp(0.0, raw_max);
+    }
+    changed
+}
+
 fn num(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, suffix: &str) -> bool {
     let mut x = *v;
     let changed = numeric_row(ui, label, None, &mut x, None, range.clone(), suffix);
@@ -955,13 +978,10 @@ fn wet_settings(ui: &mut egui::Ui, settings: &mut Option<WetEdgeSettings>) {
             140.0,
         );
     });
-    // Strength is a continuous reference unit (0..2). Shown as whole percent, so no number in the
-    // panel reads a decimal point.
-    let (mut minimum, mut strength) = (w.minimum_strength * 100.0, w.strength * 100.0);
-    if numeric_row(ui, tl!("Strength"), Some(&mut minimum), &mut strength, None, 0.0..=200.0, "%") {
-        w.minimum_strength = (minimum / 100.0).clamp(0.0, 2.0);
-        w.strength = (strength / 100.0).clamp(0.0, 2.0);
-    }
+    // The three wet-edge amounts use the same 0..100 % display as the mixing strength and the
+    // blur strength: 100 % is the reference range's top (strength 2, width 5, softness 5), which is
+    // what C3's `percent1000` binding shows.
+    scaled_pct_row(ui, tl!("Strength"), &mut w.minimum_strength, &mut w.strength, 2.0);
     material_control(ui, "wet-control", &mut w.control, &mut w.fade_steps);
     ui.horizontal(|ui| {
         dim(ui, tl!("Edge Control"));
@@ -994,7 +1014,7 @@ fn wet_settings(ui: &mut egui::Ui, settings: &mut Option<WetEdgeSettings>) {
             140.0,
         );
     });
-    material_num(ui, tl!("Softness"), &mut w.softness, 5.0);
+    scaled_pct(ui, tl!("Softness"), &mut w.softness, 5.0);
     pct(ui, tl!("Darkening"), &mut w.brightness, 1.0);
     pct(ui, tl!("Saturation Boost"), &mut w.saturation, 1.0);
     ui.horizontal(|ui| {
@@ -1007,21 +1027,14 @@ fn wet_settings(ui: &mut egui::Ui, settings: &mut Option<WetEdgeSettings>) {
     if w.width_mode == WetWidthMode::Fixed {
         numeric_row(ui, tl!("Fixed Width"), Some(&mut w.minimum_width), &mut w.fixed_width, None, 0.0..=256.0, " px");
     } else {
-        // A ratio (0..5) is shown as whole percent, like Strength.
-        let (mut minimum, mut width) = (w.minimum_width * 100.0, w.width * 100.0);
-        if numeric_row(ui, tl!("Width"), Some(&mut minimum), &mut width, None, 0.0..=500.0, "%") {
-            w.minimum_width = (minimum / 100.0).clamp(0.0, 5.0);
-            w.width = (width / 100.0).clamp(0.0, 5.0);
-        }
+        scaled_pct_row(ui, tl!("Width"), &mut w.minimum_width, &mut w.width, 5.0);
+        // Switching back to a ratio clamps the shared minimum to the ratio's range.
+        w.minimum_width = w.minimum_width.clamp(0.0, 5.0);
     }
     // Strength and width use continuous reference units, not integer pixel rows.
     if w != before {
         *settings = Some(w.clone());
     }
-}
-
-fn material_num(ui: &mut egui::Ui, label: &str, value: &mut f32, max: f32) {
-    numeric_row(ui, label, None, value, None, 0.0..=max, "");
 }
 
 /// Controls for section `i` (see [`crate::brush_panel::SECTIONS`]). `presets` feed the tip grids.

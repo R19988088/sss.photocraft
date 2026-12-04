@@ -349,6 +349,9 @@ pub struct TransportDab {
     pub scale: f32,
     /// Whether a previous carrier exists at all (false on a stroke's first dab).
     pub has_previous: bool,
+    /// This dab's actual travel in document pixels — the layer under it moves by this much
+    /// (C3's displacement, `direction × movement`).
+    pub shift: [f32; 2],
     /// `val · alpha`, as `rasterize_into` leaves it.
     pub coverage: Vec<f32>,
 }

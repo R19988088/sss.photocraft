@@ -172,10 +172,16 @@ fn held(i: &InputState, sc: &KeyboardShortcut) -> bool {
 }
 
 /// The temporary tool whose key is held now, the most specific binding first (⌘Space before
-/// Space). Never while a text field has the keyboard, or while editing type on the canvas
-/// (Space must insert a space, not grab the Hand tool).
+/// Space). Never while a text field has the keyboard. While type is being edited on the canvas,
+/// plain Space still types a space (only a key with ⌘/Ctrl passes through, so the Hand key bound
+/// to Ctrl+Space keeps working); once the text has a selection the keys are left to the type
+/// session, as before.
 pub fn held_tool(app: &PhotocraftApp, ctx: &egui::Context) -> Option<Temporary> {
-    if ctx.text_edit_focused() || app.ui.text_edit.is_some() {
+    if ctx.text_edit_focused() {
+        return None;
+    }
+    let typing = app.ui.text_edit.is_some();
+    if app.ui.text_edit.as_ref().is_some_and(|ed| ed.anchor != ed.caret) {
         return None;
     }
     let count = |sc: &KeyboardShortcut| {
@@ -190,6 +196,7 @@ pub fn held_tool(app: &PhotocraftApp, ctx: &egui::Context) -> Option<Temporary> 
         for t in Temporary::BOUND {
             if let Some(sc) = binding(app, t)
                 && held(i, &sc)
+                && (!typing || sc.modifiers.command || sc.modifiers.ctrl || sc.modifiers.mac_cmd)
                 && best.is_none_or(|(n, ..)| count(&sc) > n)
             {
                 best = Some((count(&sc), t, sc));

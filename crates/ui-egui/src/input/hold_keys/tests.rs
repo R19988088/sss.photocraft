@@ -235,7 +235,7 @@ fn the_pen_path_being_drawn_stays_visible_while_space_pans() {
 #[test]
 fn space_while_editing_type_is_not_the_hand_tool() {
     let mut h = harness(Tool::Type);
-    let id = h.state_mut().run("type.create", json!({"text": "ئا", "size": 20, "x": 100, "y": 100})).unwrap()["layer"].as_u64().unwrap();
+    let id = h.state_mut().run("type.create", json!({"text": "Aa", "size": 20, "x": 100, "y": 100})).unwrap()["layer"].as_u64().unwrap();
     h.state_mut().ui.text_edit = Some(crate::state::TextEdit {
         layer: id,
         document: None,
@@ -250,9 +250,85 @@ fn space_while_editing_type_is_not_the_hand_tool() {
     });
     key(&mut h, Key::Space, true, Modifiers::NONE);
     assert!(h.state().ui.text_edit.is_some(), "type session stays open");
-    assert_eq!(held_tool(h.state(), &h.ctx), None, "Space types a space while editing");
+    assert_eq!(held_tool(h.state(), &h.ctx), None, "a plain Space types a space while editing");
     assert!(!reposition_held(h.state(), &h.ctx));
     key(&mut h, Key::Space, false, Modifiers::NONE);
+}
+
+/// The type session's own keys only take over once text is selected; with a bare caret the
+/// temporary Hand still works, so Ctrl+Space pans instead of being swallowed by the type tool.
+#[test]
+fn ctrl_space_pans_while_editing_type_without_a_selection() {
+    let mut h = harness(Tool::Type);
+    h.state_mut().run("edit.keyboardShortcuts", json!({"set": {"tools.temporary.hand": "Ctrl+Space"}})).unwrap();
+    let id = h.state_mut().run("type.create", json!({"text": "Aa", "size": 20, "x": 100, "y": 100})).unwrap()["layer"].as_u64().unwrap();
+    h.state_mut().ui.text_edit = Some(crate::state::TextEdit {
+        layer: id,
+        document: None,
+        caret: 2,
+        anchor: 2,
+        session: "t".into(),
+        created: false,
+        mask: false,
+        dragging: false,
+        resize: None,
+        preedit: None,
+    });
+    key(&mut h, Key::Space, true, Modifiers::COMMAND);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::Hand), "a bare caret leaves the keys to the temporary tool");
+    let before = h.state().ui.views[0].center;
+    let p = screen(&h, 100.0, 100.0);
+    h.event(Event::PointerMoved(p));
+    h.run_steps(1);
+    button(&mut h, p, true, Modifiers::COMMAND);
+    h.event(Event::PointerMoved(screen(&h, 160.0, 140.0)));
+    h.run_steps(2);
+    assert_ne!(h.state().ui.views[0].center, before, "Ctrl+Space pans the view");
+    button(&mut h, p, false, Modifiers::COMMAND);
+    key(&mut h, Key::Space, false, Modifiers::COMMAND);
+}
+
+#[test]
+fn ctrl_space_zooms_while_editing_type_without_a_selection() {
+    let mut h = harness(Tool::Type);
+    let id = h.state_mut().run("type.create", json!({"text": "Aa", "size": 20, "x": 100, "y": 100})).unwrap()["layer"].as_u64().unwrap();
+    h.state_mut().ui.text_edit = Some(crate::state::TextEdit {
+        layer: id,
+        document: None,
+        caret: 2,
+        anchor: 2,
+        session: "t".into(),
+        created: false,
+        mask: false,
+        dragging: false,
+        resize: None,
+        preedit: None,
+    });
+    key(&mut h, Key::Space, true, Modifiers::COMMAND);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomIn), "the default Ctrl+Space zoom is no longer blocked by a bare caret");
+    key(&mut h, Key::Space, false, Modifiers::COMMAND);
+}
+
+#[test]
+fn selected_type_text_blocks_the_temporary_hand() {
+    let mut h = harness(Tool::Type);
+    h.state_mut().run("edit.keyboardShortcuts", json!({"set": {"tools.temporary.hand": "Ctrl+Space"}})).unwrap();
+    let id = h.state_mut().run("type.create", json!({"text": "Aa", "size": 20, "x": 100, "y": 100})).unwrap()["layer"].as_u64().unwrap();
+    h.state_mut().ui.text_edit = Some(crate::state::TextEdit {
+        layer: id,
+        document: None,
+        caret: 2,
+        anchor: 0,
+        session: "t".into(),
+        created: false,
+        mask: false,
+        dragging: false,
+        resize: None,
+        preedit: None,
+    });
+    key(&mut h, Key::Space, true, Modifiers::COMMAND);
+    assert_eq!(held_tool(h.state(), &h.ctx), None, "selected text keeps Ctrl+Space for the type session");
+    key(&mut h, Key::Space, false, Modifiers::COMMAND);
 }
 
 #[test]

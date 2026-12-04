@@ -1216,7 +1216,7 @@ fn wet_edge_section_opens_controls_and_refreshes_the_preview() {
     assert!(h.state().session.tools.brush.wet_edge.is_none(), "on is the flag; settings stay empty");
     h.hover_at(egui::pos2(row.right() + 180.0, row.center().y + 120.0));
     for _ in 0..50 {
-        if h.query_by_label("Strength").is_some() {
+        if h.query_by_label("Strength Maximum").is_some() {
             break;
         }
         h.event(egui::Event::MouseWheel {
@@ -1228,14 +1228,13 @@ fn wet_edge_section_opens_controls_and_refreshes_the_preview() {
         });
         h.run_steps(3);
     }
-    h.get_by_label("Strength").scroll_to_me();
+    // The row's two spin buttons are named "Strength Minimum" and "Strength Maximum"; the
+    // latter is the brush's strength, now on the same 0..100 % scale as mixing and blur.
+    h.get_by_label("Strength Maximum").scroll_to_me();
     h.run_steps(3);
-    let label = h.get_by_label("Strength").rect();
-    let field = h
-        .query_all_by_role(egui::accesskit::Role::SpinButton)
-        .find(|n| n.rect().left() > label.right() && (n.rect().center().y - label.center().y).abs() < 10.0)
-        .expect("the wet edge's strength amount");
-    field.click();
+    // Focus the field itself (a click at its rect does not reliably give it the keyboard in this
+    // scrolled pane), then step it with the arrow key.
+    h.get_by_label("Strength Maximum").focus();
     h.key_press(egui::Key::ArrowUp);
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
