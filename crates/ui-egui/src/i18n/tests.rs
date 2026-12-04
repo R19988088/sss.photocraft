@@ -579,3 +579,28 @@ fn raw_develop_labels_are_translated_in_every_shipped_catalog() {
         }
     }
 }
+
+/// The Mixer Brush's Useful combinations read the owner's Chinese standard: the Wet group is
+/// 潮湿 there, while the Wet field itself stays 湿润 (the `mixerBrush` context).
+#[test]
+fn mixer_brush_combinations_use_the_owner_chinese_standard() {
+    let zh = Lang::from_code("zh-hans").unwrap();
+    for (source, chinese) in [
+        ("Custom", "自定义"),
+        ("Dry", "干燥"),
+        ("Dry, Light Load", "干燥，浅描"),
+        ("Dry, Heavy Load", "干燥，深描"),
+        ("Moist", "湿润"),
+        ("Moist, Light Mix", "湿润，浅混合"),
+        ("Moist, Heavy Mix", "湿润，深混合"),
+        ("Wet", "潮湿"),
+        ("Wet, Light Mix", "潮湿，浅混合"),
+        ("Wet, Heavy Mix", "潮湿，深混合"),
+        ("Very Wet", "非常潮湿"),
+        ("Very Wet, Light Mix", "非常潮湿，浅混合"),
+        ("Very Wet, Heavy Mix", "非常潮湿，深混合"),
+    ] {
+        assert_eq!(tr_ctx(zh, "mixerBrush", source), chinese, "{source}");
+    }
+    assert_eq!(tr(zh, "Wet"), "湿润", "the Wet field keeps its own word");
+}
