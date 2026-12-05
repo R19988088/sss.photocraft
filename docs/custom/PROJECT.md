@@ -205,6 +205,7 @@
 | 便携包 `dist\photocraft-0.24.0-windows-x64-portable-panels-d3.zip`（含两页窄菜单） | ✅ | 2026-11-14 |
 | 画笔的历史记录 / 颜色替换两开关（选项栏右侧，可同开；工具栏移除两个独立工具） | ✅ | 2026-12-03 |
 | D 工作区固定面板（隐藏 Hand/Zoom、八项菜单不出现在 Window、三张卡片不可关闭）+ 屏幕模式移入标题栏 | ✅ | 2026-12-03 |
+| 混合画笔接受压力：Opacity（笔刷不透明度 × Transfer 每 dab 上限，含笔压）与 Mix（Mix 节 Strength × 混合强度曲线） | ✅ | 2026-12-05 |
 
 **pm.lut 底层细节**（对照 `sssp_c3/backup/minimal_20261020_131735`，Swift/Metal 的 C3）：
 

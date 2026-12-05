@@ -174,13 +174,17 @@ pub fn apply_mixer_stroke(
 ) -> Rect {
     let fmt = target.format();
     let mut st = stroke.clone();
+    // The stroke's Opacity is this lane's own ceiling: each dab already composites on its own, so
+    // the stroke is built up dab by dab instead of being mixed back once at the end.
+    let opacity = st.brush.opacity.clamp(0.0, 1.0);
     st.brush.opacity = 1.0;
     apply_dab_stroke(target, &st, selection, lock_transparency, 0, |work, fp| {
-        apply_mixer_dab(work, fp, fmt, sample, m, state, lock_transparency);
+        apply_mixer_dab(work, fp, fmt, sample, m, state, opacity, lock_transparency);
     })
 }
 
 /// One incremental wet-paint dab, shared by recorded strokes and the live document transaction.
+/// `opacity` is the stroke's Opacity ceiling (the brush's, not the dab's).
 pub fn apply_mixer_dab(
     work: &mut crate::retouch::Region,
     fp: &crate::retouch::Footprint,
@@ -188,6 +192,7 @@ pub fn apply_mixer_dab(
     sample: Option<&Surface>,
     m: &MixerSettings,
     state: &mut MixerState,
+    opacity: f32,
     lock_transparency: bool,
 ) {
     // Only the dab's own rectangle is ever read from the sample, not the whole stroke rectangle.
@@ -204,7 +209,7 @@ pub fn apply_mixer_dab(
             native
         }
     });
-    apply_mixer_dab_region(work, fp, fmt, sample.as_ref(), m, state, lock_transparency);
+    apply_mixer_dab_region(work, fp, fmt, sample.as_ref(), m, state, opacity, lock_transparency);
 }
 
 /// Contiguous native-channel sample variant. `sample` must have the channel layout of `work` and
@@ -218,6 +223,7 @@ pub fn apply_mixer_dab_region(
     sample: Option<&crate::retouch::Region>,
     m: &MixerSettings,
     state: &mut MixerState,
+    opacity: f32,
     lock_transparency: bool,
 ) {
     let n = fmt.channels();
@@ -275,7 +281,11 @@ pub fn apply_mixer_dab_region(
             let pv = pickup.as_ref().map_or(0.0, |v| v[c]);
             paint[c] = (rv * wr + pv * wp) / total;
         }
-        let dep = total.min(1.0) * flow;
+        // Opacity is the ceiling for this dab: the stroke's own Opacity (the lane's) times the
+        // per-dab Transfer ceiling, which carries pen pressure. The stroke-level mix-back is 1
+        // here — this lane deposits dab by dab — so the ceiling is the only place it can act.
+        let ceiling = (fp.dab.opacity * opacity).clamp(0.0, 1.0);
+        let dep = total.min(1.0) * flow * ceiling;
         let mut local = vec![0.0; n];
         let mut mixed = vec![0.0; n];
         for y in r.y0..r.y1 {
@@ -298,7 +308,7 @@ pub fn apply_mixer_dab_region(
                             {
                                 *alpha = 1.0;
                             }
-                            over_native(&fmt, work.px_mut(x, y), &mixed, fp.at(x, y) * local_total.min(1.0) * flow, lock_transparency);
+                            over_native(&fmt, work.px_mut(x, y), &mixed, fp.at(x, y) * local_total.min(1.0) * flow * ceiling, lock_transparency);
                         }
                     } else {
                         over_native(&fmt, work.px_mut(x, y), &paint, k, lock_transparency);
@@ -472,6 +482,92 @@ mod tests {
         };
         assert!(run(0.0).is_none());
         assert!(run(1.0).is_some_and(|p| p[2] > 0.2));
+    }
+
+    #[test]
+    fn transfer_opacity_control_scales_the_deposit_per_dab() {
+        // Opacity on Pen Pressure: a light touch lays proportionally less paint. A single point
+        // keeps overlapping dabs from building the light stroke back up to full.
+        let run = |pressure: f32| {
+            let mut s = Surface::new(PixelFormat::RGBA8);
+            let mut st = MixerState::default();
+            st.load([1.0, 0.0, 0.0, 1.0]);
+            let mut k = stroke(10.0);
+            k.points = vec![StrokePoint::new(50.0, 10.0, pressure)];
+            k.brush.transfer = crate::Transfer { enabled: true, opacity: crate::Dynamic::controlled(crate::Control::PenPressure), ..Default::default() };
+            apply_mixer_stroke(&mut s, None, &k, &MixerSettings { wet: 0.0, load: 1.0, mix: 0.0, flow: 1.0, ..Default::default() }, &mut st, None, false);
+            s.rgba(50, 10)[3]
+        };
+        let full = run(1.0);
+        let light = run(0.25);
+        assert!(full > 0.95, "{full}");
+        assert!(light < full * 0.6, "pressure 25 %: {light} vs {full}");
+    }
+
+    #[test]
+    fn the_strokes_opacity_caps_the_mixer_deposit() {
+        // The Basic section's Opacity is the stroke's ceiling, as it is for a paint stroke.
+        let run = |opacity: f32| {
+            let mut s = Surface::new(PixelFormat::RGBA8);
+            let mut st = MixerState::default();
+            st.load([1.0, 0.0, 0.0, 1.0]);
+            let mut k = stroke(10.0);
+            k.points = vec![StrokePoint::new(50.0, 10.0, 1.0)];
+            k.brush.opacity = opacity;
+            apply_mixer_stroke(&mut s, None, &k, &MixerSettings { wet: 0.0, load: 1.0, mix: 0.0, flow: 1.0, ..Default::default() }, &mut st, None, false);
+            s.rgba(50, 10)[3]
+        };
+        let full = run(1.0);
+        let half = run(0.4);
+        assert!(full > 0.95, "{full}");
+        assert!(half < full * 0.6, "opacity 40 %: {half} vs {full}");
+    }
+
+    #[test]
+    fn mixing_section_pressure_scales_the_mixer_mix_per_dab() {
+        // Mixing Strength on its pressure curve: a light touch mixes far less canvas colour than a
+        // full one. The Mixer Brush's Mix is driven by the same per-dab strength the section shows.
+        let run = |pressure: f32| {
+            let mut s = Surface::new(PixelFormat::RGBA8);
+            s.fill_rect(Rect::new(0, 0, 200, 20), &[0.0, 0.0, 1.0, 1.0]);
+            let mut st = MixerState::default();
+            st.load([1.0, 0.0, 0.0, 1.0]);
+            let mut k = stroke(10.0);
+            k.brush.mix_settings.enabled = true;
+            k.brush.mix_settings.strength = 1.0;
+            k.brush.mix_settings.mix_pressure_curve = Some(crate::pigment_material::SignedCurve::line());
+            for p in &mut k.points {
+                p.pressure = pressure;
+            }
+            apply_mixer_stroke(&mut s, None, &k, &MixerSettings { wet: 1.0, load: 1.0, mix: 1.0, flow: 1.0, ..Default::default() }, &mut st, None, false);
+            s.rgba(100, 10)[2]
+        };
+        let full = run(1.0);
+        let light = run(0.25);
+        assert!(full > 0.5, "full pressure picks up blue: {full}");
+        assert!(light < full * 0.6, "pressure 25 %: {light} vs {full}");
+    }
+
+    #[test]
+    fn transfer_mix_control_scales_the_mix_per_dab() {
+        // Mix on Pen Pressure: a light touch mixes far less canvas colour than a full one.
+        let run = |pressure: f32| {
+            let mut s = Surface::new(PixelFormat::RGBA8);
+            s.fill_rect(Rect::new(0, 0, 200, 20), &[0.0, 0.0, 1.0, 1.0]);
+            let mut st = MixerState::default();
+            st.load([1.0, 0.0, 0.0, 1.0]);
+            let mut k = stroke(10.0);
+            k.brush.transfer = crate::Transfer { enabled: true, mix: crate::Dynamic::controlled(crate::Control::PenPressure), ..Default::default() };
+            for p in &mut k.points {
+                p.pressure = pressure;
+            }
+            apply_mixer_stroke(&mut s, None, &k, &MixerSettings { wet: 1.0, load: 1.0, mix: 1.0, flow: 1.0, ..Default::default() }, &mut st, None, false);
+            s.rgba(100, 10)[2]
+        };
+        let full = run(1.0);
+        let light = run(0.25);
+        assert!(full > 0.5, "full pressure picks up blue: {full}");
+        assert!(light < full * 0.6, "pressure 25 %: {light} vs {full}");
     }
 }
 

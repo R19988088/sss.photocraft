@@ -141,7 +141,7 @@ fn contiguous_mixer_matches_frozen_kernel_across_models_depths_and_spatial_loads
                             for (index, dab) in dabs.iter().enumerate() {
                                 let fp = ctx.footprint(dab, index);
                                 reference(&mut expected, &fp, fmt, sample, &settings, &mut expected_state, lock);
-                                apply_mixer_dab(&mut actual, &fp, fmt, sample, &settings, &mut state, lock);
+                                apply_mixer_dab(&mut actual, &fp, fmt, sample, &settings, &mut state, 1.0, lock);
                             }
                             assert_eq!(actual, expected, "{mode:?} {depth:?} alpha={alpha} spatial={spatial} lock={lock}");
                             assert_eq!(state, expected_state);
@@ -193,7 +193,7 @@ fn dry_and_wet_transitions_match_frozen_kernel() {
                                     let fp = ctx.footprint(&dab, i);
                                     let settings = MixerSettings { wet: base_wet, mix, ..Default::default() };
                                     reference(&mut expected, &fp, fmt, sample, &settings, &mut expected_state, lock);
-                                    apply_mixer_dab(&mut actual, &fp, fmt, sample, &settings, &mut state, lock);
+                                    apply_mixer_dab(&mut actual, &fp, fmt, sample, &settings, &mut state, 1.0, lock);
                                     assert_eq!(actual, expected, "{mode:?} {depth:?} alpha={alpha} spatial={spatial} loaded={loaded} lock={lock} dab={i}");
                                     assert_eq!(state, expected_state, "mixer state after dab {i}");
                                 }
@@ -237,7 +237,7 @@ fn sampled_dabs_clipped_by_the_working_rectangle_match_frozen_kernel() {
             let fp = ctx.footprint(&Dab::round(Point::new(x, y), 12.0, 1.0), i);
             let settings = MixerSettings { wet: 0.8, mix: 0.7, ..Default::default() };
             reference(&mut expected, &fp, fmt, Some(sample), &settings, &mut expected_state, false);
-            apply_mixer_dab(&mut actual, &fp, fmt, Some(sample), &settings, &mut state, false);
+            apply_mixer_dab(&mut actual, &fp, fmt, Some(sample), &settings, &mut state, 1.0, false);
             assert_eq!(actual, expected, "dab {i}");
             assert_eq!(state, expected_state, "state after dab {i}");
         }

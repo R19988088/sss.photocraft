@@ -945,15 +945,20 @@ impl DabBuilder {
             } else {
                 tx.depth.clamp(0.0, 1.0)
             };
+            let mix_strength = crate::transport::pressure_value(
+                b.mix_settings.mix_pressure_curve.as_ref(),
+                crate::transport::effective_strength(b.mix_settings.enabled, b.mix_settings.strength),
+                s.point.pressure,
+                s.point.is_pen,
+            ) * scalar(&b.mix_settings.strength_dynamic, s, r(27));
+            // The Mixing section's per-dab strength (its Strength × Mixing Strength pressure curve)
+            // is what the Mixer Brush mixes by: its deposit reads `Dab::mix`, so pressure shaped by
+            // that curve reaches the mixer. Section off leaves the Transfer multiplier alone.
+            let mix = if b.mix_settings.enabled { (mix * mix_strength).clamp(0.0, 1.0) } else { mix };
             out.push(Dab {
                 pigment: b.pigment.as_ref().map(|p| p.resolve(s, [r(25), r(26)])).unwrap_or_default(),
                 hardness: self.hardness_at(s, i),
-                mix_strength: crate::transport::pressure_value(
-                    b.mix_settings.mix_pressure_curve.as_ref(),
-                    crate::transport::effective_strength(b.mix_settings.enabled, b.mix_settings.strength),
-                    s.point.pressure,
-                    s.point.is_pen,
-                ) * scalar(&b.mix_settings.strength_dynamic, s, r(27)),
+                mix_strength,
                 mix_length: b.mix_settings.length
                     * scalar(
                         &b.mix_settings.length_dynamic,

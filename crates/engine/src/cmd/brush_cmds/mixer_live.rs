@@ -101,7 +101,7 @@ impl Core {
             });
             let fp = self.ctx.footprint(dab, index);
             let mut region = Region::read(&self.work, r);
-            apply_mixer_dab_region(&mut region, &fp, self.pre.format(), sample.as_ref(), &self.settings, &mut self.state, self.lock);
+            apply_mixer_dab_region(&mut region, &fp, self.pre.format(), sample.as_ref(), &self.settings, &mut self.state, self.ctx.brush.opacity, self.lock);
             region.write(&mut self.work);
             let original = Region::read(&self.pre, r);
             let (target, _) = crate::channel_cmds::target_surface(Arc::make_mut(&mut self.doc), self.layer, &self.params)?;

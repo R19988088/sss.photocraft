@@ -128,6 +128,8 @@ pub struct Dab {
     pub proj_angle: f32,
     pub proj_scale: f32,
     /// Mixer Brush multipliers of Wet and Mix (Transfer › Wetness/Mix Jitter), 1 = as set.
+    /// `mix` also carries the Mixing section's per-dab strength (its Mixing Strength curve), the
+    /// mixer's own mixing response to pressure.
     pub wet: f32,
     pub mix: f32,
     pub grain_density: f32,
