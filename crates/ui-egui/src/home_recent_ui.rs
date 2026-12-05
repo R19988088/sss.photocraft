@@ -259,6 +259,12 @@ pub(crate) fn load_preview_image_bounded(path: &str, file_len: u64) -> Option<Co
     load_scaled_image_bounded(path, file_len, 1024)
 }
 
+/// TIFFs are often much larger than the generic thumbnail budget: a 6000 × 4000 RGB scan is
+/// 72 MB with no compression, and 16-bit or CMYK files are larger still. They do not take the
+/// generic 4096 px / 64 MB full-image path; see [`load_tiff_scaled_bounded`].
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_TIFF_THUMBNAIL_FILE_SIZE: u64 = 256 * 1024 * 1024;
+
 /// Decode `path` at a bounded size: PSD resources / `.pcraft` thumbnails are downsampled from
 /// their embedded preview, flat rasters from their full image. Inputs and allocations stay under
 /// the same budgets as thumbnails, so a large preview never reads a multi-gigabyte file.
@@ -272,7 +278,15 @@ fn load_scaled_image_bounded(path: &str, file_len: u64, max_dim: u32) -> Option<
         return read_psd_thumbnail_bounded(std_path, file_len, max_dim);
     }
 
-    // Enforce 64 MB input budget for all other file types (.pcraft, PNG, JPEG, TIFF, etc.)
+    // 2. TIFF / BigTIFF: use an embedded pyramid page or decode in bands, not a full image.
+    //    A file merely named `.tif` falls through to the generic detector when this fails.
+    if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") {
+        if let Some(thumb) = load_tiff_scaled_bounded(std_path, file_len, max_dim) {
+            return Some(thumb);
+        }
+    }
+
+    // Enforce 64 MB input budget for all other file types (.pcraft, PNG, JPEG, etc.)
     const MAX_THUMBNAIL_FILE_SIZE: u64 = 64 * 1024 * 1024;
     if file_len > MAX_THUMBNAIL_FILE_SIZE {
         return None;
@@ -323,6 +337,122 @@ fn load_scaled_image_bounded(path: &str, file_len: u64, max_dim: u32) -> Option<
     }
 
     None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const TIFF_THUMBNAIL_DECODE_BUDGET: u64 = 256 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn tiff_thumbnail_limits() -> photocraft_codecs::Limits {
+    let mut limits = photocraft_codecs::Limits::banded();
+    limits.max_alloc = TIFF_THUMBNAIL_DECODE_BUDGET;
+    limits
+}
+
+/// Load a TIFF thumbnail without decoding its full-resolution image into one RGBA buffer.
+///
+/// A Photoshop-style image pyramid's reduced page is used when it is large enough; otherwise
+/// [`TiffBands`](photocraft_codecs::TiffBands) hands over bands that are sampled straight into
+/// the target size. This keeps a 6000 × 4000 scan from tripping the generic 4096 px / 64 MB path.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_tiff_scaled_bounded(path: &Path, file_len: u64, max_dim: u32) -> Option<ColorImage> {
+    if file_len > MAX_TIFF_THUMBNAIL_FILE_SIZE || max_dim == 0 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+
+    // A reduced-resolution page (NewSubfileType 1, Photoshop's "Save Image Pyramid") is already
+    // close to the requested size. Pick the smallest one that still covers the long side.
+    if let Ok(info) = photocraft_codecs::tiff_info(&bytes)
+        && let Some((page, _)) = info
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.kind == photocraft_codecs::TiffPageKind::ReducedResolution)
+            .filter(|(_, p)| p.width > 0 && p.height > 0 && p.width.max(p.height) >= max_dim && p.width <= 8192 && p.height <= 8192)
+            .min_by_key(|(_, p)| u64::from(p.width) * u64::from(p.height))
+    {
+        let opts = photocraft_codecs::DecodeOptions {
+            limits: photocraft_codecs::Limits { max_width: 8192, max_height: 8192, max_pixels: 8192 * 8192, max_alloc: TIFF_THUMBNAIL_DECODE_BUDGET },
+            ..Default::default()
+        };
+        if let Ok(img) = photocraft_codecs::decode_tiff_page(&bytes, page, &opts) {
+            let (w, h) = img.dimensions();
+            let rgba = img.convert(photocraft_codecs::ChannelLayout::Rgba, photocraft_codecs::SampleType::U8);
+            if rgba.data().len() == w as usize * h as usize * 4 {
+                return downsample_rgba(w, h, rgba.data(), max_dim);
+            }
+        }
+    }
+
+    // No usable pyramid page: sample each decoded band into the thumbnail as it arrives.
+    let mut bands = photocraft_codecs::TiffBands::open(&bytes, None, &tiff_thumbnail_limits()).ok()?.upright();
+    let (w, h) = bands.dimensions();
+    let (tw, th) = thumbnail_size(w, h, max_dim);
+    if tw == 0 || th == 0 {
+        return None;
+    }
+    let mut out = vec![0u8; tw as usize * th as usize * 4];
+    let mut covered = false;
+    bands
+        .decode(|x, y, group| -> Result<(), photocraft_codecs::CodecError> {
+            let rgba = group.convert(photocraft_codecs::ChannelLayout::Rgba, photocraft_codecs::SampleType::U8);
+            let (gw, gh) = rgba.dimensions();
+            let data = rgba.data();
+            if data.len() != gw as usize * gh as usize * 4 {
+                return Ok(());
+            }
+            for ty in 0..th {
+                let sy = sample_at(ty, th, h);
+                if sy < y || sy >= y.saturating_add(gh) {
+                    continue;
+                }
+                let ly = (sy - y) as usize;
+                for tx in 0..tw {
+                    let sx = sample_at(tx, tw, w);
+                    if sx < x || sx >= x.saturating_add(gw) {
+                        continue;
+                    }
+                    let lx = (sx - x) as usize;
+                    let si = (ly * gw as usize + lx) * 4;
+                    let di = (ty as usize * tw as usize + tx as usize) * 4;
+                    if let (Some(src), Some(dst)) = (data.get(si..si + 4), out.get_mut(di..di + 4)) {
+                        dst.copy_from_slice(src);
+                        covered = true;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .ok()?;
+    covered.then(|| ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &out))
+}
+
+/// Target size for a thumbnail, preserving the aspect ratio and never upscaling.
+#[cfg(not(target_arch = "wasm32"))]
+fn thumbnail_size(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    if w == 0 || h == 0 || max_dim == 0 {
+        return (0, 0);
+    }
+    if w <= max_dim && h <= max_dim {
+        return (w, h);
+    }
+    let long = w.max(h);
+    let (tw, th) = if w >= h {
+        (max_dim, (u64::from(h) * u64::from(max_dim) / u64::from(long)) as u32)
+    } else {
+        ((u64::from(w) * u64::from(max_dim) / u64::from(long)) as u32, max_dim)
+    };
+    (tw.max(1), th.max(1))
+}
+
+/// Nearest source pixel for a target pixel at `target` of `target_len` over `source_len`.
+#[cfg(not(target_arch = "wasm32"))]
+fn sample_at(target: u32, target_len: u32, source_len: u32) -> u32 {
+    if target_len == 0 {
+        return 0;
+    }
+    ((u64::from(target) * u64::from(source_len)) / u64::from(target_len)) as u32
 }
 
 /// Drain completed asynchronous thumbnail results and update the texture cache on the UI thread.
@@ -770,6 +900,42 @@ mod tests {
     fn panicking_thumbnail_load_returns_no_preview() {
         let loaded = load_thumbnail_catching_panic(|| panic!("simulated decoder panic"));
         assert!(loaded.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tiff_wider_than_generic_limit_gets_a_thumbnail() {
+        let path = std::env::temp_dir().join(format!("photocraft-tiff-thumb-{}.tif", std::process::id()));
+        let mut img = photocraft_codecs::Image::new(5000, 300, photocraft_codecs::ChannelLayout::Rgb, photocraft_codecs::SampleType::U8).unwrap();
+        for (i, px) in img.data_mut().chunks_exact_mut(3).enumerate() {
+            px.copy_from_slice(&[(i % 251) as u8, (i % 199) as u8, (i % 157) as u8]);
+        }
+        let bytes = photocraft_codecs::encode(&img, photocraft_codecs::Format::Tiff, &photocraft_codecs::EncodeOptions::default()).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let thumb = load_thumbnail_image_bounded(path.to_str().unwrap(), bytes.len() as u64);
+        let _ = std::fs::remove_file(&path);
+        let thumb = thumb.expect("a 5000 px wide TIFF should still get a thumbnail");
+        assert_eq!(thumb.size, [256, 15]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tiff_pyramid_reads_a_reduced_page() {
+        let path = std::env::temp_dir().join(format!("photocraft-tiff-pyramid-{}.tif", std::process::id()));
+        let mut img = photocraft_codecs::Image::new(5000, 300, photocraft_codecs::ChannelLayout::Rgb, photocraft_codecs::SampleType::U8).unwrap();
+        for (i, px) in img.data_mut().chunks_exact_mut(3).enumerate() {
+            px.copy_from_slice(&[(i % 251) as u8, (i % 199) as u8, (i % 157) as u8]);
+        }
+        let opts = photocraft_codecs::EncodeOptions { tiff_pyramid: true, ..Default::default() };
+        let bytes = photocraft_codecs::encode(&img, photocraft_codecs::Format::Tiff, &opts).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let thumb = load_thumbnail_image_bounded(path.to_str().unwrap(), bytes.len() as u64);
+        let _ = std::fs::remove_file(&path);
+        let thumb = thumb.expect("a pyramid TIFF should get a thumbnail from its reduced page");
+        assert_eq!(thumb.size[0], 256);
+        assert!((15..=16).contains(&thumb.size[1]), "unexpected height {:?}", thumb.size);
     }
 
     #[test]

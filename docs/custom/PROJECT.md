@@ -250,6 +250,21 @@
   截图测试（`render_calendar_for_visual_inspection`、`render_long_press_preview_for_visual_inspection`）
   已实际渲染核对：最近行、月历、时间轴、日条和预览层均正常。
 
+### 2.13 首页 TIFF 缩略图补大图路径（2026-12-05）
+
+- 现象：部分 TIF 在首页没有缩略图。根因是 `home_recent_ui::load_scaled_image_bounded`
+  对磁盘缩略图统一设了 64 MB 文件上限、4096 px 边长/16.7 MP、解码后 64 MB 分配上限；
+  6000 × 4000 的扫描 TIF（未压缩 RGB8 已 72 MB）和多页/16 位/CMYK TIF 会在解码前
+  被 `LimitExceeded` 拒绝，失败结果还会缓存成 `texture: None`。
+- 修复：`.tif/.tiff` 改走专用 `load_tiff_scaled_bounded`，文件上限放宽到 256 MB。先查
+  `tiff_info` 的 reduced-resolution / pyramid 页，取长边 ≥ 目标尺寸且 ≤ 8192 的最小页；
+  没有可用金字塔页时用 `TiffBands` 分带解码，按目标像素对每条带做最近采样，不再把整张
+  高分辨率图展开成 RGBA。分带组预算 256 MB；超过 256 MB 的文件仍留占位图。
+- 回退：扩展名是 `.tif` 但实际是别的格式时，新路径失败后仍会落到通用解码器（≤64 MB）。
+- 验证：`home_recent_ui::tests::tiff_wider_than_generic_limit_gets_a_thumbnail`
+  （5000 × 300 无金字塔，走分带）和 `tiff_pyramid_reads_a_reduced_page`
+  （同尺寸带金字塔，走 reduced 页）均通过；`home_recent` 全组 31 passed / 2 ignored。
+
 ---
 
 ## 3. 进度
@@ -288,6 +303,7 @@
 | 混合画笔接受压力：Opacity（笔刷不透明度 × Transfer 每 dab 上限，含笔压）与 Mix（Mix 节 Strength × 混合强度曲线） | ✅ | 2026-12-05 |
 | 图标条唤出的面板卡改为 dock 的 tab 条（无标题栏/无关闭按钮）+ 空状态条不再显示 | ✅ | 2026-12-05 |
 | 首页最近使用改为 C3 日历模式（最近行 + 月历格 + 左侧年月时间轴 + 长按大图） | ✅ | 已提交（clean-inwindow） |
+| 首页大尺寸 TIFF 缩略图（金字塔页 / `TiffBands` 分带采样，256 MB 上限） | ✅ | 工作区 |
 
 **pm.lut 底层细节**（对照 `sssp_c3/backup/minimal_20261020_131735`，Swift/Metal 的 C3）：
 
