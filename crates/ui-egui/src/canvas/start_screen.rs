@@ -15,6 +15,8 @@ pub(super) fn start_screen(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let pad_x = if is_narrow { 16.0 } else { 36.0 };
     let pad_y = if is_narrow { 24.0 } else { 54.0 };
     let rail_w = 170.0;
+    // Grouped by local modification day for the calendar, rebuilt only when Recent changes.
+    let data = crate::home_recent_calendar::refresh(app);
 
     if is_narrow {
         let card_w = (area.width() - 32.0).clamp(0.0, 520.0);
@@ -23,7 +25,7 @@ pub(super) fn start_screen(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 render_start_actions_row(app, ui, card.width());
                 ui.add_space(16.0);
-                render_start_content(app, ui, &recent, card.width());
+                render_start_content(app, ui, &recent, card.width(), data.as_ref());
             });
         });
     } else {
@@ -33,16 +35,19 @@ pub(super) fn start_screen(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
         // 1. Left Navigation Rail
         ui.scope_builder(egui::UiBuilder::new().max_rect(rail_rect), |ui| {
-            render_start_rail(app, ui, rail_rect.width());
+            render_start_rail(app, ui, rail_rect.width(), data.as_ref());
         });
 
         // 2. Right Content Area (scrollable)
         ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                render_start_content(app, ui, &recent, content_rect.width());
+                render_start_content(app, ui, &recent, content_rect.width(), data.as_ref());
             });
         });
     }
+
+    // Long-press preview sits above the whole Home screen, including the narrow layout.
+    crate::home_recent_calendar::show_preview(app, ui.ctx());
 }
 
 fn render_start_actions_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, avail_w: f32) {
@@ -81,7 +86,7 @@ fn render_start_actions_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, avail_w:
     });
 }
 
-fn render_start_rail(app: &mut PhotocraftApp, ui: &mut egui::Ui, rail_w: f32) {
+fn render_start_rail(app: &mut PhotocraftApp, ui: &mut egui::Ui, rail_w: f32, data: &crate::home_recent_calendar::CalendarData) {
     let t = crate::theme::Tokens::get(ui.ctx());
 
     ui.add_space(8.0);
@@ -163,10 +168,17 @@ fn render_start_rail(app: &mut PhotocraftApp, ui: &mut egui::Ui, rail_w: f32) {
         crate::links::open(app, ui.ctx(), crate::links::TUTORIALS);
     }
 
-    // 5. Bottom pinned community links
+    // 5. Year/month timeline (C3's calendar rail): click a month to show it.
+    ui.add_space(10.0);
+    let (timeline_sep, _) = ui.allocate_exact_size(egui::vec2(sep_w, 1.0), Sense::hover());
+    ui.painter().line_segment([timeline_sep.min, egui::pos2(timeline_sep.max.x, timeline_sep.min.y)], egui::Stroke::new(1.0, t.separator));
+    ui.add_space(6.0);
+    crate::home_recent_calendar::rail(app, ui, rail_w, data);
+
+    // 6. Bottom pinned community links
     let bottom_h = 100.0;
     let avail_h = ui.available_height();
-    let spacer = (avail_h - bottom_h - 20.0).max(24.0);
+    let spacer = (avail_h - bottom_h - 20.0).max(16.0);
     ui.add_space(spacer);
 
     let (b_sep_rect, _) = ui.allocate_exact_size(egui::vec2(sep_w, 1.0), Sense::hover());
@@ -195,7 +207,7 @@ fn render_rail_link(app: &mut PhotocraftApp, ui: &mut egui::Ui, rail_w: f32, lab
     }
 }
 
-fn render_start_content(app: &mut PhotocraftApp, ui: &mut egui::Ui, recent: &[String], content_w: f32) {
+fn render_start_content(app: &mut PhotocraftApp, ui: &mut egui::Ui, recent: &[String], content_w: f32, data: &crate::home_recent_calendar::CalendarData) {
     let t = crate::theme::Tokens::get(ui.ctx());
     ui.add_space(8.0);
 
@@ -224,7 +236,7 @@ fn render_start_content(app: &mut PhotocraftApp, ui: &mut egui::Ui, recent: &[St
     if recent.is_empty() {
         render_first_run_content(app, ui, content_w);
     } else {
-        crate::home_recent_ui::show_home_recent(app, ui, recent, content_w);
+        crate::home_recent_ui::show_home_recent(app, ui, recent, content_w, data);
     }
 
     ui.add_space(24.0);

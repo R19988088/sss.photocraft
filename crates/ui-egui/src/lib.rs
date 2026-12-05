@@ -35,6 +35,7 @@ pub mod file_open;
 pub mod frame_stages;
 pub mod gpu_memo;
 pub mod gpu_status;
+pub mod home_recent_calendar;
 pub mod home_recent_ui;
 pub mod i18n;
 mod icon_data;
@@ -371,6 +372,8 @@ pub struct PhotocraftApp {
     /// Display profile readings (#569).
     monitors: monitor_status::State,
     pub(crate) thumbnail_cache: std::sync::Arc<std::sync::Mutex<crate::home_recent_ui::ThumbnailCache>>,
+    /// Home screen calendar view: month selection, day index, day strip and large preview.
+    pub(crate) home_calendar: crate::home_recent_calendar::State,
     checker: Option<egui::TextureHandle>,
     drag: Option<canvas::Drag>,
     /// An owned vector drag was cancelled (`canvas::cancel_stale_vector_drag`): the rest of its

@@ -219,6 +219,37 @@
   `canvas_menu_tests::quick_selection_shows_the_size_field_and_its_right_click_opens_the_selection_menu`
   取代旧的 chip 开合用例。
 
+### 2.12 首页最近使用改为 C3 日历模式（2026-12-05）
+
+- 用户口径：看 C3 的日历模式，把首页「最近使用」换成日历；PC/Mac 长按进入大图；不要 C3 那套
+  复杂顶部菜单，继续用现有右键；左侧是时间轴，点击切换；注意性能，不要浪费资源。
+- 布局：新增 `crates/ui-egui/src/home_recent_calendar.rs`。内容区从上到下是「最近 7 个文件」
+  一行（clock 角标）、月份标题、周日起始的 7 列月历；只给有文件的日期画封面，多文件日右侧
+  叠两条同一缩略图的裁切窄条并显示数量角标，今天用 accent 描边，空格只画淡日期数字。
+- 时间轴：左栏 Learn 之后插入 `home_recent_calendar::rail`，先「Recent」，再按年份列出 1–12 月；
+  无文件月份 dim 且不可点；年标题跳到该年最新有文件的月份；点月份设 `state.month`、清日条、
+  滚回顶部并切回日历。`State.month = None` 表示跟随最新文件月。
+- 长按：同一套手势用于最近行、月历格和日条条目。鼠标按住 0.45 s（`LONG_PRESS_SECONDS`）
+  在仍按住时弹出大图；拖动超过 6 px 取消，避免滚动手势误触；触摸用 `Response::long_touched`。
+  触发后 `suppress_click_until` 防松手时再打开文件。
+- 大图预览：全屏黑遮罩 + 居中大图（窗口 72%×62%），日期行（多图带 `n / total`）、文件名、
+  左右 chevron 和 ←/→ 切换，Esc/点空白关闭，点图打开文件；右键仍是「从最近移除 / 清除最近文件」。
+  C3 预览里的左时间轴、底部缩略图条和顶部卡片菜单没有搬。
+- 性能取舍：`CalendarData` 只按本机时区的文件修改日期分组并保存路径，重建条件为 Recent 列表
+  签名变化、跨天或距上次 ≥60 s，绘制时不再 `metadata`；只为有文件的格子请求缩略图，复用
+  `home_recent_ui` 的单并发 256 px 后台加载。预览单独按 1024 px 上限解码，同一时间只允许 1 个
+  pending，先用 256 px 缩略图占位，纹理最多缓存 8 张；磁盘 key 每个预览会话只 stat 一次，
+  解码失败的文件按 key 记住，避免每帧重试。打开中的文档用 `photocraft_compose::thumbnail(…, 1024)`
+  按 revision 缓存。
+- 视图：保留列表作为第二视图；头部切换按钮默认日历。旧的卡片网格、拖放卡、`OpenDialog`
+  分支删除，Open/Remove/Clear 统一走 `apply_recent_action`。
+- 验证：`cargo check -p photocraft-ui-egui --tests` 通过；本机 rustc 会在默认 debuginfo 下
+  链接测试二进制时 OOM，改用 `CARGO_PROFILE_TEST_DEBUG=0` 后
+  `cargo test -p photocraft-ui-egui --lib home_recent` 29 passed（含
+  `canvas::tests::home_recent_entries_can_be_removed` 与日历/列表切换）。另有两个 `#[ignore]`
+  截图测试（`render_calendar_for_visual_inspection`、`render_long_press_preview_for_visual_inspection`）
+  已实际渲染核对：最近行、月历、时间轴、日条和预览层均正常。
+
 ---
 
 ## 3. 进度
@@ -256,6 +287,7 @@
 | D 工作区固定面板（隐藏 Hand/Zoom、八项菜单不出现在 Window、三张卡片不可关闭）+ 屏幕模式移入标题栏 | ✅ | 2026-12-03 |
 | 混合画笔接受压力：Opacity（笔刷不透明度 × Transfer 每 dab 上限，含笔压）与 Mix（Mix 节 Strength × 混合强度曲线） | ✅ | 2026-12-05 |
 | 图标条唤出的面板卡改为 dock 的 tab 条（无标题栏/无关闭按钮）+ 空状态条不再显示 | ✅ | 2026-12-05 |
+| 首页最近使用改为 C3 日历模式（最近行 + 月历格 + 左侧年月时间轴 + 长按大图） | ✅ | 已提交（clean-inwindow） |
 
 **pm.lut 底层细节**（对照 `sssp_c3/backup/minimal_20261020_131735`，Swift/Metal 的 C3）：
 

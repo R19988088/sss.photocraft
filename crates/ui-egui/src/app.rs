@@ -48,6 +48,7 @@ impl PhotocraftApp {
             info_samplers: None,
             monitors: Default::default(),
             thumbnail_cache: std::sync::Arc::new(std::sync::Mutex::new(crate::home_recent_ui::ThumbnailCache::default())),
+            home_calendar: Default::default(),
             checker: None,
             drag: None,
             cancelled_vector_drag: false,

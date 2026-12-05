@@ -3270,6 +3270,9 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Move Down	下移
 	Grid view	网格视图
 	List view	列表视图
+	Calendar view	日历视图
+	Close preview	关闭预览
+	Esc or click outside to close	按 Esc 或点击空白处关闭
 	On your computer	在您的计算机上
 	New file	新建文件
 	Learn	学习

@@ -9,6 +9,17 @@ use crate::render_path::CpuReason;
 use crate::theme::Tokens;
 use crate::{PhotocraftApp, icons, widgets};
 
+/// Home screen's Recent files view: C3-style calendar (default) or the plain list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HomeRecentView {
+    /// Calendar grid of days with the files worked on that day.
+    #[default]
+    Calendar,
+    /// Flat list of the most recent files.
+    List,
+}
+
 /// Shell-only chrome state (serialised with the UI state, so `ui.inspect` reports it).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -18,13 +29,9 @@ pub struct ChromeState {
     /// Home screen shown over the open documents (Options bar › Home); holds the document count
     /// when it was opened, so opening or creating a document leaves it.
     pub home: Option<usize>,
-    /// View mode for recent files on the Home screen: true = visual thumbnail card grid, false = text list.
-    #[serde(default = "yes")]
-    pub home_recent_grid: bool,
-}
-
-fn yes() -> bool {
-    true
+    /// How the Home screen lists recent files: calendar (default) or list.
+    #[serde(default)]
+    pub home_recent_view: HomeRecentView,
 }
 
 impl ChromeState {
@@ -44,7 +51,7 @@ impl ChromeState {
 
 impl Default for ChromeState {
     fn default() -> Self {
-        Self { status_info: "dimensions".into(), home: None, home_recent_grid: true }
+        Self { status_info: "dimensions".into(), home: None, home_recent_view: HomeRecentView::Calendar }
     }
 }
 
