@@ -198,6 +198,27 @@
   两次都要滑行）、`flick_pan::tests::a_very_fast_flick_settles_within_the_cap`、
   `flick_pan::tests::faster_releases_glide_further`（300/600/1200/1800 pt/s 越拖越远，猛甩封顶）。
 
+### 2.11 选项栏的尺寸控件统一（2026-12-05）
+
+- 用户口径：图1（Spot Healing 等工具的选项栏）大半截是「白色圆点笔尖 + 下方数字 + 右侧
+  chevron」的老式 chip，要点开才见完整笔刷库；要全部对齐图2（画笔栏）的「大小: + 矩形数字框」。
+- 实现：`panels/options_bar.rs` 里原来调用 `brush_controls::brush_preset_chip` 的两处都换成
+  `opt_label(ui, tl!("Size"))` + `widgets::value_field_integer(size, 1..=MAX_BRUSH_SIZE, "px", 76.0)`
+  （同一个 `commit_gesture`，一次手势一条 `tools.setBrush`）。覆盖 `options_bar.rs` 那条分支的
+  全部工具：SpotHealing、Remove、Healing、CloneStamp、PatternStamp、HistoryBrush、
+  ArtHistoryBrush、Dodge、Burn、Sponge、BackgroundEraser、ColorReplacement、QuickSelection，
+  以及 Pencil（Pro 主题下原先只有 chip 表达尺寸，现在两种主题都显示数字框）。
+- 老控件整个删掉：`brush_controls::brush_preset_chip`、`panels::brush_chip_tests`、
+  `brush_picker::chip_id()`/`on_chip()`，`canvas/paint_mouse.rs` 里「点在 chip 上不算外部点击」
+  的条件一并去掉。Brush Preset picker 从此只从画布右键（`has_brush_picker` 的工具）与 Brushes
+  面板进入；Quick Selection 的右键是它自己的选择菜单，因此它不再有 picker 入口（与 Photoshop
+  的 Quick Selection 一致，已与用户确认口径）。
+- 测试：`panels::options_bar::size_field_tests::every_chip_tool_opens_with_the_size_field_instead`
+  （14 个工具逐个断言：栏首第一个数字框就是当前笔刷的尺寸、且没有 “Brush Preset picker” 按钮），
+  同文件 `#[ignore]` 的 `render_the_size_field_bars_for_visual_inspection` 存三张 PNG 供目检；
+  `canvas_menu_tests::quick_selection_shows_the_size_field_and_its_right_click_opens_the_selection_menu`
+  取代旧的 chip 开合用例。
+
 ---
 
 ## 3. 进度

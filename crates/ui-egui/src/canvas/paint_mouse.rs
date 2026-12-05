@@ -122,7 +122,8 @@ pub struct Buttons {
     pub clicked: bool,
 }
 
-/// Tools with the options-bar brush chip, which opens the Brush Preset picker.
+/// Tools with the Brush Preset picker: the brushlike tools and Quick Selection. The picker opens
+/// on a canvas right-click (the options bar has no chip for it since 2026-12-05).
 pub fn has_brush_picker(tool: Tool) -> bool {
     tool.is_brushlike() || tool == Tool::QuickSelection
 }
@@ -458,7 +459,7 @@ pub fn pointer_secondary(app: &mut PhotocraftApp, ctx: &egui::Context, down: boo
     false
 }
 
-/// The Brush Preset picker a right-click or the options-bar brush chip opened, at the pointer. It
+/// The Brush Preset picker a right-click opened, at the pointer. It
 /// edits the session brush like the Brushes panel; a press outside, Escape, Enter or a
 /// double-click on a preset closes it.
 pub fn show_picker(app: &mut PhotocraftApp, ctx: &egui::Context) {
@@ -531,13 +532,13 @@ pub fn show_picker(app: &mut PhotocraftApp, ctx: &egui::Context) {
         let back = opened.revert(&now);
         crate::brush_panel::commit_gesture(app, ctx, &now, &back);
     }
-    // Not a press on a menu the picker opened (the gear, a preset's context menu), nor on the
-    // options-bar chip, whose click toggles the picker. A menu floats over the picker in the
-    // foreground order, so the press is told apart by the layer it lands on, not by any popup
-    // just being open: a press elsewhere closes the picker in the same click that closes the menu.
+    // Not a press on a menu the picker opened (the gear, a preset's context menu). A menu floats
+    // over the picker in the foreground order, so the press is told apart by the layer it lands on,
+    // not by any popup just being open: a press elsewhere closes the picker in the same click that
+    // closes the menu.
     let press = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
     let on_menu = press.is_some_and(|p| ctx.layer_id_at(p).is_some_and(|l| l.order == egui::Order::Foreground));
-    let outside = crate::canvas_popup::outside_pressed(ctx, id, area.response.rect) && press.is_some_and(|p| !crate::brush_picker::on_chip(ctx, p)) && !on_menu;
+    let outside = crate::canvas_popup::outside_pressed(ctx, id, area.response.rect) && !on_menu;
     if outside || key_close || area.inner {
         crate::brush_picker::close(&mut app.ui);
     }

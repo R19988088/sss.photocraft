@@ -52,7 +52,7 @@ fn reset_tool_gives_the_burn_tool_a_65_px_soft_tip() {
     scramble(&mut app);
     invoke(&mut app, "tool.reset", json!({}));
     assert_eq!(tip(&mut app), BURN_TIP);
-    // The options-bar brush chip reads the live brush's rounded size.
+    // The options bar's Size field reads the live brush's rounded size.
     assert_eq!(app.session.tools.brush.size.round(), 65.0);
 }
 

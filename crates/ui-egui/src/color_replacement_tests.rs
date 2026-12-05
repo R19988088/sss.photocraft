@@ -233,7 +233,7 @@ fn the_options_bar_sets_every_command_parameter() {
 
 #[test]
 fn it_paints_like_the_brush_tools() {
-    assert!(Tool::ColorReplacement.is_brushlike(), "brush cursor, brush chip, [ ] and ⇧[ ⇧]");
+    assert!(Tool::ColorReplacement.is_brushlike(), "brush cursor, size field, [ ] and ⇧[ ⇧]");
     assert!(crate::brush_resize::applies(Tool::ColorReplacement), "Control+Alt drag and Alt+right drag resize it");
     assert!(crate::canvas::freehand_tool(Tool::ColorReplacement));
     let mut a = app(8);

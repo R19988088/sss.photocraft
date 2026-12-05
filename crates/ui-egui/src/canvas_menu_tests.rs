@@ -307,20 +307,15 @@ fn brush_picker_taps_preserve_pixels_selection_and_history_after_reopening() {
     }
 }
 
-/// #7268: the Quick Selection tool's brush chip still opens and closes the Brush Preset picker;
-/// only its canvas right-click is the selection menu.
+/// #7268: the Quick Selection tool carries the bar's own Size field (the old round chip is gone),
+/// and only its canvas right-click is the selection menu.
 #[test]
-fn quick_selection_chip_toggles_the_picker_and_right_click_opens_the_selection_menu() {
+fn quick_selection_shows_the_size_field_and_its_right_click_opens_the_selection_menu() {
     let mut h = harness(Tool::QuickSelection, true, 1.0);
     let before = document_state(&h);
-    for _ in 0..2 {
-        h.get_by_label(crate::i18n::t("Brush Preset picker")).click();
-        h.run_steps(3);
-        assert!(h.state().ui.brush_picker.is_some(), "the chip opens the picker");
-        h.get_by_label(crate::i18n::t("Brush Preset picker")).click();
-        h.run_steps(3);
-        assert!(h.state().ui.brush_picker.is_none(), "the chip closes it");
-    }
+    // The bar is the tool's: a press on it (any of its controls) leaves no picker behind.
+    assert!(h.query_all_by_label(crate::i18n::t("Brush Preset picker")).next().is_none(), "no chip in the bar");
+    assert!(h.state().ui.brush_picker.is_none());
     let at = fractional_point(&h, 1.0);
     tap(&mut h, at, Modifiers::NONE, true);
     assert!(h.state().ui.brush_picker.is_none(), "no picker on a right-click");

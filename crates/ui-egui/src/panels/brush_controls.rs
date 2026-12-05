@@ -1,4 +1,4 @@
-use super::{Align2, BlendMode, Color32, Rect, Sense, Tokens, icons, pos2, starts_blend_group, vec2, widgets};
+use super::{BlendMode, icons, starts_blend_group, widgets};
 
 /// A painting tool's Mode dropdown over `modes` (`None` is Clear); the wheel over it steps the
 /// mode. Returns the mode picked this frame. A list of every blend mode draws the Layers panel's
@@ -137,37 +137,3 @@ pub(super) fn mixer_combination_dropdown(
 #[path = "../mixer_blend_combination_tests.rs"]
 mod mixer_blend_combination_tests;
 
-/// Options-bar brush chip: a click shows or hides Photoshop's Brush Preset picker below it (size,
-/// hardness, the preset library), the one a right-click on the canvas opens.
-pub(super) fn brush_preset_chip(ui: &mut egui::Ui, b: &photocraft_engine::BrushSettings, state: &mut crate::state::UiState) {
-    let t = Tokens::get(ui.ctx());
-    let (r, _) = ui.allocate_exact_size(vec2(44.0, 30.0), Sense::hover());
-    let resp = ui.interact(r, crate::brush_picker::chip_id(), Sense::click());
-    if resp.hovered() || state.brush_picker.is_some() {
-        ui.painter().rect_filled(r, t.radius_sm, t.hover);
-    }
-    let c = pos2(r.left() + 14.0, r.top() + 11.0);
-    // Photoshop's white tip vanishes on light chrome; light themes use their icon colour.
-    let tip = if t.dark() { Color32::WHITE } else { t.icon };
-    // The brush's own tip, as the Brush Preset picker's thumbnails draw it: the engine's falloff
-    // for its hardness, its angle and roundness, a sampled tip's shape.
-    let tex = crate::brush_preview::tip_texture_shaped(ui.ctx(), "options-bar-chip", &b.tip, (b.hardness, b.angle, b.roundness), 32, tip);
-    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-    ui.painter().image(tex.id(), Rect::from_center_size(c, vec2(14.0, 14.0)), uv, Color32::WHITE);
-    ui.painter().text(pos2(c.x, r.bottom() - 5.0), Align2::CENTER_CENTER, format!("{}", b.size.round() as i64), egui::FontId::proportional(9.5), t.text_dim);
-    icons::paint(ui, Rect::from_center_size(pos2(r.right() - 9.0, c.y), vec2(10.0, 10.0)), "chevron-down", 9.0, t.text_faint);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Brush Preset picker")));
-    // The Brush's and the Background Eraser's own text (#11813, #11909); the other tools keep theirs.
-    let tip = if matches!(state.tool, crate::state::Tool::Brush | crate::state::Tool::BackgroundEraser) {
-        tl!("Click to open the Brush Preset picker")
-    } else {
-        tl!("Brush Preset picker")
-    };
-    if resp.on_hover_text(tip).clicked() {
-        if state.brush_picker.is_some() {
-            crate::brush_picker::close(state);
-        } else {
-            crate::brush_picker::open(state, ui.ctx(), [r.left(), r.bottom() + 2.0]);
-        }
-    }
-}

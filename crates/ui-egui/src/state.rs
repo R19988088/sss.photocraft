@@ -388,7 +388,7 @@ pub struct UiState {
     /// thumbnail, the layer's pixels or another layer clears it.
     #[serde(default)]
     pub properties_layer: Option<u64>,
-    /// Brush Preset picker opened by a right-click on the canvas or the options-bar brush chip:
+    /// Brush Preset picker opened by a right-click on the canvas:
     /// its screen position (points).
     #[serde(default)]
     pub brush_picker: Option<[f32; 2]>,

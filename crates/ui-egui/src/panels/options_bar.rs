@@ -1,4 +1,4 @@
-use super::brush_controls::{brush_preset_chip, mixer_combination_dropdown, paint_mode_dropdown, tool_mode_dropdown};
+use super::brush_controls::{mixer_combination_dropdown, paint_mode_dropdown, tool_mode_dropdown};
 use super::properties::{select_and_mask_button, selection_mode_buttons};
 use super::{BlendMode, Color32, PhotocraftApp, RichText, Sense, Tokens, Tool, Value, icons, json, starts_blend_group, widgets};
 use photocraft_paint::BrushSettings;
@@ -136,11 +136,19 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
                         // chip, so a tool change swaps the brush with it (Photoshop keeps one per tool).
                         crate::paint_mouse::sync_tool_brush(app);
                         // Brush edits here go through `tools.setBrush`, one journal entry per gesture (Rule 1).
+                        // Every tool that paints with the brush opens with the bar's one Size
+                        // control, the Brush's own field (owner, 2026-12-05): the old round
+                        // preset chip with its number under the tip is gone, and a brush preset
+                        // is picked by the canvas's right-click or the Brushes panel.
                         if (tool.is_brushlike()
                             && !matches!(tool, Tool::Brush | Tool::Pencil | Tool::MixerBrush | Tool::Eraser | Tool::Blur | Tool::Sharpen | Tool::Smudge))
                             || tool == Tool::QuickSelection
                         {
-                            brush_preset_chip(ui, &app.session.tools.brush, &mut app.ui);
+                            let before = app.session.tools.brush.clone();
+                            let mut brush = before.clone();
+                            opt_label(ui, tl!("Size"));
+                            widgets::value_field_integer(ui, &mut brush.size, 1.0..=photocraft_engine::paint::MAX_BRUSH_SIZE, "px", 76.0);
+                            crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &brush);
                             widgets::vline(ui, 22.0);
                         }
                         if matches!(tool, Tool::CloneStamp | Tool::PatternStamp | Tool::HistoryBrush | Tool::Healing | Tool::ArtHistoryBrush) {
@@ -255,13 +263,10 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
         }
         // Pencil: Photoshop's options (no hardness or flow: the pencil is always hard).
         Tool::Pencil => {
-            brush_preset_chip(ui, b, &mut app.ui);
+            // Size is the bar's field in both themes, as the Brush's; the old chip is gone.
+            opt_label(ui, tl!("Size"));
+            widgets::value_field_integer(ui, &mut b.size, 1.0..=photocraft_engine::paint::MAX_BRUSH_SIZE, "px", 76.0);
             widgets::vline(ui, 22.0);
-            if !t.pro {
-                opt_label(ui, tl!("Size"));
-                widgets::value_field_integer(ui, &mut b.size, 1.0..=photocraft_engine::paint::MAX_BRUSH_SIZE, "px", 76.0);
-                widgets::vline(ui, 22.0);
-            }
             opt_label(ui, tl!("Mode"));
             let held = app.held_erase;
             paint_mode_dropdown(ui, "pencil-mode", b, &mut app.ui.tool_options.pencil_clear, held);
@@ -848,6 +853,9 @@ fn zoom_screen_buttons(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
 #[cfg(test)]
 mod zoom_buttons_tests;
+
+#[cfg(test)]
+mod size_field_tests;
 
 #[cfg(test)]
 mod hand_tooltips_tests;

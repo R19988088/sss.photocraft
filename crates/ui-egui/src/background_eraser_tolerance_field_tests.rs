@@ -240,20 +240,10 @@ fn an_edit_cut_off_by_hiding_the_bar_leaves_no_stale_alert() {
     assert_eq!(alert(&h), None, "no alert for an edit that was already cut off");
 }
 
-/// The accessible descriptions (tooltips) of the widgets of `role` named `label`.
-fn descriptions(h: &Harness<'static, PhotocraftApp>, role: Option<egui::accesskit::Role>, label: &str) -> Vec<String> {
-    let of = |n: egui_kittest::Node<'_>| n.accesskit_node().description().map(|d| d.to_string());
-    match role {
-        Some(role) => h.query_all_by_role(role).filter(|n| n.accesskit_node().label().as_deref() == Some(label)).filter_map(of).collect(),
-        None => h.query_all_by_label(label).filter_map(of).collect(),
-    }
-}
-
 #[test]
 fn the_bar_has_the_reference_tooltips() {
     use egui::accesskit::Role;
     for (role, label, tip) in [
-        (Role::Button, "Brush Preset picker", "Click to open the Brush Preset picker"),
         (Role::ComboBox, "Limits:", "How far to let the erasing spread"),
         (Role::SpinButton, "Tolerance:", "Erase range of similar colors"),
         (Role::CheckBox, "Protect Foreground Color", "Do not erase the foreground swatch color"),
@@ -264,15 +254,6 @@ fn the_bar_has_the_reference_tooltips() {
         h.hover_at(at);
         h.run_steps(8);
         assert!(h.query_by_label(tip).is_some(), "{label}: resting on it shows {tip:?}");
-    }
-}
-
-#[test]
-fn the_other_tools_keep_their_brush_chip_tooltip() {
-    for tool in [Tool::Eraser, Tool::Pencil] {
-        let h = bar(tool);
-        let found = descriptions(&h, None, "Brush Preset picker");
-        assert!(found.iter().any(|d| d == "Brush Preset picker"), "{tool:?}: {found:?}");
     }
 }
 

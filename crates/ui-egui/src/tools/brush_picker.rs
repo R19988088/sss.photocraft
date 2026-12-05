@@ -1,7 +1,7 @@
-//! Photoshop's Brush Preset picker: the popup that the options-bar brush chip and a right-click on
-//! the canvas open (`paint_mouse`). It is the quick picker (Size, Hardness for round tips, a search
-//! field, the gear menu and the preset library in its groups); the full editor is the Brush
-//! Settings panel (F5), which the picker and the options bar open with one click (#258).
+//! Photoshop's Brush Preset picker: the popup a right-click on the canvas opens (`paint_mouse`),
+//! with the brush's quick picker (Size, Hardness for round tips, a search field, the gear menu and
+//! the preset library in its groups); the full editor is the Brush Settings panel (F5), which the
+//! picker and the options bar open with one click (#258).
 //!
 //! The preset list is the Brushes panel's ([`brushes_tab::preset_list`]), always as cards: a
 //! click picks a preset and keeps the picker open, a double-click picks it and closes the picker
@@ -134,17 +134,6 @@ impl Opened {
     }
 }
 
-/// The options-bar brush chip that shows and hides the picker. A press on it isn't an outside
-/// press that closes the picker: the chip's click toggles it.
-pub fn chip_id() -> egui::Id {
-    egui::Id::unique("brush-preset-chip")
-}
-
-/// Is screen point `p` on the options-bar brush chip?
-pub fn on_chip(ctx: &egui::Context, p: egui::Pos2) -> bool {
-    ctx.read_response(chip_id()).is_some_and(|r| r.rect.contains(p))
-}
-
 /// Close the picker. A rename left open in it goes too, like Photoshop's name dialog.
 pub fn close(ui: &mut crate::state::UiState) {
     ui.brush_picker = None;
@@ -238,7 +227,7 @@ pub fn open_settings(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
-/// The options-bar button beside the brush chip that shows and hides the Brush Settings panel
+/// The options-bar button beside the Size field that shows and hides the Brush Settings panel
 /// (Photoshop's "Toggle the Brush Settings panel"). It runs Window › Brush Settings (F5).
 pub fn settings_toggle(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let on = app.ui.panels.brush_settings;
