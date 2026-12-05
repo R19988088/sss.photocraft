@@ -1,7 +1,8 @@
 //! Preferences › Tools › Enable Flick Panning (#204): letting go of a Hand-tool drag (the
 //! selected Hand, the Space-held Hand or a middle-button drag) while the pointer is still moving
-//! keeps the view gliding that way, slowing smoothly to a stop, as in Photoshop. Any click, new
-//! drag or key press stops it. Off, the view stops where the drag ended.
+//! keeps the view gliding that way at the hand's own speed — a slow drag creeps, a fast one goes
+//! far — slowing smoothly to a stop, as in Photoshop. Any click, new key press or new drag stops
+//! it. Off, the view stops where the drag ended.
 //!
 //! [`Flick`] is the pure state (velocity estimate and decay); [`frame`] drives it from one
 //! canvas frame's input and returns the screen-space pan to apply.
@@ -18,10 +19,15 @@ const MIN_START: f32 = 60.0;
 const MIN_SPEED: f32 = 15.0;
 /// Fastest glide (screen points per second); a hostile or glitchy delta can't fling the view away.
 const MAX_SPEED: f32 = 6000.0;
-/// How far a glide may carry the view past the release, at most (screen points): the owner wants a
-/// short, smooth settle after dragging the canvas, not a long flight (C3's feel), 200 pt rather
-/// than the first 140 (2026-12-05).
-const MAX_DISTANCE: f32 = 200.0;
+/// How far a glide may carry the view past the release, at most (screen points): it caps the
+/// launch speed at `MAX_DISTANCE / TAU` (2500 pt/s), so only a violent fling settles at 400 pt;
+/// an ordinary flick lands well under it, as the glide keeps the hand's own speed ([`GAIN`]).
+/// 400 pt since 2026-12-05 (200 before): the owner asked for the glide to answer the drag's speed.
+const MAX_DISTANCE: f32 = 400.0;
+/// The glide's launch speed as a multiple of the pointer's release speed. One: the view leaves at
+/// exactly the speed the hand gave it — a slow drag creeps, a fast one goes far — and the
+/// friction ([`TAU`]) does the rest. Raise it to make the view outrun the hand.
+const GAIN: f32 = 1.0;
 /// Longest frame step the glide integrates; a stalled frame doesn't jump the view.
 const MAX_DT: f32 = 0.1;
 
@@ -77,13 +83,13 @@ impl Flick {
     }
 
     /// The drag ended at `now`: start gliding if `enabled` and the pointer was still moving fast
-    /// enough. A flick's velocity is capped so the glide travels [`MAX_DISTANCE`] at most. Returns
-    /// whether a glide started.
+    /// enough, at the hand's own speed ([`GAIN`]), capped so the glide travels [`MAX_DISTANCE`]
+    /// at most. Returns whether a glide started.
     pub fn release(&mut self, now: f64, enabled: bool) -> bool {
         self.dragging = false;
-        let mut v = self.release_velocity(now);
+        let mut v = self.release_velocity(now) * GAIN;
         self.samples.clear();
-        // v·τ is the glide's length: keep it inside the small settle the owner asked for.
+        // v·τ is the glide's length: the faster the hand, the further it carries, up to the cap.
         let fastest = MAX_DISTANCE / TAU;
         let speed = v.length();
         if speed > fastest {
@@ -199,7 +205,7 @@ mod tests {
 
     #[test]
     fn a_very_fast_flick_settles_within_the_cap() {
-        // 12000 pt/s is clamped: the glide never travels past MAX_DISTANCE (200 pt since
+        // 12000 pt/s is clamped: the glide never travels past MAX_DISTANCE (400 pt since
         // 2026-12-05), less the tail cut at MIN_SPEED.
         let (mut f, now) = flung(200.0);
         assert!(f.release(now, true));
@@ -207,7 +213,34 @@ mod tests {
         while let Some(d) = f.step(DT) {
             total += d.x;
         }
-        assert!((190.0..=MAX_DISTANCE + 1.0).contains(&total), "{total}");
+        assert!((MAX_DISTANCE - 10.0..=MAX_DISTANCE + 1.0).contains(&total), "{total}");
+    }
+
+    /// The glide answers the hand's speed: v·τ until the cap, so a brisker drag carries further.
+    #[test]
+    fn faster_releases_glide_further() {
+        let mut last = 0.0;
+        for speed_per_frame in [5.0, 10.0, 20.0, 30.0] {
+            // 300, 600, 1200, 1800 pt/s: all under the 2500 cap.
+            let (mut f, now) = flung(speed_per_frame);
+            assert!(f.release(now, true));
+            let mut total = 0.0;
+            while let Some(d) = f.step(DT) {
+                total += d.x;
+            }
+            let expected = speed_per_frame * 60.0 * TAU;
+            assert!(total > last, "{total} after {last}");
+            assert!((total - expected).abs() < 4.0, "{total} for {expected}");
+            last = total;
+        }
+        // Past the cap the glide stops growing, so a wild fling can't cross the whole window.
+        let (mut f, now) = flung(80.0);
+        assert!(f.release(now, true));
+        let mut total = 0.0;
+        while let Some(d) = f.step(DT) {
+            total += d.x;
+        }
+        assert!(total <= MAX_DISTANCE + 1.0, "{total}");
     }
 
     #[test]
