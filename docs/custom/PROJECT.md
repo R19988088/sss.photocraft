@@ -212,7 +212,7 @@
   `brush_picker::chip_id()`/`on_chip()`，`canvas/paint_mouse.rs` 里「点在 chip 上不算外部点击」
   的条件一并去掉。Brush Preset picker 从此只从画布右键（`has_brush_picker` 的工具）与 Brushes
   面板进入；Quick Selection 的右键是它自己的选择菜单，因此它不再有 picker 入口（与 Photoshop
-  的 Quick Selection 一致，已与用户确认口径）。
+  的 Quick Selection 一致；如要保留入口，可再加回一个不占位的按钮）。
 - 测试：`panels::options_bar::size_field_tests::every_chip_tool_opens_with_the_size_field_instead`
   （14 个工具逐个断言：栏首第一个数字框就是当前笔刷的尺寸、且没有 “Brush Preset picker” 按钮），
   同文件 `#[ignore]` 的 `render_the_size_field_bars_for_visual_inspection` 存三张 PNG 供目检；
