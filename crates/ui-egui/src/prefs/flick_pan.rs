@@ -19,8 +19,9 @@ const MIN_SPEED: f32 = 15.0;
 /// Fastest glide (screen points per second); a hostile or glitchy delta can't fling the view away.
 const MAX_SPEED: f32 = 6000.0;
 /// How far a glide may carry the view past the release, at most (screen points): the owner wants a
-/// short, smooth settle — a small block — after dragging the canvas, not a long flight (C3's feel).
-const MAX_DISTANCE: f32 = 140.0;
+/// short, smooth settle after dragging the canvas, not a long flight (C3's feel), 200 pt rather
+/// than the first 140 (2026-12-05).
+const MAX_DISTANCE: f32 = 200.0;
 /// Longest frame step the glide integrates; a stalled frame doesn't jump the view.
 const MAX_DT: f32 = 0.1;
 
@@ -120,8 +121,11 @@ impl Flick {
 /// `delta` (screen points) this frame; `enabled` is the preference. Returns the screen-space
 /// distance the glide moves the view this frame (the same sense as a drag delta).
 pub fn frame(ctx: &Context, id: Id, hand_drag: bool, delta: Vec2, enabled: bool) -> Option<Vec2> {
+    // A *fresh* key press stops the glide; the auto-repeat of a key that is merely held (Space
+    // keeping the Hand up, an arrow held for nudging) must not: with Space still down, the repeats
+    // killed every glide after the first drag (owner's report, 2026-12-05).
     let (now, interrupt) = ctx.input(|i| {
-        let key = i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }));
+        let key = i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, repeat: false, .. }));
         (i.time, i.pointer.any_pressed() || key)
     });
     let mut flick = ctx.data(|d| d.get_temp::<Flick>(id)).unwrap_or_default();
@@ -191,6 +195,19 @@ mod tests {
         assert!((20..=70).contains(&frames), "{frames} frames");
         assert!(total > 100.0 && total <= MAX_DISTANCE + 1.0, "{total}");
         assert!(!f.gliding());
+    }
+
+    #[test]
+    fn a_very_fast_flick_settles_within_the_cap() {
+        // 12000 pt/s is clamped: the glide never travels past MAX_DISTANCE (200 pt since
+        // 2026-12-05), less the tail cut at MIN_SPEED.
+        let (mut f, now) = flung(200.0);
+        assert!(f.release(now, true));
+        let mut total = 0.0;
+        while let Some(d) = f.step(DT) {
+            total += d.x;
+        }
+        assert!((190.0..=MAX_DISTANCE + 1.0).contains(&total), "{total}");
     }
 
     #[test]

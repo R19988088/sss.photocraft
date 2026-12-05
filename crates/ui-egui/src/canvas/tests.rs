@@ -2696,6 +2696,86 @@ fn a_flicked_hand_drag_glides_on_only_with_flick_panning() {
     }
 }
 
+/// Two Space pans in a row, the key never let go: both glide (the owner's bug report).
+#[test]
+fn a_second_space_pan_glides_too() {
+    let ctx = egui::Context::default();
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 2000, "height": 1500})).unwrap();
+    app.ui.tool = Tool::Brush;
+    app.sync_views();
+    let mut view = app.ui.views[0].clone();
+    view.zoom = 1.0;
+    view.center = [1000.0, 750.0];
+    view.fit_pending = false;
+    view.fill_pending = false;
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+    let mut frame = |app: &mut PhotocraftApp, events: Vec<egui::Event>| -> View {
+        let input = egui::RawInput { screen_rect: Some(rect), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            view = canvas_view(app, ui, 0, rect, view.clone(), true);
+        });
+        out.textures_delta.clear();
+        view.clone()
+    };
+    let press = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let start = Pos2::new(200.0, 150.0);
+    frame(
+        &mut app,
+        vec![egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let mut pans = Vec::new();
+    for pan in 0..2 {
+        frame(&mut app, vec![egui::Event::PointerMoved(start)]);
+        frame(&mut app, vec![press(start, true)]);
+        let mut end = start;
+        for i in 1..=8 {
+            end = start + vec2(-20.0 * i as f32, 0.0);
+            frame(&mut app, vec![egui::Event::PointerMoved(end)]);
+        }
+        frame(&mut app, vec![press(end, false)]);
+        // Space is still held, so the keyboard auto-repeats: a repeat must not kill the glide.
+        let mut centers = vec![
+            frame(
+                &mut app,
+                vec![egui::Event::Key {
+                    key: egui::Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            )
+            .center,
+        ];
+        for _ in 0..3 {
+            centers.push(frame(&mut app, vec![]).center);
+        }
+        pans.push(centers);
+        // The first glide comes to rest before the next pan, as a hand would wait.
+        for _ in 0..150 {
+            frame(&mut app, vec![]);
+        }
+        let _ = pan;
+    }
+    for (pan, centers) in pans.iter().enumerate() {
+        for w in centers.windows(2) {
+            assert!(w[1][0] > w[0][0], "pan {pan} glides on: {centers:?}");
+        }
+    }
+}
+
 #[test]
 fn a_secondary_canvas_hand_pans_while_a_transform_is_open() {
     // #2302 review: `app.ui.transform` is global, but only the primary canvas draws and drives

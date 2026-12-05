@@ -185,6 +185,16 @@
   `panel_float_tests::the_card_the_rail_floats_a_panel_in_wears_the_docks_strip_and_no_close_button`、
   `panel_float_tests::a_dragged_card_keeps_its_place_in_the_window`。
 
+### 2.10 空格连滑与滑行距离（2026-12-05）
+
+- 修 bug：按住空格第一次拖拽有惯性、不松空格第二次就没有。`prefs/flick_pan.rs::frame` 原来把
+  任何 `Event::Key { pressed: true, .. }` 都算「打断滑行」，而空格按住时系统会一直发键盘自动
+  重复（`repeat: true`），于是滑行的第一帧就被停掉。第一次拖拽通常落在键盘重复延迟里，所以
+  看起来「第一次有、后面没有」。现在只认 `repeat: false` 的新按键（真正的另一次按键仍会停滑行）。
+- 滑行最远距离 `MAX_DISTANCE` 140 → **200 pt**（τ 仍 0.16 s，起步阈值 60 pt/s、停速 15 pt/s）。
+- 测试：`canvas::tests::a_second_space_pan_glides_too`（两次空格拖拽、其间夹一次空格重复事件，
+  两次都要滑行）、`flick_pan::tests::a_very_fast_flick_settles_within_the_cap`。
+
 ---
 
 ## 3. 进度
