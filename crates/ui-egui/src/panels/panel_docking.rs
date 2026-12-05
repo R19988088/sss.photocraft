@@ -70,6 +70,13 @@ const FLOAT_AREA: egui::Rect = egui::Rect::from_min_max(egui::pos2(376.0, 116.0)
 const GROUP_HEADER_WIDTH: f32 = 52.0;
 const FLOAT_SIZE: egui::Vec2 = egui::vec2(300.0, 400.0);
 
+/// The tab strip's height of a group, docked or floating: 28 points in the Pro layout, 40 in
+/// Studio — craft-ui's own `DockStyle.tab_height`, the card the rail floats a panel in reads it
+/// too.
+pub(crate) fn tab_strip_height(pro: bool) -> f32 {
+    if pro { 28.0 } else { 40.0 }
+}
+
 /// Room a floating card leaves for its shadow on every edge. A card clamped to the edge of the
 /// editor would show only the shadow's inner half; keeping this much space makes the whole soft
 /// edge visible, as a window floating over the canvas.
@@ -904,7 +911,7 @@ fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let locked = app.session.prefs().workspace_locked;
     let mut style = craft_ui::docking::DockStyle::from_ui(ui);
-    style.tab_height = if t.pro { 28.0 } else { 40.0 };
+    style.tab_height = tab_strip_height(t.pro);
     // A floating window's own title bar: tall enough to read as one and to grab (craft-ui's 14 pt
     // is a hairline). Double-clicking it collapses the group.
     style.title_height = 22.0;

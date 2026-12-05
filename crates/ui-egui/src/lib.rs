@@ -1015,6 +1015,8 @@ mod artboard_first_board_tests;
 #[cfg(test)]
 mod status_bar_tests;
 #[cfg(test)]
+mod panel_float_tests;
+#[cfg(test)]
 mod title_zoom_tests;
 #[cfg(test)]
 mod stroke_timing_tests;

@@ -25,7 +25,10 @@ pub fn status_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let rtl = crate::direction::is_rtl();
     let frame = egui::Frame::NONE.fill(t.chrome.gamma_multiply(0.78)).corner_radius(t.radius_sm).inner_margin(egui::Margin::symmetric(6, margin));
     let width = (rect.width() - 20.0).max(1.0);
-    let has_actions = app.session.active().is_some()
+    // Only what the bar would actually draw brings it up: an open document alone is not content,
+    // and an empty frame in the corner reads as a stray grey chip over the canvas (owner's note).
+    // Fit is the one action here that is not a message, and only Studio has it.
+    let has_actions = (!t.pro && app.session.active().is_some())
         || app.session.has_jobs()
         || app.session.active().is_some_and(|st| app.redraws.contains_key(&st.doc.id))
         || crate::chrome_ui::render_path_label(app).is_some()

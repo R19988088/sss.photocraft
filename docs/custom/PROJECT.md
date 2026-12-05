@@ -170,6 +170,21 @@
   `the_default_workspace_leaves_its_fixed_panels_out_of_the_window_menu`、
   `the_default_workspace_refuses_to_close_its_fixed_panels`。
 
+### 2.9 浮动卡片的 tab 条与空状态栏（2026-12-05）
+
+- 图标条唤出的那张面板卡（面板还没进右侧大面板时的那一张）不再用「History + x」的小标题条：
+  卡片直接画成 dock 自己的面板——`t.dock` 的 tab 条 + 面板名（`tl!` 本地化）+ 条尾的手柄短线，
+  正文按 dock 的 `body_margin` 内缩，卡片是 `t.card` 面 + `float_stroke`/`float_shadow`、
+  方角（`panels/floats.rs::panel_card`）。没有标题栏、没有关闭按钮，也没有标题条上的三个点；
+  开关只有图标条那个按钮（`rail_click` → `floats::open_panel`），卡片上不再需要第二种关法。
+  tab 条本身就是拖动把手，卡片仍夹在窗口内。
+- 画布右下角的状态条（`panels/status_bar.rs`）只在真会画出东西时出现：Fit（仅 Studio）、
+  后台任务进度、Redrawing、CPU 渲染原因、错误消息。只是打开了一个文档不再让它出现——之前
+  Pro 主题下会留一个 12×24 的空灰框（用户截图里画布右下角的「小块」）。
+- 测试：`status_bar_tests::a_bar_with_nothing_to_say_is_not_drawn`、
+  `panel_float_tests::the_card_the_rail_floats_a_panel_in_wears_the_docks_strip_and_no_close_button`、
+  `panel_float_tests::a_dragged_card_keeps_its_place_in_the_window`。
+
 ---
 
 ## 3. 进度
@@ -206,6 +221,7 @@
 | 画笔的历史记录 / 颜色替换两开关（选项栏右侧，可同开；工具栏移除两个独立工具） | ✅ | 2026-12-03 |
 | D 工作区固定面板（隐藏 Hand/Zoom、八项菜单不出现在 Window、三张卡片不可关闭）+ 屏幕模式移入标题栏 | ✅ | 2026-12-03 |
 | 混合画笔接受压力：Opacity（笔刷不透明度 × Transfer 每 dab 上限，含笔压）与 Mix（Mix 节 Strength × 混合强度曲线） | ✅ | 2026-12-05 |
+| 图标条唤出的面板卡改为 dock 的 tab 条（无标题栏/无关闭按钮）+ 空状态条不再显示 | ✅ | 2026-12-05 |
 
 **pm.lut 底层细节**（对照 `sssp_c3/backup/minimal_20261020_131735`，Swift/Metal 的 C3）：
 

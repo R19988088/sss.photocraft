@@ -19,6 +19,10 @@ use super::{PhotocraftApp, Tokens, dock, options_bar};
 /// The strip along an edge a palette is carried by, in points.
 const GRIP: f32 = 13.0;
 
+/// What a dock tab puts around its panel's name, before a character is drawn (craft-ui's
+/// `TAB_PADDING`). The card of a panel the rail floats draws its tab with the same padding.
+const TAB_PADDING: f32 = 24.0;
+
 /// Which edge a palette carries its handle on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Handle {
@@ -68,32 +72,15 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, body_rect: Rect) {
     }
 
     // A panel the rail brought out: one card of its own, held out of the dock's column so the
-    // panel stands in one place only, and inside this window like every other palette.
+    // panel stands in one place only, and inside this window like every other palette. It wears
+    // the dock's own panel chrome — its tab strip, and no title bar — because the rail's icon is
+    // what opens and closes it.
     if let Some((mut place, panel)) = app.ui.panels.panel_float.clone() {
         if place[2] <= 0.0 {
             place = [frame_rect.center().x - 160.0, frame_rect.center().y - 230.0, 320.0, 460.0];
         }
-        let mut restore = false;
-        let label = crate::panel_docking::panel_label(&panel);
-        palette(app, ui, frame_rect, "float-panel", &mut place, Handle::Top, |app, ui| {
-            let tokens = Tokens::get(ui.ctx());
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(label).size(12.0).color(tokens.text));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("x").clicked() {
-                        restore = true;
-                    }
-                });
-            });
-            ui.separator();
-            crate::panel_docking::draw_panel(app, ui, &panel);
-        });
-        if restore {
-            app.ui.panels.panel_float = None;
-            crate::panel_docking::restore_panel(app, &panel);
-        } else {
-            app.ui.panels.panel_float = Some((place, panel));
-        }
+        panel_card(app, ui, frame_rect, &mut place, &panel);
+        app.ui.panels.panel_float = Some((place, panel));
     }
     // The options bar: its height is the bar's own (the grip is at the left, so it adds no
     // height), its width what its row of controls takes.
@@ -172,6 +159,83 @@ fn palette(
 
     // Inside the area, always: a palette is a part of the editor's surface, not a window that
     // could be pushed past its edge.
+    pos.x = pos.x.clamp(bounds.left(), (bounds.right() - size.x).max(bounds.left()));
+    pos.y = pos.y.clamp(bounds.top(), (bounds.bottom() - size.y).max(bounds.top()));
+    place[0] = pos.x;
+    place[1] = pos.y;
+    place[2] = size.x;
+    place[3] = size.y;
+}
+
+/// One panel the rail brought out, drawn as the dock draws its own panels: a tab strip with the
+/// panel's name (and the grip that carries the card) over the panel's body, inside the dock's
+/// body margin. There is no title bar and no close button — the rail's icon is the card's switch,
+/// so a button beside the name would be a second way to do one thing.
+fn panel_card(app: &mut PhotocraftApp, ui: &mut egui::Ui, frame_rect: Rect, place: &mut [f32; 4], panel: &str) {
+    let ctx = ui.ctx().clone();
+    let t = Tokens::get(&ctx);
+    let id = egui::Id::new(("panel-card", panel));
+    let bounds = frame_rect.shrink(FLOAT_SHADOW_MARGIN);
+    // As large as the window lets it be: never larger than the surface it lies on.
+    let mut size = vec2(place[2], place[3]);
+    size.x = size.x.min(bounds.width()).max(1.0);
+    size.y = size.y.min(bounds.height()).max(1.0);
+    let mut pos = pos2(place[0], place[1]);
+    let rect = Rect::from_min_size(pos, size);
+
+    // The dock's floating frame: the panel's face inside a hairline, over the one palette shadow.
+    ui.painter().add(float_shadow(&t).as_shape(rect, 0));
+    ui.painter().rect_filled(rect, 0, t.card);
+    ui.painter().rect_stroke(rect, 0, float_stroke(&t), egui::StrokeKind::Inside);
+
+    let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+    // The card's content stays on its card: nothing of it paints past the edge.
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    let full = child.max_rect();
+    let strip = Rect::from_min_size(full.min, vec2(full.width(), crate::panel_docking::tab_strip_height(t.pro).min(full.height())));
+    // A press on the strip carries the card, as a press on the dock's strip carries its group.
+    let handle = child
+        .interact(strip, id.with("strip"), egui::Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::Grab)
+        .on_hover_text(tl!("Drag panels"));
+
+    // The strip's own darker well and, over it, the active tab in the panel's face.
+    child.painter().rect_filled(strip, 0, t.dock);
+    let name = tl!(crate::panel_docking::panel_label(panel)).to_string();
+    let galley = child.painter().layout_no_wrap(name, egui::FontId::proportional(12.0), t.text);
+    let tab_w = (galley.size().x + TAB_PADDING).min(strip.width());
+    let rtl = crate::direction::is_rtl();
+    let tab = if rtl {
+        Rect::from_min_size(pos2(strip.right() - tab_w, strip.top()), vec2(tab_w, strip.height()))
+    } else {
+        Rect::from_min_size(strip.min, vec2(tab_w, strip.height()))
+    };
+    child.painter().rect_filled(tab, 0, t.card);
+    let text_x = if rtl { tab.right() - TAB_PADDING / 2.0 - galley.size().x } else { tab.left() + TAB_PADDING / 2.0 };
+    child.painter().galley(pos2(text_x, tab.center().y - galley.size().y / 2.0), galley, t.text);
+    // Where the card's chrome landed, for the tests that lock its shape.
+    #[cfg(test)]
+    ctx.data_mut(|d| d.insert_temp(id.with("chrome"), (rect, strip, tab)));
+    // The dock's grip at the strip's other end: the short bar that says the card can be carried.
+    let grip = Rect::from_min_size(pos2(if rtl { strip.left() } else { strip.right() - TAB_PADDING }, strip.top()), vec2(TAB_PADDING, strip.height()));
+    let bar = 9.0;
+    child.painter().line_segment(
+        [grip.center() - vec2(bar, 0.0), grip.center() + vec2(bar, 0.0)],
+        egui::Stroke::new(2.0, if handle.hovered() || handle.dragged() { t.text } else { t.text_faint }),
+    );
+
+    // The panel itself, inside the margin its docked card gives it.
+    let body = Rect::from_min_max(pos2(full.left(), strip.bottom()), full.max);
+    let mut body_ui = child.new_child(UiBuilder::new().max_rect(body));
+    egui::Frame::NONE.inner_margin(crate::widgets::body_margin(t.pro)).show(&mut body_ui, |ui| {
+        crate::panel_docking::draw_panel(app, ui, panel);
+    });
+
+    if handle.dragged() {
+        pos += handle.drag_delta();
+    }
+    // Inside the area, always: a card is a part of the editor's surface, not a window that could
+    // be pushed past its edge.
     pos.x = pos.x.clamp(bounds.left(), (bounds.right() - size.x).max(bounds.left()));
     pos.y = pos.y.clamp(bounds.top(), (bounds.bottom() - size.y).max(bounds.top()));
     place[0] = pos.x;

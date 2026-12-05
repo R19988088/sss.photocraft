@@ -72,6 +72,17 @@ fn status_controls_overlay_the_bottom_without_reserving_space() {
     }
 }
 
+/// A bar with nothing to say is not drawn: an empty frame at the corner reads as a stray grey
+/// chip over the canvas. Pro has no Fit, so an open document alone gives the bar nothing.
+#[test]
+fn a_bar_with_nothing_to_say_is_not_drawn() {
+    let h = harness(ThemeKind::ProMedium);
+    assert!(
+        h.ctx.memory(|m| m.area_rect(egui::Id::new("status_bar_actions"))).is_none(),
+        "an empty status bar must leave no frame in the canvas's corner"
+    );
+}
+
 #[test]
 fn a_narrow_status_bar_keeps_fit_clickable_in_both_directions() {
     for direction in [crate::direction::Dir::Ltr, crate::direction::Dir::Rtl] {
