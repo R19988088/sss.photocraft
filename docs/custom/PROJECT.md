@@ -665,4 +665,4 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
 - 日历建立日期：`file_dates` 优先取文件创建时间（创建时间晚于修改时间时按修改时间，兼容
   复制/保留 mtime 的文件），编辑旧作品不会把它挪到新月份；同一日格按修改时间取封面。
   「Recent」行仍按修改时间排序，缺失文件的条目仍保留在 Recent 行。
-- 测试：`home_recent` 42 passed / 2 ignored；`start_screen` 4 passed；新增时间轴点击选中与跳转请求的断言，工具栏不再出现日历/列表切换。
+- 测试：`home_recent` 43 passed / 2 ignored；`start_screen` 4 passed；新增时间轴点击选中与跳转请求的断言，工具栏不再出现日历/列表切换。
