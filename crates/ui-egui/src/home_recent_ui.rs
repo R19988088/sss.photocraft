@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use chrono::{Datelike, NaiveDate};
 use egui::{Color32, ColorImage, Rect, Response, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
 
 use crate::theme::Tokens;
@@ -669,32 +670,17 @@ pub(crate) enum RecentAction {
 /// Row height in list view.
 pub const LIST_ROW_HEIGHT: f32 = 34.0;
 
-/// Render the header for Recent files with title and Calendar/List toggle buttons.
-pub(crate) fn recent_header(ui: &mut Ui, view: &mut crate::chrome_ui::HomeRecentView, total_width: f32) {
+/// Render the compact Calendar/List toggle used by the Home toolbar.
+pub(crate) fn view_toggle(app: &mut PhotocraftApp, ui: &mut Ui) {
     use crate::chrome_ui::HomeRecentView;
 
     let t = Tokens::get(ui.ctx());
-    let (header_rect, _) = ui.allocate_exact_size(vec2(total_width, 28.0), Sense::hover());
-
-    // Calendar mode already has "Recent" at the top of the left timeline; a second title
-    // above the grid just repeats it, so only the list keeps the heading.
-    if *view == HomeRecentView::List {
-        let label_galley = ui.painter().layout_no_wrap(tl!("Recent").to_string(), crate::theme::semibold(17.0), t.text);
-        let label_pos = pos2(header_rect.left(), header_rect.center().y - label_galley.size().y / 2.0);
-        ui.painter().galley(label_pos, label_galley, t.text);
-        let label_rect = Rect::from_min_size(label_pos, vec2(100.0, 24.0));
-        let label_resp = ui.interact(label_rect, ui.scope_id().with("recent_title"), Sense::hover());
-        label_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, tl!("Recent")));
-    }
-
-    // Container box for the toggles, aligned flush to the right edge of header_rect
-    let box_size = vec2(60.0, 28.0);
-    let box_rect = Rect::from_min_size(pos2(header_rect.right() - box_size.x, header_rect.top()), box_size);
+    let (box_rect, _) = ui.allocate_exact_size(vec2(60.0, 30.0), Sense::hover());
     ui.painter().rect_filled(box_rect, 4.0, t.field);
     ui.painter().rect_stroke(box_rect, 4.0, Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
 
-    let calendar_rect = Rect::from_min_size(box_rect.min + vec2(2.0, 2.0), vec2(28.0, 24.0));
-    let list_rect = Rect::from_min_size(pos2(box_rect.min.x + 30.0, box_rect.min.y + 2.0), vec2(28.0, 24.0));
+    let calendar_rect = Rect::from_min_size(box_rect.min + vec2(2.0, 3.0), vec2(28.0, 24.0));
+    let list_rect = Rect::from_min_size(pos2(box_rect.min.x + 30.0, box_rect.min.y + 3.0), vec2(28.0, 24.0));
 
     let calendar_resp = ui.interact(calendar_rect, ui.scope_id().with("toggle_calendar"), Sense::click());
     let list_resp = ui.interact(list_rect, ui.scope_id().with("toggle_list"), Sense::click());
@@ -705,7 +691,8 @@ pub(crate) fn recent_header(ui: &mut Ui, view: &mut crate::chrome_ui::HomeRecent
     let calendar_resp = calendar_resp.on_hover_text(tl!("Calendar view")).on_hover_cursor(egui::CursorIcon::PointingHand);
     let list_resp = list_resp.on_hover_text(tl!("List view")).on_hover_cursor(egui::CursorIcon::PointingHand);
 
-    if *view == HomeRecentView::Calendar {
+    let view = app.ui.chrome.home_recent_view;
+    if view == HomeRecentView::Calendar {
         ui.painter().rect_filled(calendar_rect, 3.0, t.hover);
         ui.painter().rect_stroke(calendar_rect, 3.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
     } else {
@@ -713,17 +700,19 @@ pub(crate) fn recent_header(ui: &mut Ui, view: &mut crate::chrome_ui::HomeRecent
         ui.painter().rect_stroke(list_rect, 3.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
     }
 
-    let calendar_tint = if *view == HomeRecentView::Calendar { t.text } else { t.text_dim };
-    let list_tint = if *view == HomeRecentView::List { t.text } else { t.text_dim };
+    let calendar_tint = if view == HomeRecentView::Calendar { t.text } else { t.text_dim };
+    let list_tint = if view == HomeRecentView::List { t.text } else { t.text_dim };
 
     icons::paint(ui, calendar_rect, "grid-3x3", 15.0, calendar_tint);
     icons::paint(ui, list_rect, "marquee-row", 15.0, list_tint);
 
     if calendar_resp.clicked() {
-        *view = HomeRecentView::Calendar;
+        app.ui.chrome.home_recent_view = HomeRecentView::Calendar;
+        app.home_calendar.close_day_strip();
     }
     if list_resp.clicked() {
-        *view = HomeRecentView::List;
+        app.ui.chrome.home_recent_view = HomeRecentView::List;
+        app.home_calendar.close_day_strip();
     }
 }
 
@@ -736,6 +725,152 @@ fn fit_image_rect(image_size: Vec2, bounds: Rect) -> Rect {
     }
 }
 
+/// The formats the Home search can filter by: every readable codec plus the layered,
+/// document and camera-raw families that PhotoCraft opens with its own readers.
+pub(crate) fn supported_formats() -> Vec<(&'static str, String)> {
+    let mut formats = vec![
+        ("RAW", "dng, cr2, cr3, nef, arw, raf, orf, rw2".to_owned()),
+        ("PSD", "psd, psb".to_owned()),
+        ("PCRAFT", "pcraft".to_owned()),
+        ("ORA", "ora".to_owned()),
+        ("SSSP", "sssp".to_owned()),
+    ];
+    for format in photocraft_codecs::Format::ALL {
+        if format.caps().read {
+            formats.push((format.name(), format.extensions().join(", ")));
+        }
+    }
+    formats
+}
+
+fn is_raw_extension(extension: &str) -> bool {
+    matches!(
+        extension,
+        "dng" | "cr2" | "cr3" | "nef" | "nrw" | "arw" | "srf" | "sr2" | "raf" | "orf" | "rw2" | "pef" | "raw" | "3fr" | "fff" | "iiq" | "mos" | "mrw" | "x3f"
+    )
+}
+
+/// A human-readable format name for a file, used by search results and the format filter.
+pub(crate) fn file_format_label(path: &str) -> &'static str {
+    let extension = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if is_raw_extension(&extension) {
+        return "RAW";
+    }
+    match extension.as_str() {
+        "psd" | "psb" => return "PSD",
+        "pcraft" => return "PCRAFT",
+        "ora" => return "ORA",
+        "sssp" => return "SSSP",
+        _ => {}
+    }
+    photocraft_codecs::from_extension(&extension).map(|format| format.name()).unwrap_or("FILE")
+}
+
+fn search_matches(path: &str, date: NaiveDate, query: &str, format: Option<&str>) -> bool {
+    if let Some(format) = format
+        && !file_format_label(path).eq_ignore_ascii_case(format)
+    {
+        return false;
+    }
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+
+    let name = crate::file_open::display_name(path).to_lowercase();
+    let extension = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let format_label = file_format_label(path).to_lowercase();
+    if name.contains(&query) || extension.contains(&query) || format_label.contains(&query) {
+        return true;
+    }
+
+    let year = date.year();
+    let month = date.month();
+    let day = date.day();
+    let dates = [
+        format!("{year:04}-{month:02}-{day:02}"),
+        format!("{year:04}/{month:02}/{day:02}"),
+        format!("{year}年{month}月{day}日"),
+        format!("{month}月{day}日"),
+        format!("{year:04}-{month:02}"),
+        format!("{year}年{month}月"),
+        format!("{year:04}/{month:02}"),
+    ];
+    dates.iter().any(|text| text.contains(&query))
+}
+
+/// Rows of files matching the toolbar's text and format filters, newest first.
+fn show_search_results(app: &mut PhotocraftApp, ui: &mut Ui, data: &crate::home_recent_calendar::CalendarData, width: f32) -> Option<RecentAction> {
+    let t = Tokens::get(ui.ctx());
+    let query = app.home_calendar.query.trim().to_lowercase();
+    let format = app.home_calendar.format.clone();
+
+    let matches: Vec<&(NaiveDate, String)> = data.dated.iter().filter(|(date, path)| search_matches(path, *date, &query, format.as_deref())).collect();
+
+    ui.label(egui::RichText::new(format!("{} {}", matches.len(), tl!("Results"))).size(12.0).color(t.text_dim));
+    ui.add_space(8.0);
+
+    if matches.is_empty() {
+        ui.label(egui::RichText::new(tl!("No matching files")).size(13.0).color(t.text_dim));
+        return None;
+    }
+
+    let lang = crate::i18n::current();
+    let mut action = None;
+    for (date, path) in matches {
+        let thumb = get_or_load_thumbnail(app, ui.ctx(), path);
+        if let Some(act) = render_search_row(ui, path, *date, thumb.as_ref(), width, lang.code()) {
+            action = Some(act);
+        }
+    }
+    action
+}
+
+fn render_search_row(ui: &mut Ui, path: &str, date: NaiveDate, thumb: Option<&TextureHandle>, width: f32, lang: &str) -> Option<RecentAction> {
+    let t = Tokens::get(ui.ctx());
+    let (row, resp) = ui.allocate_exact_size(vec2(width, 44.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(row, t.radius_sm, t.hover);
+    }
+
+    let thumb_box = Rect::from_center_size(pos2(row.left() + 22.0, row.center().y), vec2(32.0, 32.0));
+    ui.painter().rect_filled(thumb_box, t.radius_sm, t.field);
+    if let Some(texture) = thumb {
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        ui.painter().image(texture.id(), fit_image_rect(texture.size_vec2(), thumb_box), uv, Color32::WHITE);
+    } else {
+        icons::paint(ui, thumb_box, "file", 16.0, t.text_dim);
+    }
+
+    let name = crate::file_open::display_name(path);
+    let format = file_format_label(path);
+    let date_label = crate::home_recent_calendar::day_caption(lang, date);
+
+    let format_width = 64.0;
+    let date_width = 96.0;
+    let format_rect = Rect::from_min_max(pos2(row.right() - format_width - 12.0, row.top() + 14.0), pos2(row.right() - 12.0, row.bottom() - 14.0));
+    let date_right = format_rect.left() - 12.0;
+    let name_max = (date_right - date_width - (row.left() + 46.0)).max(60.0);
+    let name_galley = crate::tab_strip::elided(ui, &name, crate::theme::semibold(12.5), t.text, name_max);
+    ui.painter().galley(pos2(row.left() + 46.0, row.center().y - name_galley.size().y / 2.0), name_galley, t.text);
+
+    let date_galley = ui.painter().layout_no_wrap(date_label, egui::FontId::proportional(11.5), t.text_dim);
+    ui.painter().galley(pos2(date_right - date_galley.size().x, row.center().y - date_galley.size().y / 2.0), date_galley, t.text_dim);
+
+    ui.painter().rect_filled(format_rect, 3.0, t.field);
+    ui.painter().rect_stroke(format_rect, 3.0, Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
+    let format_galley = ui.painter().layout_no_wrap(format.to_owned(), egui::FontId::proportional(10.5), t.text_dim);
+    ui.painter().galley(
+        pos2(format_rect.center().x - format_galley.size().x / 2.0, format_rect.center().y - format_galley.size().y / 2.0),
+        format_galley,
+        t.text_dim,
+    );
+
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    let resp = resp.on_hover_text(path).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() { Some(RecentAction::Open(path.to_owned())) } else { None }
+}
+
 /// Render a single row in list view with thumbnail icon.
 pub(crate) fn render_list_row(
     ui: &mut Ui,
@@ -744,6 +879,7 @@ pub(crate) fn render_list_row(
     folder: &str,
     thumb: Option<&TextureHandle>,
     row_width: f32,
+    removable: bool,
 ) -> (Response, Option<RecentAction>) {
     let t = Tokens::get(ui.ctx());
     let (row, resp) = ui.allocate_exact_size(vec2(row_width, LIST_ROW_HEIGHT), Sense::click());
@@ -753,7 +889,7 @@ pub(crate) fn render_list_row(
     }
 
     let close_rect = Rect::from_center_size(pos2(row.right() - 16.0, row.center().y), vec2(22.0, 22.0));
-    let right_limit = if hovered { close_rect.left() - 4.0 } else { row.right() - 10.0 };
+    let right_limit = if removable && hovered { close_rect.left() - 4.0 } else { row.right() - 10.0 };
 
     // Thumbnail icon on the left (24x24)
     let thumb_box = Rect::from_center_size(pos2(row.left() + 18.0, row.center().y), vec2(24.0, 24.0));
@@ -777,7 +913,7 @@ pub(crate) fn render_list_row(
     }
 
     let mut action = None;
-    if hovered {
+    if removable && hovered {
         let x_resp = ui.interact(close_rect, resp.id.with("remove"), Sense::click());
         let label = crate::i18n::fmt(tl!("Remove {name} from Recent"), &[("name", name)]);
         x_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
@@ -812,7 +948,7 @@ pub(crate) fn apply_recent_action(app: &mut PhotocraftApp, action: RecentAction)
 }
 
 /// The main entry point to render the Home Recent Files calendar or list.
-pub(crate) fn show_home_recent(app: &mut PhotocraftApp, ui: &mut Ui, recent: &[String], avail_width: f32, data: &crate::home_recent_calendar::CalendarData) {
+pub(crate) fn show_home_recent(app: &mut PhotocraftApp, ui: &mut Ui, _recent: &[String], avail_width: f32, data: &crate::home_recent_calendar::CalendarData) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let opts = TextureOptions {
@@ -825,53 +961,56 @@ pub(crate) fn show_home_recent(app: &mut PhotocraftApp, ui: &mut Ui, recent: &[S
     }
 
     let content_width = avail_width;
-    // A month picked in the timeline scrolls the calendar back to its top.
+    // A source change scrolls the calendar back to its top.
     if app.home_calendar.take_scroll_top() {
         ui.scroll_to_cursor(Some(egui::Align::TOP));
     }
 
-    let view = app.ui.chrome.home_recent_view;
-    let mut next_view = view;
-    recent_header(ui, &mut next_view, content_width);
-    if next_view != view {
-        app.ui.chrome.home_recent_view = next_view;
-        app.home_calendar.close_day_strip();
-    }
-    let view = next_view;
-
-    ui.add_space(14.0);
-
-    if recent.is_empty() {
-        let t = Tokens::get(ui.ctx());
-        ui.label(egui::RichText::new(tl!("No recent files")).color(t.text_dim).size(13.0));
+    // The search covers title, date and format; while it is active the calendar is replaced
+    // by a flat result list. Clearing the field returns to the normal Home view.
+    if !app.home_calendar.query.trim().is_empty() || app.home_calendar.format.is_some() {
+        if let Some(action) = show_search_results(app, ui, data, content_width) {
+            apply_recent_action(app, action);
+        }
         return;
     }
 
+    let view = app.ui.chrome.home_recent_view;
+
+    if data.paths.is_empty() {
+        let t = Tokens::get(ui.ctx());
+        ui.label(egui::RichText::new(data.empty_message()).color(t.text_dim).size(13.0));
+        return;
+    }
+
+    let removable = data.folder.is_none();
     let action_to_take = match view {
         crate::chrome_ui::HomeRecentView::Calendar => crate::home_recent_calendar::show_calendar(app, ui, content_width, data),
         crate::chrome_ui::HomeRecentView::List => {
             let mut action_to_take = None;
-            for path in recent {
+            for path in &data.paths {
                 let name = crate::file_open::display_name(path);
                 let folder = Path::new(path).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
                 let thumb = get_or_load_thumbnail(app, ui.ctx(), path);
 
-                let (resp, action) = render_list_row(ui, path, &name, &folder, thumb.as_ref(), content_width);
+                let (resp, action) = render_list_row(ui, path, &name, &folder, thumb.as_ref(), content_width, removable);
                 if let Some(act) = action {
                     action_to_take = Some(act);
                 }
 
-                let path_clone = path.clone();
-                resp.context_menu(|ui| {
-                    if ui.button(tl!("Remove from Recent")).clicked() {
-                        action_to_take = Some(RecentAction::Remove(path_clone));
-                        ui.close();
-                    }
-                    if ui.button(tl!("Clear Recent Files")).clicked() {
-                        action_to_take = Some(RecentAction::Clear);
-                        ui.close();
-                    }
-                });
+                if removable {
+                    let path_clone = path.clone();
+                    resp.context_menu(|ui| {
+                        if ui.button(tl!("Remove from Recent")).clicked() {
+                            action_to_take = Some(RecentAction::Remove(path_clone));
+                            ui.close();
+                        }
+                        if ui.button(tl!("Clear Recent Files")).clicked() {
+                            action_to_take = Some(RecentAction::Clear);
+                            ui.close();
+                        }
+                    });
+                }
             }
             action_to_take
         }
@@ -951,6 +1090,7 @@ mod tests {
                 if *ready {
                     let recent: Vec<String> = app.ui.recent_files.clone();
                     let data = crate::home_recent_calendar::refresh(app);
+                    view_toggle(app, ui);
                     show_home_recent(app, ui, &recent, 600.0, data.as_ref());
                 }
             },
@@ -986,6 +1126,7 @@ mod tests {
                 if *ready {
                     let recent: Vec<String> = app.ui.recent_files.clone();
                     let data = crate::home_recent_calendar::refresh(app);
+                    view_toggle(app, ui);
                     show_home_recent(app, ui, &recent, 600.0, data.as_ref());
                 }
             },
@@ -999,17 +1140,50 @@ mod tests {
     }
 
     #[test]
-    fn recent_header_view_switch_buttons_align_to_right_edge() {
-        let content_w = 640.0;
+    fn search_filter_covers_title_date_and_format() {
+        use chrono::NaiveDate;
+
+        let date = NaiveDate::from_ymd_opt(2026, 5, 12).unwrap();
+        let path = "/tmp/PhotoCraft/晨雾中的山脊.tif";
+
+        assert!(search_matches(path, date, "山脊", None), "title match");
+        assert!(search_matches(path, date, "2026-05-12", None), "full date match");
+        assert!(search_matches(path, date, "5月12日", None), "localized date match");
+        assert!(search_matches(path, date, "tif", None), "extension match");
+        assert!(search_matches(path, date, "tiff", None), "format-name match");
+        assert!(!search_matches(path, date, "psd", None), "unrelated format");
+        assert!(search_matches(path, date, "tif", Some("TIFF")), "format filter hit");
+        assert!(!search_matches(path, date, "tif", Some("PNG")), "format filter miss");
+    }
+
+    #[test]
+    fn supported_formats_include_every_readable_codec() {
+        let formats = supported_formats();
+        for name in ["PNG", "JPEG", "TIFF", "PSD", "RAW", "PCRAFT", "ORA", "SSSP"] {
+            assert!(formats.iter().any(|(label, _)| *label == name), "{name} must be searchable");
+        }
+    }
+
+    #[test]
+    fn search_query_switches_home_to_result_rows() {
+        use egui_kittest::kittest::Queryable;
+
+        let dir = std::env::temp_dir().join(format!("photocraft-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mist.png");
+        std::fs::write(&path, b"").unwrap();
+
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
-        app.push_recent("/tmp/photocraft-work/document.psd");
+        app.push_recent(&path.to_string_lossy());
+        app.home_calendar.query = "mist".to_owned();
 
         let mut h = egui_kittest::Harness::builder().with_size(vec2(900.0, 760.0)).build_ui_state(
             |ui, (app, ready): &mut (PhotocraftApp, bool)| {
                 if *ready {
                     let recent: Vec<String> = app.ui.recent_files.clone();
                     let data = crate::home_recent_calendar::refresh(app);
-                    show_home_recent(app, ui, &recent, content_w, data.as_ref());
+                    show_home_recent(app, ui, &recent, 600.0, data.as_ref());
                 }
             },
             (app, false),
@@ -1018,16 +1192,9 @@ mod tests {
         h.state_mut().1 = true;
         h.run_steps(2);
 
-        // Calendar mode has no second "Recent" title (the timeline already has one), so
-        // the heading is checked in list mode.
-        h.get_by_label("List view").click();
-        h.run_steps(2);
-        let list_node = h.get_by_label("List view");
-        let list_rect = list_node.rect();
-        let box_right = list_rect.max.x + 2.0;
-
-        let start_x = h.get_by_label("Recent").rect().min.x;
-        assert_eq!(box_right, start_x + content_w, "toggle buttons must align flush to content right edge");
+        assert!(h.query_by_label("1 Results").is_some(), "the toolbar query must switch to the result list");
+        assert!(h.query_by_label("mist.png").is_some(), "the matching file is listed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

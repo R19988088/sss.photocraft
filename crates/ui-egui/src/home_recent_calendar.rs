@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -37,17 +38,33 @@ const DATA_REFRESH: Duration = Duration::from_secs(60);
 const PREVIEW_MAX_DIM: u32 = 1024;
 const PREVIEW_TEXTURE_CACHE: usize = 8;
 
-/// Home calendar state: the month the user picked, the floating day strip, and the large
-/// preview. Session-only; the cheap group index lives here too so Home redraws do not re-stat
-/// the Recent list on every frame.
+/// The floating day strip: C3 grows it left/right from the clicked day cell, but keeps a
+/// visible inset from the window's left and right edges. The inset also leaves room for the
+/// strip's 6 px shadow, which used to be clipped when the old centre-then-clamp placement
+/// pinned the panel 8 px from the frame.
+const STRIP_ITEM_W: f32 = 92.0;
+const STRIP_ITEM_GAP: f32 = 8.0;
+const STRIP_PADDING_X: f32 = 10.0;
+const STRIP_HEIGHT: f32 = 148.0;
+const STRIP_EDGE_INSET: f32 = 16.0;
+const STRIP_ANCHOR_GAP: f32 = 8.0;
+const STRIP_VISIBLE_ITEMS: usize = 8;
+
+/// Home calendar state: the active search, the floating day strip, and the large preview.
+/// Session-only; the cheap group index lives here too so Home redraws do not re-stat the
+/// Recent list on every frame.
 #[derive(Default)]
 pub(crate) struct State {
     data: Option<Arc<CalendarData>>,
     signature: Option<u64>,
     built_at: Option<Instant>,
     built_today: Option<NaiveDate>,
-    /// `None` follows the newest file's month (the "Recent" timeline entry).
-    pub(crate) month: Option<(i32, u32)>,
+    /// The folder the calendar currently indexes; `None` means Recent files.
+    folder: Option<String>,
+    /// The Home search field: title, date, or format text.
+    pub(crate) query: String,
+    /// A format picked from the toolbar's format menu; `None` means every format.
+    pub(crate) format: Option<String>,
     selected_day: Option<NaiveDate>,
     press: Option<Press>,
     suppress_click_until: f64,
@@ -68,23 +85,36 @@ impl State {
         self.strip = None;
     }
 
-    fn refresh(&mut self, recent: &[String]) -> Arc<CalendarData> {
+    fn refresh(&mut self, folder: &str, recent: &[String]) -> Arc<CalendarData> {
         let today = Local::now().date_naive();
-        let signature = recent_signature(recent);
+        let folder = (!folder.trim().is_empty()).then(|| folder.to_owned());
+        let source_changed = self.folder != folder;
+        let signature = folder.is_none().then(|| recent_signature(recent));
         let stale = self.data.is_none()
-            || self.signature != Some(signature)
+            || source_changed
+            || self.signature != signature
             || self.built_today != Some(today)
             || self.built_at.is_none_or(|t| t.elapsed() >= DATA_REFRESH);
         if stale {
-            self.data = Some(Arc::new(CalendarData::build(recent, today)));
-            self.signature = Some(signature);
+            let paths = folder.as_deref().map(scan_folder).unwrap_or_else(|| recent.to_vec());
+            self.data = Some(Arc::new(CalendarData::build(&paths, today, folder.clone())));
+            self.signature = signature;
             self.built_at = Some(Instant::now());
             self.built_today = Some(today);
-            // Entries of an open day strip may have been removed from Recent.
+            self.folder = folder.clone();
+            // Entries of an open day strip or preview may belong to the old source.
             self.strip = None;
             self.selected_day = None;
+            if source_changed {
+                self.preview = None;
+                self.scroll_top = true;
+            }
         }
-        Arc::clone(self.data.get_or_insert_with(|| Arc::new(CalendarData::build(recent, today))))
+        let data = self.data.get_or_insert_with(|| {
+            let paths = folder.as_deref().map(scan_folder).unwrap_or_else(|| recent.to_vec());
+            Arc::new(CalendarData::build(&paths, today, folder.clone()))
+        });
+        Arc::clone(data)
     }
 }
 
@@ -103,34 +133,85 @@ struct Strip {
     anchor: Rect,
 }
 
-/// Recent files grouped by local day, newest first per day, plus the months that hold files.
+/// Files grouped by local day, newest first per day, plus the months that hold files.
 pub(crate) struct CalendarData {
     pub(crate) days: BTreeMap<NaiveDate, Vec<String>>,
     pub(crate) months: BTreeMap<(i32, u32), usize>,
     pub(crate) years: Vec<i32>,
-    pub(crate) latest_month: (i32, u32),
-    /// The first [`RECENT_ROW_CELLS`] Recent entries, whether or not their files still exist.
+    /// Every file in the source, newest first (Recent, or the selected folder).
+    pub(crate) paths: Vec<String>,
+    /// Every file that carries a modification date, in the same newest-first order.
+    pub(crate) dated: Vec<(NaiveDate, String)>,
+    /// The first [`RECENT_ROW_CELLS`] source entries, whether or not their files still exist.
     pub(crate) recent: Vec<String>,
+    /// `Some` when the calendar indexes a folder rather than Recent files.
+    pub(crate) folder: Option<String>,
     pub(crate) today: NaiveDate,
 }
 
 impl CalendarData {
-    fn build(recent: &[String], today: NaiveDate) -> Self {
+    fn build(paths: &[String], today: NaiveDate, folder: Option<String>) -> Self {
         let mut days: BTreeMap<NaiveDate, Vec<String>> = BTreeMap::new();
         let mut months: BTreeMap<(i32, u32), usize> = BTreeMap::new();
-        for path in recent {
+        let mut dated: Vec<(NaiveDate, String)> = Vec::new();
+        for path in paths {
             let Some(date) = file_day(path) else { continue };
+            dated.push((date, path.clone()));
             days.entry(date).or_default().push(path.clone());
             *months.entry((date.year(), date.month())).or_default() += 1;
         }
-        let latest_month = days.keys().next_back().map(|d| (d.year(), d.month())).unwrap_or((today.year(), today.month()));
         let mut years: Vec<i32> = months.keys().map(|(y, _)| *y).collect();
         years.push(today.year());
         years.sort_unstable();
         years.dedup();
         years.reverse();
-        Self { days, months, years, latest_month, recent: recent.iter().take(RECENT_ROW_CELLS).cloned().collect(), today }
+        Self { days, months, years, paths: paths.to_vec(), dated, recent: paths.iter().take(RECENT_ROW_CELLS).cloned().collect(), folder, today }
     }
+
+    /// Empty-state wording that names the active source.
+    pub(crate) fn empty_message(&self) -> &str {
+        if self.folder.is_some() { tl!("No files in this folder") } else { tl!("No recent files") }
+    }
+}
+
+/// Files directly inside `folder` that PhotoCraft can show as artwork, newest modification
+/// first. Subfolders are not walked: a calendar of a whole drive would stat and decode too
+/// much, and the folder itself is the unit the user picked.
+pub(crate) fn scan_folder(folder: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+    let mut files: Vec<(SystemTime, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(metadata) = entry.metadata() else { continue };
+        if !metadata.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(extension) = path.extension().and_then(|e| e.to_str()) else { continue };
+        let extension = extension.to_ascii_lowercase();
+        if !is_calendar_file(&extension) {
+            continue;
+        }
+        let Some(path) = path.to_str().map(str::to_owned) else { continue };
+        files.push((metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH), path));
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    files.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Whether a folder entry is an artwork file worth placing on the calendar. Codecs that the
+/// build can read (including the TIFF path) are accepted, plus the layered/document formats
+/// that have their own reader. Raw thumbnails may still fall back to the generic icon.
+fn is_calendar_file(extension: &str) -> bool {
+    if matches!(extension, "psd" | "psb" | "pcraft" | "ora" | "sssp") {
+        return true;
+    }
+    if matches!(
+        extension,
+        "dng" | "cr2" | "cr3" | "nef" | "nrw" | "arw" | "srf" | "sr2" | "raf" | "orf" | "rw2" | "pef" | "raw" | "3fr" | "fff" | "iiq" | "mos" | "mrw" | "x3f"
+    ) {
+        return true;
+    }
+    photocraft_codecs::from_extension(extension).is_some_and(|format| format.caps().read)
 }
 
 fn recent_signature(recent: &[String]) -> u64 {
@@ -150,93 +231,100 @@ fn file_day(path: &str) -> Option<NaiveDate> {
 /// Rebuild the calendar index if the Recent list, the date, or the one-minute refresh time
 /// changed, and return this frame's index.
 pub(crate) fn refresh(app: &mut PhotocraftApp) -> Arc<CalendarData> {
+    let folder = app.session.prefs().interface.home_calendar_folder.clone();
     let recent = &app.ui.recent_files;
-    app.home_calendar.refresh(recent)
+    app.home_calendar.refresh(&folder, recent)
 }
 
 fn cell_size(width: f32) -> f32 {
     ((width - CELL_GAP * 6.0) / 7.0).clamp(MIN_CELL, MAX_CELL)
 }
 
-/// The year/month timeline on the left of the Home screen, after C3's rail: "Recent" first,
-/// then years with their months. Months without files are dim and do nothing; a click picks
-/// that month, switches back to the calendar and scrolls it to the top.
-pub(crate) fn rail(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, data: &CalendarData) {
-    let t = Tokens::get(ui.ctx());
-    if data.months.is_empty() {
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new(tl!("No recent files")).size(11.0).color(t.text_faint));
-        return;
-    }
+fn store_calendar_folder(app: &mut PhotocraftApp, folder: String) {
+    app.session.edit_prefs(|prefs| prefs.interface.home_calendar_folder = folder);
+    app.home_calendar.close_day_strip();
+    app.home_calendar.preview = None;
+    app.home_calendar.scroll_top = true;
+}
 
-    let selected = app.home_calendar.month;
-    let mut pick: Option<Option<(i32, u32)>> = None;
-
-    egui::ScrollArea::vertical().id_salt("home_timeline").max_height((ui.available_height() - 130.0).max(100.0)).auto_shrink([false, true]).show(ui, |ui| {
-        let recent_resp = rail_item(ui, &t, width, 26.0, tl!("Recent"), crate::theme::semibold(12.5), selected.is_none(), true, 0.0);
-        if recent_resp.clicked() {
-            pick = Some(None);
-        }
-        ui.add_space(6.0);
-
-        for &year in &data.years {
-            let has_files = data.months.keys().any(|(y, _)| *y == year);
-            let year_resp = rail_item(ui, &t, width, 22.0, &year.to_string(), crate::theme::semibold(11.5), false, has_files, 2.0);
-            let year_resp = if has_files { year_resp.on_hover_cursor(CursorIcon::PointingHand) } else { year_resp };
-            if year_resp.clicked()
-                && let Some(month) = (1..=12).rev().find(|m| data.months.contains_key(&(year, *m)))
-            {
-                pick = Some(Some((year, month)));
-            }
-
-            for month in 1..=12u32 {
-                let count = data.months.get(&(year, month)).copied().unwrap_or(0);
-                let is_selected = selected == Some((year, month));
-                let resp = rail_item(ui, &t, width, 22.0, &month.to_string(), FontId::proportional(11.5), is_selected, count > 0, 14.0);
-                let label = month_title(crate::i18n::current().code(), year, month);
-                let tip = if count > 0 { format!("{label} · {count}") } else { label };
-                let resp = resp.on_hover_text(tip).on_hover_cursor(if count > 0 { CursorIcon::PointingHand } else { CursorIcon::Default });
-                if resp.clicked() && count > 0 {
-                    pick = Some(Some((year, month)));
-                }
-            }
-            ui.add_space(8.0);
-        }
-    });
-
-    if let Some(pick) = pick {
-        app.home_calendar.month = pick;
-        app.home_calendar.selected_day = None;
-        app.home_calendar.strip = None;
-        app.home_calendar.scroll_top = true;
+fn choose_calendar_folder(app: &mut PhotocraftApp) {
+    let current = app.session.prefs().interface.home_calendar_folder.clone();
+    let initial = (!current.is_empty()).then_some(current).or_else(|| crate::file_dialog::last_used_dir(&app.ui.recent_files));
+    let _ = app.ask_folder_from(initial, |app, folder| {
+        store_calendar_folder(app, folder);
         app.ui.chrome.home_recent_view = HomeRecentView::Calendar;
-        ui.ctx().request_repaint();
-    }
+        Ok(serde_json::Value::Null)
+    });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rail_item(ui: &mut Ui, t: &Tokens, width: f32, height: f32, label: &str, font: FontId, selected: bool, enabled: bool, indent: f32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), if enabled { Sense::click() } else { Sense::hover() });
-    if resp.hovered() && enabled && !selected {
-        ui.painter().rect_filled(rect.shrink2(vec2(2.0, 2.0)), 3.0, t.hover);
-    }
-    if selected {
-        ui.painter().rect_filled(Rect::from_min_size(pos2(rect.left() + 2.0, rect.top() + 5.0), vec2(4.0, rect.height() - 10.0)), 2.0, t.accent);
-    }
-    let color = if !enabled {
-        Color32::from_rgba_unmultiplied(t.text.r(), t.text.g(), t.text.b(), 70)
-    } else if selected {
-        t.text
-    } else if indent >= 14.0 {
-        t.text_dim
+fn clear_calendar_folder(app: &mut PhotocraftApp) {
+    store_calendar_folder(app, String::new());
+}
+
+fn folder_display_name(path: &str) -> String {
+    Path::new(path).file_name().and_then(|name| name.to_str()).filter(|name| !name.is_empty()).map(str::to_owned).unwrap_or_else(|| path.to_owned())
+}
+
+/// One-row folder picker above the calendar content. It names the folder the calendar is
+/// showing, opens the system folder dialog on click, and clears the choice from its × or
+/// right-click menu. Both layouts share it, so a narrow Home screen still has the entry.
+pub(crate) fn folder_source(app: &mut PhotocraftApp, ui: &mut Ui, width: f32) {
+    let t = Tokens::get(ui.ctx());
+    let folder = app.session.prefs().interface.home_calendar_folder.clone();
+    let folder_name = (!folder.is_empty()).then(|| folder_display_name(&folder));
+    let label: &str = folder_name.as_deref().unwrap_or_else(|| tl!("Choose directory"));
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(0.0), 30.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let hovered = ui.rect_contains_pointer(rect);
+    let painter = ui.painter().clone();
+    painter.rect_filled(rect, 4.0, if hovered { t.hover } else { t.field });
+    painter.rect_stroke(rect, 4.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
+
+    let icon_box = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(16.0, 16.0));
+    icons::paint(ui, icon_box, if folder.is_empty() { "folder" } else { "folder-open" }, 15.0, t.text_dim);
+
+    let name_galley = crate::tab_strip::elided(ui, label, crate::theme::semibold(12.0), t.text, (rect.width() - 44.0).max(10.0));
+    painter.galley(pos2(rect.left() + 32.0, rect.center().y - name_galley.size().y / 2.0), name_galley, t.text);
+
+    let mut clear_requested = false;
+    let x_resp = if folder.is_empty() {
+        let chevron = Rect::from_center_size(pos2(rect.right() - 15.0, rect.center().y), vec2(18.0, 18.0));
+        icons::paint(ui, chevron, "chevron-down", 12.0, t.text_faint);
+        None
     } else {
-        t.text
+        let x_rect = Rect::from_center_size(pos2(rect.right() - 15.0, rect.center().y), vec2(22.0, 22.0));
+        let x_resp = ui.interact(x_rect, resp.id.with("clear_calendar_folder"), Sense::click());
+        x_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Clear folder")));
+        let color = icons::button_chrome(ui, x_rect, false, x_resp.hovered());
+        icons::paint(ui, x_rect, "x", 11.0, color);
+        if x_resp.clicked() {
+            clear_requested = true;
+        }
+        Some(x_resp)
     };
-    ui.painter().text(pos2(rect.left() + 4.0 + indent, rect.center().y), Align2::LEFT_CENTER, label, font, color);
-    resp
+    let x_hovered = x_resp.as_ref().is_some_and(|r| r.hovered());
+
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let resp = if folder.is_empty() { resp.on_hover_text(tl!("Choose a directory to show in the calendar")) } else { resp.on_hover_text(folder.as_str()) };
+    let clicked = resp.clicked();
+    if !folder.is_empty() {
+        resp.context_menu(|ui| {
+            if ui.button(tl!("Clear folder")).clicked() {
+                clear_requested = true;
+                ui.close();
+            }
+        });
+    }
+
+    if clear_requested {
+        clear_calendar_folder(app);
+    } else if clicked && !x_hovered {
+        choose_calendar_folder(app);
+    }
 }
 
-/// Render the calendar (or the "Recent" row and month grid); returns an Open/Remove/Clear
+/// Render the calendar (or the "Recent" row and month grids); returns an Open/Remove/Clear
 /// action for the caller to run after the Home screen's borrow of `app` ends.
 pub(crate) fn show_calendar(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, data: &CalendarData) -> Option<RecentAction> {
     let mut state = std::mem::take(&mut app.home_calendar);
@@ -248,9 +336,6 @@ pub(crate) fn show_calendar(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, da
 fn draw_calendar(app: &PhotocraftApp, ui: &mut Ui, width: f32, data: &CalendarData, state: &mut State) -> Option<RecentAction> {
     let t = Tokens::get(ui.ctx());
     let lang = crate::i18n::current();
-    let month = state.month.unwrap_or(data.latest_month);
-    let (year, month_no) = month;
-    let first = NaiveDate::from_ymd_opt(year, month_no, 1)?;
 
     let cell = cell_size(width);
     let grid_w = 7.0 * cell + 6.0 * CELL_GAP;
@@ -268,51 +353,72 @@ fn draw_calendar(app: &PhotocraftApp, ui: &mut Ui, width: f32, data: &CalendarDa
 
         paint_recent_cell(ui, rect, resp.hovered(), path, app, &t);
         match gesture(ui, state, &resp) {
-            Some(Gesture::Long) => open_preview(ui, state, vec![path.clone()], 0, String::new()),
+            Some(Gesture::Long) => open_preview(ui, state, vec![path.clone()], 0, String::new(), data.folder.is_none()),
             Some(Gesture::Click) => action = Some(RecentAction::Open(path.clone())),
             None => {}
         }
-        recent_context_menu(&resp, path, &mut action);
+        recent_context_menu(&resp, path, &mut action, data.folder.is_none());
     }
 
     ui.add_space(26.0);
 
-    // ── Month title and weekday header ──────────────────────────────────────────────────
-    let (title_rect, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
-    let title = month_title(lang.code(), year, month_no);
-    ui.painter().text(pos2(title_rect.left(), title_rect.center().y), Align2::LEFT_CENTER, &title, crate::theme::semibold(18.0), t.text);
-
-    let (week_rect, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
+    // ── Every month with artwork, newest first ───────────────────────────────────────────
+    // A continuous vertical feed replaces the old click-to-switch month rail: the year's
+    // months follow one another, so scrolling up/down is the only navigation.
     let weekday = weekday_symbols(lang.code());
-    for (i, symbol) in weekday.iter().enumerate() {
-        let cx = row_x + i as f32 * (cell + CELL_GAP) + cell / 2.0;
-        ui.painter().text(pos2(cx, week_rect.center().y), Align2::CENTER_CENTER, *symbol, crate::theme::semibold(11.0), t.text_dim);
-    }
-    ui.add_space(6.0);
+    let mut first_month = true;
+    for &year in &data.years {
+        for month_no in (1..=12u32).rev() {
+            if !data.months.contains_key(&(year, month_no)) {
+                continue;
+            }
+            let Some(first) = NaiveDate::from_ymd_opt(year, month_no, 1) else { continue };
 
-    // ── Day grid ─────────────────────────────────────────────────────────────────────────
-    let leading = first.weekday().num_days_from_sunday() as usize;
-    let days = days_in_month(year, month_no);
-    let rows = (leading + days as usize).div_ceil(7);
-    let (grid_rect, _) = ui.allocate_exact_size(vec2(width, rows as f32 * cell + (rows.saturating_sub(1)) as f32 * CELL_GAP), Sense::hover());
+            if !first_month {
+                ui.add_space(30.0);
+            }
+            first_month = false;
 
-    for idx in 0..rows * 7 {
-        let day = idx as i64 - leading as i64 + 1;
-        if day < 1 || day > days as i64 {
-            continue;
+            // Month title
+            let (title_rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+            let title = month_title(lang.code(), year, month_no);
+            ui.painter().text(pos2(title_rect.left(), title_rect.center().y), Align2::LEFT_CENTER, &title, crate::theme::semibold(18.0), t.text);
+
+            // Weekday header
+            let (week_rect, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
+            for (i, symbol) in weekday.iter().enumerate() {
+                let cx = row_x + i as f32 * (cell + CELL_GAP) + cell / 2.0;
+                ui.painter().text(pos2(cx, week_rect.center().y), Align2::CENTER_CENTER, *symbol, crate::theme::semibold(11.0), t.text_dim);
+            }
+            ui.add_space(6.0);
+
+            // Day grid
+            let leading = first.weekday().num_days_from_sunday() as usize;
+            let days = days_in_month(year, month_no);
+            let rows = (leading + days as usize).div_ceil(7);
+            let (grid_rect, _) = ui.allocate_exact_size(vec2(width, rows as f32 * cell + rows.saturating_sub(1) as f32 * CELL_GAP), Sense::hover());
+
+            for idx in 0..rows * 7 {
+                let day = idx as i64 - leading as i64 + 1;
+                if day < 1 || day > days as i64 {
+                    continue;
+                }
+                let Some(date) = NaiveDate::from_ymd_opt(year, month_no, day as u32) else { continue };
+                let rect = Rect::from_min_size(
+                    pos2(row_x + (idx % 7) as f32 * (cell + CELL_GAP), grid_rect.top() + (idx / 7) as f32 * (cell + CELL_GAP)),
+                    Vec2::splat(cell),
+                );
+                let files = data.days.get(&date);
+                draw_day(ui, rect, date, files, data, app, state, &t, &mut action);
+            }
         }
-        let Some(date) = NaiveDate::from_ymd_opt(year, month_no, day as u32) else { continue };
-        let rect =
-            Rect::from_min_size(pos2(row_x + (idx % 7) as f32 * (cell + CELL_GAP), grid_rect.top() + (idx / 7) as f32 * (cell + CELL_GAP)), Vec2::splat(cell));
-        let files = data.days.get(&date);
-        draw_day(ui, rect, date, files, data, app, state, &t, &mut action);
     }
 
     ui.add_space(18.0);
     if !ui.input(|i| i.pointer.primary_down()) {
         state.press = None;
     }
-    draw_strip(app, ui, state, &t, &mut action);
+    draw_strip(app, ui, state, &t, &mut action, data.folder.is_none());
     action
 }
 
@@ -352,7 +458,8 @@ fn draw_day(
         let resp = ui.interact(rect, ui.scope_id().with(("home_day", date)), Sense::click());
         let label = day_caption(crate::i18n::current().code(), date);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-        let resp = resp.on_hover_text(&label).on_hover_cursor(CursorIcon::PointingHand);
+        let tip = if files.len() > 1 { format!("{label} · {} · {}", files.len(), tl!("Click to expand")) } else { label.clone() };
+        let resp = resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand);
         if !resp.hovered() && !is_today && !selected {
             painter.rect_stroke(rect, CELL_RADIUS, Stroke::new(1.0, cell_border_color(t)), StrokeKind::Inside);
         }
@@ -367,7 +474,7 @@ fn draw_day(
         }
 
         match gesture(ui, state, &resp) {
-            Some(Gesture::Long) => open_preview(ui, state, files.clone(), 0, label),
+            Some(Gesture::Long) => open_preview(ui, state, files.clone(), 0, label, data.folder.is_none()),
             Some(Gesture::Click) => {
                 if files.len() == 1 {
                     *action = Some(RecentAction::Open(files[0].clone()));
@@ -378,7 +485,7 @@ fn draw_day(
             }
             None => {}
         }
-        day_context_menu(&resp, files, action);
+        day_context_menu(&resp, files, action, data.folder.is_none());
     } else {
         paint_day_number(&painter, rect, &day, false, t);
         if is_today {
@@ -389,7 +496,10 @@ fn draw_day(
     }
 }
 
-fn day_context_menu(resp: &Response, files: &[String], action: &mut Option<RecentAction>) {
+fn day_context_menu(resp: &Response, files: &[String], action: &mut Option<RecentAction>, removable: bool) {
+    if !removable {
+        return;
+    }
     let path = files[0].clone();
     resp.context_menu(|ui| {
         if ui.button(tl!("Remove from Recent")).clicked() {
@@ -403,7 +513,10 @@ fn day_context_menu(resp: &Response, files: &[String], action: &mut Option<Recen
     });
 }
 
-fn recent_context_menu(resp: &Response, path: &str, action: &mut Option<RecentAction>) {
+fn recent_context_menu(resp: &Response, path: &str, action: &mut Option<RecentAction>, removable: bool) {
+    if !removable {
+        return;
+    }
     let path = path.to_string();
     resp.context_menu(|ui| {
         if ui.button(tl!("Remove from Recent")).clicked() {
@@ -463,9 +576,9 @@ fn gesture(ui: &Ui, state: &mut State, resp: &Response) -> Option<Gesture> {
     None
 }
 
-fn open_preview(ui: &Ui, state: &mut State, paths: Vec<String>, index: usize, caption: String) {
+fn open_preview(ui: &Ui, state: &mut State, paths: Vec<String>, index: usize, caption: String, removable: bool) {
     state.suppress_click_until = ui.input(|i| i.time) + CLICK_GUARD_SECONDS;
-    state.preview = Some(Preview::new(paths, index, caption));
+    state.preview = Some(Preview::new(paths, index, caption, removable));
     state.strip = None;
     state.press = None;
 }
@@ -541,16 +654,16 @@ fn paint_stack(ui: &mut Ui, rect: Rect, thumb: Option<&TextureHandle>, count: us
         painter.line_segment([pos2(band.left(), rect.top()), pos2(band.left(), rect.bottom())], Stroke::new(1.0, Color32::from_black_alpha(70)));
         x += w;
     }
-    if count > 2 {
+    if count > 1 {
+        // C3's day stack carries an explicit expand affordance: the count plus a chevron.
         let label = count.to_string();
         let galley = painter.layout_no_wrap(label.clone(), crate::theme::semibold(10.0), Color32::WHITE);
-        let pad = vec2(4.0, 1.5);
-        let bg = Rect::from_min_size(
-            pos2(rect.right() - galley.size().x - pad.x * 2.0 - 5.0, rect.bottom() - galley.size().y - pad.y * 2.0 - 5.0),
-            galley.size() + pad * 2.0,
-        );
+        let pill_w = galley.size().x + 24.0;
+        let bg = Rect::from_min_size(pos2(rect.right() - pill_w - 5.0, rect.bottom() - galley.size().y - 9.0), vec2(pill_w, galley.size().y + 6.0));
         painter.rect_filled(bg, bg.height() / 2.0, Color32::from_black_alpha(180));
-        painter.galley(bg.min + pad, galley, Color32::WHITE);
+        painter.galley(pos2(bg.left() + 5.0, bg.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
+        let chevron = Rect::from_center_size(pos2(bg.right() - 8.0, bg.center().y), vec2(10.0, 10.0));
+        icons::paint(ui, chevron, "chevron-down", 8.0, Color32::WHITE);
     }
 }
 
@@ -598,7 +711,7 @@ fn month_title(code: &str, year: i32, month: u32) -> String {
     if code.starts_with("zh") || code.starts_with("ja") { format!("{year}年{month}月") } else { format!("{} {year}", EN_MONTHS[(month - 1) as usize]) }
 }
 
-fn day_caption(code: &str, date: NaiveDate) -> String {
+pub(crate) fn day_caption(code: &str, date: NaiveDate) -> String {
     if code.starts_with("zh") || code.starts_with("ja") {
         format!("{}年{}月{}日", date.year(), date.month(), date.day())
     } else {
@@ -608,7 +721,43 @@ fn day_caption(code: &str, date: NaiveDate) -> String {
 
 // ── Floating day strip ───────────────────────────────────────────────────────────────────
 
-fn draw_strip(app: &PhotocraftApp, ui: &mut Ui, state: &mut State, t: &Tokens, action: &mut Option<RecentAction>) {
+/// C3's placement rule for the day strip: a cell near the left edge grows rightwards from
+/// the cell, a cell near the right edge grows leftwards, and a cell with room on both sides
+/// stays centred under it. In every case the panel stays `STRIP_EDGE_INSET` inside the
+/// viewport, so neither the card nor its shadow touches the frame.
+fn strip_panel_rect(view: Rect, anchor: Rect, count: usize) -> Rect {
+    let visible = count.clamp(1, STRIP_VISIBLE_ITEMS);
+    let panel_w = (visible as f32 * STRIP_ITEM_W + visible.saturating_sub(1) as f32 * STRIP_ITEM_GAP + STRIP_PADDING_X * 2.0)
+        .min((view.width() - STRIP_EDGE_INSET * 2.0).max(1.0));
+    let panel_h = STRIP_HEIGHT.min((view.height() - STRIP_EDGE_INSET * 2.0).max(1.0));
+
+    let centered = anchor.center().x - panel_w / 2.0;
+    let left_zone = view.left() + STRIP_EDGE_INSET + panel_w / 2.0;
+    let right_zone = view.right() - STRIP_EDGE_INSET - panel_w / 2.0;
+    let preferred_left = if anchor.center().x < left_zone {
+        // The cell is in the left edge zone: expand right from its left side.
+        anchor.left()
+    } else if anchor.center().x > right_zone {
+        // The cell is in the right edge zone: expand left from its right side.
+        anchor.right() - panel_w
+    } else {
+        centered
+    };
+    let min_left = view.left() + STRIP_EDGE_INSET;
+    let max_left = (view.right() - STRIP_EDGE_INSET - panel_w).max(min_left);
+    let x = preferred_left.clamp(min_left, max_left);
+
+    let min_top = view.top() + STRIP_EDGE_INSET;
+    let max_top = (view.bottom() - STRIP_EDGE_INSET - panel_h).max(min_top);
+    let below = anchor.bottom() + STRIP_ANCHOR_GAP;
+    let above = anchor.top() - STRIP_ANCHOR_GAP - panel_h;
+    let preferred_top = if below + panel_h <= view.bottom() - STRIP_EDGE_INSET { below } else { above };
+    let y = preferred_top.clamp(min_top, max_top);
+
+    Rect::from_min_size(pos2(x, y), vec2(panel_w, panel_h))
+}
+
+fn draw_strip(app: &PhotocraftApp, ui: &mut Ui, state: &mut State, t: &Tokens, action: &mut Option<RecentAction>, removable: bool) {
     if state.preview.is_some() {
         state.strip = None;
         return;
@@ -621,15 +770,7 @@ fn draw_strip(app: &PhotocraftApp, ui: &mut Ui, state: &mut State, t: &Tokens, a
         return;
     }
 
-    let n = strip.entries.len().max(1);
-    let item_w = 92.0;
-    let panel_w = (n as f32 * item_w + (n as f32 - 1.0) * 8.0 + 20.0).min(view.width() - 16.0);
-    let panel_h = 148.0;
-    let x = (strip.anchor.center().x - panel_w / 2.0).clamp(view.left() + 8.0, (view.right() - panel_w - 8.0).max(view.left() + 8.0));
-    let mut y = strip.anchor.bottom() + 8.0;
-    if y + panel_h > view.bottom() - 8.0 {
-        y = (strip.anchor.top() - panel_h - 8.0).max(view.top() + 8.0);
-    }
+    let panel_rect = strip_panel_rect(view, strip.anchor, strip.entries.len());
 
     let mut close = false;
     let mut open: Option<String> = None;
@@ -638,7 +779,7 @@ fn draw_strip(app: &PhotocraftApp, ui: &mut Ui, state: &mut State, t: &Tokens, a
     // Clicking anywhere outside the strip closes it without reaching the calendar below.
     egui::Area::new(Id::unique("home_day_strip_backdrop")).order(egui::Order::Middle).fixed_pos(view.min).show(&ctx, |ui| {
         let (rect, resp) = ui.allocate_exact_size(view.size(), Sense::click());
-        if resp.clicked() && !Rect::from_min_size(pos2(x, y), vec2(panel_w, panel_h)).contains(resp.interact_pointer_pos().unwrap_or(rect.min)) {
+        if resp.clicked() && !panel_rect.contains(resp.interact_pointer_pos().unwrap_or(rect.min)) {
             close = true;
         }
     });
@@ -647,7 +788,6 @@ fn draw_strip(app: &PhotocraftApp, ui: &mut Ui, state: &mut State, t: &Tokens, a
         return;
     }
 
-    let panel_rect = Rect::from_min_size(pos2(x, y), vec2(panel_w, panel_h));
     egui::Area::new(Id::unique("home_day_strip")).order(egui::Order::Foreground).fixed_pos(panel_rect.min).show(&ctx, |ui| {
         ui.set_min_size(panel_rect.size());
         let painter = ui.painter().clone();
@@ -656,10 +796,10 @@ fn draw_strip(app: &PhotocraftApp, ui: &mut Ui, state: &mut State, t: &Tokens, a
         painter.rect_stroke(panel_rect, 12.0, Stroke::new(1.0, t.card_border), StrokeKind::Inside);
 
         let header = day_caption(crate::i18n::current().code(), strip.date);
-        painter.text(pos2(panel_rect.left() + 10.0, panel_rect.top() + 14.0), Align2::LEFT_TOP, &header, crate::theme::semibold(11.5), t.text_dim);
+        painter.text(pos2(panel_rect.left() + STRIP_PADDING_X, panel_rect.top() + 14.0), Align2::LEFT_TOP, &header, crate::theme::semibold(11.5), t.text_dim);
         let count = strip.entries.len();
         painter.text(
-            pos2(panel_rect.left() + 10.0 + 150.0, panel_rect.top() + 14.0),
+            pos2(panel_rect.left() + STRIP_PADDING_X + 150.0, panel_rect.top() + 14.0),
             Align2::LEFT_TOP,
             count.to_string(),
             FontId::proportional(11.0),
@@ -675,19 +815,19 @@ fn draw_strip(app: &PhotocraftApp, ui: &mut Ui, state: &mut State, t: &Tokens, a
         }
 
         let items_top = panel_rect.top() + 30.0;
-        let mut xx = panel_rect.left() + 10.0;
-        for (i, path) in strip.entries.iter().enumerate().take(8) {
-            let item = Rect::from_min_size(pos2(xx, items_top), vec2(item_w, 108.0));
-            if item.right() > panel_rect.right() - 8.0 {
+        let mut xx = panel_rect.left() + STRIP_PADDING_X;
+        for (i, path) in strip.entries.iter().enumerate().take(STRIP_VISIBLE_ITEMS) {
+            let item = Rect::from_min_size(pos2(xx, items_top), vec2(STRIP_ITEM_W, 108.0));
+            if item.right() > panel_rect.right() - STRIP_PADDING_X {
                 break;
             }
             let painter = ui.painter().clone();
-            painter.rect_filled(Rect::from_min_size(item.min, vec2(item_w, 82.0)), 8.0, t.field);
+            painter.rect_filled(Rect::from_min_size(item.min, vec2(STRIP_ITEM_W, 82.0)), 8.0, t.field);
             let thumb = home_recent_ui::get_or_load_thumbnail(app, ui.ctx(), path);
-            paint_cover(ui, Rect::from_min_size(item.min, vec2(item_w, 82.0)), thumb.as_ref(), t);
+            paint_cover(ui, Rect::from_min_size(item.min, vec2(STRIP_ITEM_W, 82.0)), thumb.as_ref(), t);
 
             let name = crate::file_open::display_name(path);
-            let galley = crate::tab_strip::elided(ui, &name, FontId::proportional(10.5), t.text, item_w);
+            let galley = crate::tab_strip::elided(ui, &name, FontId::proportional(10.5), t.text, STRIP_ITEM_W);
             ui.painter().galley(pos2(item.left(), item.top() + 86.0), galley, t.text);
 
             let resp = ui.interact(item, ui.scope_id().with(("strip_item", i)), Sense::click());
@@ -698,8 +838,8 @@ fn draw_strip(app: &PhotocraftApp, ui: &mut Ui, state: &mut State, t: &Tokens, a
                 Some(Gesture::Click) => open = Some(path.clone()),
                 None => {}
             }
-            recent_context_menu(&resp, path, action);
-            xx += item_w + 8.0;
+            recent_context_menu(&resp, path, action, removable);
+            xx += STRIP_ITEM_W + STRIP_ITEM_GAP;
         }
     });
 
@@ -710,7 +850,7 @@ fn draw_strip(app: &PhotocraftApp, ui: &mut Ui, state: &mut State, t: &Tokens, a
         return;
     }
     if let Some(i) = preview {
-        open_preview(ui, state, strip.entries.clone(), i, day_caption(crate::i18n::current().code(), strip.date));
+        open_preview(ui, state, strip.entries.clone(), i, day_caption(crate::i18n::current().code(), strip.date), removable);
         state.press = None;
         return;
     }
@@ -729,6 +869,8 @@ pub(crate) struct Preview {
     paths: Vec<String>,
     index: usize,
     caption: String,
+    /// Recent previews keep the Remove/Clear menu; folder previews do not.
+    removable: bool,
     textures: std::collections::HashMap<String, PreviewTexture>,
     /// Disk keys are stat'ed once per preview session, not once per frame.
     keys: std::collections::HashMap<String, PreviewKey>,
@@ -761,12 +903,13 @@ struct PendingResult {
 }
 
 impl Preview {
-    fn new(paths: Vec<String>, index: usize, caption: String) -> Self {
+    fn new(paths: Vec<String>, index: usize, caption: String, removable: bool) -> Self {
         let index = index.min(paths.len().saturating_sub(1));
         Self {
             paths,
             index,
             caption,
+            removable,
             textures: std::collections::HashMap::new(),
             keys: std::collections::HashMap::new(),
             failed: std::collections::HashMap::new(),
@@ -906,6 +1049,7 @@ pub(crate) fn show_preview(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let index = preview.index;
     let total = preview.paths.len();
     let caption = preview.caption.clone();
+    let removable = preview.removable;
     let file_name = crate::file_open::display_name(&path);
 
     if !close {
@@ -936,16 +1080,18 @@ pub(crate) fn show_preview(app: &mut PhotocraftApp, ctx: &egui::Context) {
             if image_resp.clicked() {
                 open = true;
             }
-            image_resp.context_menu(|ui| {
-                if ui.button(tl!("Remove from Recent")).clicked() {
-                    remove = true;
-                    ui.close();
-                }
-                if ui.button(tl!("Clear Recent Files")).clicked() {
-                    clear = true;
-                    ui.close();
-                }
-            });
+            if removable {
+                image_resp.context_menu(|ui| {
+                    if ui.button(tl!("Remove from Recent")).clicked() {
+                        remove = true;
+                        ui.close();
+                    }
+                    if ui.button(tl!("Clear Recent Files")).clicked() {
+                        clear = true;
+                        ui.close();
+                    }
+                });
+            }
 
             if total > 1 {
                 for side in [-1i32, 1] {
@@ -1068,6 +1214,37 @@ mod tests {
     }
 
     #[test]
+    fn day_strip_grows_inward_and_avoids_both_horizontal_edges() {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0));
+
+        let left_anchor = Rect::from_min_size(pos2(4.0, 120.0), vec2(80.0, 80.0));
+        let left = strip_panel_rect(view, left_anchor, 3);
+        assert_eq!(left.left(), STRIP_EDGE_INSET, "a left-column cell expands right from the inset");
+        assert_eq!(left.top(), left_anchor.bottom() + STRIP_ANCHOR_GAP);
+        assert!(left.right() <= view.right() - STRIP_EDGE_INSET);
+
+        let right_anchor = Rect::from_min_size(pos2(916.0, 120.0), vec2(80.0, 80.0));
+        let right = strip_panel_rect(view, right_anchor, 3);
+        assert_eq!(right.right(), view.right() - STRIP_EDGE_INSET, "a right-column cell expands left from the inset");
+        assert!(right.left() >= view.left() + STRIP_EDGE_INSET);
+
+        let middle_anchor = Rect::from_min_size(pos2(460.0, 120.0), vec2(80.0, 80.0));
+        let middle = strip_panel_rect(view, middle_anchor, 3);
+        assert!((middle.center().x - middle_anchor.center().x).abs() < 0.01, "a middle cell stays centred");
+    }
+
+    #[test]
+    fn day_strip_clamps_an_oversized_panel_inside_a_narrow_window() {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 500.0));
+        let anchor = Rect::from_min_size(pos2(220.0, 300.0), vec2(60.0, 60.0));
+        let panel = strip_panel_rect(view, anchor, 20);
+        assert_eq!(panel.left(), STRIP_EDGE_INSET);
+        assert_eq!(panel.right(), view.right() - STRIP_EDGE_INSET);
+        assert_eq!(panel.width(), view.width() - STRIP_EDGE_INSET * 2.0);
+        assert_eq!(panel.top(), anchor.top() - STRIP_ANCHOR_GAP - STRIP_HEIGHT, "the panel flips above when it cannot fit below");
+    }
+
+    #[test]
     fn recent_files_group_by_modified_day() {
         let dir = std::env::temp_dir().join(format!("photocraft-home-calendar-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -1082,7 +1259,7 @@ mod tests {
 
         let recent = vec![now.to_string_lossy().into_owned(), old.to_string_lossy().into_owned()];
         let today = Local::now().date_naive();
-        let data = CalendarData::build(&recent, today);
+        let data = CalendarData::build(&recent, today, None);
         assert!(data.days.get(&today).is_some_and(|v| v.iter().any(|p| p.ends_with("today.png"))));
         let older = data.days.keys().next().copied().unwrap();
         assert!(older < today);
@@ -1091,6 +1268,50 @@ mod tests {
         let _ = std::fs::remove_file(&old);
         let _ = std::fs::remove_file(&now);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn folder_scan_keeps_artwork_and_skips_other_files() {
+        let dir = std::env::temp_dir().join(format!("photocraft-calendar-folder-{}", std::process::id()));
+        let nested = dir.join("sub");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(dir.join("a.png"), b"not really a png").unwrap();
+        std::fs::write(dir.join("b.txt"), b"not artwork").unwrap();
+        std::fs::write(dir.join("layered.psd"), b"not really a psd").unwrap();
+        std::fs::write(nested.join("nested.jpg"), b"not really a jpg").unwrap();
+
+        let files = scan_folder(&dir.to_string_lossy());
+        assert_eq!(files.len(), 2, "PNG and PSD are artwork; TXT and subfolders are not");
+        assert!(files.iter().any(|path| path.ends_with("a.png")));
+        assert!(files.iter().any(|path| path.ends_with("layered.psd")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_source_replaces_recent_files_and_clears_back() {
+        let dir = std::env::temp_dir().join(format!("photocraft-calendar-source-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("one.png"), b"not really a png").unwrap();
+        std::fs::write(dir.join("two.psd"), b"not really a psd").unwrap();
+
+        let folder = dir.to_string_lossy().into_owned();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.edit_prefs(|prefs| prefs.interface.home_calendar_folder = folder.clone());
+        let data = refresh(&mut app);
+        assert_eq!(data.folder.as_deref(), Some(folder.as_str()));
+        assert_eq!(data.paths.len(), 2, "the folder replaces the empty Recent list");
+        assert_eq!(data.recent.len(), 2);
+
+        app.session.edit_prefs(|prefs| prefs.interface.home_calendar_folder.clear());
+        let data = refresh(&mut app);
+        assert!(data.folder.is_none(), "clearing the folder returns to Recent");
+        assert!(data.paths.is_empty());
+        assert_eq!(data.empty_message(), tl!("No recent files"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1137,7 +1358,7 @@ mod tests {
     fn long_preview_draws_over_the_home_screen() {
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
         let path = "/tmp/photocraft-home-preview/large.png";
-        app.home_calendar.preview = Some(Preview::new(vec![path.to_owned()], 0, day_caption("en", NaiveDate::from_ymd_opt(2026, 12, 3).unwrap())));
+        app.home_calendar.preview = Some(Preview::new(vec![path.to_owned()], 0, day_caption("en", NaiveDate::from_ymd_opt(2026, 12, 3).unwrap()), true));
 
         let mut h = egui_kittest::Harness::builder().with_size(vec2(900.0, 760.0)).build_ui_state(
             |ui, (app, ready): &mut (PhotocraftApp, bool)| {
@@ -1161,7 +1382,7 @@ mod tests {
     #[ignore = "writes a screenshot for visual inspection"]
     fn render_calendar_for_visual_inspection() {
         let (mut app, dir) = visual_sample_app("calendar");
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(1100.0, 820.0)).build_ui_state(
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1100.0, 2400.0)).build_ui_state(
             |ui, (app, ready): &mut (PhotocraftApp, bool)| {
                 if *ready {
                     visual_home(app, ui);
@@ -1184,7 +1405,7 @@ mod tests {
     fn render_long_press_preview_for_visual_inspection() {
         let (mut app, dir) = visual_sample_app("preview");
         let paths = app.ui.recent_files.clone();
-        app.home_calendar.preview = Some(Preview::new(paths, 0, day_caption(crate::i18n::current().code(), Local::now().date_naive())));
+        app.home_calendar.preview = Some(Preview::new(paths, 0, day_caption(crate::i18n::current().code(), Local::now().date_naive()), true));
         let mut h = egui_kittest::Harness::builder().with_size(vec2(1100.0, 820.0)).build_ui_state(
             |ui, (app, ready): &mut (PhotocraftApp, bool)| {
                 if *ready {
@@ -1210,9 +1431,7 @@ mod tests {
         let recent: Vec<String> = app.ui.recent_files.clone();
         let data = refresh(app);
         let area = ui.available_rect_before_wrap();
-        let rail_rect = Rect::from_min_size(pos2(area.left() + 36.0, area.top() + 54.0), vec2(170.0, (area.height() - 108.0).max(100.0)));
-        let content = Rect::from_min_max(pos2(rail_rect.right() + 36.0, area.top() + 54.0), pos2(area.right() - 36.0, area.bottom() - 16.0));
-        let _ = ui.scope_builder(egui::UiBuilder::new().max_rect(rail_rect), |ui| rail(app, ui, rail_rect.width(), data.as_ref()));
+        let content = Rect::from_min_max(pos2(area.left() + 36.0, area.top() + 54.0), pos2(area.right() - 36.0, area.bottom() - 16.0));
         let _ = ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 crate::home_recent_ui::show_home_recent(app, ui, &recent, content.width(), data.as_ref());
@@ -1228,19 +1447,24 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let today = Local::now().date_naive();
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
-        let days: &[u32] = &[1, 3, 5, 8, 12, 18, 25];
-        let mut entries: Vec<(u32, std::path::PathBuf)> = Vec::new();
-        for (i, day) in days.iter().enumerate() {
-            let date = NaiveDate::from_ymd_opt(today.year(), today.month(), *day).expect("a day in this month");
-            let copies = if Some(*day) == Some(today.day()) { 3 } else { 1 };
-            for copy in 0..copies {
-                let path = dir.join(format!("{tag}-{day:02}-{copy}.png"));
-                write_gradient_png(&path, (i as u8).wrapping_mul(29).wrapping_add(copy as u8 * 11));
-                let noon = date.and_hms_opt(12, 0, 0).expect("noon");
-                let stamp = Local.from_local_datetime(&noon).single().expect("local noon");
-                let file = std::fs::File::options().write(true).open(&path).unwrap();
-                file.set_times(std::fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(stamp.timestamp() as u64))).unwrap();
-                entries.push((*day, path));
+        // Current month plus the two before it, so the continuous month feed has >1 section.
+        let month_groups: &[(u32, &[u32])] = &[(0, &[1, 3, 5, 6, 8, 12, 18, 25]), (1, &[2, 9, 16, 23]), (2, &[4, 14])];
+        let mut entries: Vec<(NaiveDate, std::path::PathBuf)> = Vec::new();
+        for (group, (months_back, days)) in month_groups.iter().enumerate() {
+            let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).expect("the first of this month");
+            let month = first.checked_sub_months(chrono::Months::new(*months_back)).expect("an earlier month");
+            for (i, day) in days.iter().enumerate() {
+                let date = month.with_day(*day).expect("a day in this month");
+                let copies = if *months_back == 0 && Some(*day) == Some(today.day()) { 3 } else { 1 };
+                for copy in 0..copies {
+                    let path = dir.join(format!("{tag}-{}-{day:02}-{copy}.png", month.format("%Y%m")));
+                    write_gradient_png(&path, (group as u8 * 31).wrapping_add(i as u8 * 17).wrapping_add(copy as u8 * 11));
+                    let noon = date.and_hms_opt(12, 0, 0).expect("noon");
+                    let stamp = Local.from_local_datetime(&noon).single().expect("local noon");
+                    let file = std::fs::File::options().write(true).open(&path).unwrap();
+                    file.set_times(std::fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(stamp.timestamp() as u64))).unwrap();
+                    entries.push((date, path));
+                }
             }
         }
         entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));

@@ -353,6 +353,10 @@ pub struct Interface {
     /// List recent files on the Home screen (the empty workspace). Off hides the list; the
     /// recent files themselves are kept and File > Open Recent still shows them.
     pub show_home_recent_files: bool,
+    /// Folder whose images fill the Home calendar instead of Recent files. Empty keeps the
+    /// Recent list. The path is stored as the user chose it; a missing folder shows no files
+    /// until it is changed or cleared.
+    pub home_calendar_folder: String,
     /// Document border in standard screen mode.
     pub canvas_border: CanvasBorder,
     pub ui_scale: UiScale,
@@ -400,6 +404,7 @@ impl Default for Interface {
             canvas_custom_color: "#282828".into(),
             show_canvas_dots: true,
             show_home_recent_files: true,
+            home_calendar_folder: String::new(),
             canvas_border: CanvasBorder::DropShadow,
             ui_scale: UiScale::Auto,
             language: "auto".into(),
@@ -1555,7 +1560,9 @@ impl Preferences {
         // object, whose keys are stored under `tools`. Folding it back first keeps a mirrored
         // setting the page just changed (`tablet.optimization`) from being shadowed by the stale
         // `tools` copy the same tree also carries.
-        if path.is_empty() && let Some(page) = root.get("tablet").and_then(Value::as_object).cloned() {
+        if path.is_empty()
+            && let Some(page) = root.get("tablet").and_then(Value::as_object).cloned()
+        {
             for (key, value) in page {
                 if let Some(target) = tablet_storage_path(&key) {
                     set_path(&mut root, target, value)?;

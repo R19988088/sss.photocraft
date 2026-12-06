@@ -3276,6 +3276,11 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	On your computer	在您的计算机上
 	New file	新建文件
 	Learn	学习
+	Folder	文件夹
+	Choose folder…	选择文件夹…
+	Choose a folder to show in the calendar	选择要在日历中显示的文件夹
+	No files in this folder	此文件夹中没有可显示的文件
+	Clear folder	清除文件夹
 	No recent files	没有最近使用的文件
 	Website	网站
 
@@ -3661,3 +3666,10 @@ mixerBrush	Wet, Heavy Mix	潮湿，深混合
 mixerBrush	Very Wet	非常潮湿
 mixerBrush	Very Wet, Light Mix	非常潮湿，浅混合
 mixerBrush	Very Wet, Heavy Mix	非常潮湿，深混合
+	Choose directory	选择目录
+	Choose a directory to show in the calendar	选择要显示在日历中的目录
+	Search title, date or format	搜索标题、日期或格式
+	All formats	所有格式
+	Results	结果
+	No matching files	没有匹配的文件
+	Click to expand	点击展开

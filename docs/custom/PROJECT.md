@@ -634,3 +634,25 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
   菜单两组、`ui.set colorPanel` 认 `colorWheel` 与 `hsbStrip/labStrip`、拒收已删面）；
   `color_tab_theme_tests` 改按控件 rect 取点。与 stash 基线比没有新红（基线 49 红 → 现 46 红，少的三条是
   本轮顺手修好的；剩下的既有红与本轮无关：测试机缺中文字体、dock/浮窗主题等）。
+## 13. 自研改动：首页日历连续月历、搜索与目录（2026-12-06）
+
+用户口径：日历改为上下滚动当年所有有作品的月份，不再点左侧时间线切换；去掉顶部
+「01 PhotoCraft」大标题、分隔线和整行目录条；顶部加标题/日期/格式搜索；右侧放目录入口，
+没有导入目录时写「选择目录」；同一天多图沿用 C3 的堆叠，并给出可见的展开动作。
+
+- `canvas/start_screen.rs`：顶部改为固定工具栏（搜索框、格式下拉、日历/列表切换、右侧目录
+  按钮），内容区单独滚动，搜索栏不会随月历滚走；宽/窄布局共用同一工具栏。
+- `home_recent_calendar.rs`：删除左侧年/月时间线与 `State.month`；`show_calendar` 按年份倒序、
+  月份倒序连续绘制所有含作品的月份，滚动即浏览。日期格子多图时在右下角画「数量 + ⌄」胶囊，
+  点击格子仍打开当天日条。
+- `home_recent_ui.rs`：新增 `view_toggle` 工具栏切换；搜索支持标题、日期（`YYYY-MM-DD`、
+  `YYYY/MM/DD`、`YYYY年M月D日`、`M月D日`、`YYYY-MM`）、扩展名与格式名。格式菜单列出所有
+  可读 codec，以及 PSD/PSB、PCRAFT、ORA、SSSP、RAW 家族；激活搜索时日历换成结果列表
+  （缩略图 + 文件名 + 日期 + 格式）。
+- `folder_source` 空状态文案改为 `Choose directory`（中文「选择目录」），右侧工具栏复用。
+- 日期浮窗：多图日格必须单击才展开；按 C3 的左右边缘避让，左列向右展开、右列向左展开、
+  中间列居中，面板与窗口左右各留 16px（连同 6px 阴影也不会贴边）；下方放不下时翻到日格上方。
+  浮层最多显示 8 张缩略图，点图打开文件，长按进入大图预览，点外部或 Esc 关闭。
+- 测试：`home_recent` 37 passed / 2 ignored；`start_screen` 4 passed；新增搜索、格式列表与
+  工具栏可见性测试。`dist/photocraft-0.24.0-windows-x64-home-redesign.exe` 为并行
+  codegen-units=8 的快速验证包（155 MB，静态 CRT），最终出包仍按标准 release 重编。

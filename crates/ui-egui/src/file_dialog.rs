@@ -132,6 +132,16 @@ impl PhotocraftApp {
     /// `then` receives the selected path when the dialog is answered.
     pub(crate) fn ask_folder(&mut self, then: impl FnOnce(&mut Self, String) -> Result<Value, String> + 'static) -> Result<Value, String> {
         let initial_dir = last_used_dir(&self.ui.recent_files);
+        self.ask_folder_from(initial_dir, then)
+    }
+
+    /// Like [`Self::ask_folder`], but starts in `initial_dir` when it is set (the Home calendar
+    /// starts in the folder it already shows). `None` falls back to the recent file's folder.
+    pub(crate) fn ask_folder_from(
+        &mut self,
+        initial_dir: Option<String>,
+        then: impl FnOnce(&mut Self, String) -> Result<Value, String> + 'static,
+    ) -> Result<Value, String> {
         self.ask_file(FileDialogRequest::Folder { initial_dir }, move |app, answer| match answer {
             FileDialogAnswer::FolderTo(path) => then(app, path),
             _ => Err(UNEXPECTED.into()),

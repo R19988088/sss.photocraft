@@ -456,6 +456,17 @@ fn ask_folder_uses_the_async_dialog_and_returns_the_selected_path() {
 }
 
 #[test]
+fn ask_folder_from_starts_in_the_given_folder() {
+    let (mut app, open, _) = app();
+    let ctx = egui::Context::default();
+    app.ui.recent_files = vec!["/pics/cat.psd".into()];
+
+    assert_eq!(app.ask_folder_from(Some("/art/2026".into()), |_, _| Ok(Value::Null)).unwrap(), json!({"fileDialog": "folder"}));
+    app.poll_file_dialog(&ctx, None);
+    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Folder { initial_dir: Some(dir) }, _)] if dir == "/art/2026"));
+}
+
+#[test]
 fn filtered_picker_requests_only_the_given_extensions() {
     let (mut app, open, _) = app();
     app.pick_file_bytes_filtered(&["cube", "3dl", "look"], |_, _, _| Ok(Value::Null)).unwrap();

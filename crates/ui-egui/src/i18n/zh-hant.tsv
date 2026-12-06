@@ -3223,6 +3223,11 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	On your computer	在您的電腦上
 	New file	新增檔案
 	Learn	學習
+	Folder	資料夾
+	Choose folder…	選擇資料夾…
+	Choose a folder to show in the calendar	選擇要在日曆中顯示的資料夾
+	No files in this folder	此資料夾中沒有可顯示的檔案
+	Clear folder	清除資料夾
 	No recent files	沒有最近使用的檔案
 	Website	網站
 
@@ -3548,3 +3553,10 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Liquify closed: the document changed. Open Liquify again to start over.	液化已關閉：檔案已變更。請重新打開液化再操作。
 	Preferences can't be saved	偏好設定無法保存
 	The recovered document is no longer open	恢復的檔案已不再打開
+	Choose directory	選擇目錄
+	Choose a directory to show in the calendar	選擇要顯示在日曆中的目錄
+	Search title, date or format	搜尋標題、日期或格式
+	All formats	所有格式
+	Results	結果
+	No matching files	沒有符合的檔案
+	Click to expand	點擊展開
