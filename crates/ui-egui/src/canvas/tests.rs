@@ -1719,8 +1719,9 @@ fn home_recent_entries_can_be_removed() {
     };
     assert_eq!(listed(&h), ["a.png", "b.psd", "c.tif"]);
     // Calendar mode is the default and has no per-cell ×; its right-click menu is the
-    // remove affordance. The list view keeps the × path, so exercise it here.
-    h.get_by_label("List view").click();
+    // remove affordance. The list view keeps the × path, so exercise it here by switching
+    // the state directly (the toolbar no longer exposes a Calendar/List toggle).
+    h.state_mut().0.ui.chrome.home_recent_view = crate::chrome_ui::HomeRecentView::List;
     h.run_steps(2);
     assert!(h.query_by_label("Remove b.psd from Recent").is_none(), "the × shows on the hovered row only");
 

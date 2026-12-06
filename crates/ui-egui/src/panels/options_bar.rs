@@ -682,11 +682,9 @@ fn selection_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
                 if icons::button(ui, "ban", 26.0, false, tl!("Cancel current crop operation  (Esc)")).clicked() {
                     crate::crop_ui::dismiss(app);
                 }
-                // Resets the box to its first frame; nothing to reset until it is changed.
-                let changed = crate::crop_ui::modified(app);
-                if ui.add_enabled_ui(changed, |ui| icons::button(ui, "undo-2", 26.0, false, tl!("Reset"))).inner.clicked() {
-                    crate::crop_ui::reset(app);
-                }
+                // No Reset button here: moving the crop frame must not put a second undo entry
+                // beside Commit and Cancel. `crop_ui::reset` stays available to commands and
+                // tests; only its options-bar button is hidden.
             });
         }
         // Every theme gets the font, style and size controls (#1387), as with Auto-Select (#1275).

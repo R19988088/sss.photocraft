@@ -1,9 +1,10 @@
 //! Home screen calendar mode for Recent files, after C3's bookshelf calendar.
 //!
 //! C3 lays its bookshelf out as a calendar: a seven-column month grid whose cells hold the
-//! artwork worked on that day, a "recently modified" row above it, and a year/month timeline
-//! rail on the left that jumps between months. Long-pressing a cell opens the artwork as a
-//! large preview. PhotoCraft keeps its own right-click menu instead of C3's card menu.
+//! artwork worked on that day, a "recently modified" row above it, and C3's fixed 58 pt
+//! year/month rail on the left. PhotoCraft scrolls through all months of the displayed year;
+//! the rail stays put and has no click-to-jump targets. Long-pressing a cell opens the artwork
+//! as a large preview. PhotoCraft keeps its own right-click menu instead of C3's card menu.
 //!
 //! The calendar groups the Recent list by each file's local modification date. Grouping and
 //! the month index are rebuilt only when the list changes (and at most once a minute, or when
@@ -26,8 +27,13 @@ use crate::home_recent_ui::{self, RecentAction};
 use crate::theme::Tokens;
 use crate::{PhotocraftApp, icons};
 
+/// C3's `BookshelfTimelineRailList`: "Recent" first, then every year with its twelve months.
+/// PhotoCraft paints it in the left navigation rail, as C3 does. It is a reading marker only:
+/// no row is clickable, so the calendar is browsed by scrolling, never by jumping from here.
+
 /// Cells in the "recently modified" row above the calendar (C3's limit).
 const RECENT_ROW_CELLS: usize = 7;
+
 const CELL_GAP: f32 = 8.0;
 const MAX_CELL: f32 = 132.0;
 const MIN_CELL: f32 = 46.0;
@@ -71,15 +77,21 @@ pub(crate) struct State {
     pub(crate) preview: Option<Preview>,
     strip: Option<Strip>,
     scroll_top: bool,
+    /// Which row the C3-style left rail marks as current: a month, Recent, or Auto (pick the
+    /// newest month that actually has artwork).
+    rail_selected: RailSelection,
+    /// A rail click waiting for the calendar body to scroll to it this frame.
+    rail_jump: Option<RailSelection>,
 }
 
 impl State {
-    /// The calendar needs the Home content at its top when the timeline picks a month.
+    /// The calendar needs the Home content at its top after a source change.
     pub(crate) fn take_scroll_top(&mut self) -> bool {
         std::mem::take(&mut self.scroll_top)
     }
 
-    /// Leaving the calendar (List view, a month jump) must not leave a day strip floating.
+    /// Leaving the calendar (source change, search, or list view) must not leave a day strip
+    /// floating.
     pub(crate) fn close_day_strip(&mut self) {
         self.selected_day = None;
         self.strip = None;
@@ -108,6 +120,8 @@ impl State {
             if source_changed {
                 self.preview = None;
                 self.scroll_top = true;
+                self.rail_selected = RailSelection::Auto;
+                self.rail_jump = None;
             }
         }
         let data = self.data.get_or_insert_with(|| {
@@ -116,6 +130,14 @@ impl State {
         });
         Arc::clone(data)
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RailSelection {
+    #[default]
+    Auto,
+    Recent,
+    Month(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -240,6 +262,93 @@ fn cell_size(width: f32) -> f32 {
     ((width - CELL_GAP * 6.0) / 7.0).clamp(MIN_CELL, MAX_CELL)
 }
 
+/// Months shown in one year, newest first. C3's rail lists all twelve; the calendar below
+/// draws those same twelve sections so the markers and the feed stay in sync.
+fn months_for_year() -> Vec<u32> {
+    (1..=12).rev().collect()
+}
+
+fn alpha(color: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// C3's left year/month rail, ported from `BookshelfTimelineRailList`: "Recent" first, then
+/// the displayed year and its twelve months. It lives in Home's left navigation column.
+/// Clicking a row moves the selection and asks the calendar body to scroll to that section.
+pub(crate) fn rail(ui: &mut Ui, width: f32, data: &CalendarData, state: &mut State) {
+    let t = Tokens::get(ui.ctx());
+    let year = data.years.first().copied().unwrap_or(data.today.year());
+    let latest = (1..=12).rev().find(|month| data.months.contains_key(&(year, *month))).unwrap_or(data.today.month());
+    match state.rail_selected {
+        RailSelection::Auto => state.rail_selected = RailSelection::Month(latest),
+        RailSelection::Month(month) if !data.months.contains_key(&(year, month)) => state.rail_selected = RailSelection::Month(latest),
+        _ => {}
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("home_timeline")
+        .max_height((ui.available_height() - 100.0).max(100.0))
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            let recent_selected = state.rail_selected == RailSelection::Recent;
+            let recent = rail_item(ui, &t, width, 26.0, tl!("Recent"), crate::theme::semibold(12.0), recent_selected, !data.recent.is_empty(), 0.0);
+            if recent.clicked() {
+                state.rail_selected = RailSelection::Recent;
+                state.rail_jump = Some(RailSelection::Recent);
+            }
+            ui.add_space(4.0);
+
+            let year_color = if year == data.today.year() { alpha(t.text, 224) } else { alpha(t.text, 107) };
+            ui.painter().text(
+                pos2(ui.cursor().left() + 4.0, ui.cursor().top() + 11.0),
+                Align2::LEFT_CENTER,
+                year.to_string(),
+                crate::theme::semibold(12.0),
+                year_color,
+            );
+            ui.add_space(20.0);
+
+            for month in months_for_year() {
+                let count = data.months.get(&(year, month)).copied().unwrap_or(0);
+                let selected = state.rail_selected == RailSelection::Month(month);
+                let font = if count > 0 { crate::theme::semibold(12.0) } else { FontId::proportional(12.0) };
+                let label = if count > 0 { month.to_string() } else { "–".to_owned() };
+                let resp = rail_item(ui, &t, width, 26.0, &label, font, selected, count > 0, 0.0);
+                if resp.clicked() {
+                    state.rail_selected = RailSelection::Month(month);
+                    state.rail_jump = Some(RailSelection::Month(month));
+                }
+            }
+            ui.add_space(6.0);
+        });
+}
+
+fn rail_item(ui: &mut Ui, t: &Tokens, width: f32, height: f32, label: &str, font: FontId, selected: bool, enabled: bool, _indent: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    if selected {
+        ui.painter().rect_filled(
+            Rect::from_min_size(pos2(rect.left(), rect.center().y - 9.0), vec2(6.0, 18.0)),
+            3.0,
+            if enabled { t.text } else { alpha(t.text_dim, 70) },
+        );
+    }
+    let color = if !enabled {
+        alpha(t.text_dim, 70)
+    } else if selected {
+        t.text
+    } else if label == "–" {
+        t.text_dim
+    } else {
+        t.text
+    };
+    ui.painter().text(pos2(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER, label, font, color);
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
 fn store_calendar_folder(app: &mut PhotocraftApp, folder: String) {
     app.session.edit_prefs(|prefs| prefs.interface.home_calendar_folder = folder);
     app.home_calendar.close_day_strip();
@@ -343,6 +452,10 @@ fn draw_calendar(app: &PhotocraftApp, ui: &mut Ui, width: f32, data: &CalendarDa
 
     // ── Recently modified row ────────────────────────────────────────────────────────────
     let (row_rect, _) = ui.allocate_exact_size(vec2(width, cell), Sense::hover());
+    if state.rail_jump == Some(RailSelection::Recent) {
+        ui.scroll_to_rect(row_rect, Some(egui::Align::TOP));
+        state.rail_jump = None;
+    }
     let row_x = row_rect.left() + ((width - grid_w) / 2.0).max(0.0);
     for (i, path) in data.recent.iter().enumerate() {
         let rect = Rect::from_min_size(pos2(row_x + i as f32 * (cell + CELL_GAP), row_rect.top()), Vec2::splat(cell));
@@ -362,55 +475,58 @@ fn draw_calendar(app: &PhotocraftApp, ui: &mut Ui, width: f32, data: &CalendarDa
 
     ui.add_space(26.0);
 
-    // ── Every month with artwork, newest first ───────────────────────────────────────────
-    // A continuous vertical feed replaces the old click-to-switch month rail: the year's
-    // months follow one another, so scrolling up/down is the only navigation.
+    // ── The displayed year's twelve months, newest first ─────────────────────────────────
+    // The left rail lists the same year and months; scrolling moves through the year.
     let weekday = weekday_symbols(lang.code());
     let mut first_month = true;
-    for &year in &data.years {
-        for month_no in (1..=12u32).rev() {
-            if !data.months.contains_key(&(year, month_no)) {
+    let year = data.years.first().copied().unwrap_or(data.today.year());
+    for month_no in months_for_year() {
+        let Some(first) = NaiveDate::from_ymd_opt(year, month_no, 1) else { continue };
+
+        if !first_month {
+            ui.add_space(30.0);
+        }
+        first_month = false;
+
+        let has_files = data.months.contains_key(&(year, month_no));
+        let title = month_title(lang.code(), year, month_no);
+
+        // Month title, aligned with the grid.
+        let (title_rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+        if state.rail_jump == Some(RailSelection::Month(month_no)) {
+            ui.scroll_to_rect(title_rect, Some(egui::Align::TOP));
+            state.rail_jump = None;
+        }
+        let title_color = if has_files { t.text } else { t.text_dim };
+        ui.painter().text(pos2(row_x, title_rect.center().y), Align2::LEFT_CENTER, &title, crate::theme::semibold(18.0), title_color);
+
+        // Weekday header
+        let (week_rect, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
+        let weekday_color = if has_files { t.text_dim } else { alpha(t.text_dim, 80) };
+        for (i, symbol) in weekday.iter().enumerate() {
+            let cx = row_x + i as f32 * (cell + CELL_GAP) + cell / 2.0;
+            ui.painter().text(pos2(cx, week_rect.center().y), Align2::CENTER_CENTER, *symbol, crate::theme::semibold(11.0), weekday_color);
+        }
+        ui.add_space(6.0);
+
+        // Day grid
+        let leading = first.weekday().num_days_from_sunday() as usize;
+        let days = days_in_month(year, month_no);
+        let rows = (leading + days as usize).div_ceil(7);
+        let (grid_rect, _) = ui.allocate_exact_size(vec2(width, rows as f32 * cell + rows.saturating_sub(1) as f32 * CELL_GAP), Sense::hover());
+
+        for idx in 0..rows * 7 {
+            let day = idx as i64 - leading as i64 + 1;
+            if day < 1 || day > days as i64 {
                 continue;
             }
-            let Some(first) = NaiveDate::from_ymd_opt(year, month_no, 1) else { continue };
-
-            if !first_month {
-                ui.add_space(30.0);
-            }
-            first_month = false;
-
-            // Month title
-            let (title_rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
-            let title = month_title(lang.code(), year, month_no);
-            ui.painter().text(pos2(title_rect.left(), title_rect.center().y), Align2::LEFT_CENTER, &title, crate::theme::semibold(18.0), t.text);
-
-            // Weekday header
-            let (week_rect, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
-            for (i, symbol) in weekday.iter().enumerate() {
-                let cx = row_x + i as f32 * (cell + CELL_GAP) + cell / 2.0;
-                ui.painter().text(pos2(cx, week_rect.center().y), Align2::CENTER_CENTER, *symbol, crate::theme::semibold(11.0), t.text_dim);
-            }
-            ui.add_space(6.0);
-
-            // Day grid
-            let leading = first.weekday().num_days_from_sunday() as usize;
-            let days = days_in_month(year, month_no);
-            let rows = (leading + days as usize).div_ceil(7);
-            let (grid_rect, _) = ui.allocate_exact_size(vec2(width, rows as f32 * cell + rows.saturating_sub(1) as f32 * CELL_GAP), Sense::hover());
-
-            for idx in 0..rows * 7 {
-                let day = idx as i64 - leading as i64 + 1;
-                if day < 1 || day > days as i64 {
-                    continue;
-                }
-                let Some(date) = NaiveDate::from_ymd_opt(year, month_no, day as u32) else { continue };
-                let rect = Rect::from_min_size(
-                    pos2(row_x + (idx % 7) as f32 * (cell + CELL_GAP), grid_rect.top() + (idx / 7) as f32 * (cell + CELL_GAP)),
-                    Vec2::splat(cell),
-                );
-                let files = data.days.get(&date);
-                draw_day(ui, rect, date, files, data, app, state, &t, &mut action);
-            }
+            let Some(date) = NaiveDate::from_ymd_opt(year, month_no, day as u32) else { continue };
+            let rect = Rect::from_min_size(
+                pos2(row_x + (idx % 7) as f32 * (cell + CELL_GAP), grid_rect.top() + (idx / 7) as f32 * (cell + CELL_GAP)),
+                Vec2::splat(cell),
+            );
+            let files = data.days.get(&date);
+            draw_day(ui, rect, date, files, data, app, state, &t, &mut action);
         }
     }
 
@@ -1245,6 +1361,33 @@ mod tests {
     }
 
     #[test]
+    fn the_timeline_lists_every_month_of_every_year() {
+        assert_eq!(months_for_year(), (1..=12).rev().collect::<Vec<u32>>(), "C3's rail runs December → January");
+    }
+
+    #[test]
+    fn clicking_a_month_in_the_rail_selects_it_and_requests_a_jump() {
+        let (mut app, dir) = visual_sample_app("rail-click");
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(320.0, 760.0)).build_ui_state(
+            |ui, (app, ready): &mut (PhotocraftApp, bool)| {
+                if *ready {
+                    let data = crate::home_recent_calendar::refresh(app);
+                    crate::home_recent_calendar::rail(ui, 150.0, data.as_ref(), &mut app.home_calendar);
+                }
+            },
+            (app, false),
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::default());
+        h.state_mut().1 = true;
+        h.run_steps(2);
+        h.get_by_label("10").click();
+        h.run_steps(1);
+        assert_eq!(h.state().0.home_calendar.rail_selected, RailSelection::Month(10));
+        assert_eq!(h.state().0.home_calendar.rail_jump, Some(RailSelection::Month(10)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn recent_files_group_by_modified_day() {
         let dir = std::env::temp_dir().join(format!("photocraft-home-calendar-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -1431,9 +1574,13 @@ mod tests {
         let recent: Vec<String> = app.ui.recent_files.clone();
         let data = refresh(app);
         let area = ui.available_rect_before_wrap();
-        let content = Rect::from_min_max(pos2(area.left() + 36.0, area.top() + 54.0), pos2(area.right() - 36.0, area.bottom() - 16.0));
+        let rail_rect = Rect::from_min_size(pos2(area.left() + 20.0, area.top() + 54.0), vec2(150.0, area.height() - 70.0));
+        let content = Rect::from_min_max(pos2(rail_rect.right() + 36.0, area.top() + 54.0), pos2(area.right() - 36.0, area.bottom() - 16.0));
+        let _ = ui.scope_builder(egui::UiBuilder::new().max_rect(rail_rect), |ui| {
+            rail(ui, rail_rect.width(), data.as_ref(), &mut app.home_calendar);
+        });
         let _ = ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let _ = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 crate::home_recent_ui::show_home_recent(app, ui, &recent, content.width(), data.as_ref());
             });
         });

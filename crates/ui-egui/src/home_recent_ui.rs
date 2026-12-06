@@ -1,8 +1,8 @@
-//! Home screen Recent Files Thumbnail Card Grid and List views.
+//! Home screen Recent Files thumbnail loading, search results, and calendar/list rendering.
 //!
-//! Provides thumbnail preview loading and caching, interactive file cards with
-//! thumbnail image, document icon, filename, and file path/location, along with
-//! Grid/List view switching matching Photoshop 2026 Home screen.
+//! Provides thumbnail preview loading and caching, interactive day cells with thumbnail
+//! images, plus the flat search-result list. The calendar is the default Home view; the
+//! plain list remains available to state/tests but has no toolbar toggle.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -670,52 +670,6 @@ pub(crate) enum RecentAction {
 /// Row height in list view.
 pub const LIST_ROW_HEIGHT: f32 = 34.0;
 
-/// Render the compact Calendar/List toggle used by the Home toolbar.
-pub(crate) fn view_toggle(app: &mut PhotocraftApp, ui: &mut Ui) {
-    use crate::chrome_ui::HomeRecentView;
-
-    let t = Tokens::get(ui.ctx());
-    let (box_rect, _) = ui.allocate_exact_size(vec2(60.0, 30.0), Sense::hover());
-    ui.painter().rect_filled(box_rect, 4.0, t.field);
-    ui.painter().rect_stroke(box_rect, 4.0, Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
-
-    let calendar_rect = Rect::from_min_size(box_rect.min + vec2(2.0, 3.0), vec2(28.0, 24.0));
-    let list_rect = Rect::from_min_size(pos2(box_rect.min.x + 30.0, box_rect.min.y + 3.0), vec2(28.0, 24.0));
-
-    let calendar_resp = ui.interact(calendar_rect, ui.scope_id().with("toggle_calendar"), Sense::click());
-    let list_resp = ui.interact(list_rect, ui.scope_id().with("toggle_list"), Sense::click());
-
-    calendar_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Calendar view")));
-    list_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("List view")));
-
-    let calendar_resp = calendar_resp.on_hover_text(tl!("Calendar view")).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let list_resp = list_resp.on_hover_text(tl!("List view")).on_hover_cursor(egui::CursorIcon::PointingHand);
-
-    let view = app.ui.chrome.home_recent_view;
-    if view == HomeRecentView::Calendar {
-        ui.painter().rect_filled(calendar_rect, 3.0, t.hover);
-        ui.painter().rect_stroke(calendar_rect, 3.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
-    } else {
-        ui.painter().rect_filled(list_rect, 3.0, t.hover);
-        ui.painter().rect_stroke(list_rect, 3.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
-    }
-
-    let calendar_tint = if view == HomeRecentView::Calendar { t.text } else { t.text_dim };
-    let list_tint = if view == HomeRecentView::List { t.text } else { t.text_dim };
-
-    icons::paint(ui, calendar_rect, "grid-3x3", 15.0, calendar_tint);
-    icons::paint(ui, list_rect, "marquee-row", 15.0, list_tint);
-
-    if calendar_resp.clicked() {
-        app.ui.chrome.home_recent_view = HomeRecentView::Calendar;
-        app.home_calendar.close_day_strip();
-    }
-    if list_resp.clicked() {
-        app.ui.chrome.home_recent_view = HomeRecentView::List;
-        app.home_calendar.close_day_strip();
-    }
-}
-
 fn fit_image_rect(image_size: Vec2, bounds: Rect) -> Rect {
     if image_size.x > 0.0 && image_size.y > 0.0 {
         let scale = (bounds.width() / image_size.x).min(bounds.height() / image_size.y);
@@ -1078,7 +1032,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_calendar_and_list_toggle_switches_view_mode() {
+    fn home_calendar_is_the_default_view_without_a_toggle() {
         use crate::chrome_ui::HomeRecentView;
 
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
@@ -1090,7 +1044,6 @@ mod tests {
                 if *ready {
                     let recent: Vec<String> = app.ui.recent_files.clone();
                     let data = crate::home_recent_calendar::refresh(app);
-                    view_toggle(app, ui);
                     show_home_recent(app, ui, &recent, 600.0, data.as_ref());
                 }
             },
@@ -1100,20 +1053,11 @@ mod tests {
         h.state_mut().1 = true;
         h.run_steps(2);
 
-        // The calendar is the default view, and its recent row names the files.
         assert_eq!(h.state().0.ui.chrome.home_recent_view, HomeRecentView::Calendar);
         assert!(h.query_by_label("b.psd").is_some());
         assert!(h.query_by_label("a.png").is_some());
-
-        // Toggle to the plain list.
-        h.get_by_label("List view").click();
-        h.run_steps(2);
-        assert_eq!(h.state().0.ui.chrome.home_recent_view, HomeRecentView::List);
-
-        // And back to the calendar.
-        h.get_by_label("Calendar view").click();
-        h.run_steps(2);
-        assert_eq!(h.state().0.ui.chrome.home_recent_view, HomeRecentView::Calendar);
+        assert!(h.query_by_label("Calendar view").is_none(), "the grid/list toggle is gone");
+        assert!(h.query_by_label("List view").is_none(), "the grid/list toggle is gone");
     }
 
     #[test]
@@ -1126,7 +1070,6 @@ mod tests {
                 if *ready {
                     let recent: Vec<String> = app.ui.recent_files.clone();
                     let data = crate::home_recent_calendar::refresh(app);
-                    view_toggle(app, ui);
                     show_home_recent(app, ui, &recent, 600.0, data.as_ref());
                 }
             },

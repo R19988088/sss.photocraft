@@ -43,7 +43,7 @@ pub(super) fn start_screen(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
         // 1. Left Navigation Rail
         ui.scope_builder(egui::UiBuilder::new().max_rect(rail_rect), |ui| {
-            render_start_rail(app, ui, rail_rect.width());
+            render_start_rail(app, ui, rail_rect.width(), data.as_ref());
         });
 
         // 2. Right Content Area: a fixed search/filter toolbar over a scrolling calendar.
@@ -96,7 +96,7 @@ fn render_start_actions_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, avail_w:
     });
 }
 
-fn render_start_rail(app: &mut PhotocraftApp, ui: &mut egui::Ui, rail_w: f32) {
+fn render_start_rail(app: &mut PhotocraftApp, ui: &mut egui::Ui, rail_w: f32, data: &crate::home_recent_calendar::CalendarData) {
     let t = crate::theme::Tokens::get(ui.ctx());
 
     ui.add_space(8.0);
@@ -178,7 +178,14 @@ fn render_start_rail(app: &mut PhotocraftApp, ui: &mut egui::Ui, rail_w: f32) {
         crate::links::open(app, ui.ctx(), crate::links::TUTORIALS);
     }
 
-    // 5. Bottom pinned community links
+    // 5. C3's year/month timeline, below the navigation entries and above the community links.
+    ui.add_space(16.0);
+    let (timeline_sep, _) = ui.allocate_exact_size(egui::vec2(sep_w, 1.0), Sense::hover());
+    ui.painter().line_segment([timeline_sep.min, egui::pos2(timeline_sep.max.x, timeline_sep.min.y)], egui::Stroke::new(1.0, t.separator));
+    ui.add_space(6.0);
+    crate::home_recent_calendar::rail(ui, rail_w, data, &mut app.home_calendar);
+
+    // 6. Bottom pinned community links
     let bottom_h = 100.0;
     let avail_h = ui.available_height();
     let spacer = (avail_h - bottom_h - 20.0).max(16.0);
@@ -211,7 +218,7 @@ fn render_rail_link(app: &mut PhotocraftApp, ui: &mut egui::Ui, rail_w: f32, lab
 }
 
 fn render_start_content(app: &mut PhotocraftApp, ui: &mut egui::Ui, recent: &[String], content_w: f32, data: &crate::home_recent_calendar::CalendarData) {
-    // The search, view toggle and directory picker live in the fixed toolbar above; content
+    // The search, format filter and directory picker live in the fixed toolbar above; content
     // starts directly with the recent row and the continuous month feed.
     if recent.is_empty() && data.folder.is_none() {
         render_first_run_content(app, ui, content_w);
@@ -222,15 +229,14 @@ fn render_start_content(app: &mut PhotocraftApp, ui: &mut egui::Ui, recent: &[St
     ui.add_space(24.0);
 }
 
-/// Home toolbar: title/date/format search, Calendar–List toggle, and the directory that feeds
-/// the calendar. It stays pinned while the month feed scrolls underneath.
+/// Home toolbar: title/date/format search, format filter, and the directory that feeds the
+/// calendar. It stays pinned while the month feed scrolls underneath.
 fn render_home_toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui, width: f32) {
     let folder_w = (width * 0.28).clamp(120.0, 160.0);
     let format_w = (width * 0.20).clamp(88.0, 120.0);
-    let view_w = 60.0;
     let gap = 8.0;
-    let search_w = (width - folder_w - format_w - view_w - gap * 3.0).clamp(120.0, 560.0);
-    let spacer = (width - search_w - folder_w - format_w - view_w - gap * 3.0).max(0.0);
+    let search_w = (width - folder_w - format_w - gap * 2.0).clamp(120.0, 560.0);
+    let spacer = (width - search_w - folder_w - format_w - gap * 2.0).max(0.0);
 
     ui.horizontal(|ui| {
         render_home_search(app, ui, search_w);
@@ -239,8 +245,6 @@ fn render_home_toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui, width: f32) {
         }
         ui.add_space(gap);
         render_format_filter(app, ui, format_w);
-        ui.add_space(gap);
-        crate::home_recent_ui::view_toggle(app, ui);
         ui.add_space(gap);
         crate::home_recent_calendar::folder_source(app, ui, folder_w);
     });
@@ -362,7 +366,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn home_toolbar_exposes_search_calendar_toggle_and_directory() {
+    fn home_toolbar_exposes_search_format_and_directory_without_a_view_toggle() {
         use egui_kittest::kittest::Queryable;
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
         app.push_recent("/tmp/photocraft-home-toolbar/示例作品.png");
@@ -380,8 +384,8 @@ mod tests {
         h.run_steps(3);
 
         assert!(h.query_by_label("Choose directory").is_some(), "the directory picker sits in the toolbar");
-        assert!(h.query_by_label("Calendar view").is_some(), "calendar toggle moved into the toolbar");
-        assert!(h.query_by_label("List view").is_some(), "list toggle moved into the toolbar");
+        assert!(h.query_by_label("Calendar view").is_none(), "the grid/list toggle is gone");
+        assert!(h.query_by_label("List view").is_none(), "the grid/list toggle is gone");
     }
 
     #[test]

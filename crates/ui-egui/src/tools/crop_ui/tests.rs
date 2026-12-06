@@ -188,11 +188,12 @@ fn reset_under_an_output_size_leaves_nothing_to_reset() {
     assert!(modified(&app), "a new frame can be reset again");
 }
 
-/// #9730: the Crop tool's options bar has a Reset button beside Cancel and Commit, live once
-/// the frame was changed.
+/// The Crop options bar no longer draws its `undo-2` Reset button: moving the frame leaves only
+/// Commit and Cancel there. `reset` itself still works for commands and tests.
 #[test]
-fn the_options_bar_reset_button_resets_a_changed_frame() {
-    use egui_kittest::kittest::{NodeT, Queryable};
+fn the_options_bar_has_no_reset_button() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_max_steps(64).build_eframe(move |cc| {
@@ -201,16 +202,12 @@ fn the_options_bar_reset_button_resets_a_changed_frame() {
     });
     h.state_mut().ui.tool = Tool::Crop;
     h.run_steps(8);
-    let button = |h: &egui_kittest::Harness<'_, PhotocraftApp>| h.get_by_role_and_label(egui::accesskit::Role::Button, "Reset").accesskit_node().is_disabled();
-    assert!(button(&h), "an untouched frame has nothing to reset");
+    assert!(h.query_by_role_and_label(Role::Button, "Reset").is_none(), "an untouched frame has no Reset button");
     h.state_mut().ui.crop_rect = Some([50.0, 20.0, 120.0, 70.0]);
     h.state_mut().crop.default_frame = false;
     h.run_steps(4);
-    assert!(!button(&h), "a changed frame can be reset");
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Reset").click();
-    h.run_steps(4);
-    assert_eq!(h.state().ui.crop_rect, Some([0.0, 0.0, 200.0, 100.0]));
-    assert!(button(&h));
+    assert!(h.query_by_role_and_label(Role::Button, "Reset").is_none(), "a changed frame has no Reset button either");
+    assert_eq!(h.state().ui.crop_rect, Some([50.0, 20.0, 120.0, 70.0]));
 }
 
 #[test]
