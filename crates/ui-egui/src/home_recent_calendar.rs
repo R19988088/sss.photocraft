@@ -3,13 +3,15 @@
 //! C3 lays its bookshelf out as a calendar: a seven-column month grid whose cells hold the
 //! artwork worked on that day, a "recently modified" row above it, and C3's fixed 58 pt
 //! year/month rail on the left. PhotoCraft scrolls through all months of the displayed year;
-//! the rail stays put and has no click-to-jump targets. Long-pressing a cell opens the artwork
-//! as a large preview. PhotoCraft keeps its own right-click menu instead of C3's card menu.
+//! the rail stays put and a click selects a month and scrolls to it. Long-pressing a cell opens
+//! the artwork as a large preview. PhotoCraft keeps its own right-click menu instead of C3's
+//! card menu.
 //!
-//! The calendar groups the Recent list by each file's local modification date. Grouping and
-//! the month index are rebuilt only when the list changes (and at most once a minute, or when
-//! the date rolls over), only cells that hold a file ask for a thumbnail, and the large preview
-//! decodes one bounded 1024px image per file version on a worker thread.
+//! The calendar groups the Recent list by each file's local creation date, so editing an old
+//! work never moves it to a newer month; the top "Recent" row stays ordered by modification
+//! time. Grouping and the month index are rebuilt only when the list changes (and at most once a
+//! minute, or when the date rolls over), only cells that hold a file ask for a thumbnail, and the
+//! large preview decodes one bounded 1024px image per file version on a worker thread.
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
@@ -160,11 +162,11 @@ pub(crate) struct CalendarData {
     pub(crate) days: BTreeMap<NaiveDate, Vec<String>>,
     pub(crate) months: BTreeMap<(i32, u32), usize>,
     pub(crate) years: Vec<i32>,
-    /// Every file in the source, newest first (Recent, or the selected folder).
+    /// Every file in the source, newest in the source order (Recent, or the selected folder).
     pub(crate) paths: Vec<String>,
-    /// Every file that carries a modification date, in the same newest-first order.
+    /// Every file that carries a creation date, newest creation first. Search shows this date.
     pub(crate) dated: Vec<(NaiveDate, String)>,
-    /// The first [`RECENT_ROW_CELLS`] source entries, whether or not their files still exist.
+    /// The latest-modified files, regardless of creation date: the top "Recent" row.
     pub(crate) recent: Vec<String>,
     /// `Some` when the calendar indexes a folder rather than Recent files.
     pub(crate) folder: Option<String>,
@@ -176,18 +178,33 @@ impl CalendarData {
         let mut days: BTreeMap<NaiveDate, Vec<String>> = BTreeMap::new();
         let mut months: BTreeMap<(i32, u32), usize> = BTreeMap::new();
         let mut dated: Vec<(NaiveDate, String)> = Vec::new();
+        let mut entries: Vec<(NaiveDate, SystemTime, String)> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
         for path in paths {
-            let Some(date) = file_day(path) else { continue };
-            dated.push((date, path.clone()));
-            days.entry(date).or_default().push(path.clone());
-            *months.entry((date.year(), date.month())).or_default() += 1;
+            let Some((created, modified)) = file_dates(path) else {
+                missing.push(path.clone());
+                continue;
+            };
+            entries.push((created, modified, path.clone()));
         }
+        // Within each day the newest edit is the cover; the "Recent" row is about edits too.
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        for (created, _, path) in &entries {
+            dated.push((*created, path.clone()));
+            days.entry(*created).or_default().push(path.clone());
+            *months.entry((created.year(), created.month())).or_default() += 1;
+        }
+        // Missing files still have a place in the Recent row (and its open/remove menu), even
+        // though they carry no calendar date.
+        let mut recent: Vec<String> = entries.iter().take(RECENT_ROW_CELLS).map(|(_, _, path)| path.clone()).collect();
+        recent.extend(missing.into_iter().take(RECENT_ROW_CELLS.saturating_sub(recent.len())));
+        dated.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let mut years: Vec<i32> = months.keys().map(|(y, _)| *y).collect();
         years.push(today.year());
         years.sort_unstable();
         years.dedup();
         years.reverse();
-        Self { days, months, years, paths: paths.to_vec(), dated, recent: paths.iter().take(RECENT_ROW_CELLS).cloned().collect(), folder, today }
+        Self { days, months, years, paths: paths.to_vec(), dated, recent, folder, today }
     }
 
     /// Empty-state wording that names the active source.
@@ -245,9 +262,15 @@ fn recent_signature(recent: &[String]) -> u64 {
     h.finish()
 }
 
-fn file_day(path: &str) -> Option<NaiveDate> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    Some(DateTime::<Local>::from(modified).date_naive())
+fn file_dates(path: &str) -> Option<(NaiveDate, SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    // The calendar is a creation archive: a later edit must not move a work to a new month.
+    // A copy can carry a fresh birth time with the original modification time; using the older
+    // of the two keeps that copied work in its original month instead of collapsing it into
+    // today. Files that do not expose a birth time fall back to modification.
+    let created = meta.created().ok().filter(|created| *created <= modified).unwrap_or(modified);
+    Some((DateTime::<Local>::from(created).date_naive(), modified))
 }
 
 /// Rebuild the calendar index if the Recent list, the date, or the one-minute refresh time
@@ -1384,6 +1407,47 @@ mod tests {
         h.run_steps(1);
         assert_eq!(h.state().0.home_calendar.rail_selected, RailSelection::Month(10));
         assert_eq!(h.state().0.home_calendar.rail_jump, Some(RailSelection::Month(10)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn calendar_uses_creation_when_artwork_is_edited_later() {
+        let dir = std::env::temp_dir().join(format!("photocraft-calendar-created-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("edited-old-work.png");
+        std::fs::write(&file, b"not really a png").unwrap();
+        let f = std::fs::File::options().write(true).open(&file).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(60 * 60 * 48))).unwrap();
+        drop(f);
+
+        let today = Local::now().date_naive();
+        let data = CalendarData::build(&[file.to_string_lossy().into_owned()], today, None);
+        assert_eq!(data.days.keys().copied().collect::<Vec<_>>(), vec![today], "a later edit must not move a work out of its creation day");
+        assert_eq!(data.recent.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_row_orders_by_modification_even_when_creation_is_identical() {
+        let dir = std::env::temp_dir().join(format!("photocraft-calendar-recent-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.png");
+        let second = dir.join("second.png");
+        std::fs::write(&first, b"not really a png").unwrap();
+        std::fs::write(&second, b"not really a png").unwrap();
+        let f = std::fs::File::options().write(true).open(&first).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(60 * 60))).unwrap();
+        drop(f);
+        let f = std::fs::File::options().write(true).open(&second).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(60))).unwrap();
+        drop(f);
+
+        let today = Local::now().date_naive();
+        let data = CalendarData::build(&[first.to_string_lossy().into_owned(), second.to_string_lossy().into_owned()], today, None);
+        assert_eq!(data.recent[0], second.to_string_lossy().into_owned());
+        assert_eq!(data.recent[1], first.to_string_lossy().into_owned());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

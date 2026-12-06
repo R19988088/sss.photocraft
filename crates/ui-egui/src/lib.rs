@@ -372,6 +372,8 @@ pub struct PhotocraftApp {
     /// Display profile readings (#569).
     monitors: monitor_status::State,
     pub(crate) thumbnail_cache: std::sync::Arc<std::sync::Mutex<crate::home_recent_ui::ThumbnailCache>>,
+    /// Native folder for persisted Home thumbnails (see `Services::thumbnail_cache_dir`).
+    pub(crate) thumbnail_cache_dir: Option<std::path::PathBuf>,
     /// Home screen calendar view: month selection, day index, day strip and large preview.
     pub(crate) home_calendar: crate::home_recent_calendar::State,
     checker: Option<egui::TextureHandle>,

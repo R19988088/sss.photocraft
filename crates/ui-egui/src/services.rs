@@ -485,6 +485,8 @@ pub struct Services {
     pub automation_authorize: Option<fn(&str, &serde_json::Value) -> photocraft_engine::Result<()>>,
     /// Encode an RGBA8 image as PNG (used for screenshots and `ui.render`).
     pub encode_png: Option<EncodePngFn>,
+    /// Native folder for persisted Home thumbnails. `None` disables the disk cache (web/tests).
+    pub thumbnail_cache_dir: Option<std::path::PathBuf>,
     /// Open a URL in the system browser (native). Falls back to `ctx.open_url` (web) when unset.
     pub open_url: Option<OpenUrlFn>,
     /// Preferences ▸ General ▸ Beep When Done: the platform's default beep, played when a

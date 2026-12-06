@@ -35,6 +35,7 @@ pub use thumbs::surface_fingerprint;
 impl PhotocraftApp {
     pub fn new(mut session: Session, mut services: Services) -> Self {
         session.updates.check = services.check_updates.take();
+        let thumbnail_cache_dir = services.thumbnail_cache_dir.clone();
         let mut app = Self {
             session,
             ui: UiState::default(),
@@ -48,6 +49,7 @@ impl PhotocraftApp {
             info_samplers: None,
             monitors: Default::default(),
             thumbnail_cache: std::sync::Arc::new(std::sync::Mutex::new(crate::home_recent_ui::ThumbnailCache::default())),
+            thumbnail_cache_dir,
             home_calendar: Default::default(),
             checker: None,
             drag: None,

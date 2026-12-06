@@ -5,7 +5,7 @@
 //! plain list remains available to state/tests but has no toolbar toggle.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{Datelike, NaiveDate};
 use egui::{Color32, ColorImage, Rect, Response, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
@@ -14,13 +14,119 @@ use crate::theme::Tokens;
 use crate::{PhotocraftApp, icons};
 
 /// Cache key identifying the origin state of a loaded thumbnail.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CacheKey {
     /// Rendered from an active in-memory document with a specific revision.
     OpenDoc { revision: u64 },
     /// Read from a file on disk with modification time and file size.
     #[cfg(not(target_arch = "wasm32"))]
     DiskFile { modified: Option<std::time::SystemTime>, len: u64 },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const THUMB_CACHE_MAGIC: &[u8; 8] = b"PCTHMB01";
+#[cfg(not(target_arch = "wasm32"))]
+const THUMB_CACHE_VERSION: u32 = 1;
+#[cfg(not(target_arch = "wasm32"))]
+const THUMB_CACHE_HEADER: usize = 40;
+
+/// A stable, path-only cache name. The stamp lives in the header, so a modified file overwrites
+/// the same cache entry instead of leaving old versions behind.
+#[cfg(not(target_arch = "wasm32"))]
+fn thumbnail_cache_path(dir: &Path, path: &str) -> PathBuf {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in normalized.bytes().chain(b"pcthumb-v1".iter().copied()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    dir.join(format!("{hash:016x}.pcthumb"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cache_stamp(modified: Option<std::time::SystemTime>) -> (i64, u32) {
+    match modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+        Some(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        None => (0, 0),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_persistent_thumbnail(cache_dir: Option<&Path>, path: &str, key: CacheKey) -> Option<ColorImage> {
+    let CacheKey::DiskFile { modified, len } = key else { return None };
+    let bytes = std::fs::read(thumbnail_cache_path(cache_dir?, path)).ok()?;
+    if bytes.len() < THUMB_CACHE_HEADER || &bytes[0..8] != THUMB_CACHE_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    if version != THUMB_CACHE_VERSION {
+        return None;
+    }
+    let secs = i64::from_le_bytes(bytes[12..20].try_into().ok()?);
+    let nanos = u32::from_le_bytes(bytes[20..24].try_into().ok()?);
+    let cached_len = u64::from_le_bytes(bytes[24..32].try_into().ok()?);
+    let width = u32::from_le_bytes(bytes[32..36].try_into().ok()?) as usize;
+    let height = u32::from_le_bytes(bytes[36..40].try_into().ok()?) as usize;
+    let (now_secs, now_nanos) = cache_stamp(modified);
+    if cached_len != len || secs != now_secs || nanos != now_nanos || width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return None;
+    }
+    let img = photocraft_codecs::decode_with(&bytes[THUMB_CACHE_HEADER..], &photocraft_codecs::DecodeOptions::default()).ok()?;
+    if img.width() as usize != width || img.height() as usize != height {
+        return None;
+    }
+    let rgba = img.convert(photocraft_codecs::ChannelLayout::Rgba, photocraft_codecs::SampleType::U8);
+    if rgba.data().len() != width * height * 4 {
+        return None;
+    }
+    Some(ColorImage::from_rgba_unmultiplied([width, height], rgba.data()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_persistent_thumbnail(cache_dir: Option<&Path>, path: &str, key: CacheKey, image: &ColorImage) {
+    let (Some(dir), CacheKey::DiskFile { modified, len }) = (cache_dir, key) else { return };
+    let (secs, nanos) = cache_stamp(modified);
+    let width = image.size[0] as u32;
+    let height = image.size[1] as u32;
+    let rgba: Vec<u8> = image.pixels.iter().flat_map(|px| px.to_array()).collect();
+    let Some(codec_img) = photocraft_codecs::Image::from_u8(width, height, photocraft_codecs::ChannelLayout::Rgba, rgba).ok() else {
+        return;
+    };
+    let Ok(png) = photocraft_codecs::encode(&codec_img, photocraft_codecs::Format::Png, &photocraft_codecs::EncodeOptions::default()) else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let mut bytes = Vec::with_capacity(THUMB_CACHE_HEADER + png.len());
+    bytes.extend_from_slice(THUMB_CACHE_MAGIC);
+    bytes.extend_from_slice(&THUMB_CACHE_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&secs.to_le_bytes());
+    bytes.extend_from_slice(&nanos.to_le_bytes());
+    bytes.extend_from_slice(&len.to_le_bytes());
+    bytes.extend_from_slice(&width.to_le_bytes());
+    bytes.extend_from_slice(&height.to_le_bytes());
+    bytes.extend_from_slice(&png);
+
+    let dest = thumbnail_cache_path(dir, path);
+    let tmp = dest.with_extension(format!("tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_err() {
+        return;
+    }
+    if std::fs::rename(&tmp, &dest).is_err() {
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::rename(&tmp, &dest);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_or_cache_thumbnail(path: &str, file_len: u64, key: CacheKey, cache_dir: Option<PathBuf>) -> Option<ColorImage> {
+    if let Some(image) = read_persistent_thumbnail(cache_dir.as_deref(), path, key) {
+        return Some(image);
+    }
+    let image = load_thumbnail_image_bounded(path, file_len)?;
+    write_persistent_thumbnail(cache_dir.as_deref(), path, key, &image);
+    Some(image)
 }
 
 #[derive(Clone)]
@@ -626,8 +732,9 @@ pub(crate) fn get_or_load_thumbnail(app: &PhotocraftApp, ctx: &egui::Context, pa
             let path_str = path.to_string();
             let key_clone = current_key;
             let file_len = meta.len();
+            let cache_dir = app.thumbnail_cache_dir.clone();
             std::thread::spawn(move || {
-                let opt_img = load_thumbnail_catching_panic(|| load_thumbnail_image_bounded(&path_str, file_len));
+                let opt_img = load_thumbnail_catching_panic(|| load_or_cache_thumbnail(&path_str, file_len, key_clone, cache_dir));
                 let mut cache = cache_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 // Only enqueue if this request generation is still the active one
                 if cache.in_flight.get(&path_str).copied() == Some(req_id) {
@@ -637,7 +744,8 @@ pub(crate) fn get_or_load_thumbnail(app: &PhotocraftApp, ctx: &egui::Context, pa
             });
             cached_entry.and_then(|e| e.texture)
         } else {
-            let opt_img = load_thumbnail_image_bounded(path, meta.len());
+            let cache_dir = app.thumbnail_cache_dir.clone();
+            let opt_img = load_or_cache_thumbnail(path, meta.len(), current_key, cache_dir);
             let tex = opt_img.map(|ci| {
                 let mut cache = app.thumbnail_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(existing) = cache.entries.get_mut(path).and_then(|e| e.texture.as_mut()) {
@@ -979,6 +1087,8 @@ pub(crate) fn show_home_recent(app: &mut PhotocraftApp, ui: &mut Ui, _recent: &[
 mod tests {
     use super::*;
     use egui_kittest::kittest::Queryable;
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::time::SystemTime;
 
     #[test]
     fn list_thumbnail_fit_preserves_aspect_ratio() {
@@ -1262,6 +1372,63 @@ mod tests {
         assert!(get_or_load_thumbnail(&app, &ctx, path).is_some());
         let cache = app.thumbnail_cache.lock().unwrap();
         assert_eq!(cache.entries.get(path).unwrap().key, CacheKey::OpenDoc { revision: 5 });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn persistent_thumbnail_survives_without_the_source_file_and_checks_its_stamp() {
+        let dir = std::env::temp_dir().join(format!("photocraft_thumb_cache_test_{}", std::process::id()));
+        let cache_dir = dir.join("thumbnails");
+        let _ = std::fs::remove_dir_all(&dir);
+        let source = dir.join("not-on-disk.png");
+        let source_str = source.to_string_lossy().into_owned();
+        let key = CacheKey::DiskFile { modified: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)), len: 1234 };
+        let image = ColorImage::from_rgba_unmultiplied([4, 4], &[255u8, 0, 0, 255].repeat(16));
+
+        write_persistent_thumbnail(Some(&cache_dir), &source_str, key, &image);
+        assert!(std::fs::read_dir(&cache_dir).unwrap().next().is_some());
+
+        // Reading the cache never stats or decodes the source: the file above does not exist.
+        let cached = read_persistent_thumbnail(Some(&cache_dir), &source_str, key).expect("cache should hit");
+        assert_eq!(cached.size, [4, 4]);
+
+        // A changed size or modification time invalidates the cached pixels.
+        assert!(read_persistent_thumbnail(Some(&cache_dir), &source_str, CacheKey::DiskFile { modified: Some(SystemTime::UNIX_EPOCH), len: 1234 }).is_none());
+        assert!(read_persistent_thumbnail(Some(&cache_dir), &source_str, CacheKey::DiskFile { modified: Some(key_disk_time()), len: 4321 }).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn key_disk_time() -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn load_or_cache_thumbnail_uses_the_persisted_copy_after_the_source_disappears() {
+        let dir = std::env::temp_dir().join(format!("photocraft_thumb_cache_e2e_{}", std::process::id()));
+        let cache_dir = dir.join("thumbnails");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.png");
+        let png = {
+            let img = photocraft_codecs::Image::from_u8(2, 2, photocraft_codecs::ChannelLayout::Rgba, vec![0, 128, 255, 255].repeat(4)).unwrap();
+            photocraft_codecs::encode(&img, photocraft_codecs::Format::Png, &Default::default()).unwrap()
+        };
+        std::fs::write(&source, &png).unwrap();
+        let meta = std::fs::metadata(&source).unwrap();
+        let key = CacheKey::DiskFile { modified: meta.modified().ok(), len: meta.len() };
+        let source_str = source.to_string_lossy().into_owned();
+
+        let first = load_or_cache_thumbnail(&source_str, meta.len(), key, Some(cache_dir.clone())).expect("first load decodes the source");
+        assert_eq!(first.size, [2, 2]);
+        std::fs::remove_file(&source).unwrap();
+
+        // A restart sees no source, but the persisted thumbnail is still a hit and never asks the decoder.
+        let second = load_or_cache_thumbnail(&source_str, meta.len(), key, Some(cache_dir)).expect("persisted cache should hit");
+        assert_eq!(second.size, [2, 2]);
+        assert_eq!(second.pixels, first.pixels);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
