@@ -369,8 +369,15 @@ pub(crate) fn load_preview_image_bounded(path: &str, file_len: u64) -> Option<Co
 /// TIFFs are often much larger than the generic thumbnail budget: a 6000 × 4000 RGB scan is
 /// 72 MB with no compression, and 16-bit or CMYK files are larger still. They do not take the
 /// generic 4096 px / 64 MB full-image path; see [`load_tiff_scaled_bounded`].
+///
+/// The codec decodes from a byte slice, so this path does hold one copy of the file in memory.
+/// Layered TIFF artwork routinely reaches several hundred megabytes (16-bit scans and layered
+/// saves run past 700 MB), so the budget is a gigabyte rather than the old 256 MB, which silently
+/// dropped every larger file's thumbnail. One thumbnail load runs at a time, and the result is
+/// cached on disk; past this budget the cell keeps its placeholder instead of risking the whole
+/// file in memory.
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_TIFF_THUMBNAIL_FILE_SIZE: u64 = 256 * 1024 * 1024;
+const MAX_TIFF_THUMBNAIL_FILE_SIZE: u64 = 1024 * 1024 * 1024;
 
 /// Decode `path` at a bounded size: PSD resources / `.pcraft` thumbnails are downsampled from
 /// their embedded preview, flat rasters from their full image. Inputs and allocations stay under
@@ -596,6 +603,25 @@ fn drain_pending_thumbnails(app: &PhotocraftApp, ctx: &egui::Context, opts: Text
     }
 }
 
+/// The sampling Home's thumbnails are uploaded with: linear both ways, clamped, with mipmaps
+/// (a 256 px cover is shrunk into a 46–132 px cell).
+fn thumbnail_texture_options() -> TextureOptions {
+    TextureOptions {
+        magnification: egui::TextureFilter::Linear,
+        minification: egui::TextureFilter::Linear,
+        wrap_mode: egui::TextureWrapMode::ClampToEdge,
+        mipmap_mode: Some(egui::TextureFilter::Linear),
+    }
+}
+
+/// Apply finished background thumbnail decodes without starting a new load. The calendar lays out
+/// months it does not show, so the cell that asked for a result may have scrolled away by the time
+/// it lands; this keeps the queue moving even when no visible cell asks this frame.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn pump_thumbnail_results(app: &PhotocraftApp, ctx: &egui::Context) {
+    drain_pending_thumbnails(app, ctx, thumbnail_texture_options());
+}
+
 /// Retrieve, lazily load, or regenerate the preview texture for `path`.
 ///
 /// If `path` is currently open in `app.session`, the thumbnail is rendered from
@@ -603,12 +629,7 @@ fn drain_pending_thumbnails(app: &PhotocraftApp, ctx: &egui::Context, opts: Text
 /// If `path` is closed, the thumbnail is decoded from disk in the background (or inline
 /// in non-background test environments), with bounded range reads and input budgets.
 pub(crate) fn get_or_load_thumbnail(app: &PhotocraftApp, ctx: &egui::Context, path: &str) -> Option<TextureHandle> {
-    let opts = TextureOptions {
-        magnification: egui::TextureFilter::Linear,
-        minification: egui::TextureFilter::Linear,
-        wrap_mode: egui::TextureWrapMode::ClampToEdge,
-        mipmap_mode: Some(egui::TextureFilter::Linear),
-    };
+    let opts = thumbnail_texture_options();
 
     #[cfg(not(target_arch = "wasm32"))]
     drain_pending_thumbnails(app, ctx, opts);
@@ -1120,6 +1141,26 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let thumb = thumb.expect("a 5000 px wide TIFF should still get a thumbnail");
         assert_eq!(thumb.size, [256, 15]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tiff_over_the_old_256_mb_cap_gets_a_thumbnail() {
+        let path = std::env::temp_dir().join(format!("photocraft-tiff-700mb-{}.tif", std::process::id()));
+        let mut img = photocraft_codecs::Image::new(64, 64, photocraft_codecs::ChannelLayout::Rgb, photocraft_codecs::SampleType::U8).unwrap();
+        for (i, px) in img.data_mut().chunks_exact_mut(3).enumerate() {
+            px.copy_from_slice(&[(i % 251) as u8, (i % 199) as u8, (i % 157) as u8]);
+        }
+        let bytes = photocraft_codecs::encode(&img, photocraft_codecs::Format::Tiff, &photocraft_codecs::EncodeOptions::default()).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        // The caller's stat says 700 MB: layered TIFFs run past the old 256 MB file cap, and the
+        // badge stayed a generic icon because of it. The real file here is small, so a pass
+        // proves the cap no longer rejects the size the caller reports.
+        let thumb = load_thumbnail_image_bounded(path.to_str().unwrap(), 700 * 1024 * 1024);
+        let _ = std::fs::remove_file(&path);
+        let thumb = thumb.expect("a 700 MB TIFF should still get a thumbnail");
+        assert_eq!(thumb.size, [64, 64]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

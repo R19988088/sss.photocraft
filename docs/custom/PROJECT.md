@@ -265,6 +265,53 @@
   （5000 × 300 无金字塔，走分带）和 `tiff_pyramid_reads_a_reduced_page`
   （同尺寸带金字塔，走 reduced 页）均通过；`home_recent` 全组 31 passed / 2 ignored。
 
+### 2.14 首页日历：大 TIFF 缩略图预算与多图日圆角（2026-12-06）
+
+- 现象：6 月的 7 / 9 / 14 三天始终是文件占位图，21 / 23 日正常。根因是 2.13 的
+  `MAX_TIFF_THUMBNAIL_FILE_SIZE = 256 MB`：这三天的文件是 269 MB / 341 MB / 275 MB，全部
+  超过上限；21 日 253 MB、23 日 137 MB 在上限内。`load_tiff_scaled_bounded` 在函数开头
+  直接返回 `None`，所以和文件内容是否损坏无关，永远不会有缩略图。
+- 修复：整文件读取预算 256 MB → **1 GiB**（`TIFF_THUMBNAIL_DECODE_BUDGET` 仍是 256 MB /
+  每条带组，未放宽）；单并发加载 + 持久缓存保证只解码一次。超过 1 GiB 的文件仍留占位图。
+- 多图日右侧窄条：`paint_stack` 的窄条原来用 `painter.image` 方角贴到格子右缘，把
+  `paint_cover` 画出的 10 px 圆角盖成直角。最右一条改用
+  `egui::epaint::RectShape::filled(...).with_texture(...)` + `CornerRadius { ne, se: CELL_RADIUS }`
+  只圆右侧两角（egui 按条宽把半径夹到 w/2，视觉上与封面圆角一致），内侧窄条不动。
+- 加载顺序：十二个月全部布局在 `ScrollArea` 里，原来所有有文件的格子每帧都请求缩略图，
+  单并发队列按绘制顺序从 12 月排到 1 月；滚到 6 月时前面的几十张大图先解码（每张 2–4 s），
+  看起来像「刷新不出来」。现在 `draw_day` / `paint_recent_cell` 只在视口内（上下各预取
+  一行）请求，`pump_thumbnail_results` 每帧把已完成的结果写回纹理，滚到哪个月就优先解哪个月。
+- 验证：新增 `home_recent_ui::tests::tiff_over_the_old_256_mb_cap_gets_a_thumbnail`
+  （用 700 MB 的 `file_len` 走一遍真实小 TIFF，旧代码会在这里返回 `None`）；
+  `home_recent` 组测试与截图测试复核。
+
+### 2.15 首页缩略图原位展开动画（2026-12-07）
+
+- 长按预览：`Preview` 记录被按缩略图的 `anchor` 与 `opened_at`；`show_preview` 用
+  `PREVIEW_OPEN_SECONDS = 0.24` + cubic ease-out，把托盘 / 图片框从 `anchor` 插值到居中的
+  大图位置。图片用 `cover_uv` + 圆角 10→0 的 `RectShape` 绘制，首帧等同缩略图、全过程不拉伸；
+  黑遮罩 alpha 0→198 淡入，文字和左右箭头从 progress 0.62 起淡入。动画期间禁用点击、右键、
+  方向键与条目切换，避免半途换图。
+- 多图日条：按 C3 源码 `Sources/Bookshelf/BookshelfHomeView.swift` 的
+  `BookshelfStripCollapseGeometry` / `BookshelfCalendarDayStripCard` 原实现移植：
+  `scaleEffect(x: 0.22→1, anchor: .center)` + landing offset 让面板从日格中心左右长开；
+  spring `response: 0.34, dampingFraction: 0.82`（有轻微回弹，0.85 s 后吸附）。
+  每张卡 `offset(x: -14→0)` + opacity，spring `0.30 / 0.82`，按 `0.035 s * index` 依次滑入；
+  阴影透明度 0.18→0.42、半径 6→14 随展开变化。动画中禁用条目点击与长按。
+- 长按预览的 0.24 s 放大是 PhotoCraft 额外效果：C3 原版预览层明确“图片层不做尺寸动画”，
+  只做 0.18 s 整体淡入；这段是否保留待验收。
+- 验证：`day_strip_reveal_uses_c3s_collapsed_scale_and_spring`（22% 起始宽度、回弹、0.035 s 延迟）、
+  `preview_opens_out_of_the_pressed_thumbnail`；`home_recent` 组 47 passed / 4 ignored。截图测试
+  `render_day_strip_unfold_for_visual_inspection` 写
+  `photocraft-home-strip-unfold-visual.png`。
+- 收回动画：点外部、Esc、右上角 × 不再瞬间删除日条，而是给 `Strip` 置 `closing_at`，用 C3
+  `spring(response: 0.30, dampingFraction: 0.90)` 把 `scaleX` 从 1 弹回 0.22、每个卡片按同一
+  `0.035 s * index` 反向滑出；面板 opacity 保持 1 到 0.16 s，再用 `easeIn(0.12)` 淡到 0，0.30 s
+  后移除。展开未吸附（< 0.85 s）时点外部不关闭，避免动画中途被截断。
+- C3 源码副本在 PC `E:\000 app\sssp_c3`（无 `.git`，未同步任何远端）。
+- 选中日内缩蓝框去掉：日条打开后 `selected_day` 不再在格子内画 1.6 px `t.accent` 描边，悬停描边
+  也对选中格关闭；选中状态只由日条本身表达。
+
 ---
 
 ## 3. 进度
@@ -303,7 +350,8 @@
 | 混合画笔接受压力：Opacity（笔刷不透明度 × Transfer 每 dab 上限，含笔压）与 Mix（Mix 节 Strength × 混合强度曲线） | ✅ | 2026-12-05 |
 | 图标条唤出的面板卡改为 dock 的 tab 条（无标题栏/无关闭按钮）+ 空状态条不再显示 | ✅ | 2026-12-05 |
 | 首页最近使用改为 C3 日历模式（最近行 + 月历格 + 左侧年月时间轴 + 长按大图） | ✅ | 已提交（clean-inwindow） |
-| 首页大尺寸 TIFF 缩略图（金字塔页 / `TiffBands` 分带采样，256 MB 上限） | ✅ | 工作区 |
+| 首页大尺寸 TIFF 缩略图（金字塔页 / `TiffBands` 分带采样，1 GiB 文件预算 / 256 MB 带组预算） | ✅ | 已提交（clean-inwindow） |
+| 首页单日多图横条：C3 原位展开 / 收回动画（含右侧圆角修复、选中内框移除） | ✅ | 已提交（clean-inwindow） |
 
 **pm.lut 底层细节**（对照 `sssp_c3/backup/minimal_20261020_131735`，Swift/Metal 的 C3）：
 

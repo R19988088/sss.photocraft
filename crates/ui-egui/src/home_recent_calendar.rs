@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use egui::{
-    Align2, Color32, ColorImage, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
+    Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 
 use crate::chrome_ui::HomeRecentView;
@@ -57,6 +57,25 @@ const STRIP_HEIGHT: f32 = 148.0;
 const STRIP_EDGE_INSET: f32 = 16.0;
 const STRIP_ANCHOR_GAP: f32 = 8.0;
 const STRIP_VISIBLE_ITEMS: usize = 8;
+/// C3's day strip reveal, from `BookshelfStripCollapseGeometry` and
+/// `BookshelfCalendarDayStripCard`: the panel starts at 22% width around the day cell's centre
+/// and springs to full size; each card then slides in 14 pt with a 0.035 s stagger.
+const STRIP_REVEAL_SCALE: f32 = 0.22;
+const STRIP_REVEAL_RESPONSE: f32 = 0.34;
+const STRIP_REVEAL_DAMPING: f32 = 0.82;
+const STRIP_ITEM_RESPONSE: f32 = 0.30;
+const STRIP_ITEM_DAMPING: f32 = 0.82;
+const STRIP_ITEM_STAGGER: f64 = 0.035;
+const STRIP_ITEM_SLIDE: f32 = 14.0;
+/// A SwiftUI spring is visually settled after ~0.6 s; the last card starts 0.035 s late.
+const STRIP_SETTLE_SECONDS: f64 = 0.85;
+/// C3 collapses with `spring(response: 0.30, dampingFraction: 0.90)` and fades the panel out
+/// with `easeIn(duration: 0.12).delay(0.16)` once it is nearly back inside the day cell.
+const STRIP_CLOSE_RESPONSE: f32 = 0.30;
+const STRIP_CLOSE_DAMPING: f32 = 0.90;
+const STRIP_CLOSE_FADE_DELAY: f64 = 0.16;
+const STRIP_CLOSE_FADE_SECONDS: f64 = 0.12;
+const STRIP_CLOSE_SECONDS: f64 = 0.30;
 
 /// Home calendar state: the active search, the floating day strip, and the large preview.
 /// Session-only; the cheap group index lives here too so Home redraws do not re-stat the
@@ -153,8 +172,12 @@ struct Press {
 struct Strip {
     date: NaiveDate,
     entries: Vec<String>,
-    /// Screen rect of the day cell that opened the strip, used to place it.
+    /// Screen rect of the day cell that opened the strip, used to place it and to grow it open.
     anchor: Rect,
+    /// egui time when the cell was clicked; the strip widens from the cell for a short beat.
+    opened_at: f64,
+    /// Set when the user clicks outside / presses Esc; the panel then springs back into the cell.
+    closing_at: Option<f64>,
 }
 
 /// Files grouped by local day, newest first per day, plus the months that hold files.
@@ -469,6 +492,14 @@ fn draw_calendar(app: &PhotocraftApp, ui: &mut Ui, width: f32, data: &CalendarDa
     let t = Tokens::get(ui.ctx());
     let lang = crate::i18n::current();
 
+    // Two jobs run here: apply finished background decodes (even if the cell that asked for one
+    // has scrolled away), and load nothing but the rows near the viewport. The calendar lays out
+    // all twelve months every frame, so without the viewport gate the single thumbnail worker
+    // would decode the whole year before the month on screen — minutes of disk reads on a folder
+    // of layered TIFFs.
+    #[cfg(not(target_arch = "wasm32"))]
+    home_recent_ui::pump_thumbnail_results(app, ui.ctx());
+
     let cell = cell_size(width);
     let grid_w = 7.0 * cell + 6.0 * CELL_GAP;
     let mut action = None;
@@ -489,7 +520,7 @@ fn draw_calendar(app: &PhotocraftApp, ui: &mut Ui, width: f32, data: &CalendarDa
 
         paint_recent_cell(ui, rect, resp.hovered(), path, app, &t);
         match gesture(ui, state, &resp) {
-            Some(Gesture::Long) => open_preview(ui, state, vec![path.clone()], 0, String::new(), data.folder.is_none()),
+            Some(Gesture::Long) => open_preview(ui, state, vec![path.clone()], 0, String::new(), data.folder.is_none(), rect),
             Some(Gesture::Click) => action = Some(RecentAction::Open(path.clone())),
             None => {}
         }
@@ -587,7 +618,7 @@ fn draw_day(
 
     if let Some(files) = files.filter(|f| !f.is_empty()) {
         let cover = &files[0];
-        let thumb = home_recent_ui::get_or_load_thumbnail(app, ui.ctx(), cover);
+        let thumb = if ui.is_rect_visible(rect.expand2(vec2(0.0, rect.height()))) { home_recent_ui::get_or_load_thumbnail(app, ui.ctx(), cover) } else { None };
         paint_cover(ui, rect, thumb.as_ref(), t);
         paint_day_number(&painter, rect, &day, has_files, t);
         if files.len() > 1 {
@@ -602,24 +633,22 @@ fn draw_day(
         if !resp.hovered() && !is_today && !selected {
             painter.rect_stroke(rect, CELL_RADIUS, Stroke::new(1.0, cell_border_color(t)), StrokeKind::Inside);
         }
-        if resp.hovered() {
+        if resp.hovered() && !selected {
             painter.rect_stroke(rect, CELL_RADIUS, Stroke::new(1.0, t.accent), StrokeKind::Inside);
         }
         if is_today {
             painter.rect_stroke(rect.shrink(2.0), CELL_RADIUS - 2.0, Stroke::new(1.6, t.accent), StrokeKind::Inside);
         }
-        if selected {
-            painter.rect_stroke(rect.shrink(1.0), CELL_RADIUS - 1.0, Stroke::new(1.6, t.accent), StrokeKind::Inside);
-        }
+        // The open strip already shows which day is active; C3 keeps the cell itself borderless.
 
         match gesture(ui, state, &resp) {
-            Some(Gesture::Long) => open_preview(ui, state, files.clone(), 0, label, data.folder.is_none()),
+            Some(Gesture::Long) => open_preview(ui, state, files.clone(), 0, label, data.folder.is_none(), rect),
             Some(Gesture::Click) => {
                 if files.len() == 1 {
                     *action = Some(RecentAction::Open(files[0].clone()));
                 } else {
                     state.selected_day = Some(date);
-                    state.strip = Some(Strip { date, entries: files.clone(), anchor: rect });
+                    state.strip = Some(Strip { date, entries: files.clone(), anchor: rect, opened_at: ui.input(|i| i.time), closing_at: None });
                 }
             }
             None => {}
@@ -715,9 +744,13 @@ fn gesture(ui: &Ui, state: &mut State, resp: &Response) -> Option<Gesture> {
     None
 }
 
-fn open_preview(ui: &Ui, state: &mut State, paths: Vec<String>, index: usize, caption: String, removable: bool) {
-    state.suppress_click_until = ui.input(|i| i.time) + CLICK_GUARD_SECONDS;
-    state.preview = Some(Preview::new(paths, index, caption, removable));
+fn open_preview(ui: &Ui, state: &mut State, paths: Vec<String>, index: usize, caption: String, removable: bool, anchor: Rect) {
+    let now = ui.input(|i| i.time);
+    state.suppress_click_until = now + CLICK_GUARD_SECONDS;
+    let mut preview = Preview::new(paths, index, caption, removable);
+    preview.anchor = Some(anchor);
+    preview.opened_at = Some(now);
+    state.preview = Some(preview);
     state.strip = None;
     state.press = None;
 }
@@ -725,7 +758,7 @@ fn open_preview(ui: &Ui, state: &mut State, paths: Vec<String>, index: usize, ca
 fn paint_recent_cell(ui: &mut Ui, rect: Rect, hovered: bool, path: &str, app: &PhotocraftApp, t: &Tokens) {
     let painter = ui.painter().clone();
     painter.rect_filled(rect, CELL_RADIUS, Color32::from_rgba_unmultiplied(t.text.r(), t.text.g(), t.text.b(), 10));
-    let thumb = home_recent_ui::get_or_load_thumbnail(app, ui.ctx(), path);
+    let thumb = if ui.is_rect_visible(rect.expand2(vec2(0.0, rect.height()))) { home_recent_ui::get_or_load_thumbnail(app, ui.ctx(), path) } else { None };
     paint_cover(ui, rect, thumb.as_ref(), t);
     if !hovered {
         painter.rect_stroke(rect, CELL_RADIUS, Stroke::new(1.0, cell_border_color(t)), StrokeKind::Inside);
@@ -753,8 +786,30 @@ fn paint_cover(ui: &mut Ui, rect: Rect, thumb: Option<&TextureHandle>, t: &Token
     icons::paint(ui, box_rect, "file", 22.0, Color32::from_rgba_unmultiplied(t.text.r(), t.text.g(), t.text.b(), 110));
 }
 
-fn paint_day_number(painter: &egui::Painter, rect: Rect, day: &str, on_image: bool, t: &Tokens) {
-    if on_image {
+/// A strip thumbnail with the card's reveal opacity: the texture is tinted, so it fades with
+/// the staggered spring instead of popping in at full brightness.
+fn paint_strip_cover(ui: &mut Ui, rect: Rect, thumb: Option<&TextureHandle>, t: &Tokens, opacity: f32) {
+    let opacity = opacity.clamp(0.0, 1.0);
+    if opacity <= 0.01 {
+        return;
+    }
+    let alpha = (opacity * 255.0) as u8;
+    let painter = ui.painter().clone();
+    if let Some(tex) = thumb {
+        let size = tex.size_vec2();
+        if size.x > 0.0 && size.y > 0.0 {
+            painter.add(egui::epaint::RectShape::filled(rect, CornerRadius::same(8), Color32::from_white_alpha(alpha)).with_texture(tex.id(), cover_uv(size, rect)));
+            return;
+        }
+    }
+    painter.rect_filled(rect, 8.0, Color32::from_rgba_unmultiplied(t.text.r(), t.text.g(), t.text.b(), (18.0 * opacity) as u8));
+    if alpha > 150 {
+        let box_rect = Rect::from_center_size(rect.center(), vec2(26.0, 26.0));
+        icons::paint(ui, box_rect, "file", 22.0, Color32::from_rgba_unmultiplied(t.text.r(), t.text.g(), t.text.b(), (110.0 * opacity) as u8));
+    }
+}
+
+fn paint_day_number(painter: &egui::Painter, rect: Rect, day: &str, on_image: bool, t: &Tokens) {    if on_image {
         let galley = painter.layout_no_wrap(day.to_owned(), crate::theme::semibold(11.0), Color32::WHITE);
         let pad = vec2(5.0, 2.0);
         let bg = Rect::from_min_size(rect.min + vec2(6.0, 6.0), galley.size() + pad * 2.0);
@@ -789,7 +844,15 @@ fn paint_stack(ui: &mut Ui, rect: Rect, thumb: Option<&TextureHandle>, count: us
         let w = band_w * weight;
         let band = Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height()));
         let tint = if i == 0 { Color32::from_gray(198) } else { Color32::from_gray(176) };
-        painter.image(tex.id(), band, uv, tint);
+        if i + 1 == bands {
+            // The last band reaches the cell's right edge, so it must carry the cell's rounded corners
+            // itself: a square band painted over the rounded cover leaves a square notch in the
+            // top-right and bottom-right of a multi-file day.
+            let corners = CornerRadius { nw: 0, ne: CELL_RADIUS as u8, sw: 0, se: CELL_RADIUS as u8 };
+            painter.add(egui::epaint::RectShape::filled(band, corners, tint).with_texture(tex.id(), uv));
+        } else {
+            painter.image(tex.id(), band, uv, tint);
+        }
         painter.line_segment([pos2(band.left(), rect.top()), pos2(band.left(), rect.bottom())], Stroke::new(1.0, Color32::from_black_alpha(70)));
         x += w;
     }
@@ -901,95 +964,146 @@ fn draw_strip(app: &PhotocraftApp, ui: &mut Ui, state: &mut State, t: &Tokens, a
         state.strip = None;
         return;
     }
-    let Some(strip) = state.strip.take() else { return };
+    let Some(mut strip) = state.strip.take() else { return };
     let ctx = ui.ctx().clone();
     let view = ui.clip_rect();
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    let now = ctx.input(|i| i.time);
+    let closing = strip.closing_at.map(|t| (now - t).max(0.0));
+    if closing.is_some_and(|c| c >= STRIP_CLOSE_SECONDS) {
         state.selected_day = None;
+        state.press = None;
+        return;
+    }
+    let opening_elapsed = (now - strip.opened_at).max(0.0);
+    let settled_open = strip.closing_at.is_none() && opening_elapsed >= STRIP_SETTLE_SECONDS;
+    if settled_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        // C3 collapses the panel back into the day cell instead of removing it in one frame.
+        strip.closing_at = Some(now);
+        state.strip = Some(strip);
         return;
     }
 
-    let panel_rect = strip_panel_rect(view, strip.anchor, strip.entries.len());
+    let final_rect = strip_panel_rect(view, strip.anchor, strip.entries.len());
+    let reveal = match closing {
+        Some(c) => strip_close_progress(c),
+        None => strip_open_progress(opening_elapsed),
+    };
+    let panel_opacity = closing.map(strip_close_opacity).unwrap_or(1.0);
+    let animating = closing.is_some() || opening_elapsed < STRIP_SETTLE_SECONDS;
+    if animating {
+        ctx.request_repaint();
+    }
+    let panel_rect = strip_open_frame(view, strip.anchor, final_rect, reveal);
+    let x_scale = (panel_rect.width() / final_rect.width().max(1.0)).clamp(0.0, 2.0);
+    let shadow_spread = 3.0 + 3.0 * reveal.clamp(0.0, 1.0);
+    let shadow_alpha = ((24.0 + 36.0 * reveal.clamp(0.0, 1.0)) * panel_opacity) as u8;
 
-    let mut close = false;
+    let mut close_button = false;
     let mut open: Option<String> = None;
-    let mut preview: Option<usize> = None;
+    let mut preview: Option<(usize, Rect)> = None;
 
     // Clicking anywhere outside the strip closes it without reaching the calendar below.
+    let mut close_requested = false;
     egui::Area::new(Id::unique("home_day_strip_backdrop")).order(egui::Order::Middle).fixed_pos(view.min).show(&ctx, |ui| {
         let (rect, resp) = ui.allocate_exact_size(view.size(), Sense::click());
         if resp.clicked() && !panel_rect.contains(resp.interact_pointer_pos().unwrap_or(rect.min)) {
-            close = true;
+            close_requested = true;
         }
     });
-    if close {
-        state.selected_day = None;
+    if close_requested && settled_open {
+        strip.closing_at = Some(now);
+        state.strip = Some(strip);
         return;
     }
 
     egui::Area::new(Id::unique("home_day_strip")).order(egui::Order::Foreground).fixed_pos(panel_rect.min).show(&ctx, |ui| {
         ui.set_min_size(panel_rect.size());
+        // A narrow frame mid-unfold must not let the header or later thumbnails paint outside it.
+        ui.set_clip_rect(panel_rect.expand(shadow_spread));
         let painter = ui.painter().clone();
-        painter.rect_filled(panel_rect.expand(6.0), 16.0, Color32::from_black_alpha(60));
-        painter.rect_filled(panel_rect, 12.0, t.card);
-        painter.rect_stroke(panel_rect, 12.0, Stroke::new(1.0, t.card_border), StrokeKind::Inside);
-
-        let header = day_caption(crate::i18n::current().code(), strip.date);
-        painter.text(pos2(panel_rect.left() + STRIP_PADDING_X, panel_rect.top() + 14.0), Align2::LEFT_TOP, &header, crate::theme::semibold(11.5), t.text_dim);
-        let count = strip.entries.len();
-        painter.text(
-            pos2(panel_rect.left() + STRIP_PADDING_X + 150.0, panel_rect.top() + 14.0),
-            Align2::LEFT_TOP,
-            count.to_string(),
-            FontId::proportional(11.0),
-            t.text_faint,
+        painter.rect_filled(panel_rect.expand(shadow_spread), 16.0, Color32::from_black_alpha(shadow_alpha));
+        painter.rect_filled(panel_rect, 12.0, alpha(t.card, (t.card.a() as f32 * panel_opacity) as u8));
+        painter.rect_stroke(
+            panel_rect,
+            12.0,
+            Stroke::new(1.0, alpha(t.card_border, (t.card_border.a() as f32 * panel_opacity) as u8)),
+            StrokeKind::Inside,
         );
 
-        let close_rect = Rect::from_min_size(pos2(panel_rect.right() - 26.0, panel_rect.top() + 6.0), vec2(20.0, 20.0));
-        let close_resp = ui.interact(close_rect, ui.scope_id().with("strip_close"), Sense::click());
-        close_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Close preview")));
-        icons::paint(ui, close_rect, "x", 12.0, if close_resp.hovered() { t.text } else { t.text_dim });
-        if close_resp.clicked() {
-            close = true;
+        if !animating {
+            let header = day_caption(crate::i18n::current().code(), strip.date);
+            painter.text(pos2(panel_rect.left() + STRIP_PADDING_X, panel_rect.top() + 14.0), Align2::LEFT_TOP, &header, crate::theme::semibold(11.5), t.text_dim);
+            let count = strip.entries.len();
+            painter.text(
+                pos2(panel_rect.left() + STRIP_PADDING_X + 150.0, panel_rect.top() + 14.0),
+                Align2::LEFT_TOP,
+                count.to_string(),
+                FontId::proportional(11.0),
+                t.text_faint,
+            );
+
+            let close_rect = Rect::from_min_size(pos2(panel_rect.right() - 26.0, panel_rect.top() + 6.0), vec2(20.0, 20.0));
+            let close_resp = ui.interact(close_rect, ui.scope_id().with("strip_close"), Sense::click());
+            close_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Close preview")));
+            icons::paint(ui, close_rect, "x", 12.0, if close_resp.hovered() { t.text } else { t.text_dim });
+            if close_resp.clicked() {
+                close_button = true;
+            }
         }
 
-        let items_top = panel_rect.top() + 30.0;
-        let mut xx = panel_rect.left() + STRIP_PADDING_X;
+        let items_top = final_rect.top() + 30.0;
+        let row_center = final_rect.center().x;
         for (i, path) in strip.entries.iter().enumerate().take(STRIP_VISIBLE_ITEMS) {
-            let item = Rect::from_min_size(pos2(xx, items_top), vec2(STRIP_ITEM_W, 108.0));
-            if item.right() > panel_rect.right() - STRIP_PADDING_X {
+            let final_left = final_rect.left() + STRIP_PADDING_X + i as f32 * (STRIP_ITEM_W + STRIP_ITEM_GAP);
+            let final_item = Rect::from_min_size(pos2(final_left, items_top), vec2(STRIP_ITEM_W, 108.0));
+            if final_item.right() > final_rect.right() - STRIP_PADDING_X {
                 break;
             }
-            let painter = ui.painter().clone();
-            painter.rect_filled(Rect::from_min_size(item.min, vec2(STRIP_ITEM_W, 82.0)), 8.0, t.field);
-            let thumb = home_recent_ui::get_or_load_thumbnail(app, ui.ctx(), path);
-            paint_cover(ui, Rect::from_min_size(item.min, vec2(STRIP_ITEM_W, 82.0)), thumb.as_ref(), t);
+            let p = match closing {
+                // C3 reverses the same staggered spring: each card slides back out as it fades.
+                Some(c) => 1.0 - strip_item_progress(c, i),
+                None => strip_item_progress(opening_elapsed, i),
+            };
+            let opacity = p.clamp(0.0, 1.0) * panel_opacity;
+            // C3's per-card slide is inside the panel's scaleEffect, so it compresses with the panel.
+            let slide = -STRIP_ITEM_SLIDE * (1.0 - p) * x_scale;
+            let item_w = (STRIP_ITEM_W * x_scale).max(1.0);
+            let center_x = panel_rect.center().x + (final_item.center().x - row_center) * x_scale + slide;
+            let item = Rect::from_min_size(pos2(center_x - item_w / 2.0, items_top), vec2(item_w, 108.0));
 
             let name = crate::file_open::display_name(path);
-            let galley = crate::tab_strip::elided(ui, &name, FontId::proportional(10.5), t.text, STRIP_ITEM_W);
-            ui.painter().galley(pos2(item.left(), item.top() + 86.0), galley, t.text);
+            if opacity > 0.01 {
+                let thumb = home_recent_ui::get_or_load_thumbnail(app, ui.ctx(), path);
+                paint_strip_cover(ui, Rect::from_min_size(item.min, vec2(item_w, 82.0)), thumb.as_ref(), t, opacity);
+                if opacity >= 0.85 {
+                    let color = Color32::from_rgba_unmultiplied(t.text.r(), t.text.g(), t.text.b(), (opacity * 255.0) as u8);
+                    let galley = crate::tab_strip::elided(ui, &name, FontId::proportional(10.5), color, item_w);
+                    ui.painter().galley(pos2(item.left(), item.top() + 86.0), galley, color);
+                }
+            }
 
-            let resp = ui.interact(item, ui.scope_id().with(("strip_item", i)), Sense::click());
+            let resp = ui.interact(final_item, ui.scope_id().with(("strip_item", i)), Sense::click());
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
             let resp = resp.on_hover_text(path).on_hover_cursor(CursorIcon::PointingHand);
-            match gesture(ui, state, &resp) {
-                Some(Gesture::Long) => preview = Some(i),
-                Some(Gesture::Click) => open = Some(path.clone()),
-                None => {}
+            if !animating {
+                match gesture(ui, state, &resp) {
+                    // The preview grows out of the cover, not the label strip under it.
+                    Some(Gesture::Long) => preview = Some((i, Rect::from_min_size(final_item.min, vec2(STRIP_ITEM_W, 82.0)))),
+                    Some(Gesture::Click) => open = Some(path.clone()),
+                    None => {}
+                }
+                recent_context_menu(&resp, path, action, removable);
             }
-            recent_context_menu(&resp, path, action, removable);
-            xx += STRIP_ITEM_W + STRIP_ITEM_GAP;
         }
     });
 
-    if close {
-        state.selected_day = None;
-        state.strip = None;
-        state.press = None;
+    if close_button && strip.closing_at.is_none() {
+        strip.closing_at = Some(now);
+        state.strip = Some(strip);
         return;
     }
-    if let Some(i) = preview {
-        open_preview(ui, state, strip.entries.clone(), i, day_caption(crate::i18n::current().code(), strip.date), removable);
+    if let Some((i, anchor)) = preview {
+        open_preview(ui, state, strip.entries.clone(), i, day_caption(crate::i18n::current().code(), strip.date), removable, anchor);
         state.press = None;
         return;
     }
@@ -1004,6 +1118,10 @@ fn draw_strip(app: &PhotocraftApp, ui: &mut Ui, state: &mut State, t: &Tokens, a
 
 // ── Large preview ───────────────────────────────────────────────────────────────────────
 
+/// C3 opens the large image out of the thumbnail it was pressed on: the small frame grows into
+/// the viewer instead of a centered card popping in over a black screen.
+const PREVIEW_OPEN_SECONDS: f64 = 0.24;
+
 pub(crate) struct Preview {
     paths: Vec<String>,
     index: usize,
@@ -1016,6 +1134,11 @@ pub(crate) struct Preview {
     /// Files that failed to decode at this key, so a corrupt file is not retried every frame.
     failed: std::collections::HashMap<String, PreviewKey>,
     pending: Option<PendingPreview>,
+    /// Screen rect of the thumbnail that opened the preview; the opening animation starts here.
+    anchor: Option<Rect>,
+    /// egui time when the preview opened. `None` (tests constructing a preview directly) skips
+    /// the animation and draws the settled viewer.
+    opened_at: Option<f64>,
 }
 
 struct PreviewTexture {
@@ -1053,7 +1176,18 @@ impl Preview {
             keys: std::collections::HashMap::new(),
             failed: std::collections::HashMap::new(),
             pending: None,
+            anchor: None,
+            opened_at: None,
         }
+    }
+
+    /// 0 at the pressed thumbnail, 1 once the viewer has settled. Previews built without an
+    /// anchor (tests) are already settled.
+    fn open_progress(&self, now: f64) -> f32 {
+        if self.anchor.is_none() {
+            return 1.0;
+        }
+        self.opened_at.map_or(1.0, |opened| (((now - opened) / PREVIEW_OPEN_SECONDS) as f32).clamp(0.0, 1.0))
     }
 }
 
@@ -1166,13 +1300,19 @@ fn trim_preview_textures(preview: &mut Preview) {
 /// menu: click the image opens the file, arrows step through that day's files, Esc closes.
 pub(crate) fn show_preview(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let Some(mut preview) = app.home_calendar.preview.take() else { return };
+    let progress = preview.open_progress(ctx.input(|i| i.time));
+    let animating = progress < 1.0;
+    if animating {
+        ctx.request_repaint();
+    }
     let mut step = 0i32;
     let mut close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     let mut open = false;
     let mut remove = false;
     let mut clear = false;
 
-    if preview.paths.len() > 1 {
+    // A step during the opening animation would swap the image mid-growth; wait for it to settle.
+    if preview.paths.len() > 1 && !animating {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
             step = 1;
         }
@@ -1196,50 +1336,65 @@ pub(crate) fn show_preview(app: &mut PhotocraftApp, ctx: &egui::Context) {
         egui::Area::new(Id::unique("home_large_preview")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
             let (bg_rect, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             let painter = ui.painter().clone();
-            painter.rect_filled(bg_rect, 0.0, Color32::from_black_alpha(198));
+            let ease = preview_open_ease(progress);
+            painter.rect_filled(bg_rect, 0.0, Color32::from_black_alpha((198.0 * ease) as u8));
 
             let tex_size = texture.as_ref().map(|t| t.size_vec2()).filter(|s| s.x > 0.0 && s.y > 0.0).unwrap_or(vec2(320.0, 220.0));
             let fitted = fit_size(tex_size, vec2(screen.width() * 0.72, screen.height() * 0.62));
             let image_rect = Rect::from_center_size(screen.center() + vec2(0.0, -6.0), fitted);
             let tray = image_rect.expand(10.0);
-            painter.rect_filled(tray.expand(10.0), 22.0, Color32::from_black_alpha(42));
-            painter.rect_filled(tray, 16.0, Color32::from_black_alpha(235));
-            painter.rect_stroke(tray, 16.0, Stroke::new(1.0, Color32::from_white_alpha(18)), StrokeKind::Inside);
+            // The pressed thumbnail is the first frame; the card grows out of it to the viewer.
+            let anchor = preview.anchor.unwrap_or(image_rect);
+            let frame_inner = preview_frame(anchor, image_rect, progress);
+            let frame_tray = preview_frame(anchor, tray, progress);
+            painter.rect_filled(frame_tray.expand(10.0), 22.0, Color32::from_black_alpha((42.0 * ease) as u8));
+            painter.rect_filled(frame_tray, 16.0, Color32::from_black_alpha((235.0 * ease) as u8));
+            painter.rect_stroke(frame_tray, 16.0, Stroke::new(1.0, Color32::from_white_alpha((18.0 * ease) as u8)), StrokeKind::Inside);
 
             if let Some(tex) = &texture {
-                painter.image(tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                // Cover-crop keeps the thumbnail's exact framing at the first frame and never
+                // stretches the image while the frame's aspect ratio changes on the way to the
+                // fitted viewer rect (where the crop is the whole image again).
+                let uv = cover_uv(tex.size_vec2(), frame_inner);
+                let radius = (CELL_RADIUS * (1.0 - ease)).round() as u8;
+                painter.add(egui::epaint::RectShape::filled(frame_inner, CornerRadius::same(radius), Color32::WHITE).with_texture(tex.id(), uv));
             } else {
-                let icon_box = Rect::from_center_size(image_rect.center(), vec2(44.0, 44.0));
-                icons::paint(ui, icon_box, "file", 36.0, Color32::from_white_alpha(120));
+                let icon_box = Rect::from_center_size(frame_inner.center(), vec2(44.0, 44.0));
+                icons::paint(ui, icon_box, "file", 36.0, Color32::from_white_alpha((120.0 * ease) as u8));
             }
 
             let image_resp = ui.interact(image_rect, ui.scope_id().with("preview_image"), Sense::click());
             image_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &file_name));
             let image_resp = image_resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&path);
-            if image_resp.clicked() {
-                open = true;
-            }
-            if removable {
-                image_resp.context_menu(|ui| {
-                    if ui.button(tl!("Remove from Recent")).clicked() {
-                        remove = true;
-                        ui.close();
-                    }
-                    if ui.button(tl!("Clear Recent Files")).clicked() {
-                        clear = true;
-                        ui.close();
-                    }
-                });
+            if !animating {
+                if image_resp.clicked() {
+                    open = true;
+                }
+                if removable {
+                    image_resp.context_menu(|ui| {
+                        if ui.button(tl!("Remove from Recent")).clicked() {
+                            remove = true;
+                            ui.close();
+                        }
+                        if ui.button(tl!("Clear Recent Files")).clicked() {
+                            clear = true;
+                            ui.close();
+                        }
+                    });
+                }
             }
 
-            if total > 1 {
+            // Text and controls ride the last third of the growth instead of popping in at once.
+            let controls = ((progress - 0.62) / 0.38).clamp(0.0, 1.0);
+            if total > 1 && controls > 0.0 {
                 for side in [-1i32, 1] {
                     let center = pos2(image_rect.center().x + side as f32 * (image_rect.width() / 2.0 + 34.0), image_rect.center().y);
                     let circle_rect = Rect::from_center_size(center, vec2(34.0, 34.0));
                     let resp = ui.interact(circle_rect, ui.scope_id().with(("preview_step", side)), Sense::click());
-                    painter.circle_filled(center, 17.0, if resp.hovered() { Color32::from_white_alpha(70) } else { Color32::from_black_alpha(150) });
-                    icons::paint(ui, circle_rect, if side < 0 { "chevron-left" } else { "chevron-right" }, 16.0, Color32::WHITE);
-                    if resp.clicked() {
+                    let fill = if resp.hovered() { Color32::from_white_alpha((70.0 * controls) as u8) } else { Color32::from_black_alpha((150.0 * controls) as u8) };
+                    painter.circle_filled(center, 17.0, fill);
+                    icons::paint(ui, circle_rect, if side < 0 { "chevron-left" } else { "chevron-right" }, 16.0, Color32::from_white_alpha((255.0 * controls) as u8));
+                    if resp.clicked() && !animating {
                         step = side;
                     }
                 }
@@ -1252,7 +1407,7 @@ pub(crate) fn show_preview(app: &mut PhotocraftApp, ctx: &egui::Context) {
                     Align2::CENTER_CENTER,
                     date_line,
                     FontId::proportional(12.5),
-                    Color32::from_white_alpha(190),
+                    Color32::from_white_alpha((190.0 * controls) as u8),
                 );
             }
             painter.text(
@@ -1260,14 +1415,14 @@ pub(crate) fn show_preview(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 Align2::CENTER_CENTER,
                 &file_name,
                 crate::theme::semibold(15.0),
-                Color32::WHITE,
+                Color32::from_white_alpha((255.0 * controls) as u8),
             );
             painter.text(
                 pos2(screen.center().x, screen.bottom() - 24.0),
                 Align2::CENTER_CENTER,
                 tl!("Esc or click outside to close"),
                 FontId::proportional(11.0),
-                Color32::from_white_alpha(120),
+                Color32::from_white_alpha((120.0 * controls) as u8),
             );
 
             if close || (bg_resp.clicked()) {
@@ -1310,6 +1465,83 @@ fn fit_size(size: Vec2, bounds: Vec2) -> Vec2 {
     size * scale.max(0.0)
 }
 
+/// Cubic ease-out: the frame leaves the thumbnail quickly and settles into the viewer.
+fn preview_open_ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// The opening frame between the pressed thumbnail and the settled viewer.
+fn preview_frame(anchor: Rect, target: Rect, progress: f32) -> Rect {
+    let e = preview_open_ease(progress);
+    Rect::from_min_max(anchor.min + (target.min - anchor.min) * e, anchor.max + (target.max - anchor.max) * e)
+}
+
+/// SwiftUI `.spring(response:dampingFraction:)` sampled as a 0→1 curve. `response` is the
+/// oscillation period; above 1 the curve overshoots slightly, exactly as C3's 0.82 damping does.
+fn spring_value(elapsed: f64, response: f32, damping: f32) -> f32 {
+    if elapsed <= 0.0 {
+        return 0.0;
+    }
+    let omega = std::f32::consts::TAU / response.max(0.001);
+    let zeta = damping.clamp(0.0, 0.999);
+    let damped = (omega * (1.0 - zeta * zeta).max(0.0).sqrt()).max(0.0001);
+    let t = elapsed as f32;
+    let decay = (-zeta * omega * t).exp();
+    1.0 - decay * ((damped * t).cos() + (zeta * omega / damped) * (damped * t).sin())
+}
+
+/// The strip panel's reveal: a C3 spring (response 0.34, damping 0.82), snapped exactly to
+/// 1.0 once the oscillation is over so a frame can never leave it a hair off centre.
+fn strip_open_progress(elapsed: f64) -> f32 {
+    if elapsed >= STRIP_SETTLE_SECONDS {
+        1.0
+    } else {
+        spring_value(elapsed, STRIP_REVEAL_RESPONSE, STRIP_REVEAL_DAMPING)
+    }
+}
+
+/// Each card trails the panel by `STRIP_ITEM_STAGGER`, then springs in from 14 pt and fades up.
+fn strip_item_progress(elapsed: f64, index: usize) -> f32 {
+    let t = elapsed - index as f64 * STRIP_ITEM_STAGGER;
+    if t <= 0.0 {
+        0.0
+    } else if t >= 0.60 {
+        1.0
+    } else {
+        spring_value(t, STRIP_ITEM_RESPONSE, STRIP_ITEM_DAMPING)
+    }
+}
+
+/// Closing: the panel springs from 1 back to 0 (C3 response 0.30 / damping 0.90).
+fn strip_close_progress(elapsed: f64) -> f32 {
+    if elapsed >= STRIP_CLOSE_SECONDS {
+        0.0
+    } else {
+        1.0 - spring_value(elapsed, STRIP_CLOSE_RESPONSE, STRIP_CLOSE_DAMPING)
+    }
+}
+
+/// C3 keeps the panel opaque for 0.16 s, then eases it out over 0.12 s.
+fn strip_close_opacity(elapsed: f64) -> f32 {
+    if elapsed <= STRIP_CLOSE_FADE_DELAY {
+        1.0
+    } else {
+        (1.0 - (elapsed - STRIP_CLOSE_FADE_DELAY) / STRIP_CLOSE_FADE_SECONDS).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// C3's `scaleEffect(x: 0.22→1, anchor: .center)` plus the landing offset that keeps the
+/// collapsed panel centred on the day cell. The vertical box is the settled one.
+fn strip_open_frame(view: Rect, anchor: Rect, settled: Rect, reveal: f32) -> Rect {
+    let width = (settled.width() * (STRIP_REVEAL_SCALE + (1.0 - STRIP_REVEAL_SCALE) * reveal)).max(1.0);
+    let center_x = settled.center().x + (anchor.center().x - settled.center().x) * (1.0 - reveal);
+    let min_left = view.left() + STRIP_EDGE_INSET;
+    let max_left = (view.right() - STRIP_EDGE_INSET - width).max(min_left);
+    let x = (center_x - width / 2.0).clamp(min_left, max_left);
+    Rect::from_min_size(pos2(x, settled.top()), vec2(width, settled.height()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1350,6 +1582,55 @@ mod tests {
         let tall = cover_uv(vec2(100.0, 200.0), rect);
         assert!((tall.height() - 0.5).abs() < 1e-6);
         assert_eq!(tall.width(), 1.0);
+    }
+
+    #[test]
+    fn preview_opens_out_of_the_pressed_thumbnail() {
+        let anchor = Rect::from_min_size(pos2(312.0, 380.0), vec2(106.0, 106.0));
+        let target = Rect::from_center_size(pos2(800.0, 400.0), vec2(760.0, 520.0));
+        assert_eq!(preview_frame(anchor, target, 0.0), anchor, "the first frame is exactly the thumbnail");
+        let settled = preview_frame(anchor, target, 1.0);
+        assert!((settled.width() - target.width()).abs() < 1e-3 && (settled.height() - target.height()).abs() < 1e-3);
+        let early = preview_frame(anchor, target, 0.15);
+        assert!(early.width() > anchor.width() * 1.5, "the frame widens to both sides right away");
+        assert!(early.width() < target.width());
+        assert!(early.center().x > anchor.center().x);
+        assert!(preview_open_ease(0.5) > 0.5, "cubic ease-out front-loads the motion");
+    }
+
+    #[test]
+    fn day_strip_reveal_uses_c3s_collapsed_scale_and_spring() {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0));
+        let anchor = Rect::from_min_size(pos2(400.0, 200.0), vec2(100.0, 100.0));
+        let settled = strip_panel_rect(view, anchor, 3);
+        let start = strip_open_frame(view, anchor, settled, 0.0);
+        assert!((start.width() - settled.width() * STRIP_REVEAL_SCALE).abs() < 0.01, "C3 starts at 22% width");
+        assert!((start.center().x - anchor.center().x).abs() < 0.01, "and lands on the day cell's centre");
+        assert_eq!(start.height(), settled.height(), "thumbnails keep their height while the card opens");
+        let end = strip_open_frame(view, anchor, settled, 1.0);
+        assert!((end.width() - settled.width()).abs() < 0.5);
+        assert!((end.center().x - settled.center().x).abs() < 0.5);
+        let mid = strip_open_frame(view, anchor, settled, 0.5);
+        assert!(mid.width() > start.width() && mid.width() < settled.width(), "it widens through the middle");
+        assert!(spring_value(0.30, STRIP_REVEAL_RESPONSE, STRIP_REVEAL_DAMPING) > 1.0, "0.82 damping overshoots like C3's spring");
+        assert_eq!(strip_open_progress(STRIP_SETTLE_SECONDS), 1.0, "and snaps to rest after 0.85 s");
+        assert_eq!(strip_item_progress(0.0, 0), 0.0, "the first card starts from zero");
+        assert_eq!(strip_item_progress(0.0, 3), 0.0, "later cards wait their 0.035 s turn");
+        assert!(strip_item_progress(0.20, 0) > strip_item_progress(0.20, 3), "the row fills left to right");
+    }
+
+    #[test]
+    fn day_strip_closes_back_into_the_cell() {
+        assert_eq!(strip_close_progress(0.0), 1.0, "the closing frame starts fully open");
+        assert_eq!(strip_close_progress(STRIP_CLOSE_SECONDS), 0.0, "and ends at the collapsed scale");
+        assert!(strip_close_progress(0.15) < 0.3, "0.90 damping pulls back without overshooting much");
+        assert_eq!(strip_close_opacity(STRIP_CLOSE_FADE_DELAY), 1.0, "the panel holds before fading");
+        assert_eq!(strip_close_opacity(STRIP_CLOSE_FADE_DELAY + STRIP_CLOSE_FADE_SECONDS), 0.0, "then eases out");
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0));
+        let anchor = Rect::from_min_size(pos2(400.0, 200.0), vec2(100.0, 100.0));
+        let settled = strip_panel_rect(view, anchor, 3);
+        let end = strip_open_frame(view, anchor, settled, strip_close_progress(STRIP_CLOSE_SECONDS));
+        assert!((end.width() - settled.width() * STRIP_REVEAL_SCALE).abs() < 0.5, "the last frame sits at 22% width on the cell");
     }
 
     #[test]
@@ -1631,6 +1912,74 @@ mod tests {
         let out = std::env::temp_dir().join("photocraft-home-preview-visual.png");
         image.save(&out).expect("save the preview screenshot");
         eprintln!("preview screenshot: {}", out.display());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes a mid-unfold day strip so the clip and rounded card can be checked by eye.
+    #[test]
+    #[ignore = "writes a screenshot for visual inspection"]
+    fn render_day_strip_unfold_for_visual_inspection() {
+        let (mut app, dir) = visual_sample_app("stripopen");
+        // Prime the calendar data first: a stale rebuild would drop the strip seeded here.
+        let _ = refresh(&mut app);
+        let entries = app.ui.recent_files.clone();
+        app.home_calendar.strip = Some(Strip {
+            date: Local::now().date_naive(),
+            entries,
+            anchor: Rect::from_center_size(pos2(480.0, 480.0), vec2(96.0, 96.0)),
+            opened_at: 0.0,
+            closing_at: None,
+        });
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1100.0, 820.0)).build_ui_state(
+            |ui, (app, ready): &mut (PhotocraftApp, bool)| {
+                if *ready {
+                    // Pin the strip to the same mid-unfold moment on every frame of the harness.
+                    if let Some(strip) = app.home_calendar.strip.as_mut() {
+                        strip.opened_at = ui.input(|i| i.time) - 0.12;
+                    }
+                    visual_home(app, ui);
+                }
+            },
+            (app, false),
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::default());
+        h.state_mut().1 = true;
+        h.run_steps(6);
+        let image = h.render().expect("render the day strip");
+        let out = std::env::temp_dir().join("photocraft-home-strip-unfold-visual.png");
+        image.save(&out).expect("save the strip screenshot");
+        eprintln!("strip screenshot: {}", out.display());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes a mid-growth long-press preview for a human look at the frame morph.
+    #[test]
+    #[ignore = "writes a screenshot for visual inspection"]
+    fn render_preview_unfold_for_visual_inspection() {
+        let (mut app, dir) = visual_sample_app("previewopen");
+        let paths = app.ui.recent_files.clone();
+        let mut preview = Preview::new(paths, 0, day_caption(crate::i18n::current().code(), Local::now().date_naive()), true);
+        preview.anchor = Some(Rect::from_center_size(pos2(420.0, 420.0), vec2(96.0, 96.0)));
+        preview.opened_at = Some(0.0);
+        app.home_calendar.preview = Some(preview);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1100.0, 820.0)).build_ui_state(
+            |ui, (app, ready): &mut (PhotocraftApp, bool)| {
+                if *ready {
+                    if let Some(preview) = app.home_calendar.preview.as_mut() {
+                        preview.opened_at = Some(ui.input(|i| i.time) - PREVIEW_OPEN_SECONDS * 0.45);
+                    }
+                    show_preview(app, ui.ctx());
+                }
+            },
+            (app, false),
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::default());
+        h.state_mut().1 = true;
+        h.run_steps(6);
+        let image = h.render().expect("render the preview");
+        let out = std::env::temp_dir().join("photocraft-home-preview-unfold-visual.png");
+        image.save(&out).expect("save the preview screenshot");
+        eprintln!("preview unfold screenshot: {}", out.display());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
