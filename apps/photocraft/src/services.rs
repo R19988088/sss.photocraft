@@ -3,7 +3,7 @@
 use photocraft_codecs::{ChannelLayout, EncodeOptions, Image};
 use photocraft_doc::Document;
 use photocraft_format::RecoveryStore;
-use photocraft_ui_egui::{FileDialogAnswer, FileDialogReply, FileDialogRequest, Recoverable, Services};
+use photocraft_ui_egui::{FileDialogAnswer, FileDialogReply, FileDialogRequest, Recoverable, Services, i18n};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ fn open_filter_extensions(extensions: &[&str]) -> Vec<String> {
 /// picker defaults to another filter.
 const OPEN_FILTERS: &[(&str, &[&str])] = &[
     ("PhotoCraft", &["pcraft"]),
-    ("C3 Project (SSSP)", &["sssp"]),
+    ("SSSP Project", &["sssp"]),
     ("Photoshop", &["psd", "psb", "psdt"]),
     ("Affinity", &["af", "afdesign", "afphoto", "afpub"]),
     ("Krita", &["kra", "krz"]),
@@ -84,19 +84,19 @@ fn open_filters() -> Vec<(&'static str, Vec<String>)> {
 }
 
 /// File › Save As formats: (filter name, extensions). The filter matching the suggested name's
-/// extension comes first, so a .pcraft document saves as .pcraft by default and everything else
-/// keeps defaulting to PSD.
+/// extension comes first, so a document keeps saving in its own type. SSSP, the project format,
+/// leads the list (the type a name without an extension starts on); TIFF, PSD and PhotoCraft follow.
 const SAVE_FILTERS: &[(&str, &[&str])] = &[
+    ("SSSP Project", &["sssp"]),
+    ("TIFF", &["tif", "tiff"]),
     ("PSD Document", &["psd", "psb"]),
-    ("C3 Project (SSSP)", &["sssp"]),
-    ("PDF", &["pdf"]),
     ("PhotoCraft", &["pcraft"]),
+    ("PDF", &["pdf"]),
     ("OpenRaster", &["ora"]),
     ("PNG", &["png"]),
     ("JPEG", &["jpg", "jpeg"]),
     ("JPEG XL", &["jxl"]),
     ("WebP", &["webp"]),
-    ("TIFF", &["tif", "tiff"]),
     ("Targa", &["tga"]),
     // Also in Photoshop's Save As list; ICO is PhotoCraft's own (#4357): up to 256×256, with alpha.
     ("BMP", &["bmp", "dib"]),
@@ -217,7 +217,7 @@ fn show_file_dialog(request: FileDialogRequest, parent: Option<&eframe::Frame>, 
             let dialog = if let Some(exts) = extensions {
                 dialog.add_filter("Supported Files", &open_filter_extensions(&exts.iter().map(String::as_str).collect::<Vec<_>>()))
             } else {
-                open_filters().into_iter().fold(dialog, |dialog, (name, extensions)| dialog.add_filter(name, &extensions))
+                open_filters().into_iter().fold(dialog, |dialog, (name, extensions)| dialog.add_filter(i18n::t(name), &extensions))
             };
             if multiple {
                 let picked = dialog.pick_files();
@@ -236,7 +236,8 @@ fn show_file_dialog(request: FileDialogRequest, parent: Option<&eframe::Frame>, 
         }
         FileDialogRequest::Save { suggested } => {
             let suggested = netpbm_as_pnm(&suggested);
-            let filters = save_filters(&suggested);
+            // The filter names are UI text, so a catalog may name the project after the app (小p).
+            let filters: Vec<(String, Vec<String>)> = save_filters(&suggested).into_iter().map(|(name, exts)| (i18n::t(&name).to_string(), exts)).collect();
             let name = dialog_file_name(&suggested, cfg!(windows));
             let dir = Path::new(&suggested).parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf);
             for (name, exts) in &filters {

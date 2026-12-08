@@ -316,19 +316,34 @@ fn every_save_dialog_leads_with_its_own_extension() {
         // The first type's first extension is the one Windows adds to the bare name.
         assert_eq!(save_filters(name)[0].1.first().map(String::as_str), Some(ext), "{name}: {:?}", save_filters(name)[0]);
     }
-    assert_eq!(save_filters("Untitled")[0].0, "PSD Document", "no extension keeps the default");
+    assert_eq!(save_filters("Untitled")[0].0, "SSSP Project", "no extension starts on the project format");
 }
 
-/// C3's SSSP is openable and listed in Save As, first for an .sssp document (#C3).
+/// The SSSP project format is openable and listed in Save As, first for an .sssp document.
 #[test]
 fn sssp_is_offered_in_open_and_save_dialogs() {
     let filters = save_filters("art.sssp");
-    assert_eq!(filters[0].0, "C3 Project (SSSP)", "an .sssp document starts on its own type: {filters:?}");
+    assert_eq!(filters[0].0, "SSSP Project", "an .sssp document starts on its own type: {filters:?}");
     assert_eq!(filters[0].1, vec!["sssp".to_string()]);
+    // Save As lists the project format, then TIFF, PSD and PhotoCraft, as 小p's dialog does.
+    let listed = save_filters("Untitled");
+    let order: Vec<&str> = listed.iter().take(4).map(|(name, _)| name.as_str()).collect();
+    assert_eq!(order, ["SSSP Project", "TIFF", "PSD Document", "PhotoCraft"], "{listed:?}");
     let opened = open_filters();
-    let sssp = opened.iter().find(|(name, _)| *name == "C3 Project (SSSP)").map(|(_, exts)| exts).unwrap_or_else(|| panic!("no SSSP filter: {opened:?}"));
+    let sssp = opened.iter().find(|(name, _)| *name == "SSSP Project").map(|(_, exts)| exts).unwrap_or_else(|| panic!("no SSSP filter: {opened:?}"));
     assert!(sssp.iter().any(|e| e.eq_ignore_ascii_case("sssp")), "{sssp:?}");
     assert!(opened[0].1.iter().any(|e| e.eq_ignore_ascii_case("sssp")), "All Formats covers .sssp: {:?}", opened[0]);
+}
+
+/// The project type is named after the app in Chinese and Japanese, as set in the catalogs.
+#[test]
+fn the_project_filter_is_named_after_the_app_in_chinese_and_japanese() {
+    use photocraft_ui_egui::i18n::{self, Lang};
+    assert_eq!(i18n::tr(Lang::EN, "SSSP Project"), "SSSP Project");
+    for (code, label) in [("zh-hans", "小p 项目"), ("zh-hant", "小p 專案"), ("ja", "小p プロジェクト")] {
+        let lang = Lang::from_code(code).unwrap_or_else(|| panic!("no catalog for {code}"));
+        assert_eq!(i18n::tr(lang, "SSSP Project"), label, "{code}");
+    }
 }
 
 /// Every flat format Save As offers is one PhotoCraft writes, and ICO is among them (#4357).

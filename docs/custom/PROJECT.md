@@ -714,3 +714,14 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
   复制/保留 mtime 的文件），编辑旧作品不会把它挪到新月份；同一日格按修改时间取封面。
   「Recent」行仍按修改时间排序，缺失文件的条目仍保留在 Recent 行。
 - 测试：`home_recent` 43 passed / 2 ignored；`start_screen` 4 passed；新增时间轴点击选中与跳转请求的断言，工具栏不再出现日历/列表切换。
+
+## 14. 自研改动：另存为格式顺序与项目名（2026-12-08）
+
+用户口径：另存为列表按 SSSP、TIFF、PSD、PhotoCraft 的顺序；「C3 Project (SSSP)」改名为
+「SSSP Project」，界面语言为中文/日文时显示「小p」。
+
+- `apps/photocraft/src/services.rs`：`SAVE_FILTERS` 前四项改为 SSSP、TIFF、PSD、PhotoCraft，
+  其余格式（PDF、OpenRaster、PNG、JPEG、JPEG XL、WebP、Targa…）保持原顺序；`OPEN_FILTERS` 只改名。
+  文件对话框的过滤名走 `i18n::t`，其它格式的英文名不变。
+- 翻译表 `zh-hans` / `zh-hant` / `ja` 增加 `SSSP Project` → 小p 项目 / 小p 專案 / 小p プロジェクト。
+- 测试：`services::tests` 37 passed（新增顺序断言与中日文名称断言）。
