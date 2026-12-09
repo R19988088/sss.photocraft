@@ -19,6 +19,15 @@ const MAX_GRID_STEPS: f64 = 1e7;
 /// Maximum airbrush catch-up dabs for one input segment.
 const MAX_AIRBRUSH_DABS_PER_SEGMENT: usize = 512;
 
+/// Most steps one distance-spaced segment emits: two far-apart points at a quarter-pixel spacing
+/// would otherwise be billions of steps, all buffered before the first is drawn. (Upstream's
+/// security cap #8957, which the curved walker must keep.)
+const MAX_DISTANCE_STEPS_PER_SEGMENT: usize = 1 << 20;
+
+/// Most steps one stroke emits in total, over all its segments and spacing modes; later ones are
+/// dropped (a real stroke is orders of magnitude shorter). (Upstream's #11195.)
+const MAX_STEPS_PER_STROKE: u64 = 1 << 21;
+
 // The speed a Speed dial reads, as ProCraft measures it (`stroke.rs`): how far the input moved in
 // a frame of a 60 Hz display, none up to `SPEED_SLOW` and rising (as the square root) to full
 // `SPEED_SPAN` further on. Both are scaled by the input's speed distance (a setting this app does
@@ -434,6 +443,11 @@ impl PathWalker {
     }
 
     fn emit(&mut self, point: StrokePoint, speed: f32, out: &mut impl FnMut(StepInput)) {
+        // A stroke keeps a bounded step count: a hostile pointer jump cannot make the walker
+        // emit billions of dabs before anything is drawn (upstream #11195).
+        if self.step >= MAX_STEPS_PER_STROKE {
+            return;
+        }
         if let Some(previous) = self.sensor_point {
             self.sensor_distance += (point.x - previous.x).hypot(point.y - previous.y) as f32;
         }
@@ -492,11 +506,19 @@ impl PathWalker {
                 let pieces = curve_pieces(self.before, &a, &p);
                 let mut walked = 0.0f64;
                 let mut from = a;
+                let mut emitted = 0usize;
+                let mut cut_short = false;
                 for to in pieces.iter().skip(1) {
                     let piece = ((to.x - from.x).powi(2) + (to.y - from.y).powi(2)).sqrt();
                     if piece > 1e-9 {
                         self.dir = (-(to.y - from.y)).atan2(to.x - from.x) as f32;
                         while self.next_at <= piece + 1e-9 {
+                            // One segment emits a bounded number of steps: a pointer that jumps
+                            // a billion pixels must not buffer billions of dabs (upstream #8957).
+                            if emitted >= MAX_DISTANCE_STEPS_PER_SEGMENT || self.step >= MAX_STEPS_PER_STROKE {
+                                cut_short = true;
+                                break;
+                            }
                             let t = (self.next_at / piece).min(1.0);
                             let q = lerp_pt(&from, to, t);
                             // The speed runs with the line: a dab half way along goes half way
@@ -504,14 +526,25 @@ impl PathWalker {
                             let f = if len > 0.0 { ((walked + t * piece) / len).clamp(0.0, 1.0) } else { 1.0 };
                             let sp = (self.last_speed as f64 + (f64::from(speed) - f64::from(self.last_speed)) * f) as f32;
                             self.emit(q, sp, out);
+                            emitted += 1;
                             let gap = step_len(&self.input(q, sp)).max(0.25);
                             self.next_at += 0.5 * (self.gap + gap);
                             self.gap = gap;
+                        }
+                        if cut_short {
+                            break;
                         }
                         self.next_at -= piece;
                         walked += piece;
                         from = *to;
                     }
+                }
+                if cut_short {
+                    // The rest of the segment is skipped, and spacing restarts at its end: the
+                    // next input point does not inherit an impossible debt. A segment that ends
+                    // right at the cap keeps its carry-over instead.
+                    self.next_at = step_len(&self.input(p, speed)).max(0.25);
+                    self.gap = self.next_at;
                 }
             }
         }
@@ -817,6 +850,16 @@ impl DabBuilder {
             1
         };
         let base_d = base_diameter(b, s);
+        // A Size Fade that has run out ends the dab here: without this the radius floor (0.5 px)
+        // keeps stamping dots along the whole stroke, and a long stroke pays for thousands of no-op
+        // dabs (upstream #17312; this fork runs the fade as a distance fade, C3's `c2Fade`).
+        if sd.enabled
+            && matches!(sd.size.control, Control::Fade | Control::DistanceFade)
+            && sd.size.minimum <= 0.0
+            && base_d <= 0.0
+        {
+            return;
+        }
         for _ in 0..count {
             let i = self.next_index;
             self.next_index += 1;
@@ -1385,5 +1428,57 @@ mod c3_full_secondary_tests {
         builder.build(&StepInput { point: StrokePoint::new(1., 0., 1.), step: 1, ..base }, &mut d);
         assert_eq!(d[0].color, [1., 0., 0., 0.4]);
         assert_eq!(d[1].color, [1., 1., 1., 0.4]);
+    }
+}
+
+#[cfg(test)]
+mod walker_budget_tests {
+    use super::*;
+
+    #[test]
+    fn one_far_segment_emits_a_bounded_number_of_steps() {
+        let steps = std::cell::Cell::new(0usize);
+        let mut count = |_: StepInput| steps.set(steps.get() + 1);
+        let mut walker = PathWalker::new(None);
+        walker.push(StrokePoint::new(0.0, 0.0, 1.0), &|_: &StepInput| 1.0, &mut count);
+        // At a quarter pixel, a billion-pixel segment is four billion steps.
+        walker.push(StrokePoint::new(1.0e9, 0.0, 1.0), &|_: &StepInput| 0.25, &mut count);
+        assert!(steps.get() <= MAX_DISTANCE_STEPS_PER_SEGMENT + 1, "{}", steps.get());
+        // Spacing carries on from the end of the cut segment.
+        let before = steps.get();
+        walker.push(StrokePoint::new(1.0e9 + 10.0, 0.0, 1.0), &|_: &StepInput| 1.0, &mut count);
+        assert!(steps.get() > before && steps.get() - before <= 11, "{} more steps", steps.get() - before);
+    }
+
+    #[test]
+    fn a_stroke_of_many_far_segments_stops_at_the_total_cap() {
+        let steps = std::cell::Cell::new(0u64);
+        let mut count = |_: StepInput| steps.set(steps.get() + 1);
+        let mut walker = PathWalker::new(None);
+        let quarter = |_: &StepInput| 0.25;
+        walker.push(StrokePoint::new(0.0, 0.0, 1.0), &quarter, &mut count);
+        for i in 1..=8 {
+            walker.push(StrokePoint::new(1.0e9 * f64::from(i), 0.0, 1.0), &quarter, &mut count);
+        }
+        assert!(steps.get() <= MAX_STEPS_PER_STROKE, "{}", steps.get());
+    }
+
+    #[test]
+    fn a_zero_size_fade_ends_the_dabs() {
+        let mut brush = BrushSettings { size: 30.0, spacing: 1.5, seed: 17312, ..BrushSettings::default() };
+        brush.shape_dynamics.enabled = true;
+        brush.shape_dynamics.size = Dynamic { control: Control::Fade, fade_steps: 10, minimum: 0.0, ..Dynamic::default() };
+        // This fork reads the fade as a distance fade (C3's), which runs out at 32 × size ×
+        // spacing ≈ 1440 px on this brush; the stroke goes on well past it.
+        let mut generator = DabGenerator::new(&brush, 1.0);
+        let (mut dabs, mut dual) = (Vec::new(), Vec::new());
+        for x in (100..=2500).step_by(20) {
+            generator.push(&[StrokePoint::new(f64::from(x), 100.0, 1.0)], &mut dabs, &mut dual);
+        }
+        generator.finish(&mut dabs, &mut dual);
+        // Without the guard the 0.5 px floor keeps stamping dots to the end of the input.
+        let last = dabs.last().expect("the stroke paints before the fade ends");
+        assert!(last.center.x < 1560.0, "last dab at {} ({} dabs)", last.center.x, dabs.len());
+        assert!(dabs.len() <= 300, "{}", dabs.len());
     }
 }

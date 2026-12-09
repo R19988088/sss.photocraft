@@ -307,6 +307,14 @@ cargo test -p photocraft-engine     # 应 3373 passed / 3 failed / 15 ignored
    `the_dead_zone_starts_the_pressure_and_a_resting_touch_paints_nothing`、
    `a_strokes_first_pressure_point_is_forced_to_one_percent`。
 
+16. **走线与淡出的两道保险，别在上游合并时丢掉**（2026-12-09，上游 #8957 / #11195 / #17312 的
+   定点挑拣）：`dynamics.rs` 的 `MAX_DISTANCE_STEPS_PER_SEGMENT = 1<<20`、
+   `MAX_STEPS_PER_STROKE = 1<<21` 管住「一次 1e9 px 的指针跳变 = 几十亿个 dab」；命中单段上限
+   时跳过本段余下路径、`next_at` 从段末重算，整笔上限在 `emit` 兜底。`DabBuilder::build` 在
+   size control 为 Fade / DistanceFade、`minimum <= 0`、`base_diameter <= 0` 时直接不出 dab，
+   否则 0.5 px 半径地板会一路点到笔尾（本仓库 Fade 在 `bounded_for_render` 里转成
+   `DistanceFade`，两种都要判）。测试：`dynamics::walker_budget_tests` 三条。
+
 ## 5b. 笔刷文件导入（`.abr/.tpl/.gbr/…`，`crates/io/src/brush_import`）
 
 格式表、嗅探与映射都在这里；工程命令是 `brush.presets.importBrushFile`（`preset_import_cmds.rs`），

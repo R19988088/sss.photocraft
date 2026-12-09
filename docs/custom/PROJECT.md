@@ -553,6 +553,36 @@ codesign --force --sign - --options runtime \
 |---|---|---|---|
 | 2026-11-09 | 首次导入基线（0.20.1） | — | 四项自研功能全部移植 |
 | 2026-11-10 | 221 个文件修改、32 个新增 | 4 个 | 逐个重放我们的增量 |
+| 2026-12-09 | 上游 0.24.4（`fdbd05c`，11-10 以来 12,432 个提交、4,902 个文件） | 预演 217 个冲突文件 | 不整包合并；定点挑拣「走线步数上限」+「尺寸淡出终止」 |
+
+### 2026-12-09 上游体检（0.24.4，为什么没有整包合并）
+
+`main` 还是 11-10 快照。上游这一个月把 `crates/engine` 拆成了 `engine-core / engine-paint /
+engine-vector / ops / raster / format / …`（25 个 crate），`ui-egui` 从 935 个文件涨到 1838
+个。用 `git merge-tree --merge-base=967e8f9 clean-inwindow upstream-20261209` 预演：**217 个
+冲突文件**；我们改过的 627 个文件里有 **396 个**在新树中已无同路径（整目录重排），硬合会把
+自定义笔刷 / 压感 / UI 链整段带走。按 4.2「定向合并」处理，不换基线；`upstream-20261209`
+分支留着做对照。
+
+这次挑进来的两条都在 `crates/paint/src/dynamics.rs`，测试见 `walker_budget_tests`：
+
+- **走线步数上限**（上游 #8957 / #11195）：`MAX_DISTANCE_STEPS_PER_SEGMENT = 1<<20`、
+  `MAX_STEPS_PER_STROKE = 1<<21`。11 月我们的曲线 walker 把它们丢了——一次 1e9 px 的指针
+  跳变会缓冲几十亿个 dab。命中单段上限时跳过本段余下路径、间距从段末重新起算；整笔上限在
+  `emit` 里兜底（正常笔画碰不到）。
+- **尺寸淡出终止**（上游 #17312）：`shape_dynamics.size` 的 control 是 Fade / DistanceFade、
+  `minimum <= 0`、`base_diameter <= 0` 时直接不出 dab。本仓库把 Fade 读成 `DistanceFade`
+  （C3 口径：32 × size × spacing 的行程），所以两种 control 都判；否则 0.5 px 的半径地板会
+  一路点到笔尾，长笔画白付几千个空 dab。
+
+### 同类修复的性能对照（2026-12-09）
+
+| 主题 | 上游 | 本仓库 | 结论 |
+|---|---|---|---|
+| dab 间距 | #17310 / #17311：`max(0.5, 直径 × roundness × spacing)`，间距跟着淡出的尺寸走 | 同一条律（`DabBuilder::step_len`），另把 tilt_size 的加宽算进直径；推进用相邻两段均值 | 同解，都是单 dab 常数级。我们每 dab 多一次 hypot / tilt_reach，相对光栅化可忽略。观感差别：上游 spacing 关掉时走速度间距，我们按 ProCraft 只走距离 |
+| 大笔刷光栅 | CPU 多核：sampled / textured / wet dab 全核、mip 缓存、大 dab 的新 tile 在 worker 上建（#11369 / #9617 / #11349 / #10010，已在 11-14 快照里） | 笔刷掩码搬 GPU（PaintSurface + 帧折叠） | GPU 更快：同一套实测 896 px 水彩 1.30 s → 0.15–0.18 s（7–8×），482 px 90 ms → 36–39 ms（2.4×）；整笔留在一张面上 0.20 ms/帧。小于 10 万 px 的小 dab 仍走 CPU |
+| 上方图层缓存 | #8566（12-08，`crates/gpu/src/suffix.rs`，715 行）：重复编辑某层时缓存它上面的层，P60/P61 ~12 ms | 没有对应实现 | 不是同一处修复，不能直接比；若要继续跟，这是最值得评估移植的一项 |
+
 
 ### 第二次跟随（2026-11-10）细节
 
