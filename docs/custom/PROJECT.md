@@ -553,7 +553,7 @@ codesign --force --sign - --options runtime \
 |---|---|---|---|
 | 2026-11-09 | 首次导入基线（0.20.1） | — | 四项自研功能全部移植 |
 | 2026-11-10 | 221 个文件修改、32 个新增 | 4 个 | 逐个重放我们的增量 |
-| 2026-12-09 | 上游 0.24.4（`fdbd05c`，11-10 以来 12,432 个提交、4,902 个文件） | 预演 217 个冲突文件 | 不整包合并；定点挑拣「走线步数上限」+「尺寸淡出终止」；第二轮选区/蒙版三项（#12777 / #9748 / #10644） |
+| 2026-12-09 | 上游 0.24.4（`fdbd05c`，11-10 以来 12,432 个提交、4,902 个文件） | 预演 217 个冲突文件 | 不整包合并；定点挑拣「走线步数上限」+「尺寸淡出终止」；第二轮选区/蒙版四项（#12777 / #9748 / #10644 / #12292） |
 
 ### 2026-12-09 上游体检（0.24.4，为什么没有整包合并）
 
@@ -584,13 +584,14 @@ engine-vector / ops / raster / format / …`（25 个 crate），`ui-egui` 从 9
 | 上方图层缓存 | #8566（12-08，`crates/gpu/src/suffix.rs`，715 行）：重复编辑某层时缓存它上面的层，P60/P61 ~12 ms | 没有对应实现 | 不是同一处修复，不能直接比；若要继续跟，这是最值得评估移植的一项 |
 
 
-### 2026-12-09 第二轮定点挑拣：选区/蒙版性能（#12777 / #9748 / #10644）
+### 2026-12-09 第二轮定点挑拣：选区/蒙版性能（#12777 / #9748 / #10644 / #12292）
 
 | 项 | 上游 | 移植 |
 |---|---|---|
 | Float Selection 轮廓 | #12777（`8037bb0dc4`，11-09 作者、12-08 合入）：整块选区读成 f32 再写回，大选区在 UI 线程 >1 秒 | `float_cmds::piece_outline`：按 piece 自己的 tile 并行取 alpha，全不透明 tile 共享一个 solid tile，空 tile 丢弃（等价于原来的 `prune`）。补了 `Surface::try_solid_tile`、tile 读回失败与 OOM 的错误路径，失败时文档不变 |
 | Gamut Warning 掩码 | #9748（`b6171972a0`，11-13）：16K 像素分块跑 rayon，逐像素结果一致 | `cms::GamutCheck::mask_rgba` + `color_cmds::gamut_mask` 改用它；cms 自带对照测试 |
 | 矢量蒙版光栅化临时内存 | #10644（`7ef07e2cdc`，12-04）：复用 coverage 存储 | `vector_mask_rasterize` 把乘积原地写回 `vals`，不再分配第二块 `merged` |
+| Load Selection 后台任务 | #12292（`ca824fb70f` + `beaea9406a` + `c250f6e20e`，12-08 合入）：读通道是秒级工作，放 worker 后窗口不再冻结；图层透明度只读自己的 tile | `refs::ResolvedSource` + `select.loadSelection` 走 `jobs::run`；`transparency_band` 只扫图层 tile 的 alpha，可取消；Add/Subtract 在选区出画布或旧选区不是 GRAY8 时回退整幅路径；`jobs_ui` 只对当前文档开 Extras |
 
 测试：
 
@@ -598,8 +599,10 @@ engine-vector / ops / raster / format / …`（25 个 crate），`ui-egui` 从 9
 - `cargo test -p photocraft-engine --lib vector_mask`：16 passed
 - `cargo test -p photocraft-engine --lib gamut`：4 passed
 - `cargo test -p photocraft-cms --lib gamut`：2 passed（`mask_rgba_matches_per_pixel_check`）
+- `cargo test -p photocraft-engine --lib channel_cmds`：63 passed；三条新用例（`load_selection_runs_as_a_job…`、`loading_a_layers_transparency…`、`adding_to_a_selection_past_the_canvas_edge…`）单跑通过
+- `cargo check -p photocraft-ui-egui --lib`：通过
 
-#12292（Load Selection 后台任务）与 #4887（直方图选区作用域）尚未移植；#8566 上方图层缓存仍按 1–1.5 天评估排队。
+#4887（直方图选区作用域）尚未移植；#8566 上方图层缓存仍按 1–1.5 天评估排队。
 
 ### 第二次跟随（2026-11-10）细节
 
