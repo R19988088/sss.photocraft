@@ -602,7 +602,25 @@ engine-vector / ops / raster / format / …`（25 个 crate），`ui-egui` 从 9
 - `cargo test -p photocraft-engine --lib channel_cmds`：63 passed；三条新用例（`load_selection_runs_as_a_job…`、`loading_a_layers_transparency…`、`adding_to_a_selection_past_the_canvas_edge…`）单跑通过
 - `cargo check -p photocraft-ui-egui --lib`：通过
 
-#4887（直方图选区作用域）尚未移植；#8566 上方图层缓存仍按 1–1.5 天评估排队。
+#4887（直方图选区作用域）尚未移植；#8566 上方图层缓存已移植（见下）。
+
+### 2026-12-09 第三轮定点挑拣：上方图层缓存（#8566）
+
+上游 #8566（`f5889884d0` + `ef4047339c`，12-08）：编辑层之上、全部对背景仿射的栈（Normal / Multiply / Screen 混合与效果）按 chunk 预渲染成透明 / 黑 / 白三张 F0 / F1 / F2，用 `F0 + (F1 − F0)·x.a + (F2 − F1)·x.rgb` 求值；同一层连续编辑两次后，用 `fs_suffix` 一个 pass 代替上方整栈。`MIN_PASSES=8`，缓存与 `prefix` 共用预算。
+
+移植进 `crates/gpu`：
+
+- 新增 `suffix.rs`；`batch::break_runs_at`、`compose.wgsl::fs_suffix`、`kit::clear_slot`、`prefix` 的 `reserved` 预算参数、`plan::Kernel::Suffix`（`DRAWN` 27 项）。
+- `cells.rs` 的旧内联 pass 循环抽成 `draw_range(range, resume, checkpoint)`；suffix 命中时先画到边界，再（按需）用三种底色各画一遍上方栈建条目，最后用 `fs_suffix` 一次落回根。`run_cell` 保持 `()` 返回，设备丢失即结束本次刷新。
+- 保守拒绝：我们没有上游的 `F_REPLACE`，`NOT_AFFINE` 改为并入本仓库独有的 `F_VECTOR / F_GATE / F_REL / F_STROKE_OUT / F_OUTLINE / F_LAYER_SHAPE / F_NO_LAYER`，凡带这些标记的上方栈不缓存（line art、描边、矢量蒙版、相对形状先保正确）。
+- 管线查表用我们的 `HashMap<(Kernel, TextureFormat)>` 索引，不走上游的 `kit.pipelines.get(device, ...)`；`fs_suffix` 的 bind group 按我们的 9 槽布局（`tex_a`=背景、`tex_b`=F0、`layer_tex`=F2、`tex_c`=F1，其余 dummy）。
+
+测试：
+
+- `cargo test -p photocraft-gpu --lib`：54 passed
+- `cargo test -p photocraft-gpu --test it`：152 passed / 2 failed / 1 ignored；两条失败在未改动的 HEAD 上同样失败（`parity::blend_if` 差 1.06/255、`timing::a_refresh_that_submits_several_times_is_one_measurement` 的 GPU 计时），非本次引入
+- 新增四条缓存用例均通过：`stack_above_a_repeated_edit_is_cached_and_matches_the_cpu`、`stacks_that_arent_affine_in_their_backdrop_are_never_cached`、`no_composite_cache_budget_caches_nothing_above_the_edit`、`a_smaller_composite_cache_budget_drops_the_cached_stack_above`
+- `cargo check -p photocraft-ui-egui --lib`：通过
 
 ### 第二次跟随（2026-11-10）细节
 
