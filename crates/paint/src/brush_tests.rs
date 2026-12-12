@@ -2926,3 +2926,27 @@ fn a_mixing_stroke_covers_what_was_under_it() {
         "a thin dab still mixes the old paint in: {thin:?}"
     );
 }
+
+#[test]
+fn probe_max_pressure_mix_outputs_colour() {
+    use crate::transport::{BrushMixSettings, MixAlgorithm};
+    for (name, algo, strength) in [
+        ("V1 s1.0", MixAlgorithm::V1, 1.0),
+        ("V2 s1.0", MixAlgorithm::V2, 1.0),
+        ("V3 s1.0", MixAlgorithm::V3, 1.0),
+        ("V1 s0.5", MixAlgorithm::V1, 0.5),
+    ] {
+        let mut s = Surface::with_default(PixelFormat::RGBA32F, &[0.0, 0.25, 1.0, 1.0]);
+        let b = BrushSettings {
+            size: 30.0,
+            hardness: 0.8,
+            spacing: 0.2,
+            color: [1.0, 0.0, 0.0, 1.0],
+            mix_settings: BrushMixSettings { enabled: true, strength, algorithm: algo, ..Default::default() },
+            ..brush()
+        };
+        let points = [StrokePoint::new(30.0, 50.0, 1.0), StrokePoint::new(70.0, 50.0, 1.0)];
+        render_stroke(&mut s, &b, &points, None, false, 1.0);
+        println!("{name}: centre={:?} quarter={:?}", s.rgba(50, 50), s.rgba(35, 50));
+    }
+}

@@ -3280,9 +3280,13 @@ impl StrokeRenderer {
                 }
             })
         };
-        let pipelines = |map: &CoverageMap, t: &LaneTransport, base: [f32; 4]| {
+        let pipelines =
+            |map: &CoverageMap, t: &LaneTransport, base: [f32; 4], straight: [f32; 4], dual: bool| {
             let weights = map.transport_weights(x, y);
-            let cover = map.get(x, y);
+            // The wet edge is its own pipeline: it owns the coverage the colour is laid with, and
+            // it owns the colour rule at the rim. Reading the plain map here is what erased a
+            // wet edge whenever mixing was on.
+            let cover = self.wet_pixel(dual, x, y).0.clamp(0.0, 1.0);
             // A mixing stroke is its own lane, the way the Mixer Brush's is: the reservoir carries
             // the colour and the lane carries what the nib picked up. Letting the colour lane paint
             // underneath as well is what erased a stroke whenever the pressure — and so the deposit
@@ -3298,8 +3302,21 @@ impl StrokeRenderer {
             // coverage map's transport weights were never written for this path, and asking them
             // first is what left a stroke transparent.
             if t.mix_owns_colour {
-                if let Some(value) = t.working_rgba(x, y).filter(|v| v[3] > 0.0) {
-                    out = value;
+                match t.working_rgba(x, y).filter(|v| v[3] > 0.0) {
+                    // The colour output is a lane of its own, not something the mixing lane replaces.
+                    // With it on, the brush colour is laid over what the lane carried, weighted by
+                    // the same coverage the deposit uses — at full pressure the stroke shows its
+                    // colour, at a light touch it only drags. With it off the lane is the pixel.
+                    Some(value) if brush.mix_settings.color_output && cover > 0.0 => {
+                        let w = cover.clamp(0.0, 1.0);
+                        out = std::array::from_fn(|i| value[i] + (straight[i] - value[i]) * w);
+                        // And the wet edge's colour rule, on top of the laid colour: rim darkening,
+                        // granulation and the paper's own bleed are the edge's, not the mixer's.
+                        out = self.material_color(out, destination, x, y);
+                    }
+                    Some(value) => out = value,
+                    // The lane has not reached this pixel: the colour lane's own pixel stands.
+                    None => out = straight,
                 }
             } else if weights[0] > 0.0 {
                 // The stroke's own working pixel, not the lane surface: the surface is only
@@ -3360,7 +3377,7 @@ impl StrokeRenderer {
             // The second half's own smudge, composited over its own colour before the two lanes are
             // blended: what it carried has to reach the pixels, not stay in its transport surface.
             let secondary = match self.transports[1].as_ref() {
-                Some(t) => pipelines(dm, t, secondary),
+                Some(t) => pipelines(dm, t, secondary, secondary, true),
                 None => secondary,
             };
             let p = self.cov.get(x, y) * brush.opacity * brush.dual_brush.primary_strength;
@@ -3389,12 +3406,12 @@ impl StrokeRenderer {
             });
             // The smudge/blur pipelines run last, over the lane's own output.
             match self.transports[0].as_ref() {
-                Some(t) => pipelines(&self.cov, t, lane),
+                Some(t) => pipelines(&self.cov, t, lane, lane, false),
                 None => lane,
             }
         } else {
             match self.transports[0].as_ref() {
-                Some(t) => pipelines(&self.cov, t, primary),
+                Some(t) => pipelines(&self.cov, t, primary, primary_straight, false),
                 None => primary,
             }
         };
