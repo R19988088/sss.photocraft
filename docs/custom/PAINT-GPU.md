@@ -957,3 +957,34 @@ GPU 侧一直是对的（`pc_sample` 读 `sampleTile`，即帧初结果），错
 
 改成 `tap(&self.region, ...)`（帧初 + 本帧已落的 dab），与 C3 的 `sampleCarrier` 一致。
 核心回归 `a_lighter_pass_never_erases_what_a_mixing_stroke_already_painted` 转绿（此前一直红）。
+
+## 2026-12-12（第二次）：混色后端换成 ProCraft 的 carry 窗口
+
+用户判定"一直在修补旧代码"，要求直接搬 ProCraft 的 canvas + smudge。旧的 `paint_transport.wgsl`
+（C3 的逐 dab 双线性采样）整体让位给新模块 `crates/gpu/src/smudge.{rs,wgsl}`，`set_process_mix`
+现在装的是 `smudge_slot`。
+
+**为什么旧内核"像涂布不像搬运"**：它的 `pc_sample` 每个 dab 都从帧初的 `sampleTile` 重新采样，
+上一 dab 拾起的颜料没有任何地方保存。ProCraft 的 smear 靠的是 `carry`：一张 256×256 的格子，
+锚在笔尖中心，每 dab 从图层重读一次、按位移场扭曲，再与上一 dab 的 carry 按 `pull` 混合
+（`kept` 决定窗口里哪部分继承）。颜料因此在笔尖内部连续流动。
+
+**搬过来的部分**（`smudge.wgsl`）：
+- `cs_carry`：`at = anchor + warped((c - middle + 0.5) * scale)`，从 `pixels` 双线性采样；窗口内
+  `max|off| <= kept` 的格子按 `pull` 混入上一 dab 的 carry；`paint_rate` 把笔刷色混进 carry。
+- `carried_at`：文档像素 → 窗口坐标 → carry 双线性。
+- `cs_deposit`：`shape`（tip 的 rim + soft）乘 `alpha`、`amount`，`mix(here, moved, m)`；笔刷色
+  以 `bias` 单独合成（`laying=1` 时 1.0，搬运时 0.1），不再乘第二遍 coverage。
+- 参数对齐：`scale = max((radius+1)/127, 1)`、`half = clamp(ceil(reach/scale),1,127)`、
+  `pull = 0.96`（ProCraft 的 `0.75^0.125`）、第一个 dab `kept = -1`（整窗从图层取）。
+
+**去掉的**：grain、paper、plots、wet pass、selection、dual、blur、dull、`sampleTile` 与
+`snapshot` 的每帧上传。旧内核每帧要传三张全 region 缓冲（pixels/snapshot/sample），新内核只传
+本帧 dab 覆盖的那块。
+
+**验证**：`crates/gpu/tests/it/smudge.rs` 四条，串行跑全绿——
+铺色铺的是笔刷色、搬运拖的是拾起处（左移 6 px）的画布色、轻压（amount 0.03）移动 < 0.08、
+第二 dab 带的是第一 dab 拾起的颜料而不是它脚下的画布。
+
+**尚未对齐**：颜色输出的混合模式 / 颜色动力学 / 笔刷不透明度在混色分支仍不参与（`mix_owns_colour`
+时 `deposit` 整条跳过，lane 的 `bias` 染色代替它）；湿边走 `material_color`，在。

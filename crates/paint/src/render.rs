@@ -1699,7 +1699,15 @@ fn transport_region(
                 laid
             } else {
                 let under = tap(base, x as f32, y as f32);
-                crate::sai_mix::deposit(laid, under, p.colour, cov, p.flow, p.ceiling)
+                // The dab lays the brush colour mixed with what the tip picked up — the same ratio
+                // the GPU's `pc_deposit` uses, so the two backends stay one picture.
+                let w = p.tint_weight.clamp(0.0, 1.0);
+                let laid_colour = [
+                    p.colour[0] + (p.tint[0] - p.colour[0]) * w,
+                    p.colour[1] + (p.tint[1] - p.colour[1]) * w,
+                    p.colour[2] + (p.tint[2] - p.colour[2]) * w,
+                ];
+                crate::sai_mix::deposit(laid, under, laid_colour, cov, p.flow, p.ceiling)
             };
             region.data[o] = out[0];
             region.data[o + 1] = out[1];
@@ -3303,18 +3311,17 @@ impl StrokeRenderer {
             // first is what left a stroke transparent.
             if t.mix_owns_colour {
                 match t.working_rgba(x, y).filter(|v| v[3] > 0.0) {
-                    // The colour output is a lane of its own, not something the mixing lane replaces.
-                    // With it on, the brush colour is laid over what the lane carried, weighted by
-                    // the same coverage the deposit uses — at full pressure the stroke shows its
-                    // colour, at a light touch it only drags. With it off the lane is the pixel.
-                    Some(value) if brush.mix_settings.color_output && cover > 0.0 => {
-                        let w = cover.clamp(0.0, 1.0);
-                        out = std::array::from_fn(|i| value[i] + (straight[i] - value[i]) * w);
-                        // And the wet edge's colour rule, on top of the laid colour: rim darkening,
-                        // granulation and the paper's own bleed are the edge's, not the mixer's.
-                        out = self.material_color(out, destination, x, y);
+                    // The lane already holds the colour the deposit laid into it (that is what
+                    // `pc_deposit` / `deposit` are). Laying the colour lane over it a second time
+                    // doubled the brush colour and drowned the drag — with mixing on there was no
+                    // mixing left at all. The lane is the pixel; the wet edge only narrows its
+                    // coverage and recolours the rim.
+                    Some(value) => {
+                        // The lane's own alpha already carries the deposit's coverage; multiplying
+                        // it by the coverage map again zeroed every mixing pixel (a mixing stroke
+                        // writes its lane, not that map) and the stroke came out invisible.
+                        out = self.material_color(value, destination, x, y);
                     }
-                    Some(value) => out = value,
                     // The lane has not reached this pixel: the colour lane's own pixel stands.
                     None => out = straight,
                 }

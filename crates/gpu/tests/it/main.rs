@@ -13,6 +13,7 @@ mod parity;
 mod paint_mask;
 mod paint_mix;
 mod paint_surface;
+mod smudge;
 mod pipeline_errors;
 mod timing;
 mod uniform_limits;

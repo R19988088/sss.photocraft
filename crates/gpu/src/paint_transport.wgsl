@@ -170,7 +170,15 @@ fn pc_mix(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if (u.misc.w <= 0.5) {
         let base = pc_base(center, origin, size);
-        out = pc_deposit(out, base, u.paint.rgb, c, u.paint.a, u.misc.x);
+        // What the dab lays is the brush colour mixed with what the tip picked up: the bias weight
+        // is the mixing ratio (SAI's 混色), not a filter over the finished pixel. Depositing the
+        // pure brush colour here is what made all three algorithms look like a plain stroke and
+        // left the canvas colour with nowhere to show.
+        var laid = u.paint.rgb;
+        if (u.bias.a > 0.0) {
+            laid = mix(laid, u.bias.rgb, clamp(u.bias.a, 0.0, 1.0));
+        }
+        out = pc_deposit(out, base, laid, c, u.paint.a, u.misc.x);
     }
     pixels[index] = out;
 }
