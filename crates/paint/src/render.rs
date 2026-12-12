@@ -38,6 +38,214 @@ fn dither8(px: &mut [f32], x: i32, y: i32) {
     }
 }
 
+/// The plain stroke composite: one fixed colour over `region` in native channels, exactly
+/// `over_native` with `k = coverage · strength · opacity`, without the generic loop's per-pixel
+/// colour conversions and blend dispatch. Callers only take this path when every feature that
+/// could change the answer (wet edges, Dual Brush, pigment, smudge, per-dab colour, selection,
+/// lock, erase, behind, non-Normal blending, a stroke-level texture) is off.
+#[allow(clippy::too_many_arguments)]
+fn plain_composite_tile(region: &mut [f32], tx: i32, ty: i32, tr: Rect, tile: &CovTile, src: &[f32; 8], opacity: f32, strength: f32, fmt: &PixelFormat, dither: bool) {
+    let n = fmt.channels();
+    let a = alpha_index(fmt);
+    let w = tr.width() as usize;
+    for y in tr.y0..tr.y1 {
+        // One row of the tile and one of the region, both contiguous: no per-pixel index maths.
+        let row = (y - tr.y0) as usize * w;
+        let cov = &tile.cov[((y - ty * COV_TILE) * COV_TILE + (tr.x0 - tx * COV_TILE)) as usize..][..w];
+        let pixels = &mut region[row * n..(row + w) * n];
+        for (x, (c, px)) in (tr.x0..tr.x1).zip(cov.iter().zip(pixels.chunks_exact_mut(n))) {
+            let c = *c;
+            if c <= 0.0 {
+                continue;
+            }
+            let k = (c * strength * opacity).clamp(0.0, 1.0);
+            if k <= 0.0 {
+                continue;
+            }
+            match a {
+                Some(a) => {
+                    let sa = src[a] * k;
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    let da = px[a];
+                    // An opaque pixel (the common layer) keeps its alpha and skips the divide.
+                    if da >= 1.0 {
+                        for ch in 0..a {
+                            px[ch] = src[ch] * sa + px[ch] * (1.0 - sa);
+                        }
+                    } else {
+                        let oa = sa + da * (1.0 - sa);
+                        if oa > 0.0 {
+                            for ch in 0..a {
+                                px[ch] = (src[ch] * sa + px[ch] * da * (1.0 - sa)) / oa;
+                            }
+                        }
+                        px[a] = oa;
+                    }
+                }
+                None => {
+                    for ch in 0..n {
+                        px[ch] += (src[ch] - px[ch]) * k;
+                    }
+                }
+            }
+            if dither {
+                dither8(px, x, y);
+            }
+        }
+    }
+}
+
+
+/// The stroke a GPU page laid, composited into the layer in one pass: `cov` and `paint` are the
+/// page's coverage and premultiplied colour lanes for `tr`, as `stroke_composite.wgsl` reads them.
+/// The result is the same `over` the page's own composite (and so its overlay) shows — this is how
+/// a stroke whose dabs only ever ran on the GPU reaches the document pixels, once, at the commit.
+///
+/// `color_alpha` is the brush colour's alpha; the page's ceiling is the stroke's opacity, so its
+/// `k = cov/ceil·opacity` collapses to `cov`. No dither: the overlay the user saw has none either,
+/// and the commit keeps what was on screen.
+pub fn composite_page_tile(region: &mut [f32], tr: Rect, cov: &[f32], paint: &[f32], color_alpha: f32, opacity: f32, fmt: &PixelFormat) {
+    composite_page(region, tr, cov, Some(paint), None, color_alpha, opacity, fmt)
+}
+
+/// As [`composite_page_tile`], for a stroke whose every dab carries the same colour: the page's
+/// paint lane is that colour × coverage, so the coverage alone reconstructs it and the pen-up
+/// readback can skip the lane (half the bytes, half the decode).
+pub fn composite_page_tile_color(region: &mut [f32], tr: Rect, cov: &[f32], color: [f32; 3], color_alpha: f32, opacity: f32, fmt: &PixelFormat) {
+    composite_page(region, tr, cov, None, Some(color), color_alpha, opacity, fmt)
+}
+
+/// One page tile's lanes as the GPU packed them, so the commit never expands them to `f32`: every
+/// pixel is `(paint.rgb, coverage)` in half floats — or coverage alone — with rows `row` bytes
+/// apart. `paint` says which of the two layouts the bytes hold.
+#[derive(Clone, Copy)]
+pub struct PackedLanes<'a> {
+    pub bytes: &'a [u8],
+    pub row: usize,
+    pub paint: bool,
+}
+
+/// The lanes a page hands the commit: straight `f32` lanes (the slow per-tile fallback), or one
+/// packed buffer read back in a single copy.
+#[derive(Clone, Copy, Default)]
+pub struct PageLanes<'a> {
+    pub cov: &'a [f32],
+    pub paint: &'a [f32],
+    pub packed: Option<PackedLanes<'a>>,
+}
+
+/// As [`composite_page_tile`], straight from the packed readback: `lanes.paint` holds
+/// `(paint.rgb, coverage)` half floats, otherwise coverage alone and `color` supplies the colour.
+/// Same arithmetic per pixel, but nothing is expanded to `f32` first: the commit reads the bytes
+/// the GPU wrote, which is a quarter of the traffic of the two `f32` lanes.
+pub fn composite_page_tile_packed(region: &mut [f32], tr: Rect, lanes: PackedLanes<'_>, color: Option<[f32; 3]>, color_alpha: f32, opacity: f32, fmt: &PixelFormat) {
+    let n = fmt.channels();
+    let a = alpha_index(fmt);
+    let w = tr.width() as usize;
+    let stride = if lanes.paint { 8 } else { 2 };
+    for (y, row_at) in (tr.y0..tr.y1).enumerate() {
+        let start = row_at as usize * lanes.row;
+        let Some(line) = lanes.bytes.get(start..start + w * stride) else { break };
+        let pixels = &mut region[y * w * n..(y + 1) * w * n];
+        for (lane, px) in line.chunks_exact(stride).zip(pixels.chunks_exact_mut(n)) {
+            let (c, src) = if lanes.paint {
+                let c = half_at(&lane[6..8]);
+                let inv = 1.0 / c.max(1e-6);
+                (c, [half_at(&lane[0..2]) * inv, half_at(&lane[2..4]) * inv, half_at(&lane[4..6]) * inv])
+            } else {
+                (half_at(&lane[0..2]), color.unwrap_or([0.0; 3]))
+            };
+            if c <= 0.0 {
+                continue;
+            }
+            // The lane only ever grows; the brush's opacity is its bound, as on the page.
+            let sa = (c.min(opacity) * color_alpha).clamp(0.0, 1.0);
+            if sa <= 0.0 {
+                continue;
+            }
+            page_blend(px, src, sa, a, n);
+        }
+    }
+}
+
+/// One half-float sample from two little-endian bytes.
+#[inline]
+fn half_at(bytes: &[u8]) -> f32 {
+    half::f16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])).to_f32()
+}
+
+/// One page pixel's `source-over`: the body [`composite_page`] and its packed twin share, so both
+/// write exactly what `stroke_composite.wgsl` shows.
+#[inline]
+fn page_blend(px: &mut [f32], src: [f32; 3], sa: f32, a: Option<usize>, n: usize) {
+    match a {
+        Some(ai) => {
+            let da = px[ai];
+            if da >= 1.0 {
+                for ch in 0..ai {
+                    px[ch] = src[ch] * sa + px[ch] * (1.0 - sa);
+                }
+            } else {
+                let oa = sa + da * (1.0 - sa);
+                if oa > 0.0 {
+                    for ch in 0..ai {
+                        px[ch] = (src[ch] * sa + px[ch] * da * (1.0 - sa)) / oa;
+                    }
+                }
+                px[ai] = oa;
+            }
+        }
+        None => {
+            for (ch, px) in px.iter_mut().enumerate().take(n) {
+                *px += (src[ch.min(2)] - *px) * sa;
+            }
+        }
+    }
+}
+
+fn composite_page(
+    region: &mut [f32],
+    tr: Rect,
+    cov: &[f32],
+    paint: Option<&[f32]>,
+    color: Option<[f32; 3]>,
+    color_alpha: f32,
+    opacity: f32,
+    fmt: &PixelFormat,
+) {
+    let n = fmt.channels();
+    let a = alpha_index(fmt);
+    let w = tr.width() as usize;
+    for y in tr.y0..tr.y1 {
+        let row = (y - tr.y0) as usize * w;
+        let cov_row = &cov[row..][..w];
+        let pixels = &mut region[row * n..(row + w) * n];
+        for (i, (c, px)) in cov_row.iter().zip(pixels.chunks_exact_mut(n)).enumerate() {
+            let c = *c;
+            if c <= 0.0 {
+                continue;
+            }
+            // The lane only ever grows; the brush's opacity is its bound, as on the page.
+            let sa = (c.min(opacity) * color_alpha).clamp(0.0, 1.0);
+            if sa <= 0.0 {
+                continue;
+            }
+            // The lane holds colour × coverage: back to the straight colour the shader reconstructs.
+            let src = match color {
+                Some(color) => color,
+                None => {
+                    let paint = paint.unwrap_or(&[0.0; 3]);
+                    let p = &paint[(row + i) * 3..][..3];
+                    let inv = 1.0 / c.max(1e-6);
+                    [p[0] * inv, p[1] * inv, p[2] * inv]
+                }
+            };
+            page_blend(px, src, sa, a, n);
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Parallelism (ported from the upstream renderer; pixel results are identical)
@@ -650,6 +858,34 @@ impl BrushContext {
             rasterize_round(d, rect, out, hardness, aliased);
             return;
         }
+        // The C3 round tip is the default for a solid brush: same pixels as the generic loop,
+        // but rows are independent and parallel over the whole dab, so a 3,000 px dab doesn't
+        // pin one core for ~400 ms on the CPU fallback.
+        if b.c3_tip_math
+            && mips.is_none()
+            && !b.triangle
+            && !small
+            && !(aliased && b.square)
+            && !noise
+            && grain.is_none()
+            && !tex_tip
+            && !wet
+            && single_wet.is_none()
+            && depth.is_none()
+            && proj.is_none()
+            && d.angle == 0.0
+            && d.radius.is_finite()
+            && d.roundness.is_finite()
+            && rm.is_finite()
+            && cx.is_finite()
+            && cy.is_finite()
+            && hardness.is_finite()
+            && d.alpha.is_finite()
+            && w > 0
+        {
+            rasterize_c3_round(rect, out, cx, cy, r, ro, rm, reach2, hardness, aliased, d.alpha);
+            return;
+        }
         for yy in 0..h {
             let y = rect.y0 + yy as i32;
             let dy = y as f32 + 0.5 - cy;
@@ -1095,6 +1331,24 @@ impl CoverageMap {
                     tile.saturation = vec![[0.0; 2]; (COV_TILE * COV_TILE) as usize];
                 }
                 self.dirty.insert((tx, ty));
+                // A solid stroke's dab carries only coverage: no depth, colour, wet parameters or
+                // saturation. Rows of the dab and of the tile are contiguous, so this writes them
+                // as slices instead of paying the generic loop's per-pixel option tests.
+                if depth.is_none() && wet.is_none() && color.is_none() && saturation.is_none() {
+                    let n = tr.width() as usize;
+                    for y in tr.y0..tr.y1 {
+                        let row = (y - rect.y0) as usize * w + (tr.x0 - rect.x0) as usize;
+                        let trow = ((y - ty * COV_TILE) * COV_TILE + (tr.x0 - tx * COV_TILE)) as usize;
+                        let src = &vals[row..row + n];
+                        let dst = &mut tile.cov[trow..trow + n];
+                        for (c, &v) in dst.iter_mut().zip(src) {
+                            if v > 0.0 && ceil > *c {
+                                *c += v * (ceil - *c);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 for y in tr.y0..tr.y1 {
                     let row = (y - rect.y0) as usize * w;
                     let trow = ((y - ty * COV_TILE) * COV_TILE) as usize;
@@ -1257,11 +1511,10 @@ impl UnionLive {
     }
 }
 
-/// Each colour-transport lane owns its carrier and sparse working pixels.
-#[derive(Clone, Debug)]
+/// Each colour-transport lane owns its picture and sparse working pixels.
 struct LaneTransport {
-    /// The V1/V2/V3 transport's own copy of the layer. It never receives the brush's colour and
-    /// never reads the blur pipeline, so what it drags is exactly the paint that was there.
+    /// The V1/V2 transport's own copy of the layer. It never receives the brush's colour and never
+    /// reads the blur pipeline, so what it drags is exactly the paint that was there.
     mix: Surface,
     /// The blur pipeline's own copy, allocated only for a lane that actually blurs.
     blur: Option<Surface>,
@@ -1271,6 +1524,10 @@ struct LaneTransport {
     /// for the strips the buffer does not have yet, so a stroke of overlapping dabs reads each
     /// pixel of its area once instead of once per dab.
     region: crate::retouch::Region,
+    /// The layer as it was when the stroke started, over the same rectangle as `region`: every
+    /// transport dab samples *this*, so a stroke drags the pattern it found and never its own tail
+    /// (C3 reads its snapshot tile for the same reason).
+    snapshot: crate::retouch::Region,
     /// The blur pipeline's working pixels (the pixels it reads differ from the mixing ones).
     blur_region: crate::retouch::Region,
     /// Pixels of `region` / `blur_region` changed since they were written back to their surfaces.
@@ -1282,32 +1539,212 @@ struct LaneTransport {
     /// The area the queued dabs cover: a frame is handed to the backend in chunks that fit the
     /// working-pixel budget, so a long stroke never pins a whole document on the GPU at once.
     pending_area: Rect,
+    /// This lane's mixing dabs, queued for one submit at the end of the frame: the GPU runs them all
+    /// in one encoder and the host waits once, instead of once per dab (see `docs/custom/PAINT-GPU.md`).
+    queued: Vec<crate::stamp::MixDab>,
+    /// The GPU's copy of `region` is current only as of this rectangle (empty: it has none).
+    gpu_rect: Rect,
+    /// Set by a dab whose mixing dab took the pixel: a mixing stroke *is* its lane, so the colour
+    /// pipeline stays out of it and the paint carries the colour.
+    mix_owns_colour: bool,
+    /// The section's colour plan, when the panel mixes at all: brush colour, strength, how strongly
+    /// the colour is biased towards what the tip picked up, and whether the algorithm lays colour
+    /// instead of moving the picture (the pure-colour one).
+    plan: Option<([f32; 3], f32, f32, f32, f32)>,
+    /// The stroke's own opacity, folded into each laying dab's deposit.
+    opacity: f32,
+    /// Per-dab scratch: the picture each covered pixel drags, read before any of the dab's writes.
+    moved: Vec<[f32; 4]>,
+    /// The lane's pixels as the frame began, handed to the backend as its sample tile.
+    frame_sample: Vec<f32>,
+    /// Where the dab before landed: the distance to this one is what the picture moves by.
+    last_center: Option<[f32; 2]>,
+    /// Which lane this is, so the backend keeps this lane's carrier apart from its sibling's.
+    lane: u64,
+    /// The process-wide mixing backend, when the session has one.
+    mix_slot: crate::stamp::MixSlot,
     out: Vec<f32>,
+}
+
+impl Clone for LaneTransport {
+    fn clone(&self) -> Self {
+        // A clone is a new lane: sharing the carrier would drag one stroke's paint into another's.
+        Self {
+            mix: self.mix.clone(),
+            blur: self.blur.clone(),
+            mix_state: self.mix_state.clone(),
+            blur_state: self.blur_state.clone(),
+            region: self.region.clone(),
+            snapshot: self.snapshot.clone(),
+            blur_region: self.blur_region.clone(),
+            changed: self.changed,
+            blur_changed: self.blur_changed,
+            pending: self.pending.clone(),
+            pending_area: self.pending_area,
+            queued: Vec::new(),
+            gpu_rect: Rect::EMPTY,
+            mix_owns_colour: false,
+            plan: self.plan,
+            opacity: self.opacity,
+            moved: Vec::new(),
+            frame_sample: Vec::new(),
+            last_center: None,
+            lane: crate::stamp::next_mix_lane(),
+            mix_slot: self.mix_slot.clone(),
+            out: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for LaneTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaneTransport")
+            .field("region", &self.region.rect)
+            .field("changed", &self.changed)
+            .field("queued", &self.queued.len())
+            .field("lane", &self.lane)
+            .finish()
+    }
 }
 
 /// One dab waiting for the transport backend, with the dab the CPU falls back to if it refuses.
 #[derive(Clone, Debug)]
 struct Pending {
     dab: Dab,
-    td: crate::stamp::TransportDab,
+    rect: Rect,
+    /// The dab's coverage, kept for both the CPU fallback and the backend's upload.
+    coverage: Vec<f32>,
+    /// What this dab picks up and how it lays it down, decided when it was queued: the two wells
+    /// behind it have to advance in submission order, so the plan is taken there and the paint
+    /// colour is computed at flush time, when the pixels are in hand.
+    plan: crate::transport::FeedbackPlan,
 }
+/// A bilinear straight-RGBA tap out of a region, clamped at its edges: the snapshot sample C3 takes.
+fn tap(region: &crate::retouch::Region, x: f32, y: f32) -> [f32; 4] {
+    let r = region.rect;
+    if region.ch == 0 || r.is_empty() {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    let (w, h) = (r.width() as i32, r.height() as i32);
+    let fx = (x - r.x0 as f32).clamp(0.0, (w - 1) as f32);
+    let fy = (y - r.y0 as f32).clamp(0.0, (h - 1) as f32);
+    let x0 = fx.floor() as i32;
+    let y0 = fy.floor() as i32;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+    let at = |x: i32, y: i32| {
+        let o = ((y as usize) * w as usize + x as usize) * region.ch;
+        [region.data[o], region.data[o + 1], region.data[o + 2], if region.ch > 3 { region.data[o + 3] } else { 1.0 }]
+    };
+    let (c00, c10, c01, c11) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+    let mut out = [0.0f32; 4];
+    for i in 0..4 {
+        let top = c00[i] + (c10[i] - c00[i]) * tx;
+        let bottom = c01[i] + (c11[i] - c01[i]) * tx;
+        out[i] = top + (bottom - top) * ty;
+    }
+    out
+}
+
+/// One dab of C3's transport without a backend: every covered pixel takes the sample from `shift`
+/// behind it, through [`crate::sai_mix::transport`], the colour bias, and then the deposit. The
+/// samples are read for the whole dab before any pixel is written, so a dab never reads a pixel a
+/// previous pixel of the same dab just changed.
+fn transport_region(
+    region: &mut crate::retouch::Region,
+    base: &crate::retouch::Region,
+    fp: &Footprint,
+    p: &crate::stamp::MixParams,
+    moved: &mut Vec<[f32; 4]>,
+) {
+    let r = region.rect;
+    let rect = fp.rect.intersect(&r);
+    if rect.is_empty() || region.ch == 0 {
+        return;
+    }
+    let (stride, ch) = (r.width() as usize, region.ch);
+    let w = fp.rect.width() as usize;
+    let (cw, rows) = (rect.width() as usize, rect.height() as usize);
+    moved.clear();
+    moved.reserve(cw * rows);
+    for y in rect.y0..rect.y1 {
+        for x in rect.x0..rect.x1 {
+            moved.push(tap(region, x as f32 - p.shift[0], y as f32 - p.shift[1]));
+        }
+    }
+    let mut i = 0usize;
+    for y in rect.y0..rect.y1 {
+        for x in rect.x0..rect.x1 {
+            let cov = fp.cov[(y - fp.rect.y0) as usize * w + (x - fp.rect.x0) as usize];
+            let sampled = moved[i];
+            i += 1;
+            if cov <= 0.0 {
+                continue;
+            }
+            let o = ((y - r.y0) as usize * stride + (x - r.x0) as usize) * ch;
+            let dst = [
+                region.data[o],
+                region.data[o + 1],
+                region.data[o + 2],
+                if ch > 3 { region.data[o + 3] } else { 1.0 },
+            ];
+            let laid = if p.laying > 0.5 {
+                dst
+            } else {
+                let dragged = crate::sai_mix::transport(dst, sampled, (cov * p.amount).clamp(0.0, 1.0), p.carried);
+                crate::sai_mix::tint(dragged, p.tint, (cov * p.tint_weight).clamp(0.0, 1.0))
+            };
+            let out = if p.smudge_only > 0.5 {
+                laid
+            } else {
+                let under = tap(base, x as f32, y as f32);
+                crate::sai_mix::deposit(laid, under, p.colour, cov, p.flow, p.ceiling)
+            };
+            region.data[o] = out[0];
+            region.data[o + 1] = out[1];
+            region.data[o + 2] = out[2];
+            if ch > 3 {
+                region.data[o + 3] = out[3];
+            }
+        }
+    }
+}
+
 impl LaneTransport {
     fn new(brush: &BrushSettings, pre: &Surface) -> Option<Self> {
         let m = &brush.mix_settings;
         // Each lane owns one transport per pipeline: mixing (V1/V2/V3) and blur are separate
         // surfaces and separate states, so blurring can never eat the dragged colour and mixing can
         // never sample a blurred layer. Colour attributes stay with the paint pipeline.
-        m.enabled.then(|| Self {
+        if !m.enabled {
+            return None;
+        }
+        Some(Self {
             mix: pre.clone(),
+            // The layer the stroke started on, kept untouched: the mixing lane's pixels are this
+            // plus the drag it made, and the composite needs both halves (see `pipelines`). It is
+            // also the snapshot every transport dab samples.
             blur: (m.blur_strength > 0.0).then(|| pre.clone()),
             mix_state: crate::transport::Transport::new(brush, alpha_index(&pre.format())),
             blur_state: crate::transport::Transport::new(brush, alpha_index(&pre.format())),
             region: crate::retouch::Region::empty(),
+            snapshot: crate::retouch::Region::empty(),
             blur_region: crate::retouch::Region::empty(),
             changed: Rect::EMPTY,
             blur_changed: Rect::EMPTY,
             pending: Vec::new(),
             pending_area: Rect::EMPTY,
+            queued: Vec::new(),
+            gpu_rect: Rect::EMPTY,
+            mix_owns_colour: false,
+            plan: crate::transport::Transport::sai_setup(brush),
+            opacity: brush.opacity.clamp(0.0, 1.0),
+            moved: Vec::new(),
+            frame_sample: Vec::new(),
+            last_center: None,
+            lane: crate::stamp::next_mix_lane(),
+            mix_slot: crate::stamp::process_mix(),
             out: Vec::new(),
         })
     }
@@ -1317,49 +1754,62 @@ impl LaneTransport {
         }
         // Both pipelines read only their own dab's square plus where the previous carrier landed,
         // which is inside the neighbouring dabs' squares: a stroke's dabs sit a spacing step apart,
-        // so the union of their rectangles is the whole area the working pixels ever need. A
-        // generous halo here used to push a 900 px dab's union past the region budget, which
-        // re-read the layer on every dab.
+        // so the union of their rectangles is the whole area the working pixels ever need.
         let needed = rect.inflate(2);
         if d.mix_strength > 0.0 {
-            if self.takes_backend(ctx) {
-                // The backend reads the dab plus the travel distance behind it; 64 MB of working
-                // pixels each way is the most one frame may pin on the GPU, so the queued dabs are
-                // handed over in chunks that fit.
-                let plan_fp = Footprint { dab: *d, index: 0, rect, cov: Vec::new() };
-                let plan = self.mix_state.feedback_plan(&plan_fp);
-                let reach = plan.shift[0].abs().max(plan.shift[1].abs()).ceil() as i32 + 2;
-                let area = self.pending_area.union(&rect.inflate(reach));
-                if i64::from(area.width()) * i64::from(area.height()) * 16 > 64 * 1024 * 1024 {
-                    self.flush_pending(ctx);
-                }
-                // The backend carries the coverage itself, so the CPU footprint stays empty here: a
-                // copy of the dab's mask is 13 MB at 900 px, and the backend already needs one.
-                let m = &ctx.brush.mix_settings;
-                self.pending.push(Pending {
-                    dab: *d,
-                    td: crate::stamp::TransportDab {
+            // C3's transport: the dab moves the picture it found when the stroke started by the
+            // distance the pen travelled into this dab. Nothing it moves is anything but the layer,
+            // so a light passage over dry paint drags that paint and can never uncover it.
+            self.fit(ctx, &needed);
+            self.region.grow_to(&self.mix, needed);
+            self.snapshot.grow_to(&self.mix, needed);
+            let footprint = Footprint { dab: *d, index: 0, rect, cov: mask.to_vec() };
+            if let Some((colour, strength, tint_scale, laying, smudge_only)) = self.plan {
+                let center = [d.center.x as f32, d.center.y as f32];
+                let shift = match self.last_center {
+                    Some(last) if laying <= 0.5 => {
+                        [center[0] - last[0], center[1] - last[1]]
+                    }
+                    _ => [0.0, 0.0],
+                };
+                self.last_center = Some(center);
+                let control = d.mix.clamp(0.0, 1.0);
+                // What the tip lifted a step behind: its colour biases the algorithms apart, its
+                // alpha caps how much opacity a dab may drag into a blank pixel.
+                // What the tip lifts is the picture as the frame began, not the layer the stroke
+                // started on: a light second passage must carry the paint the stroke already laid,
+                // never the bare canvas under it (C3 samples its carrier tile, not its snapshot —
+                // taking the snapshot here dragged the canvas back into the stroke and was the
+                // "light pressure uncovers what was painted" bug).
+                let lifted = tap(&self.region, center[0] - shift[0], center[1] - shift[1]);
+                let p = crate::stamp::MixParams {
+                    shift,
+                    amount: (strength * control).clamp(0.0, 1.0),
+                    carried: lifted[3],
+                    tint: [lifted[0], lifted[1], lifted[2]],
+                    tint_weight: (tint_scale * strength * control * lifted[3]).clamp(0.0, 1.0),
+                    colour,
+                    flow: d.alpha.clamp(0.0, 1.0),
+                    ceiling: d.opacity.clamp(0.0, 1.0),
+                    laying,
+                    smudge_only,
+                };
+                self.mix_owns_colour = true;
+                if self.mix_slot.is_empty() {
+                    transport_region(&mut self.region, &self.snapshot, &footprint, &p, &mut self.moved);
+                } else {
+                    self.queued.push(crate::stamp::MixDab {
                         rect,
-                        center: [d.center.x, d.center.y],
-                        radius: d.radius,
-                        mix_strength: d.mix_strength,
-                        concentration: m.concentration,
-                        output_strength: m.output_strength,
-                        keep: plan.keep,
-                        scale: plan.scale,
-                        has_previous: plan.has_previous,
-                        shift: plan.shift,
-                        coverage: mask.to_vec(),
-                    },
-                });
-                self.pending_area = self.pending_area.union(&rect.inflate(reach));
+                        paint: p,
+                        dab: Some(*d),
+                        coverage: footprint.cov.clone(),
+                    });
+                }
             } else {
-                // A CPU dab has to see what the dabs before it left: the backend's frame runs first.
-                self.flush_pending(ctx);
-                self.fit(ctx, &needed);
-                self.region.grow_to(&self.mix, needed);
-                let footprint = Footprint { dab: *d, index: 0, rect, cov: mask.to_vec() };
-                self.mix_state.smudge_dab(&mut self.region, &footprint);
+                // A section that mixes but has no colour plan (no transport): the old kernel.
+                self.mix_owns_colour = false;
+                let fmt = self.mix.format();
+                self.mix_state.smudge_dab(&mut self.region, &footprint, fmt);
             }
             self.changed = self.changed.union(&rect);
         }
@@ -1370,77 +1820,6 @@ impl LaneTransport {
                 let footprint = Footprint { dab: *d, index: 0, rect, cov: mask.to_vec() };
                 self.blur_state.blur_dab(&mut self.blur_region, &footprint);
                 self.blur_changed = self.blur_changed.union(&rect);
-            }
-        }
-    }
-
-    /// Whether the transport backend can take this lane's dabs at all: V1 only (the backend
-    /// reproduces C3's displacement + carrier tint), no pigment branch, and pixels wide enough —
-    /// the backend itself refuses narrow formats and the CPU lays those dabs instead.
-    fn takes_backend(&self, ctx: &BrushContext) -> bool {
-        let m = &ctx.brush.mix_settings;
-        m.smudge_enabled && m.algorithm == crate::transport::MixAlgorithm::V1 && ctx.brush.pigment_mix_strength <= 0.0
-    }
-
-    /// Run this frame's queued dabs on the transport backend (or, when it refuses, on the CPU),
-    /// rewriting `region` in place. Nothing is written back to the surfaces yet.
-    fn flush_pending(&mut self, ctx: &BrushContext) {
-        if self.pending.is_empty() {
-            return;
-        }
-        self.pending_area = Rect::EMPTY;
-        let Some(backend) = ctx.transport() else {
-            for p in std::mem::take(&mut self.pending) {
-                let mut td = p.td;
-                let cov = std::mem::take(&mut td.coverage);
-                let footprint = Footprint { dab: p.dab, index: 0, rect: td.rect, cov };
-                let reach = td.shift[0].abs().max(td.shift[1].abs()).ceil() as i32 + 2;
-                let plan = crate::transport::FeedbackPlan {
-                    keep: td.keep,
-                    scale: td.scale,
-                    has_previous: td.has_previous,
-                    shift: td.shift,
-                };
-                self.fit(ctx, &td.rect.inflate(reach));
-                self.region.grow_to(&self.mix, td.rect.inflate(reach));
-                self.mix_state.feedback_dab_planned(&mut self.region, &footprint, plan);
-            }
-            return;
-        };
-        let pending = std::mem::take(&mut self.pending);
-        self.pending_area = Rect::EMPTY;
-        // The backend reads the whole frame's area at once: the working pixels must hold every dab's
-        // square, the travel distance behind it, and the previous carrier (which sits inside the
-        // square).
-        let mut area = Rect::EMPTY;
-        for p in &pending {
-            let reach = p.td.shift[0].abs().max(p.td.shift[1].abs()).ceil() as i32 + 2;
-            area = area.union(&p.td.rect.inflate(reach));
-        }
-        self.fit(ctx, &area);
-        self.region.grow_to(&self.mix, area);
-        let region = self.region.rect;
-        let channels = self.region.ch;
-        let alpha = alpha_index(&self.mix.format());
-        let dabs: Vec<crate::stamp::TransportDab> = pending.iter().map(|p| p.td.clone()).collect();
-        let mut pixels = std::mem::take(&mut self.region.data);
-        let done = {
-            let mut frame = crate::stamp::TransportFrame { region, channels, alpha, pixels: &mut pixels, dabs: &dabs };
-            backend.transport(&mut frame)
-        };
-        self.region.data = pixels;
-        if !done {
-            for p in pending {
-                let mut td = p.td;
-                let cov = std::mem::take(&mut td.coverage);
-                let footprint = Footprint { dab: p.dab, index: 0, rect: td.rect, cov };
-                let plan = crate::transport::FeedbackPlan {
-                    keep: td.keep,
-                    scale: td.scale,
-                    has_previous: td.has_previous,
-                    shift: td.shift,
-                };
-                self.mix_state.feedback_dab_planned(&mut self.region, &footprint, plan);
             }
         }
     }
@@ -1458,10 +1837,80 @@ impl LaneTransport {
         }
     }
 
+    /// This stroke's own working pixel: the destination as it was when the region grew, with every
+    /// mixing dab this stroke has laid into it. `None` outside the region (the caller then falls
+    /// back to its own copy).
+    ///
+    /// The live preview must read *this*, not the surface: the surface only receives the region at
+    /// a flush, so reading it shows the pre-stroke layer for every pixel the stroke just covered —
+    /// which is exactly "ease the pen and the colour goes back".
+    fn working_rgba(&self, x: i32, y: i32) -> Option<[f32; 4]> {
+        let r = self.region.rect;
+        if self.region.ch == 0 || x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1 {
+            return None;
+        }
+        let px = self.region.px(x, y);
+        match px.len() {
+            4 => Some([px[0], px[1], px[2], px[3]]),
+            // An opaque format has no alpha channel of its own.
+            3 => Some([px[0], px[1], px[2], 1.0]),
+            _ => None,
+        }
+    }
+
     /// Write this frame's changed pixels back into the lane's surfaces, once: the composite reads
     /// them, and the next frame must see the layer this frame left.
-    fn flush(&mut self, ctx: &BrushContext) {
-        self.flush_pending(ctx);
+    fn flush(&mut self, _ctx: &BrushContext) {
+        // The frame's mixing dabs, in one go: the backend runs them in one encoder and comes back
+        // once. A backend that refuses leaves them to the CPU kernel, which is the same math.
+        if !self.queued.is_empty() {
+            let mut done = false;
+            if let Some(backend) = self.mix_slot.backend() {
+                // The sample tile is the lane as this frame began: a light second pass must drag the
+                // paint the stroke already laid, not the canvas underneath it (C3 refreshes its
+                // sample tile every frame for the same reason).
+                // Only the pixels this frame draws into can differ from the tile: the rest is what
+                // the last frame left in it. A whole-region copy here was a 64 MB memcpy per frame
+                // on a full-size stroke — the reason the GPU lane ran slower than the CPU mixer.
+                let changed = self.changed.intersect(&self.region.rect);
+                let ch = self.region.ch;
+                let w = self.region.rect.width() as usize;
+                let want = self.region.data.len();
+                if self.frame_sample.len() != want {
+                    self.frame_sample.clear();
+                    self.frame_sample.extend_from_slice(&self.region.data);
+                } else if !changed.is_empty() {
+                    for y in changed.y0..changed.y1 {
+                        let a = ((y - self.region.rect.y0) as usize * w
+                            + (changed.x0 - self.region.rect.x0) as usize)
+                            * ch;
+                        let b = a + changed.width() as usize * ch;
+                        self.frame_sample[a..b].copy_from_slice(&self.region.data[a..b]);
+                    }
+                }
+                let mut frame = crate::stamp::MixFrame {
+                    lane: self.lane,
+                    region: self.region.rect,
+                    channels: self.region.ch,
+                    pixels: &mut self.region.data,
+                    snapshot: &self.snapshot.data,
+                    current: &self.frame_sample,
+                    upload: self.gpu_rect != self.region.rect,
+                    changed,
+                    dabs: &self.queued,
+                };
+                done = backend.mix(&mut frame);
+                self.gpu_rect = if done { self.region.rect } else { Rect::EMPTY };
+            }
+            if !done {
+                for q in &self.queued {
+                    let Some(dab) = q.dab else { continue };
+                    let fp = Footprint { dab, index: 0, rect: q.rect, cov: q.coverage.clone() };
+                    transport_region(&mut self.region, &self.snapshot, &fp, &q.paint, &mut self.moved);
+                }
+            }
+            self.queued.clear();
+        }
         if !self.changed.is_empty() {
             let r = self.changed;
             let region = &self.region;
@@ -2520,6 +2969,19 @@ impl StrokeRenderer {
         self.generator.smoothing_string()
     }
 
+    /// The dabs `push` would append for `pts`, without changing the renderer: a GPU live page
+    /// stamps the same dabs it is about to rasterise. `None` when the stroke draws with ProCraft's
+    /// own generator, whose stamps this method does not reproduce.
+    pub fn preview_dabs(&self, pts: &[StrokePoint]) -> Option<(Vec<Dab>, Vec<Dab>)> {
+        if self.procraft.is_some() {
+            return None;
+        }
+        let mut generator = self.generator.clone();
+        let (mut dabs, mut dual) = (Vec::new(), Vec::new());
+        generator.push(pts, &mut dabs, &mut dual);
+        Some((dabs, dual))
+    }
+
     /// Draw this stroke with ProCraft's brush from here on (see [`crate::procraft::enabled`]).
     ///
     /// The switch is read from the environment when a stroke starts; this lets a caller — a test,
@@ -2795,21 +3257,21 @@ impl StrokeRenderer {
         // exactly; the two pipelines live on separate surfaces, so blurring never eats the drag and
         // the drag never samples a blurred layer.
         //
-        // The most of a pixel the carried colour keeps when the dab lays its paint full: a mixing
-        // brush mixes, it never paints over the stroke's own colour. Where the dab lays no paint
-        // the drag is the whole of the pixel, as it always was.
-        const MIX_SHARE: f32 = 0.25;
+        // The most of a pixel the *blur* pipeline keeps when the dab lays its paint full: a blurring
+        // brush blurs, it never paints over the stroke's own colour.
+        const BLUR_SHARE: f32 = 0.25;
         // The mixed colour lies *under* the stroke's own: what the nib picked up and carried sits
-        // beneath the colour it lays — C3's order, the mix below and the tip above. The carried
-        // colour shares the pixel with the paint, it never stands in for it, so at 100 % mixing a
-        // stroke still lays its colour and covers what was under it; it used to lay nothing at all.
-        let under = |out: [f32; 4], value: [f32; 4], k: f32, cover: f32| {
+        // beneath the colour it lays. The mixing lane is the Mixer Brush's, though, and the mixer's
+        // stroke *is* the mixed paint — so the mixing lane replaces the stroke colour where it lands
+        // (cap 1), while the blur lane shares the pixel (cap 0.25). Anything else makes a mixing
+        // brush look nothing like the mixer at the same Wet/Mix.
+        let under = |out: [f32; 4], value: [f32; 4], k: f32, cover: f32, cap: f32| {
             let k = k.clamp(0.0, 1.0);
             if value[3] <= 0.0 {
                 return out;
             }
-            // The denser the dab lays its paint at this pixel, the smaller the part the mix keeps.
-            let share = (k * (1.0 - (1.0 - MIX_SHARE) * cover.clamp(0.0, 1.0))).clamp(0.0, 1.0);
+            // The denser the dab lays its paint at this pixel, the smaller the part the lane keeps.
+            let share = (k * (1.0 - (1.0 - cap) * cover.clamp(0.0, 1.0))).clamp(0.0, 1.0);
             std::array::from_fn(|i| {
                 if i < 3 {
                     out[i] * (1.0 - share) + value[i] * share
@@ -2821,19 +3283,40 @@ impl StrokeRenderer {
         let pipelines = |map: &CoverageMap, t: &LaneTransport, base: [f32; 4]| {
             let weights = map.transport_weights(x, y);
             let cover = map.get(x, y);
-            let mut out = base;
+            // A mixing stroke is its own lane, the way the Mixer Brush's is: the reservoir carries
+            // the colour and the lane carries what the nib picked up. Letting the colour lane paint
+            // underneath as well is what erased a stroke whenever the pressure — and so the deposit
+            // — fell: the lane, still nearly the bare destination, replaced the colour outright.
+            let mut out = if t.mix_owns_colour { destination } else { base };
+            // The mixing lane is the Mixer Brush's, and there the stroke's pixel *is* the mixing: it
+            // is the destination with the mixer's own deposit already laid into it — brush colour,
+            // pickup and `dep` ceiling included. So it decides the pixel outright. Sharing it with
+            // what the colour lane deposited is what let a light dab uncover the destination again;
+            // the mixer never repaints the canvas it just mixed.
+            // A mixing stroke *is* its lane: the paint was decided dab by dab and laid into the
+            // lane's working pixels, so wherever the lane has a pixel it is the answer — the
+            // coverage map's transport weights were never written for this path, and asking them
+            // first is what left a stroke transparent.
+            if t.mix_owns_colour {
+                if let Some(value) = t.working_rgba(x, y).filter(|v| v[3] > 0.0) {
+                    out = value;
+                }
+            } else if weights[0] > 0.0 {
+                // The stroke's own working pixel, not the lane surface: the surface is only
+                // refreshed at a flush, so reading it would show the pre-stroke layer for the
+                // pixels this stroke has just covered.
+                let value = t.working_rgba(x, y).unwrap_or_else(|| t.mix.rgba(x, y));
+                if value[3] > 0.0 {
+                    out = under(out, value, weights[0], cover, 1.0);
+                }
+            }
+            // The blur is its own pipeline and keeps acting over whatever the lane now holds.
             if weights[1] > 0.0
                 && let Some(blur) = t.blur.as_ref()
             {
                 let value = blur.rgba(x, y);
                 if value[3] > 0.0 {
-                    out = under(out, value, weights[1], cover);
-                }
-            }
-            if weights[0] > 0.0 {
-                let value = t.mix.rgba(x, y);
-                if value[3] > 0.0 {
-                    out = under(out, value, weights[0], cover);
+                    out = under(out, value, weights[1], cover, BLUR_SHARE);
                 }
             }
             out
@@ -3143,6 +3626,29 @@ impl StrokeRenderer {
         // gradient to band and are not dithered: a Pencil line at partial opacity is one flat
         // colour, as in Photoshop, not grain that a tolerance-0 Magic Wand or Paint Bucket trips on.
         let dither = fmt.sample == SampleType::U8 && !b.aliased;
+        // The plain path: Normal, one fixed colour, no stroke-level texture, wet edges, Dual
+        // Brush, per-dab colour, pigment, smudge, selection or lock. It skips the per-pixel
+        // `to_rgba`/`from_rgba_into` round trip and the generic blend dispatch that the full
+        // loop pays even when the answer is just `over_native`. Everything outside this subset
+        // keeps the generic loop below byte for byte.
+        let plain = !b.erase
+            && !b.behind
+            && b.mode == BlendMode::Normal
+            && !self.per_dab_color
+            && self.ctx.secondary.is_none()
+            && !b.wet_edges
+            && b.wet_edge.is_none()
+            && b.dual_brush.wet_edge.is_none()
+            && !b.dual_brush.enabled
+            && (!b.texture.enabled || b.texture.each_tip)
+            && b.pigment.is_none()
+            && b.pigment_mix_strength <= 0.0
+            && !b.color_attributes.enabled
+            && self.transports.iter().all(Option::is_none)
+            && !matches!(fmt.mode, ColorMode::Cmyk | ColorMode::Multichannel)
+            && selection.is_none()
+            && !lock_transparency;
+        let plain_strength = b.dual_brush.primary_strength.clamp(0.0, 1.0);
         let mut dmg = Rect::EMPTY;
         let mut candidates = std::mem::take(&mut self.material_candidates);
         let mut material_regions = Vec::new();
@@ -3168,6 +3674,11 @@ impl StrokeRenderer {
             }
             region.clear();
             pre.read_region_into(tr, region);
+            if plain {
+                plain_composite_tile(region, tx, ty, tr, tile, &src, opacity, plain_strength, &fmt, dither);
+                *tr_out = tr;
+                return;
+            }
             // Per-dab colour rewrites the source per pixel: each tile works on its own copy.
             let mut src = src;
             let sel = selection.map(|s| (s.channels(), s.read_region(tr)));
@@ -3532,6 +4043,34 @@ fn rasterize_round(d: &Dab, rect: Rect, out: &mut [f32], hardness: f32, aliased:
     }
 }
 
+/// C3's round tip over rows: `tip_coverage` is the generic loop's own function, so the bytes
+/// match; only the iteration order differs, and each row owns its slice of `out`.
+fn rasterize_c3_round(rect: Rect, out: &mut [f32], cx: f32, cy: f32, r: f32, ro: f32, rm: f32, reach2: f32, hardness: f32, aliased: bool, alpha: f32) {
+    let w = rect.width() as usize;
+    let row_at = |yy: usize, row: &mut [f32]| {
+        let dy = (rect.y0 + yy as i32) as f32 + 0.5 - cy;
+        for (xx, dst) in row.iter_mut().enumerate() {
+            let dx = (rect.x0 + xx as i32) as f32 + 0.5 - cx;
+            let d2 = (dx * ro).powi(2) + dy * dy;
+            if d2 >= reach2 {
+                *dst = 0.0;
+                continue;
+            }
+            let val = tip_coverage(true, aliased, d2.sqrt(), rm, ro, r, hardness);
+            *dst = if val <= 0.0 { 0.0 } else { val * alpha };
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if parallel(w * rect.height() as usize * GENERAL_LOOP_COST) {
+        use rayon::prelude::*;
+        out.par_chunks_mut(w).enumerate().for_each(|(yy, row)| row_at(yy, row));
+        return;
+    }
+    for (yy, row) in out.chunks_exact_mut(w).enumerate() {
+        row_at(yy, row);
+    }
+}
+
 #[cfg(test)]
 #[path = "render_reference.rs"]
 mod reference;
@@ -3846,6 +4385,59 @@ mod material_regression {
                 let want = expected[ch] + [0.8, 0.7, 0.6][ch] * (1.0 - coverage);
                 assert!((actual[ch] - want).abs() < 1e-6, "{style:?} composite channel {ch}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod page_commit {
+    use super::*;
+
+    fn tile_of(cov: Vec<f32>) -> CovTile {
+        CovTile {
+            cov,
+            depth: Vec::new(),
+            col: Vec::new(),
+            material: Vec::new(),
+            pigment: Vec::new(),
+            pigment_settings: Vec::new(),
+            pigment_motion: Vec::new(),
+            saturation: Vec::new(),
+            mix_weight: Vec::new(),
+            blur_weight: Vec::new(),
+        }
+    }
+
+    /// A stroke that only ever ran on the GPU reaches the document pixels through
+    /// `composite_page_tile`; it must leave exactly what the CPU's plain composite would for the
+    /// same coverage and colour (the page's ceiling is the stroke's opacity, so `k` is `cov`).
+    #[test]
+    fn the_page_commit_matches_the_plain_composite() {
+        let tr = Rect::new(0, 0, 8, 8);
+        let w = 8usize;
+        let mut full = vec![0.0f32; (COV_TILE * COV_TILE) as usize];
+        let mut cov = Vec::new();
+        for y in 0..8 {
+            for x in 0..8 {
+                let c = 0.1 + 0.9 * ((x + y * 3) % 7) as f32 / 6.0;
+                full[(y * COV_TILE + x) as usize] = c;
+                cov.push(c);
+            }
+        }
+        let color = [0.25f32, 0.5, 0.75, 0.6];
+        let dst = [0.2f32, 0.3, 0.4, 1.0];
+        let format = PixelFormat::RGBA8;
+        let mut plain = vec![0.0f32; w * 8 * 4];
+        for px in plain.chunks_exact_mut(4) {
+            px.copy_from_slice(&dst);
+        }
+        let mut page = plain.clone();
+        let src = [color[0], color[1], color[2], color[3], 0.0, 0.0, 0.0, 0.0];
+        plain_composite_tile(&mut plain, 0, 0, tr, &tile_of(full), &src, 1.0, 1.0, &format, false);
+        let paint: Vec<f32> = cov.iter().flat_map(|c| [color[0] * c, color[1] * c, color[2] * c]).collect();
+        composite_page_tile(&mut page, tr, &cov, &paint, color[3], 1.0, &format);
+        for (i, (a, b)) in plain.iter().zip(&page).enumerate() {
+            assert!((a - b).abs() < 1e-6, "pixel {i}: plain {a} vs page {b}");
         }
     }
 }

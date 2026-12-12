@@ -52,6 +52,8 @@ mod paint_mask;
 mod paint_transport;
 #[cfg(not(target_arch = "wasm32"))]
 mod paint_surface;
+#[cfg(not(target_arch = "wasm32"))]
+mod paint_tiles;
 pub mod plan;
 mod prefix;
 mod suffix;
@@ -74,7 +76,9 @@ pub use camera_raw::{CAMERA_RAW_SHADER, CameraRawDevelop};
 pub use paint_mask::{masker_slot, GpuMasker};
 #[cfg(not(target_arch = "wasm32"))]
 pub use paint_transport::{transport_slot, GpuTransport, TRANSPORT_SHADER};
-pub use paint_surface::{DabStamp, PaintSurface, TextureOptions, COV_FORMAT, DEPTH_FORMAT, MAX_INSTANCES, PAINT_FORMAT, PAINT_SURFACE_SHADER};
+pub use paint_surface::{DabStamp, PaintSurface, TextureOptions, COV_FORMAT, DEPTH_FORMAT, MAX_INSTANCES, PAINT_FORMAT, PAINT_SURFACE_SHADER, STROKE_COMPOSITE_SHADER, STROKE_OVERLAY_SHADER};
+#[cfg(not(target_arch = "wasm32"))]
+pub use paint_tiles::{PaintTiles, PagePixels};
 pub use health::{DeviceHealth, Fault};
 pub use plan::{Kernel, Plan, Role, Unsupported, plan, plan_region};
 pub use timing::{GpuTimer, GpuTiming};

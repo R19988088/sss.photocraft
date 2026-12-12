@@ -1055,3 +1055,17 @@ fn cancelled_row_write_stops_during_tile_and_preserves_surface() {
     assert_eq!(surface.to_interleaved(r), before.to_interleaved(r));
     assert!(std::sync::Arc::ptr_eq(surface.tiles.values().next().unwrap(), before.tiles.values().next().unwrap()));
 }
+
+#[test]
+fn alpha_is_opaque_only_where_every_pixel_is() {
+    let mut s = Surface::new(PixelFormat::RGBA8);
+    assert!(!s.alpha_is_opaque_in(Rect::new(0, 0, 4, 4)), "a fresh surface is transparent");
+    s.fill_rect(Rect::new(0, 0, 64, 64), &[0.2, 0.4, 0.6, 1.0]);
+    assert!(s.alpha_is_opaque_in(Rect::new(0, 0, 64, 64)));
+    s.write_pixel(40, 7, &[0.2, 0.4, 0.6, 0.5]);
+    assert!(!s.alpha_is_opaque_in(Rect::new(0, 0, 64, 64)), "one translucent pixel makes the rect not opaque");
+    assert!(s.alpha_is_opaque_in(Rect::new(0, 0, 32, 64)), "the translucent pixel is outside this rect");
+    let empty = Rect::new(0, 0, 0, 0);
+    assert!(s.alpha_is_opaque_in(empty), "an empty rect is vacuously opaque");
+    assert!(Surface::new(PixelFormat::GRAY8).alpha_is_opaque_in(Rect::new(0, 0, 8, 8)), "a format without alpha is opaque");
+}

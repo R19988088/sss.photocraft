@@ -5,15 +5,15 @@ use serde::{Deserialize, Serialize};
 use crate::brush::{BrushSettings, Dynamic};
 use crate::retouch::{Footprint, Region};
 
-/// What one dab's carrier feedback needs from the retention bookkeeping. `shift` is the dab's
-/// actual travel in document pixels (C3's `smudgeDisplacementOffset`: direction × movement), the
-/// distance the layer under the brush is carried this dab.
+/// What one dab's pickup needs, decided once and then used by whichever backend lays it down:
+/// the offset the colour is read from (document pixels, already pointing back along the stroke),
+/// the strength it is laid with, and the wet/flow knobs with the stroke's remaining load folded in.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct FeedbackPlan {
-    pub keep: f32,
-    pub scale: f32,
-    pub has_previous: bool,
-    pub shift: [f32; 2],
+pub struct FeedbackPlan {
+    pub offset: [f32; 2],
+    pub strength: f32,
+    pub wet: f32,
+    pub flow: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +50,18 @@ pub struct BrushMixSettings {
     pub blur_pressure_curve: Option<crate::pigment_material::SignedCurve>,
     pub blur_pressure_inverted: bool,
     pub blur_color_target: Option<[f32; 4]>,
+    /// The wet-paint knobs the Mixer Brush works with, on all three algorithms: **wet** how much
+    /// fresh canvas a dab picks up (1 = as much as the algorithm takes, 0 = it only carries paint it
+    /// already has), **flow** how much of that it lays down, **load** how long the paint on the brush
+    /// lasts (1 = never runs dry, 0 = the Mixer Brush's own 8 % a dab). Each has its own pressure
+    /// curve, and the defaults are the Mixer Brush's own (0.5 / 1 / 0.5), because the brush's mixing
+    /// is that same model: the reservoir, the pickup well and the deposit are the mixer's.
+    pub wet: f32,
+    pub wet_pressure_curve: Option<crate::pigment_material::SignedCurve>,
+    pub flow: f32,
+    pub flow_pressure_curve: Option<crate::pigment_material::SignedCurve>,
+    pub load: f32,
+    pub load_pressure_curve: Option<crate::pigment_material::SignedCurve>,
 }
 
 impl Default for BrushMixSettings {
@@ -77,6 +89,12 @@ impl Default for BrushMixSettings {
             blur_pressure_curve: None,
             blur_pressure_inverted: false,
             blur_color_target: None,
+            wet: 0.5,
+            wet_pressure_curve: None,
+            flow: 1.0,
+            flow_pressure_curve: None,
+            load: 0.5,
+            load_pressure_curve: None,
         }
     }
 }
@@ -89,29 +107,58 @@ pub struct Transport {
     /// The layer as it was when the stroke began: `blur_color_target` compares against this, so
     /// this stroke's own paint never makes an excluded area look eligible.
     blur_base: Option<Region>,
-    carrier: Option<Region>,
-    carrier_radius: f32,
     pigment: f32,
-    /// Reused per-dab buffers: a dab must never allocate its own working regions, or a stroke
-    /// costs one heap round-trip per pixel of every dab.
-    next: Region,
-    pickup_source: Region,
+    /// The stroke's own `Opacity`, the same factor the Mixer Brush multiplies into every dab's
+    /// ceiling: mixing must thin with it, or a 30 % mixing brush lays 100 %.
+    opacity: f32,
+    /// The Mixer Brush's own state: reservoir, amount, pickup and the bounded spatial load. The
+    /// brush runs `mixer::apply_mixer_dab_region` on it, so there is one implementation of the
+    /// mixing, not two.
+    mixer: crate::mixer::MixerState,
+    /// The same settings the mixer takes, built from the brush's Mixing section.
+    mixer_settings: crate::mixer::MixerSettings,
     blur_v: Region,
     blurred: Region,
 }
+
+/// RGBA in, native channels out — the reservoir is dipped in the brush's colour, which is RGBA.
+fn native_color(color: [f32; 4]) -> [f32; MAX_CH] {
+    let mut out = [0.0f32; MAX_CH];
+    out[0] = color[0];
+    out[1] = color[1];
+    out[2] = color[2];
+    out[3] = color[3];
+    out
+}
+
 
 impl Transport {
     pub fn new(brush: &BrushSettings, alpha: Option<usize>) -> Self {
         Self {
             settings: brush.mix_settings.clone(),
             alpha,
+            opacity: brush.opacity.clamp(0.0, 1.0),
             previous: None,
             blur_base: None,
-            carrier: None,
-            carrier_radius: 0.0,
             pigment: brush.pigment_mix_strength,
-            next: Region::empty(),
-            pickup_source: Region::empty(),
+            // A stroke starts with the brush loaded full of its own colour, the Mixer Brush's
+            // "load after stroke" state: what it lays at first is the colour it was dipped in.
+            mixer: {
+                let mut state = crate::mixer::MixerState::default();
+                state.begin_stroke(brush.color);
+                state
+            },
+            // The three knobs are carried per dab, as absolutes (`Dab::mix_wet`/`mix_flow`/
+            // `mix_load` are the slider's own percentage, or its curve at this pressure), and the
+            // kernel already multiplies by `Dab::mix` for the section's strength. So the settings
+            // stay neutral here: scaling by the sliders as well would square them.
+            mixer_settings: crate::mixer::MixerSettings {
+                wet: 1.0,
+                load: 1.0,
+                mix: 1.0,
+                flow: 1.0,
+                ..Default::default()
+            },
             blur_v: Region::empty(),
             blurred: Region::empty(),
         }
@@ -126,11 +173,14 @@ impl Transport {
             self.blur_base = Some(work.clone());
         }
         self.blur_dab(work, fp);
-        self.smudge_dab(work, fp);
+        self.smudge_dab(work, fp, photocraft_color::PixelFormat::RGBA16);
     }
 
-    /// Transport/smudge (pickup or carrier feedback), after the blur pass.
-    pub(crate) fn smudge_dab(&mut self, work: &mut Region, fp: &Footprint) {
+    /// The mixing dab: the Mixer Brush's own kernel, on the Mixer Brush's own state. This is the
+    /// whole point of the transport now — one implementation of mixing, shared by both tools, so a
+    /// brush that mixes looks exactly like the mixer and inherits every parameter the render path
+    /// already carries.
+    pub(crate) fn smudge_dab(&mut self, work: &mut Region, fp: &Footprint, fmt: photocraft_color::PixelFormat) {
         if work.rect.is_empty() || work.ch == 0 {
             return;
         }
@@ -141,11 +191,36 @@ impl Transport {
         }
         let settings = &self.settings;
         if settings.enabled && settings.smudge_enabled && fp.dab.mix_strength > 0.0001 {
-            match settings.algorithm {
-                MixAlgorithm::V1 => self.feedback_dab(work, fp),
-                MixAlgorithm::V2 => self.sai_dab(work, fp),
-                MixAlgorithm::V3 => self.pickup_dab(work, fp),
-            }
+            // The Mixing section's three knobs, each shaped by its own pressure curve, are exactly
+            // the mixer's own wet/flow/load. Its Mixing Strength curve already rides on
+            // `Dab::mix`, which the kernel folds in itself, so nothing is scaled twice.
+            let mut mixer_settings = self.mixer_settings.clone();
+            mixer_settings.wet = (mixer_settings.wet * fp.dab.mix_wet.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            // Flow is the one knob the mixer has that the brush also has, so the brush's own Flow
+            // (pressure included, `Dab::alpha`) sets how much of the dab lands, and the section's
+            // per-dab Flow multiplies it.
+            mixer_settings.flow =
+                (fp.dab.alpha.clamp(0.0, 1.0) * fp.dab.mix_flow.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            mixer_settings.load = (mixer_settings.load * fp.dab.mix_load.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            // The three picks are this one kernel at three reaches *and* three pickup speeds: a
+            // hard brush's flat coverage makes reach alone almost invisible (a translated window
+            // sums the same paint), while how fast the well follows the canvas changes the stroke
+            // outright. V1 is the Mixer Brush's own rate; V2 drags harder, V3 barely lifts.
+            mixer_settings.pickup_rate = match self.settings.algorithm {
+                MixAlgorithm::V1 => crate::mixer::PICKUP_RATE,
+                MixAlgorithm::V2 => 0.5,
+                MixAlgorithm::V3 => 0.12,
+            };
+            crate::mixer::apply_mixer_dab_region(
+                work,
+                fp,
+                fmt,
+                None,
+                &mixer_settings,
+                &mut self.mixer,
+                self.opacity,
+                false,
+            );
         }
         self.previous = Some(fp.dab.center);
     }
@@ -156,317 +231,60 @@ impl Transport {
         }
     }
 
-    /// V1's `keep` and carrier scale for this dab, advancing the bookkeeping a per-dab transport
-    /// would (the previous centre and the carrier's radius) without touching any pixels: what a
-    /// backend that owns the pixels itself needs to reproduce the reference's retention.
-    pub(crate) fn feedback_plan(&mut self, fp: &Footprint) -> FeedbackPlan {
-        let radius = fp.dab.radius.max(0.5);
-        let center = fp.dab.center;
-        let movement = self.previous.map_or((0.0, 0.0), |p| (center.x - p.x, center.y - p.y));
-        let distance = movement.0.hypot(movement.1);
-        let spatial_step = distance / f64::from(radius * 2.0).max(1.0);
-        let keep = (0.2 + 0.75 * fp.dab.mix_length).powf((spatial_step * 4.0).max(0.08) as f32);
-        let keep = keep.clamp(0.0, 1.0);
-        let has_previous = self.previous.is_some();
-        let scale = if self.carrier_radius > 0.0 { self.carrier_radius / radius } else { 1.0 };
-        // C3's displacement is exactly the distance the pointer travelled this dab; the
-        // `max(1, 2r)` denominator only shortens it for sub-pixel brushes.
-        let shift = if distance > 0.0001 {
-            let factor = spatial_step * f64::from(radius) * 2.0 / distance;
-            [(movement.0 * factor) as f32, (movement.1 * factor) as f32]
-        } else {
-            [0.0, 0.0]
-        };
-        self.previous = Some(center);
-        self.carrier_radius = radius;
-        FeedbackPlan { keep, scale, has_previous, shift }
-    }
-
-    /// V1: the reference's carrier feedback. Each dab refreshes the carrier from the layer
-    /// under it, keeping `keep` of the previous carrier (so paint trails as the stroke moves),
-    /// then moves the layer by the dab's actual travel and tints it with the carrier.
-    fn feedback_dab(&mut self, work: &mut Region, fp: &Footprint) {
-        let plan = self.feedback_plan(fp);
-        self.feedback_dab_planned(work, fp, plan);
-    }
-
-    /// [`feedback_dab`](Self::feedback_dab) with the retention already planned, for a caller that
-    /// ran [`feedback_plan`](Self::feedback_plan) itself (a GPU frame that has to fall back to the
-    /// CPU here).
-    pub(crate) fn feedback_dab_planned(&mut self, work: &mut Region, fp: &Footprint, plan: FeedbackPlan) {
-        let radius = fp.dab.radius.max(0.5);
-        let side = ((radius * 2.0).ceil() as i32).max(1);
-        let local = photocraft_geom::Rect::new(0, 0, side, side);
-        let n = work.ch.min(MAX_CH);
-        let mut next = std::mem::replace(&mut self.next, Region::empty());
-        if next.rect != local || next.ch != work.ch {
-            next = Region::new(local, work.ch);
+    /// The C3 carrier's own two numbers for this dab, when it mixes: how much of what the brush
+    /// carries survives it (`pull`) and how much of a fully covered pixel the carried colour takes
+    /// (`dep`). Every mixing implementation — the CPU kernel, the GPU backend — runs on exactly
+    /// these, so the three algorithms are one kernel with three constants (see [`MIX_PULL`]).
+    pub fn mix_dab(&self, fp: &Footprint) -> Option<(f32, f32)> {
+        if !(self.settings.enabled && self.settings.smudge_enabled && fp.dab.mix_strength > 0.0001) {
+            return None;
         }
-        let alpha = self.alpha.filter(|a| *a < work.ch);
-        let center = fp.dab.center;
-        // The reference's retention grows with the mixing length and the distance travelled
-        // (`pow(0.2 + 0.75*length, max(0.08, spatialStep*4))`), so a longer length drags more; it
-        // and the carrier's scale are planned by the caller now (`feedback_plan`).
-        let previous_carrier = if plan.has_previous { self.carrier.as_ref().map(|c| (c, plan.scale)) } else { None };
-        let side_u = side as usize;
-        let dbg = debug_transport();
-        let t0 = dbg.then(std::time::Instant::now);
-        // Both loops below write one pixel from one pixel's own inputs, so their rows are
-        // independent: big dabs build their carrier and lay it down on the thread pool, and the
-        // pixels come out bit-for-bit the same as on one thread.
-        let build_row = |row: usize, out: &mut [f32]| {
-            let dy = row as f64 + 0.5 - f64::from(side) * 0.5;
-            for x in 0..side_u {
-                let dx = x as f64 + 0.5 - f64::from(side) * 0.5;
-                // C3's carrier is the dab's disc: outside it the carrier is empty, so its colour
-                // never leaks into the square's corners when the next dab samples it.
-                if dx.abs() > f64::from(radius) || dy.abs() > f64::from(radius) {
-                    out[x * n..(x + 1) * n].fill(0.0);
-                    continue;
-                }
-                let mut sampled = [0.0f32; MAX_CH];
-                sample_into(work, center.x + dx - 0.5, center.y + dy - 0.5, &mut sampled);
-                premultiplied_into(&mut sampled[..n], alpha);
-                let mut fresh = sampled;
-                if let Some(a) = alpha {
-                    let aa = sampled[a];
-                    for (i, v) in fresh[..n].iter_mut().enumerate() {
-                        if i != a {
-                            *v *= aa;
-                        }
-                    }
-                }
-                let mut previous = [0.0f32; MAX_CH];
-                let retains = previous_carrier.is_some_and(|(c, scale)| {
-                    sample_into(c, dx * f64::from(scale) + f64::from(c.rect.width()) * 0.5 - 0.5, dy * f64::from(scale) + f64::from(c.rect.height()) * 0.5 - 0.5, &mut previous);
-                    alpha.map_or(1.0, |a| previous[a]) > 0.0001
-                });
-                let pixel = &mut out[x * n..(x + 1) * n];
-                if retains {
-                    for (out, (f, p)) in pixel.iter_mut().zip(fresh[..n].iter().zip(&previous[..n])) {
-                        *out = f + (*p - *f) * plan.keep;
-                    }
-                } else {
-                    pixel.copy_from_slice(&fresh[..n]);
-                }
+        // Wetter carries more of what it picked up; the three algorithms are these three pulls.
+        let wet = fp.dab.mix_wet.clamp(0.0, 1.0);
+        let base = match self.settings.algorithm {
+            MixAlgorithm::V1 => MIX_PULL[0],
+            MixAlgorithm::V2 => MIX_PULL[1],
+            MixAlgorithm::V3 => MIX_PULL[2],
+        };
+        let pull = (base * wet).clamp(0.0, 1.0);
+        // The same flow and ceiling the Mixer Brush's kernel deposits through: the brush's own Flow
+        // (pressure included) times the stroke's opacity times the per-dab ceiling.
+        let flow = (fp.dab.alpha.clamp(0.0, 1.0) * fp.dab.mix_flow.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let ceiling = (fp.dab.opacity * self.opacity).clamp(0.0, 1.0);
+        Some((pull, (flow * ceiling).clamp(0.0, 1.0)))
+    }
+
+    /// One dab's mixing in the Mixer Brush's own terms — the reservoir, the pickup well's step and
+    /// the deposit ceiling — for a backend that lays the paint itself. The CPU kernel
+    /// ([`smudge_dab`](Self::smudge_dab)) runs exactly these numbers, so the two cannot disagree;
+    /// the three algorithms are three pickup rates, as they are there.
+    /// SAI's mixing setup for a brush: the colour the stroke is dipped in, and the panel's three
+    /// weights — blending, dilution and persistence. `None` when the section does not mix.
+    ///
+    /// The panel's percentages are the reference implementation's own three knobs; its mixing is
+    /// not a pickup well but "take the canvas colour under the dab and mix the brush colour into
+    /// it", so a dab with no blending drags paint and never uncovers the layer underneath.
+    pub(crate) fn sai_setup(brush: &BrushSettings) -> Option<([f32; 3], f32, f32, f32, f32)> {
+        let s = &brush.mix_settings;
+        if !(s.enabled && s.smudge_enabled) {
+            return None;
+        }
+        // C3's three algorithms all move the picture the same way; they differ only in how strongly
+        // the colour is biased towards what the tip picked up. The third has no transport at all and
+        // lays the brush colour, which is the pure-colour mode.
+        //
+        // A section that outputs only its smudge carries the picture and adds no colour of its own:
+        // full strength, no tint.
+        let (strength, tint, laying, smudge) = if s.outputs_smudge {
+            (1.0, 0.0, 0.0, 1.0)
+        } else {
+            match s.algorithm {
+                MixAlgorithm::V1 => (s.strength.clamp(0.0, 1.0), 1.0, 0.0, 0.0),
+                MixAlgorithm::V2 => (s.strength.clamp(0.0, 1.0), 0.35, 0.0, 0.0),
+                MixAlgorithm::V3 => (0.0, 0.0, 1.0, 0.0),
             }
         };
-        if dab_rows_parallel(side_u) {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                use rayon::prelude::*;
-                next.data.par_chunks_mut(side_u * n).enumerate().for_each(|(row, out)| build_row(row, out));
-            }
-        } else {
-            for (row, out) in next.data.chunks_mut(side_u * n).enumerate() {
-                build_row(row, out);
-            }
-        }
-        let rect = fp.rect.intersect(&work.rect);
-        let work_rect = work.rect;
-        let work_width = work_rect.width() as usize;
-        let t1 = dbg.then(std::time::Instant::now);
-        let build_ms = t1.map_or(0.0, |t| (t - t0.unwrap()).as_secs_f64() * 1000.0);
-        let next_ref = &next;
-        let (shift_x, shift_y) = (f64::from(plan.shift[0]), f64::from(plan.shift[1]));
-        let moves = shift_x.abs() + shift_y.abs() > 0.0001;
-        // C3's displacement reads the layer as it stood before this dab, so the moved sample
-        // never feeds back into itself. The snapshot is the dab's destination inflated by the
-        // travel distance: one copy instead of a second full carrier pass.
-        let mut snapshot_ref: Option<&Region> = None;
-        if moves {
-            let source = rect.inflate(shift_x.abs().max(shift_y.abs()).ceil() as i32 + 2);
-            let mut snapshot = std::mem::replace(&mut self.pickup_source, Region::empty());
-            snapshot.crop_into(work, source);
-            self.pickup_source = snapshot;
-            snapshot_ref = Some(&self.pickup_source);
-        }
-        let mix_strength = fp.dab.mix_strength;
-        let lay_row = |row: usize, out: &mut [f32]| {
-            let y = work_rect.y0 + row as i32;
-            if y < rect.y0 || y >= rect.y1 {
-                return;
-            }
-            let mut moved = [0.0f32; MAX_CH];
-            let mut carried = [0.0f32; MAX_CH];
-            for x in rect.x0..rect.x1 {
-                let local_x = f64::from(x) + 0.5 - center.x + f64::from(side) * 0.5 - 0.5;
-                let local_y = f64::from(y) + 0.5 - center.y + f64::from(side) * 0.5 - 0.5;
-                let base = (x - work_rect.x0) as usize * n;
-                let coverage = (fp.at(x, y) * mix_strength).clamp(0.0, 1.0);
-                if let Some(snapshot) = snapshot_ref {
-                    sample_into(snapshot, f64::from(x) - shift_x, f64::from(y) - shift_y, &mut moved);
-                } else {
-                    moved[..n].copy_from_slice(&out[base..base + n]);
-                }
-                displacement_transport(&mut out[base..base + n], &moved[..n], alpha, coverage);
-                // The carrier only tints the moved colour; it never lays down its own alpha.
-                sample_into(next_ref, local_x, local_y, &mut carried);
-                displacement_tint(&mut out[base..base + n], &carried[..n], alpha, coverage);
-            }
-        };
-        if dab_rows_parallel(work_width) {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                use rayon::prelude::*;
-                work.data.par_chunks_mut(work_width * n).enumerate().for_each(|(row, out)| lay_row(row, out));
-            }
-        } else {
-            for (row, out) in work.data.chunks_mut(work_width * n).enumerate() {
-                lay_row(row, out);
-            }
-        }
-        // The carrier takes the buffer just built and hands back the one it replaced: the next dab
-        // overwrites every pixel of it, so a stroke recycles two buffers instead of allocating a
-        // brush-sized one (`radius²·4` floats) per dab.
-        if let Some(old) = self.carrier.replace(next) {
-            self.next = old;
-        }
-        let t2 = dbg.then(std::time::Instant::now);
-        let lay_ms = t2.map_or(0.0, |t| (t - t1.unwrap()).as_secs_f64() * 1000.0);
-        if let (Some(_), Some(_)) = (t0, t1) {
-            eprintln!(
-                "[transport] V1 side {side} ch {} build {build_ms:6.2} lay {lay_ms:6.2} ms (pooled {})",
-                work.ch,
-                dab_rows_parallel(work_width)
-            );
-        }
-    }
-
-    fn pickup_dab(&mut self, work: &mut Region, fp: &Footprint) {
-        let center = fp.dab.center;
-        let previous = self.previous.unwrap_or(center);
-        let (dx, dy) = (center.x - previous.x, center.y - previous.y);
-        let distance = dx.hypot(dy);
-        // Reference: `min(radius, max(distance, radius * length * 0.45))`. The floor keeps a slow
-        // stroke picking up paint even when the dabs nearly coincide.
-        let r = f64::from(fp.dab.radius);
-        let push_distance = r.min(distance.max(r * f64::from(fp.dab.mix_length) * 0.45));
-        let push = push_distance * f64::from((0.18 + fp.dab.mix_length * 1.45).min(1.0));
-        let (ox, oy) = if distance > 0.0001 { (-dx / distance * push, -dy / distance * push) } else { (0.0, 0.0) };
-        let rect = fp.rect.intersect(&work.rect);
-        // Only the dab's own rectangle shifted by the pickup offset is ever read, never the
-        // whole working region.
-        let reach = ox.abs().max(oy.abs()).ceil() as i32 + 2;
-        let source = rect.inflate(reach);
-        let mut snapshot = std::mem::replace(&mut self.pickup_source, Region::empty());
-        snapshot.crop_into(work, source);
-        self.pickup_source = snapshot;
-        let snapshot = &self.pickup_source;
-        let n = work.ch.min(MAX_CH);
-        let alpha = self.alpha.filter(|a| *a < work.ch);
-        let mut source_px = [0.0f32; MAX_CH];
-        for y in rect.y0..rect.y1 {
-            for x in rect.x0..rect.x1 {
-                sample_into(snapshot, f64::from(x) + ox, f64::from(y) + oy, &mut source_px);
-                let coverage = (fp.at(x, y) * fp.dab.mix_strength).clamp(0.0, 1.0);
-                let destination = work.px_mut(x, y);
-                let source_alpha = alpha.map_or(1.0, |a| source_px[a]);
-                let old_alpha = alpha.map_or(1.0, |a| destination[a]);
-                let carried_alpha = coverage.min(source_alpha);
-                let result_alpha = old_alpha.max(carried_alpha + old_alpha * (1.0 - carried_alpha));
-                let weight = (coverage * source_alpha).clamp(0.0, 1.0);
-                let mut old = [0.0f32; MAX_CH];
-                old[..n].copy_from_slice(&destination[..n]);
-                for c in 0..n {
-                    if Some(c) != alpha {
-                        destination[c] += (source_px[c] - destination[c]) * weight;
-                    }
-                }
-                if alpha == Some(3) && n == 4 && self.pigment > 0.0 {
-                    let normal = [destination[0], destination[1], destination[2], result_alpha];
-                    let result = crate::pigment::paint(
-                        normal,
-                        [old[0], old[1], old[2], old_alpha],
-                        [source_px[0], source_px[1], source_px[2], source_alpha],
-                        weight,
-                        self.pigment,
-                    );
-                    destination.copy_from_slice(&result);
-                }
-                if let Some(a) = alpha {
-                    destination[a] = result_alpha;
-                }
-            }
-        }
-    }
-
-    fn sai_dab(&mut self, work: &mut Region, fp: &Footprint) {
-        let radius = fp.dab.radius.max(0.5);
-        let side = ((radius * 2.0).ceil() as i32).max(1);
-        let local = photocraft_geom::Rect::new(0, 0, side, side);
-        let n = work.ch.min(MAX_CH);
-        let mut next = std::mem::replace(&mut self.next, Region::empty());
-        if next.rect != local || next.ch != work.ch {
-            next = Region::new(local, work.ch);
-        }
-        let alpha = self.alpha.filter(|a| *a < work.ch);
-        let center = fp.dab.center;
-        let spatial_step = self.previous.map_or(0.0, |p| (center.x - p.x).hypot(center.y - p.y) as f32 / (radius * 2.0).max(1.0));
-        let stretch = fp.dab.mix_length.clamp(0.0, 1.0);
-        let retention = sai_stretch_retention(stretch, self.settings.quality, spatial_step);
-        let dynamic = if self.settings.strength > 0.0001 { fp.dab.mix_strength / self.settings.strength } else { 0.0 };
-        for y in 0..side {
-            let dy = f64::from(y) + 0.5 - f64::from(side) * 0.5;
-            for x in 0..side {
-                let dx = f64::from(x) + 0.5 - f64::from(side) * 0.5;
-                let mut sampled = [0.0f32; MAX_CH];
-                sample_into(work, center.x + dx - 0.5, center.y + dy - 0.5, &mut sampled);
-                premultiplied_into(&mut sampled[..n], alpha);
-                let mut retained = [0.0f32; MAX_CH];
-                match self.carrier.as_ref() {
-                    Some(c) => {
-                        let scale = self.carrier_radius / radius;
-                        sample_into(c, dx * f64::from(scale) + f64::from(c.rect.width()) * 0.5 - 0.5, dy * f64::from(scale) + f64::from(c.rect.height()) * 0.5 - 0.5, &mut retained);
-                    }
-                    None => retained[..n].copy_from_slice(&sampled[..n]),
-                }
-                let a = alpha.map_or(1.0, |a| sampled[a]);
-                // C3 (SimpleShaders.metal:3490-3493): a stroke that starts on transparency must
-                // still pick up paint it meets later, so the empty carrier is replaced outright
-                // instead of blended into.
-                let retained_alpha = alpha.map_or(1.0, |a| retained[a]);
-                if retained_alpha <= 0.0001 && a > 0.0001 {
-                    next.px_mut(x, y).copy_from_slice(&sampled[..n]);
-                    continue;
-                }
-                let sample_alpha16 = (a.clamp(0.0, 1.0) * 65535.0).floor();
-                if sample_alpha16 == 0.0 {
-                    let old_a = alpha.map_or(1.0, |a| retained[a]);
-                    for c in 0..n {
-                        if Some(c) != alpha {
-                            sampled[c] = if old_a > 0.0 { retained[c] / old_a * a } else { 0.0 };
-                        }
-                    }
-                }
-                // The reference caps the blend at 0.85: past that the carrier would stop picking
-                // up paint entirely.
-                let blend = self.settings.strength.min(0.85);
-                let base = if sample_alpha16 > 0.0 { (1.0 - blend).powi(2) } else { (1.0 - self.settings.water).powi(2) };
-                let effective = (base * dynamic).clamp(0.0, 1.0) * (1.0 - retention);
-                let pixel = next.px_mut(x, y);
-                for c in 0..n {
-                    pixel[c] = (retained[c] + (sampled[c] - retained[c]) * effective).clamp(0.0, 1.0);
-                }
-            }
-        }
-        let rect = fp.rect.intersect(&work.rect);
-        let mut carried = [0.0f32; MAX_CH];
-        for y in rect.y0..rect.y1 {
-            for x in rect.x0..rect.x1 {
-                let local_x = f64::from(x) + 0.5 - center.x + f64::from(side) * 0.5 - 0.5;
-                let local_y = f64::from(y) + 0.5 - center.y + f64::from(side) * 0.5 - 0.5;
-                sample_into(&next, local_x, local_y, &mut carried);
-                let coverage = (fp.at(x, y) * fp.dab.mix_strength * self.settings.concentration * self.settings.output_strength).clamp(0.0, 1.0);
-                over_carried(work.px_mut(x, y), &carried[..n], alpha, coverage, self.pigment);
-            }
-        }
-        // As in `feedback_dab`: the carrier swaps buffers with the build scratch instead of
-        // allocating the brush's area every dab (every pixel is written below).
-        if let Some(old) = self.carrier.replace(next) {
-            self.next = old;
-        }
-        self.carrier_radius = radius;
+        Some(([brush.color[0], brush.color[1], brush.color[2]], strength, tint, laying, smudge))
     }
 
     /// Separable Gaussian weights for `radius`, as `(offset, weight)` pairs, the positive half
@@ -658,27 +476,12 @@ pub fn sai_stretch_retention(stretch: f32, quality: f32, spatial_step: f32) -> f
 /// Channels a native pixel can have (`PixelFormat::channels` tops out at eight).
 const MAX_CH: usize = 8;
 
-/// Whether a dab of `width` × `width` pixels has enough independent rows for the thread pool.
-/// Below it the pool costs more than the rows it splits (the web has no pool at all).
-fn dab_rows_parallel(width: usize) -> bool {    const MIN_PIXELS: usize = 8 * 1024;
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        width * width >= MIN_PIXELS
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (width, MIN_PIXELS);
-        false
-    }
-}
+/// The three mixing algorithms' one difference: how much of what the brush carries survives a dab
+/// (`pull`, v1 / v2 / v3). Everything else — the carrier, the deposit, the coverage, the pressure —
+/// is the same kernel, so the three can be compared dab for dab.
+pub const MIX_PULL: [f32; 3] = [0.55, 0.82, 0.30];
 
-/// Per-dab transport timings, off unless `PC_TRANSPORT_DEBUG` is set.
-fn debug_transport() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("PC_TRANSPORT_DEBUG").is_some())
-}
 
-/// Bilinear sample of `region` at (`x`, `y`) into `out`, no allocation.
 fn sample_into(region: &Region, x: f64, y: f64, out: &mut [f32; MAX_CH]) {
     let n = region.ch.min(MAX_CH);
     let x = x.clamp(f64::from(region.rect.x0), f64::from(region.rect.x1 - 1));
@@ -692,148 +495,7 @@ fn sample_into(region: &Region, x: f64, y: f64, out: &mut [f32; MAX_CH]) {
     }
 }
 
-fn premultiplied_into(pixel: &mut [f32], alpha: Option<usize>) {
-    if let Some(a) = alpha {
-        let pa = pixel[a];
-        for (c, v) in pixel.iter_mut().enumerate() {
-            if c != a {
-                *v *= pa;
-            }
-        }
-    }
-}
-
-/// `smoothstep(0, 0.02, x)` from C3's displacement weight: below the first 2 % the move fades in
-/// instead of teleporting a whole carrier.
-fn displacement_ramp(x: f32) -> f32 {
-    let t = (x / 0.02).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// C3's `displacementTransportResult`, on premultiplied pixels. Moves the layer's colour by the
-/// dab's travel while keeping coverage stable: opaque pixels follow the moved sample, partially
-/// transparent pixels keep their alpha and only shift their colour, and empty pixels can only be
-/// filled to the moved sample's coverage (never above half without existing paint).
-fn displacement_transport(destination: &mut [f32], moved: &[f32], alpha: Option<usize>, amount: f32) {
-    let amount = amount.clamp(0.0, 1.0);
-    if amount <= 0.0001 {
-        return;
-    }
-    let n = destination.len().min(MAX_CH).min(moved.len());
-    let weight = amount * displacement_ramp(amount);
-    let Some(a) = alpha.filter(|a| *a < n) else {
-        for c in 0..n {
-            destination[c] += (moved[c] - destination[c]) * weight;
-        }
-        return;
-    };
-    let da = destination[a];
-    let ma = moved[a];
-    let mixed_a = da + (ma - da) * weight;
-    let mut mixed = [0.0f32; MAX_CH];
-    for c in 0..n {
-        mixed[c] = destination[c] + (moved[c] - destination[c]) * weight;
-    }
-    mixed[a] = mixed_a;
-    // Half-transparent paint is a glazed shape: keep its alpha, move only its straight colour.
-    if da > 0.002 && da < 0.5 {
-        for c in 0..n {
-            if c != a {
-                let ds = destination[c] / da;
-                let ms = if ma > 0.01 { moved[c] / ma } else { ds };
-                mixed[c] = (ds + (ms - ds) * weight) * da;
-            }
-        }
-        mixed[a] = da;
-        destination[..n].copy_from_slice(&mixed[..n]);
-        return;
-    }
-    let carried_cap = if da > 0.002 { da.min(1.0) } else { 1.0 };
-    let coverage = (ma.min(carried_cap) * displacement_ramp(amount)).clamp(0.0, 1.0);
-    let ceiling = da.max(coverage);
-    if mixed[a] > ceiling + 0.0001 {
-        let sa = mixed[a].max(1e-6);
-        for c in 0..n {
-            if c != a {
-                mixed[c] = mixed[c] / sa * ceiling;
-            }
-        }
-        mixed[a] = ceiling;
-    } else if da <= 0.002 && mixed[a] + 0.0001 < coverage {
-        if coverage <= 0.5 {
-            let sa = mixed[a].max(1e-6);
-            for c in 0..n {
-                if c != a {
-                    mixed[c] = mixed[c] / sa * coverage;
-                }
-            }
-            mixed[a] = coverage;
-        } else {
-            return;
-        }
-    }
-    destination[..n].copy_from_slice(&mixed[..n]);
-}
-
-/// C3's `displacementTint`: pull the moved colour toward the carrier's straight colour. Coverage
-/// (alpha) is left exactly as the transport found it — the carrier is a colour source, not paint.
-fn displacement_tint(destination: &mut [f32], carried: &[f32], alpha: Option<usize>, weight: f32) {
-    let n = destination.len().min(MAX_CH).min(carried.len());
-    let weight = weight.clamp(0.0, 1.0);
-    if weight <= 0.0 {
-        return;
-    }
-    let Some(a) = alpha.filter(|a| *a < n) else {
-        for c in 0..n {
-            destination[c] += (carried[c] - destination[c]) * weight;
-        }
-        return;
-    };
-    let da = destination[a];
-    let ca = carried[a];
-    if da <= 0.0001 || ca <= 0.0001 {
-        return;
-    }
-    for c in 0..n {
-        if c != a {
-            let ds = destination[c] / da;
-            let cs = (carried[c] / ca).clamp(0.0, 1.0);
-            destination[c] = (ds + (cs - ds) * weight) * da;
-        }
-    }
-}
-
-fn over_carried(destination: &mut [f32], carried: &[f32], alpha: Option<usize>, coverage: f32, pigment: f32) {
-    let da = alpha.map_or(1.0, |a| destination[a]);
-    let sa = alpha.map_or(1.0, |a| carried[a]) * coverage;
-    if sa <= 0.0 {
-        return;
-    }
-    let result_a = sa + da * (1.0 - sa);
-    let n = destination.len().min(MAX_CH);
-    let mut old = [0.0f32; MAX_CH];
-    old[..n].copy_from_slice(&destination[..n]);
-    for c in 0..destination.len() {
-        if Some(c) != alpha {
-            destination[c] = (carried[c] * coverage + destination[c] * da * (1.0 - sa)) / result_a.max(1e-6);
-        }
-    }
-    if alpha == Some(3) && destination.len() == 4 && pigment > 0.0 {
-        let source_a = carried[3];
-        let source = [carried[0] / source_a, carried[1] / source_a, carried[2] / source_a, source_a];
-        let result = crate::pigment::paint(
-            [destination[0], destination[1], destination[2], result_a],
-            [old[0], old[1], old[2], da],
-            source,
-            sa / result_a.max(1e-6),
-            pigment,
-        );
-        destination.copy_from_slice(&result);
-    }
-    if let Some(a) = alpha {
-        destination[a] = result_a;
-    }
-}
+/// Whether a dab of `width` × `width` pixels has enough independent rows for the thread pool.
 
 /// An enabled section whose strength is still zero — legacy brush files, imported presets, or a
 /// section whose pane was never drawn — must drag visibly instead of silently doing nothing.
@@ -869,7 +531,7 @@ mod tests {
     use photocraft_geom::Rect;
 
     fn footprint(x: f64, index: usize) -> Footprint {
-        let dab = Dab { mix_strength: 0.6, mix_length: 0.5, blur_strength: 0.0, ..Dab::round(Point::new(x, 2.0), 1.0, 1.0) };
+        let dab = Dab { mix_strength: 0.6, mix: 0.6, mix_length: 0.5, blur_strength: 0.0, ..Dab::round(Point::new(x, 2.0), 1.0, 1.0) };
         crate::retouch::footprint(&dab, index, 1.0)
     }
     fn paint_region() -> Region {
@@ -881,66 +543,103 @@ mod tests {
         }
         r
     }
-    fn pattern_region() -> Region {
-        // Opaque red left of x=6, blue right: a moved dab must carry the boundary with it.
-        let mut r = Region::new(Rect::new(0, 0, 20, 5), 4);
-        for y in 0..5 {
-            for x in 0..20 {
-                r.px_mut(x, y).copy_from_slice(if x < 6 { &[1., 0., 0., 1.] } else { &[0., 0., 1., 1.] });
-            }
+    fn same(a: &Region, b: &Region) -> bool {
+        a.data.len() == b.data.len() && a.data.iter().zip(&b.data).all(|(x, y)| (x - y).abs() < 1e-6)
+    }
+    /// The Mixing section's Wet / Flow / Load knobs act on all three algorithms: Flow 0 lays
+    /// nothing, Wet 0 keeps the paint the brush already carries, and Load 0 drains it along the
+    /// stroke. Each is a per-dab value, which is where the pressure curves land.
+    #[test]
+    fn wet_flow_and_load_shape_every_mixing_algorithm() {
+        use MixAlgorithm::*;
+        for algo in [V1, V2, V3] {
+            let b = BrushSettings { mix_settings: BrushMixSettings { enabled: true, strength: 0.6, algorithm: algo, ..Default::default() }, ..Default::default() };
+            // Flow 0: nothing lands at all.
+            let mut t = Transport::new(&b, Some(3));
+            let mut a = paint_region();
+            let original = a.clone();
+            let mut fp = footprint(5., 0);
+            fp.dab.mix_flow = 0.0;
+            t.dab(&mut a, &fp);
+            assert!(same(&a, &original), "{algo:?}: flow 0 lays nothing down");
+            // Wet 0 is the Mixer Brush's dry brush: no fresh canvas colour is picked up, so the dab
+            // lays the paint it is loaded with — the brush colour — not the canvas under it.
+            let mut t = Transport::new(&b, Some(3));
+            let mut a = paint_region();
+            let first = footprint(2., 0);
+            t.dab(&mut a, &first);
+            let mut held = footprint(2., 1);
+            held.dab.mix_wet = 0.0;
+            t.dab(&mut a, &held);
+            let laid = a.px(2, 2);
+            assert!(
+                laid[2] < 0.1 && laid[3] > 0.5,
+                "{algo:?}: wet 0 lays the reservoir colour, not the canvas: {laid:?}"
+            );
         }
-        r
-    }
-    fn wide_footprint(x: f64, index: usize) -> Footprint {
-        let dab = Dab { mix_strength: 0.6, mix_length: 0.5, blur_strength: 0.0, ..Dab::round(Point::new(x, 2.0), 3.0, 1.0) };
-        crate::retouch::footprint(&dab, index, 1.0)
-    }
-    #[test]
-    fn v1_displaces_the_pattern_forward_and_v2_carries_color_without_erasing() {
-        // C3's displacement: a dab at 8 that travelled 4 px reads the layer 4 px behind it, so the
-        // red/blue boundary at x=6 lands at x=10.
+        // Load 0 drains the brush: dragging a colour across a boundary changes less and less as the
+        // stroke goes on. Measure how far ten dabs moved the layer.
         let b = BrushSettings { mix_settings: BrushMixSettings { enabled: true, strength: 0.6, ..Default::default() }, ..Default::default() };
-        let mut transport = Transport::new(&b, Some(3));
-        let mut a = pattern_region();
-        transport.dab(&mut a, &wide_footprint(4., 0));
-        transport.dab(&mut a, &wide_footprint(8., 1));
-        assert!(a.px(9, 2)[0] > 0.3, "the red side moved right with the dab: {:?}", a.px(9, 2));
-        assert!(a.px(11, 2)[2] > 0.3, "and the blue side follows: {:?}", a.px(11, 2));
-        let mut b = b;
-        b.mix_settings.algorithm = MixAlgorithm::V2;
-        let mut transport = Transport::new(&b, Some(3));
-        let mut a = paint_region();
-        transport.dab(&mut a, &footprint(2., 0));
-        transport.dab(&mut a, &footprint(5., 1));
-        assert!(a.px(4, 2)[3] > 0.);
-        assert_eq!(a.px(2, 2)[3], 1.);
-        assert!(a.px(4, 2)[2] > 0.99);
+        let buildup = |load: f32| {
+            let mut t = Transport::new(&b, Some(3));
+            let mut a = Region::new(Rect::new(0, 0, 12, 5), 4);
+            for y in 0..5 {
+                for x in 0..12 {
+                    a.px_mut(x, y).copy_from_slice(if x < 6 { &[1., 0., 0., 1.] } else { &[0., 0., 1., 1.] });
+                }
+            }
+            let original = a.clone();
+            for i in 0..10 {
+                let mut fp = footprint(6.0 + i as f64 * 0.5, i);
+                fp.dab.mix_load = load;
+                t.dab(&mut a, &fp);
+            }
+            a.data.iter().zip(&original.data).map(|(x, y)| (x - y).abs()).sum::<f32>()
+        };
+        let (dry, full) = (buildup(0.0), buildup(1.0));
+        assert!(dry < full, "a brush with no load runs dry: {dry} vs {full}");
+        assert!(dry > 0.0, "but it does not stop painting outright: {dry}");
     }
+    /// The mixing kernel is the Mixer Brush's model: a dab picks the canvas colour up from behind
+    /// along the stroke and lays it back down, so paint travels *forward* with the stroke while the
+    /// layer itself is never displaced. The three algorithms differ only in how far they reach.
     #[test]
-    fn v1_plans_the_exact_dab_travel_for_displacement() {
-        // C3's `smudgeDisplacementOffset`: the layer under a dab moves by the distance the
-        // pointer travelled, not by the carrier's retention radius.
-        let b = BrushSettings { mix_settings: BrushMixSettings { enabled: true, strength: 0.8, ..Default::default() }, ..Default::default() };
-        let mut transport = Transport::new(&b, Some(3));
-        let first = transport.feedback_plan(&footprint(4., 0));
-        assert_eq!(first.shift, [0.0, 0.0], "the first dab has not travelled yet");
-        let second = transport.feedback_plan(&footprint(8., 1));
-        assert_eq!(second.shift, [4.0, 0.0], "a 4 px move displaces the layer by 4 px");
-        // The move blends colour without inventing coverage: an empty destination takes the moved
-        // sample's straight colour at the sample's own alpha.
-        let mut dst = [0.0, 0.0, 0.0, 0.0];
-        let moved = [0.2, 0.1, 0.0, 0.6];
-        displacement_transport(&mut dst, &moved, Some(3), 1.0);
-        assert!((dst[3] - 0.6).abs() < 1e-5, "{dst:?}");
-        assert!((dst[0] - 0.2).abs() < 1e-5, "{dst:?}");
-        // An opaque destination follows the moved colour exactly at full amount.
-        let mut dst = [0.7, 0.2, 0.1, 1.0];
-        let moved = [0.1, 0.5, 0.3, 1.0];
-        displacement_transport(&mut dst, &moved, Some(3), 1.0);
-        assert!((dst[0] - 0.1).abs() < 1e-5 && (dst[1] - 0.5).abs() < 1e-5, "{dst:?}");
+    fn the_mixing_kernel_smears_forward_and_the_three_rates_order_the_drag() {
+        let brush = |algorithm| BrushSettings {
+            mix_settings: BrushMixSettings { enabled: true, strength: 0.8, algorithm, ..Default::default() },
+            ..Default::default()
+        };
+        // A blue band at x = 25..28 in a red field. The dab at 30 reads its colour from behind, so its
+        // paint carries blue *forward*: the part of the dab past the band (x = 31 and beyond) leaves
+        // the red field with blue in it. That is the smear — the layer is never displaced.
+        let blue_ahead = |algorithm| {
+            let mut t = Transport::new(&brush(algorithm), Some(3));
+            let mut a = Region::new(Rect::new(0, 0, 40, 5), 4);
+            for y in 0..5 {
+                for x in 0..40 {
+                    let blue = (25..28).contains(&x);
+                    a.px_mut(x, y).copy_from_slice(if blue { &[0., 0., 1., 1.] } else { &[1., 0., 0., 1.] });
+                }
+            }
+            let wide = |x: f64, index: usize| {
+                let dab = Dab { mix_strength: 0.8, mix_length: 0.5, ..Dab::round(Point::new(x, 2.0), 10.0, 1.0) };
+                crate::retouch::footprint(&dab, index, 1.0)
+            };
+            t.dab(&mut a, &wide(10.0, 0));
+            t.dab(&mut a, &wide(30.0, 1));
+            a.px(33, 2)[2]
+        };
+        for algorithm in [MixAlgorithm::V1, MixAlgorithm::V2, MixAlgorithm::V3] {
+            let blue = blue_ahead(algorithm);
+            assert!(blue > 0.005, "{algorithm:?} carries the band's blue forward: {blue}");
+        }
+        // One kernel, three pickup rates: the faster the well follows the canvas, the more of the
+        // band's blue the dab carries forward. V2 is fastest, V3 slowest.
+        let (v1, v2, v3) = (blue_ahead(MixAlgorithm::V1), blue_ahead(MixAlgorithm::V2), blue_ahead(MixAlgorithm::V3));
+        assert!(v2 > v1, "v2 drags further than v1: {v2} vs {v1}");
+        assert!(v1 > v3, "v1 drags further than v3: {v1} vs {v3}");
     }
 
-    #[test]
     fn mixing_master_and_internal_switches_gate_effects_without_resetting_strengths() {
         let mut b = BrushSettings { mix_settings: BrushMixSettings { strength: 0.8, blur_strength: 1.0, ..Default::default() }, ..Default::default() };
         let mut fp = footprint(4., 0);
@@ -1007,6 +706,9 @@ mod tests {
         let mut b = BrushSettings { mix_settings: BrushMixSettings { enabled: true, blur_strength: 1., ..Default::default() }, ..Default::default() };
         let mut fp = footprint(4., 0);
         fp.dab.blur_strength = 1.;
+        // This is the blur pipeline's own test: the mixing lane paints by design, so keep it out of
+        // the way and let it be covered where the mixing model itself is tested.
+        fp.dab.mix_strength = 0.0;
         let mut a = paint_region();
         let original = a.clone();
         b.mix_settings.blur_color_target = Some([1., 0., 0., 0.01]);

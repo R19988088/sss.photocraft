@@ -1,293 +1,176 @@
-// C3 colour transport (`transport.rs::feedback_dab`, V1) over one lane's pixels: the carrier
-// builds from the layer under the dab and retains `keep` of the previous carrier; `lay` then
-// moves the layer by the dab's actual travel (C3's displacement) and tints the moved colour with
-// the carrier, leaving coverage alone. All four slices are storage buffers, because
-// `rgba32float` is not a guaranteed storage texture format and the CPU path indexes the pixels
-// by hand anyway (bilinear reads with an explicit clamp, no samplers).
+// One mixing dab as C3 runs it (`renderMixStampPixel`, `Sources/Shaders/SimpleShaders.metal`): the
+// picture is moved by the distance the pen travelled into this dab, sampled out of the stroke's
+// snapshot, laid over the working pixel by `coverage · strength`, biased towards the colour the tip
+// picked up — and then the dab's paint is deposited against the opacity ceiling, with the stroke's
+// own base restored wherever this stroke does not cover.
+//
+// The alpha rules are C3's, and they are what keeps a faint passage from clearing what is under it:
+// below 0.5 the destination alpha is locked, an empty pixel takes at most half coverage, and a dab
+// may never drag in more opacity than the tip actually lifted.
 
 struct Params {
-    // region: x0, y0, w, h — the document rectangle the pixel arrays cover.
-    region: vec4<u32>,
-    // rect: x0, y0, x1, y1 — the dab's rectangle, in document pixels.
-    rect: vec4<u32>,
-    // center: cx, cy, radius, side.
-    center: vec4<f32>,
-    // flow: keep, scale, strength, has_previous.
-    flow: vec4<f32>,
-    // shift: dx, dy, strength, unused — the dab's travel in document pixels and the mixing
-    // strength (C3's displacement; the carrier only tints the moved colour).
-    shift: vec4<f32>,
-    // misc: channels, alpha (0xFFFFFFFF for none), carrier_w, carrier_h.
-    misc: vec4<u32>,
+    // region: its origin in the document, then its size in pixels
+    region: vec4<f32>,
+    // bbox: the dab's rectangle in the document, x0 y0 x1 y1
+    bbox: vec4<f32>,
+    // travel: the shift in document pixels, the transport amount, the alpha the tip lifted
+    travel: vec4<f32>,
+    // bias: the straight colour to bias towards, and the bias weight
+    bias: vec4<f32>,
+    // paint: the straight colour this dab deposits, and its flow
+    paint: vec4<f32>,
+    // misc: the opacity ceiling, laying (1 = no transport), coverage start, smudge only
+    misc: vec4<f32>,
 };
 
-@group(0) @binding(0) var<uniform> p: Params;
-@group(0) @binding(1) var<storage, read> layer_in: array<f32>;
-@group(0) @binding(2) var<storage, read> carrier_in: array<f32>;
-@group(0) @binding(3) var<storage, read_write> out_data: array<f32>;
-@group(0) @binding(4) var<storage, read> coverage: array<f32>;
+@group(0) @binding(0) var<uniform> u: Params;
+@group(0) @binding(1) var<storage, read_write> pixels: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> coverage: array<f32>;
+@group(0) @binding(3) var<storage, read> snapshot: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> sampleTile: array<vec4<f32>>;
 
-fn region_w() -> u32 { return p.region.z; }
-fn region_h() -> u32 { return p.region.w; }
-
-fn layer_at(x: u32, y: u32) -> vec4<f32> {
-    let i = (y * region_w() + x) * 4u;
-    return vec4<f32>(layer_in[i], layer_in[i + 1u], layer_in[i + 2u], layer_in[i + 3u]);
-}
-
-// `sample_into`: clamp to the region's own pixel centres, then bilinear between the four texels.
-fn sample_layer(x: f32, y: f32) -> vec4<f32> {
-    let lo = vec2<f32>(0.0, 0.0);
-    let hi = vec2<f32>(f32(region_w()) - 1.0, f32(region_h()) - 1.0);
-    let c = clamp(vec2<f32>(x, y), lo, hi);
-    let base = vec2<i32>(i32(floor(c.x)), i32(floor(c.y)));
-    let jx = min(u32(base.x) + 1u, region_w() - 1u);
-    let jy = min(u32(base.y) + 1u, region_h() - 1u);
-    let f = c - floor(c);
-    let a = layer_at(u32(base.x), u32(base.y));
-    let b = layer_at(jx, u32(base.y));
-    let d = layer_at(u32(base.x), jy);
-    let e = layer_at(jx, jy);
-    let ab = a + (b - a) * f.x;
-    let de = d + (e - d) * f.x;
-    return ab * (1.0 - f.y) + de * f.y;
-}
-
-fn carrier_at(cw: u32, ch: u32, x: u32, y: u32) -> vec4<f32> {
-    let i = (y * cw + x) * 4u;
-    return vec4<f32>(carrier_in[i], carrier_in[i + 1u], carrier_in[i + 2u], carrier_in[i + 3u]);
-}
-
-fn sample_carrier(x: f32, y: f32) -> vec4<f32> {
-    let cw = p.misc.z;
-    let chh = p.misc.w;
-    if (cw == 0u || chh == 0u) {
-        return vec4<f32>(0.0);
-    }
-    let hi = vec2<f32>(f32(cw) - 1.0, f32(chh) - 1.0);
-    let c = clamp(vec2<f32>(x, y), vec2<f32>(0.0), hi);
-    let base = vec2<i32>(i32(floor(c.x)), i32(floor(c.y)));
-    let jx = min(u32(base.x) + 1u, cw - 1u);
-    let jy = min(u32(base.y) + 1u, chh - 1u);
-    let f = c - floor(c);
-    let a = carrier_at(cw, chh, u32(base.x), u32(base.y));
-    let b = carrier_at(cw, chh, jx, u32(base.y));
-    let d = carrier_at(cw, chh, u32(base.x), jy);
-    let e = carrier_at(cw, chh, jx, jy);
-    let ab = a + (b - a) * f.x;
-    let de = d + (e - d) * f.x;
-    return ab * (1.0 - f.y) + de * f.y;
-}
-
-fn mult_alpha(v: vec4<f32>) -> vec4<f32> {
-    let ai = p.misc.y;
-    if (ai >= 4u) {
-        return v;
-    }
-    var o = v;
-    let a = v[ai];
-    for (var c = 0u; c < 4u; c = c + 1u) {
-        if (c != ai) {
-            o[c] = v[c] * a;
-        }
-    }
-    return o;
-}
-
-fn with_alpha(v: vec4<f32>, a: f32) -> vec4<f32> {
-    let ai = p.misc.y;
-    if (ai >= 4u) {
-        return v;
-    }
-    var o = v;
-    let sa = max(v[ai], 1e-6);
-    for (var c = 0u; c < 4u; c = c + 1u) {
-        if (c != ai) {
-            o[c] = v[c] / sa * a;
-        }
-    }
-    o[ai] = a;
-    return o;
-}
-
-// Build the carrier: `fresh` from the layer under the dab, `previous` from the last dab's carrier
-// (scaled from its radius), blended by `keep`.
-@compute @workgroup_size(8, 8)
-fn build(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let side = u32(p.center.w);
-    if (gid.x >= side || gid.y >= side) {
-        return;
-    }
-    let half_side = f32(side) * 0.5;
-    let dx = f32(gid.x) + 0.5 - half_side;
-    let dy = f32(gid.y) + 0.5 - half_side;
-    // The carrier is the dab's own disc, like C3's feedback kernel: outside it the carrier is
-    // empty, so its colour never leaks into the square's corners.
-    if (abs(dx) > p.center.z || abs(dy) > p.center.z) {
-        let i = (gid.y * side + gid.x) * 4u;
-        out_data[i] = 0.0;
-        out_data[i + 1u] = 0.0;
-        out_data[i + 2u] = 0.0;
-        out_data[i + 3u] = 0.0;
-        return;
-    }
-    // `sample_layer` indexes the region's own array; `center` is a document coordinate, so the
-    // region origin has to come off before the sample (it used to be left in, which read a band of
-    // the layer shifted by the region's top-left whenever a stroke did not start at (0, 0)).
-    let sampled = mult_alpha(sample_layer(
-        p.center.x - f32(p.region.x) + dx - 0.5,
-        p.center.y - f32(p.region.y) + dy - 0.5));
-    // The reference lays a second premultiply on top (`premultiplied_into`, then `fresh *= alpha`),
-    // so a premultiplied alpha is squared — kept, because the carrier reads it back that way.
-    var fresh = mult_alpha(sampled);
-    var previous = vec4<f32>(0.0);
-    var has_previous = false;
-    if (p.flow.w > 0.5) {
-        let scale = p.flow.y;
-        let cw = f32(p.misc.z);
-        let chh = f32(p.misc.w);
-        previous = sample_carrier(dx * scale + cw * 0.5 - 0.5, dy * scale + chh * 0.5 - 0.5);
-        let ai = p.misc.y;
-        if (ai < 4u) {
-            has_previous = previous[ai] > 0.0001;
-        } else {
-            has_previous = true;
-        }
-    }
-    var pixel = fresh;
-    if (has_previous) {
-        pixel = fresh + (previous - fresh) * p.flow.x;
-    } else {
-        pixel = fresh;
-    }
-    let i = (gid.y * side + gid.x) * 4u;
-    out_data[i] = pixel.x;
-    out_data[i + 1u] = pixel.y;
-    out_data[i + 2u] = pixel.z;
-    out_data[i + 3u] = pixel.w;
-}
-
-fn displacement_ramp(x: f32) -> f32 {
-    let t = clamp(x / 0.02, 0.0, 1.0);
+fn ramp(a: f32) -> f32 {
+    let t = clamp(a / 0.02, 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
 }
 
-// C3's `displacementTransportResult`: move the layer's colour by the dab's travel while keeping
-// coverage stable. Opaque pixels follow the moved sample; a half-transparent glaze keeps its alpha
-// and only shifts its straight colour; empty pixels only fill to the moved coverage.
-fn transport_result(dest: vec4<f32>, moved: vec4<f32>, amount: f32) -> vec4<f32> {
+// C3's `displacementTransportResult`: `dst` and `moved` are straight RGBA.
+fn pc_transport(dst: vec4<f32>, moved: vec4<f32>, amount: f32, carried: f32) -> vec4<f32> {
     let a = clamp(amount, 0.0, 1.0);
     if (a <= 0.0001) {
-        return dest;
+        return dst;
     }
-    let ai = p.misc.y;
-    let weight = a * displacement_ramp(a);
-    let n = min(p.misc.x, 4u);
-    var mixed = dest + (moved - dest) * weight;
-    if (ai >= n) {
-        return mixed;
+    let dst_pm = vec4<f32>(dst.rgb * dst.a, dst.a);
+    let moved_pm = vec4<f32>(moved.rgb * moved.a, moved.a);
+    let weight = a * ramp(a);
+    var mixed = mix(dst_pm, moved_pm, vec4<f32>(weight));
+    // A faint stroke keeps its own alpha: the colour may be swapped, the transparency may not move.
+    if (dst.a > 0.002 && dst.a < 0.5) {
+        let aim = select(dst.rgb, moved.rgb, moved.a > 0.01);
+        return vec4<f32>(mix(dst.rgb, aim, weight), dst.a);
     }
-    let da = dest[ai];
-    let ma = moved[ai];
-    mixed[ai] = da + (ma - da) * weight;
-    if (da > 0.002 && da < 0.5) {
-        for (var c = 0u; c < n; c = c + 1u) {
-            if (c != ai) {
-                let ds = dest[c] / da;
-                let ms = select(ds, moved[c] / ma, ma > 0.01);
-                mixed[c] = (ds + (ms - ds) * weight) * da;
-            }
+    // Denser pixels and the blank: opacity may be dragged in, but never more than the tip lifted,
+    // and never more than the pixel already had.
+    var cap = clamp(carried, 0.0, 1.0);
+    if (dst.a > 0.002) {
+        cap = min(cap, dst.a);
+    }
+    let reach = min(moved.a, cap) * ramp(a);
+    let ceiling = max(dst.a, reach);
+    if (mixed.a > ceiling + 0.0001) {
+        let straight = select(moved.rgb, mixed.rgb / mixed.a, mixed.a > 0.0001);
+        mixed = vec4<f32>(straight * ceiling, ceiling);
+    } else if (dst.a <= 0.002 && mixed.a < reach - 0.0001) {
+        // An empty pixel takes colour dragged in at half opacity or less; a solid patch of paint is
+        // never pulled into the blank to leave a halo.
+        if (reach > 0.5) {
+            return dst;
         }
-        mixed[ai] = da;
-        return mixed;
+        let straight = select(moved.rgb, mixed.rgb / mixed.a, mixed.a > 0.0001);
+        mixed = vec4<f32>(straight * reach, reach);
     }
-    let cap = select(1.0, min(da, 1.0), da > 0.002);
-    let coverage = clamp(min(ma, cap) * displacement_ramp(a), 0.0, 1.0);
-    let ceiling = max(da, coverage);
-    if (mixed[ai] > ceiling + 0.0001) {
-        mixed = with_alpha(mixed, ceiling);
-    } else if (da <= 0.002 && mixed[ai] + 0.0001 < coverage) {
-        if (coverage <= 0.5) {
-            mixed = with_alpha(mixed, coverage);
-        } else {
-            return dest;
-        }
+    if (mixed.a > 1e-6) {
+        return vec4<f32>(mixed.rgb / mixed.a, mixed.a);
     }
-    return mixed;
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
 }
 
-// C3's `displacementTint`: move the colour toward the carrier's straight colour, never touching
-// coverage (the carrier is a colour source, not paint).
-fn tint_result(dest: vec4<f32>, carried: vec4<f32>, weight: f32) -> vec4<f32> {
+// C3's `displacementTint`: the straight colour moves towards `colour`, the alpha never changes.
+fn pc_tint(dst: vec4<f32>, colour: vec3<f32>, weight: f32) -> vec4<f32> {
     let w = clamp(weight, 0.0, 1.0);
-    if (w <= 0.0) {
-        return dest;
+    if (dst.a <= 0.0001 || w <= 0.0001) {
+        return dst;
     }
-    let ai = p.misc.y;
-    let n = min(p.misc.x, 4u);
-    var mixed = dest;
-    if (ai >= n) {
-        return dest + (carried - dest) * w;
-    }
-    let da = dest[ai];
-    let ca = carried[ai];
-    if (da <= 0.0001 || ca <= 0.0001) {
-        return dest;
-    }
-    for (var c = 0u; c < n; c = c + 1u) {
-        if (c != ai) {
-            let ds = dest[c] / da;
-            let cs = clamp(carried[c] / ca, 0.0, 1.0);
-            mixed[c] = (ds + (cs - ds) * w) * da;
-        }
-    }
-    return mixed;
+    return vec4<f32>(mix(clamp(dst.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(colour, vec3<f32>(0.0), vec3<f32>(1.0)), w), dst.a);
 }
 
-// Move the layer by the dab's travel, then tint the moved colour with the carrier.
+// C3's deposit: the paint approaches the ceiling as the flow builds, and the stroke's own base comes
+// back wherever this stroke does not cover, so a low-opacity passage cannot paint the layer away.
+fn pc_deposit(dst: vec4<f32>, base: vec4<f32>, colour: vec3<f32>, cov: f32, flow: f32, ceiling: f32) -> vec4<f32> {
+    let rate = clamp(cov * flow, 0.0, 1.0);
+    let top = clamp(ceiling, 0.0, 1.0);
+    if (rate <= 0.0 || top <= 0.0) {
+        return dst;
+    }
+    let previous = dst.a;
+    let delta = max(top - previous, 0.0) * rate;
+    let stroke = clamp(previous + delta, 0.0, 1.0);
+    let source = min(stroke, top * rate);
+    var replace = source;
+    if (previous > 0.0001) {
+        replace = clamp((source - delta) / previous, 0.0, 1.0);
+    }
+    let here = vec4<f32>(dst.rgb * dst.a, dst.a);
+    let under = vec4<f32>(base.rgb * base.a, base.a);
+    let painted = vec4<f32>(colour * source, source);
+    let out = here * (1.0 - replace) + painted + under * (replace - source);
+    let alpha = clamp(out.a, 0.0, 1.0);
+    if (alpha > 1e-6) {
+        return vec4<f32>(out.rgb / alpha, alpha);
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}
+
+// Bilinear straight-RGBA tap out of the frame's sample tile, clamped at the region's edges.
+fn pc_sample(at: vec2<f32>, origin: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
+    let local = at - vec2<f32>(origin);
+    let p = clamp(local, vec2<f32>(0.0), vec2<f32>(f32(size.x - 1), f32(size.y - 1)));
+    let base = vec2<i32>(floor(p));
+    let next = min(base + vec2<i32>(1, 1), size - vec2<i32>(1, 1));
+    let f = p - vec2<f32>(base);
+    let stride = u32(size.x);
+    let c00 = sampleTile[u32(base.y) * stride + u32(base.x)];
+    let c10 = sampleTile[u32(base.y) * stride + u32(next.x)];
+    let c01 = sampleTile[u32(next.y) * stride + u32(base.x)];
+    let c11 = sampleTile[u32(next.y) * stride + u32(next.x)];
+    let top = mix(c00, c10, f.x);
+    let bottom = mix(c01, c11, f.x);
+    return mix(top, bottom, f.y);
+}
+
+// The stroke's own base (the layer before the stroke), for the deposit's uncovered part.
+fn pc_base(at: vec2<f32>, origin: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
+    let local = at - vec2<f32>(origin);
+    let p = clamp(local, vec2<f32>(0.0), vec2<f32>(f32(size.x - 1), f32(size.y - 1)));
+    let base = vec2<i32>(floor(p));
+    let next = min(base + vec2<i32>(1, 1), size - vec2<i32>(1, 1));
+    let f = p - vec2<f32>(base);
+    let stride = u32(size.x);
+    let c00 = snapshot[u32(base.y) * stride + u32(base.x)];
+    let c10 = snapshot[u32(base.y) * stride + u32(next.x)];
+    let c01 = snapshot[u32(next.y) * stride + u32(base.x)];
+    let c11 = snapshot[u32(next.y) * stride + u32(next.x)];
+    let top = mix(c00, c10, f.x);
+    let bottom = mix(c01, c11, f.x);
+    return mix(top, bottom, f.y);
+}
+
 @compute @workgroup_size(8, 8)
-fn lay(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let ox = p.rect.x + gid.x;
-    let oy = p.rect.y + gid.y;
-    if (ox >= p.rect.z || oy >= p.rect.w) {
+fn pc_mix(@builtin(global_invocation_id) id: vec3<u32>) {
+    let origin = vec2<i32>(i32(u.region.x), i32(u.region.y));
+    let size = vec2<i32>(i32(u.region.z), i32(u.region.w));
+    let bbox = vec4<i32>(i32(u.bbox.x), i32(u.bbox.y), i32(u.bbox.z), i32(u.bbox.w));
+    let at = bbox.xy + vec2<i32>(id.xy);
+    if (at.x >= bbox.z || at.y >= bbox.w) {
         return;
     }
-    let lx = f32(ox) - f32(p.region.x);
-    let ly = f32(oy) - f32(p.region.y);
-    if (lx < 0.0 || ly < 0.0 || lx >= f32(region_w()) || ly >= f32(region_h())) {
+    let mask = i32(u.misc.z) + (at.y - bbox.y) * (bbox.z - bbox.x) + (at.x - bbox.x);
+    let c = coverage[mask];
+    if (c <= 0.0) {
         return;
     }
-    let cw = u32(p.rect.z - p.rect.x);
-    let chh = u32(p.rect.w - p.rect.y);
-    let ci = gid.y * cw + gid.x;
-    if (ci >= arrayLength(&coverage)) {
-        return;
+    let center = vec2<f32>(at) + vec2<f32>(0.5);
+    let index = u32((at.y - origin.y) * size.x + (at.x - origin.x));
+    let here = pixels[index];
+    var out = here;
+    if (u.misc.y <= 0.5) {
+        let moved = pc_sample(center - u.travel.xy, origin, size);
+        let laid = pc_transport(here, moved, c * u.travel.z, u.travel.w);
+        out = pc_tint(laid, u.bias.rgb, c * u.bias.a);
     }
-    let mask = clamp(coverage[ci], 0.0, 1.0);
-    if (mask <= 0.0) {
-        return;
+    if (u.misc.w <= 0.5) {
+        let base = pc_base(center, origin, size);
+        out = pc_deposit(out, base, u.paint.rgb, c, u.paint.a, u.misc.x);
     }
-    let dest = sample_layer(lx, ly);
-    // The pattern under the brush moves by exactly the distance the pointer travelled this dab:
-    // read the layer from behind, so its content is pushed forward along the stroke.
-    let moved = sample_layer(lx - p.shift.x, ly - p.shift.y);
-    let side = p.center.w;
-    let local_x = f32(ox) + 0.5 - p.center.x + side * 0.5 - 0.5;
-    let local_y = f32(oy) + 0.5 - p.center.y + side * 0.5 - 0.5;
-    let carried = sample_carrier(local_x, local_y);
-    let strength = clamp(p.shift.z, 0.0, 1.0);
-    let amount = clamp(mask * strength, 0.0, 1.0);
-    var result = transport_result(dest, moved, amount);
-    let ai = p.misc.y;
-    var tint_alpha = 1.0;
-    if (ai < 4u) {
-        tint_alpha = carried[ai];
-    }
-    let tint_weight = clamp(mask * strength * tint_alpha, 0.0, 1.0);
-    result = tint_result(result, carried, tint_weight);
-    let i = (u32(ly) * region_w() + u32(lx)) * 4u;
-    out_data[i] = result.x;
-    out_data[i + 1u] = result.y;
-    out_data[i + 2u] = result.z;
-    out_data[i + 3u] = result.w;
+    pixels[index] = out;
 }

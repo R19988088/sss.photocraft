@@ -31,11 +31,15 @@ pub struct MixerSettings {
     pub load_after_stroke: bool,
     /// Empty the brush after each stroke (the automatic Clean option).
     pub clean_after_stroke: bool,
+    /// How far the well moves towards the canvas colour per dab at 100 % Wet. The Mixer Brush is
+    /// [`PICKUP_RATE`]; a brush's three mixing picks use it to drag at three speeds, which is the
+    /// visible half of what separates them.
+    pub pickup_rate: f32,
 }
 
 impl Default for MixerSettings {
     fn default() -> Self {
-        Self { wet: 0.5, load: 0.5, mix: 0.5, flow: 1.0, sample_all_layers: false, clean_after_stroke: true, load_after_stroke: true }
+        Self { wet: 0.5, load: 0.5, mix: 0.5, flow: 1.0, sample_all_layers: false, clean_after_stroke: true, load_after_stroke: true, pickup_rate: PICKUP_RATE }
     }
 }
 
@@ -226,6 +230,25 @@ pub fn apply_mixer_dab_region(
     opacity: f32,
     lock_transparency: bool,
 ) {
+    apply_mixer_dab_region_offset(work, fp, fmt, sample, m, state, opacity, lock_transparency, [0, 0]);
+}
+
+/// As [`apply_mixer_dab_region`], with the pickup reading `offset` pixels **behind** the dab: the
+/// Mixer Brush samples straight under itself (`[0, 0]`), while a brush's three mixing picks differ
+/// only in how much of its travel it drags along, which is this offset. Everything else — the
+/// reservoir, the well, the deposit and its `dep` ceiling — is the same code.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_mixer_dab_region_offset(
+    work: &mut crate::retouch::Region,
+    fp: &crate::retouch::Footprint,
+    fmt: photocraft_color::PixelFormat,
+    sample: Option<&crate::retouch::Region>,
+    m: &MixerSettings,
+    state: &mut MixerState,
+    opacity: f32,
+    lock_transparency: bool,
+    offset: [i32; 2],
+) {
     let n = fmt.channels();
     let a = alpha_index(&fmt);
     let nc = fmt.mode.color_channels();
@@ -248,13 +271,18 @@ pub fn apply_mixer_dab_region(
     if wet > 0.0 {
         let mut acc = vec![0.0f32; n];
         let (mut wsum, mut asum) = (0.0f32, 0.0f32);
+        // The colour comes from `offset` pixels back along the stroke, clamped into what is being
+        // read: a dab at the edge of a fresh region must never index outside it.
+        let src = sample.filter(|s| !s.rect.is_empty()).unwrap_or(work);
+        let (sx0, sx1) = (src.rect.x0, (src.rect.x1 - 1).max(src.rect.x0));
+        let (sy0, sy1) = (src.rect.y0, (src.rect.y1 - 1).max(src.rect.y0));
         for y in r.y0..r.y1 {
             for x in r.x0..r.x1 {
                 let w = fp.at(x, y);
                 if w <= 0.0 {
                     continue;
                 }
-                let px = sample.unwrap_or(work).px(x, y);
+                let px = src.px((x + offset[0]).clamp(sx0, sx1), (y + offset[1]).clamp(sy0, sy1));
                 let al = a.map_or(1.0, |ai| px[ai]);
                 for c in 0..nc {
                     acc[c] += px[c] * w * al;
@@ -268,7 +296,10 @@ pub fn apply_mixer_dab_region(
             let canvas: Vec<f32> = (0..n).map(|c| if c < nc { acc[c] / asum } else { 1.0 }).collect();
             pickup = Some(match pickup.take() {
                 None => canvas,
-                Some(p) => p.iter().zip(&canvas).map(|(p, c)| p + (c - p) * PICKUP_RATE * wet * ca).collect(),
+                Some(p) => {
+                    let rate = m.pickup_rate.clamp(0.0, 1.0);
+                    p.iter().zip(&canvas).map(|(p, c)| p + (c - p) * rate * wet * ca).collect()
+                }
             });
         }
     }

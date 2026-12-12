@@ -333,6 +333,39 @@ fn main() {
         encode.as_secs_f64() * 1e3,
         (per - encode).as_secs_f64() * 1e3);
 
+    // A dispatch per dab box, all in ONE encoder and one submit: what a streaming port does when it
+    // never waits for the GPU mid-stroke (the state stays in the buffers, nothing comes back).
+    let t3 = Instant::now();
+    let mut encoder = ctx.device().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("stream") });
+    {
+        let mut pass =
+            encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("stream"), timestamp_writes: None });
+        pass.set_pipeline(&pipeline);
+        for dab in dabs() {
+            let (ox, oy) = box_origin(&dab);
+            ctx.queue().write_buffer(&one, 0, bytemuck::cast_slice(&[dab]));
+            ctx.queue().write_buffer(
+                &per_buf,
+                0,
+                bytemuck::bytes_of(&Params { ox: ox as f32, oy: oy as f32, radius: RADIUS, dabs: 1, w: W, _p0: 0, _p1: 0, _p2: 0 }),
+            );
+            pass.set_bind_group(0, &per_bind, &[]);
+            pass.dispatch_workgroups(TILE.div_ceil(8), TILE.div_ceil(8), 1);
+        }
+    }
+    let encoded = t3.elapsed();
+    ctx.queue().submit([encoder.finish()]);
+    let submitted = t3.elapsed();
+    let _ = ctx.device().poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    let streamed = t3.elapsed();
+    println!(
+        "  gpu, a dispatch per dab box, one encoder + one submit ({DABS}):  {:>8.1} ms  (encode {:.1} + submit {:.1} + wait {:.1})",
+        streamed.as_secs_f64() * 1e3,
+        encoded.as_secs_f64() * 1e3,
+        (submitted - encoded).as_secs_f64() * 1e3,
+        (streamed - submitted).as_secs_f64() * 1e3
+    );
+
     // Reset both buffers so the readback below has something to name.
     let mut enc = ctx.device().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("reset") });
     enc.clear_buffer(&carrier, 0, None);

@@ -1045,9 +1045,36 @@ impl Surface {
         r.tiles().any(|tc| self.tiles.contains_key(&tc))
     }
 
+    /// `true` when every pixel of `r` is opaque (a format without alpha always is).
+    ///
+    /// Locked-transparency painting leaves the alpha alone, so over `r` it lands the same pixels
+    /// as an unlocked stroke would: callers use this to know when they may composite either way.
+    pub fn alpha_is_opaque_in(&self, r: Rect) -> bool {
+        self.first_transparent_in(r).is_none()
+    }
+
+    /// The first pixel of `r` whose alpha is not opaque, for diagnostics.
+    pub fn first_transparent_in(&self, r: Rect) -> Option<(i32, i32)> {
+        if !self.format.alpha || r.is_empty() {
+            return None;
+        }
+        let a = self.channels() - 1;
+        let w = r.width() as usize;
+        let mut row = scratch::take(w, 0.0f32);
+        let mut found = None;
+        for y in r.y0..r.y1 {
+            self.sample_row_strided(y, r.x0, 1, a, &mut row);
+            if let Some(i) = row.iter().position(|v| *v < 0.999_99) {
+                found = Some((r.x0 + i as i32, y));
+                break;
+            }
+        }
+        scratch::give(row);
+        found
+    }
+
     /// Read a rectangle as interleaved normalised floats (`w*h*channels`).
-    pub fn read_region(&self, r: Rect) -> Vec<f32> {
-        let n = self.channels();
+    pub fn read_region(&self, r: Rect) -> Vec<f32> {        let n = self.channels();
         let w = r.width() as usize;
         let mut out = scratch::take(w * r.height() as usize * n, 0.0f32);
         self.read_samples_into(r, &mut out);

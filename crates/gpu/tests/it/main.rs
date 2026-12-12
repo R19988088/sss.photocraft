@@ -11,6 +11,7 @@ mod compose_shader;
 mod device_loss;
 mod parity;
 mod paint_mask;
+mod paint_mix;
 mod paint_surface;
 mod pipeline_errors;
 mod timing;

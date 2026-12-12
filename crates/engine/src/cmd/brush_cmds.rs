@@ -568,6 +568,17 @@ pub struct LiveStroke {
     points: Vec<StrokePoint>,
     /// The document and revision the stroke started on.
     base: (photocraft_doc::DocId, u64),
+    /// A second generator fed the same points, for a GPU live page that stamps the dabs itself;
+    /// taking them does not touch the renderer's own generator.
+    preview: photocraft_paint::dynamics::DabGenerator,
+    preview_primary: Vec<photocraft_paint::Dab>,
+    preview_dual: Vec<photocraft_paint::Dab>,
+    /// The stroke was shown by a GPU page only: its CPU renderer has no pixels, so its commit
+    /// must render the stroke itself instead of taking `into_commit`.
+    preview_only: bool,
+    /// How many `points` the renderer has actually rasterised. A preview-only push advances
+    /// `points`/`preview` without feeding the renderer; a fallback renders only the tail.
+    renderer_fed: usize,
 }
 
 /// A finished live stroke offered to its own commit ([`Session::offer_live_stroke`],
@@ -671,6 +682,11 @@ impl LiveStroke {
             cmyk: doc_cmyk_space(s),
             points: Vec::new(),
             base,
+            preview: photocraft_paint::dynamics::DabGenerator::new(&brush, zoom),
+            preview_primary: Vec::new(),
+            preview_dual: Vec::new(),
+            preview_only: false,
+            renderer_fed: 0,
         };
         live.push(&pts)?;
         Ok(live)
@@ -710,6 +726,213 @@ impl LiveStroke {
         self.renderer.wants_time()
     }
 
+    /// The brush context the stroke rasterises with: a GPU live page builds `StampJob`s from the
+    /// same prepared tip/texture.
+    pub fn brush_context(&self) -> &photocraft_paint::BrushContext {
+        &self.renderer.ctx
+    }
+
+    /// The layer the stroke paints, when it is a paintable raster target.
+    pub fn target_layer(&self) -> Option<photocraft_doc::LayerId> {
+        self.layer
+    }
+
+    /// The dabs the next [`push`](Self::push) would append, without drawing them: the GPU live
+    /// page stamps these and never waits for the CPU coverage/composite. `None` when the stroke is
+    /// drawn by ProCraft's own generator, which this preview does not reproduce.
+    pub fn preview_dabs(&self, pts: &[StrokePoint]) -> Option<(Vec<photocraft_paint::Dab>, Vec<photocraft_paint::Dab>)> {
+        self.renderer.preview_dabs(pts)
+    }
+
+    /// Generate the dabs for `pts` for a GPU page without rasterising them on the CPU. The
+    /// renderer's document stays at its pre-stroke pixels, so the commit must render the stroke
+    /// itself (see [`is_preview_only`](Self::is_preview_only)). Returns the document rectangle the
+    /// new dabs cover.
+    pub fn push_preview_only(&mut self, pts: &[StrokePoint]) -> Result<Rect> {
+        check_coords(pts, &self.cmd)?;
+        if self.renderer.draws_with_procraft() {
+            return Err(bad(&self.cmd, "a ProCraft stroke has no CPU-free preview"));
+        }
+        let before = self.preview_primary.len();
+        self.points.extend_from_slice(pts);
+        self.preview.push(pts, &mut self.preview_primary, &mut self.preview_dual);
+        let ctx = &self.renderer.ctx;
+        let mut bounds = Rect::EMPTY;
+        for d in &self.preview_primary[before..] {
+            bounds = bounds.union(&ctx.dab_rect(d, false));
+        }
+        self.preview_only = true;
+        Ok(bounds)
+    }
+
+    /// Take the pixels a GPU page laid for this stroke, instead of rasterising the dabs again: each
+    /// entry is a page tile's document rectangle, coverage and paint lane (colour × coverage, three
+    /// floats per pixel), as [`take_preview_dabs`](Self::take_preview_dabs) left them on the GPU.
+    /// `color_alpha` is the brush colour's alpha; the page's ceiling is the stroke's opacity.
+    ///
+    /// `uniform` is the stroke's colour when every dab carries it: the page's paint lane is then
+    /// that colour × coverage, so a page may hand over the coverage alone (an empty paint lane) and
+    /// the commit still lands on the same pixels.
+    ///
+    /// Afterwards the stroke holds the same pixels `push` would have written, so the commit takes
+    /// them (`fromLive`) and nothing is rendered a second time on release.
+    pub fn take_page_pixels(
+        &mut self,
+        tiles: &[(photocraft_geom::Rect, photocraft_paint::PageLanes<'_>)],
+        color_alpha: f32,
+        opacity: f32,
+        uniform: Option<[f32; 3]>,
+    ) -> Result<Rect> {
+        if !self.preview_only {
+            return Ok(Rect::EMPTY);
+        }
+        if tiles.is_empty() {
+            return Err(bad(&self.cmd, "no page tiles to commit"));
+        }
+        let mut bounds = Rect::EMPTY;
+        let cmyk = self.cmyk.clone();
+        photocraft_color::convert::with_cmyk_space(cmyk.as_ref(), || -> Result<Rect> {
+            let canvas = Rect::new(0, 0, self.doc.size.width as i32, self.doc.size.height as i32);
+            let (surf, _) = crate::channel_cmds::target_surface(std::sync::Arc::make_mut(&mut self.doc), self.layer, &self.params)?;
+            let fmt = surf.format();
+            for (rect, lanes) in tiles {
+                let r = rect.intersect(&canvas);
+                if r.is_empty() {
+                    continue;
+                }
+                let (tw, th) = (rect.width() as usize, rect.height() as usize);
+                let (rw, rh) = (r.width() as usize, r.height() as usize);
+                let (dx, dy) = ((r.x0 - rect.x0) as usize, (r.y0 - rect.y0) as usize);
+                let mut px = surf.read_region(r);
+                if let Some(pk) = lanes.packed {
+                    // One packed buffer for the whole page: start at the cropped rectangle's first
+                    // pixel and let the commit decode the half floats as it blends them.
+                    if !pk.paint && uniform.is_none() {
+                        return Err(bad(&self.cmd, "a page tile's lanes are short"));
+                    }
+                    let stride = if pk.paint { 8 } else { 2 };
+                    let at = dy * pk.row + dx * stride;
+                    let bytes = pk.bytes.get(at..).ok_or_else(|| bad(&self.cmd, "a page tile's lanes are short"))?;
+                    let cropped = Rect::new(0, 0, rw as i32, rh as i32);
+                    let packed = photocraft_paint::PackedLanes { bytes, row: pk.row, paint: pk.paint };
+                    photocraft_paint::composite_page_tile_packed(&mut px, cropped, packed, uniform, color_alpha, opacity, &fmt);
+                } else {
+                    let (cov, paint) = (lanes.cov, lanes.paint);
+                    // A coverage-only page has no paint lane; a uniform-colour stroke doesn't need one.
+                    let with_paint = paint.len() >= tw * th * 3;
+                    if cov.len() < tw * th || (uniform.is_none() && !with_paint) {
+                        return Err(bad(&self.cmd, "a page tile's lanes are short"));
+                    }
+                    // Crop the tile's lanes to the part inside the layer, row by row.
+                    let mut cell_cov = Vec::with_capacity(rw * rh);
+                    let mut cell_paint = Vec::with_capacity(if with_paint { rw * rh * 3 } else { 0 });
+                    for y in dy..dy + rh {
+                        let row = y * tw + dx;
+                        cell_cov.extend_from_slice(&cov[row..row + rw]);
+                        if with_paint {
+                            cell_paint.extend_from_slice(&paint[row * 3..(row + rw) * 3]);
+                        }
+                    }
+                    match (uniform, with_paint) {
+                        (Some(color), _) => photocraft_paint::composite_page_tile_color(&mut px, r, &cell_cov, color, color_alpha, opacity, &fmt),
+                        (None, true) => photocraft_paint::composite_page_tile(&mut px, r, &cell_cov, &cell_paint, color_alpha, opacity, &fmt),
+                        (None, false) => return Err(bad(&self.cmd, "a page tile's lanes are short")),
+                    }
+                }
+                surf.write_region(r, &px);
+                bounds = bounds.union(&r);
+            }
+            Ok(bounds)
+        })?;
+        self.preview_only = false;
+        self.renderer_fed = self.points.len();
+        Ok(bounds)
+    }
+
+    /// Render every point on the CPU after a GPU-only preview was refused, so a fallback frame
+    /// still shows the stroke. The renderer has already consumed the points up to
+    /// `renderer_fed`, so only the tail is fed; this is its first rasterisation of those dabs,
+    /// not a replay over existing pixels.
+    pub fn render_cpu_all(&mut self) -> Result<Rect> {
+        if !self.preview_only {
+            return Ok(Rect::EMPTY);
+        }
+        let tail = self.points[self.renderer_fed..].to_vec();
+        let all = std::mem::take(&mut self.points);
+        self.preview_only = false;
+        if tail.is_empty() {
+            self.points = all;
+            self.renderer_fed = self.points.len();
+            return Ok(self.bounds());
+        }
+        // Feed only the tail to the renderer; `push` extends `points` with it, so restore the
+        // full point list afterwards for the commit command.
+        self.points = all[..self.renderer_fed].to_vec();
+        let drawn = self.push(&tail);
+        self.points = all;
+        drawn?;
+        self.renderer_fed = self.points.len();
+        Ok(self.bounds())
+    }
+
+    /// Whether a GPU page has been showing this stroke without CPU pixels.
+    pub fn is_preview_only(&self) -> bool {
+        self.preview_only
+    }
+
+    /// Mirrored passes or a vector union change more than the dabs this page stamps.
+    pub fn has_symmetry(&self) -> bool {
+        self.symmetry.is_some()
+    }
+
+    pub fn has_union(&self) -> bool {
+        self.union_live.is_some()
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.sel.is_some()
+    }
+
+    pub fn has_lock(&self) -> bool {
+        self.lock
+    }
+
+    /// Whether the pixels this stroke paints on are opaque over `r`.
+    ///
+    /// A locked stroke keeps the alpha it finds, so over opaque pixels it lands exactly the pixels
+    /// an unlocked one does: the GPU page may composite those without knowing about the lock.
+    /// Only the part of `r` inside the document counts — a dab that leaves the page writes nothing
+    /// there.
+    pub fn paints_on_opaque_in(&self, r: Rect) -> bool {
+        if self.target_layer() == self.doc.background().map(|l| l.id) {
+            // A Background layer is opaque by construction, so there is nothing to scan.
+            return true;
+        }
+        self.first_transparent_in(r).is_none()
+    }
+
+    /// The first pixel of `r` (clipped to the document) the stroke paints on that is not opaque,
+    /// for diagnostics.
+    pub fn first_transparent_in(&self, r: Rect) -> Option<(i32, i32)> {
+        let size = self.doc.size;
+        let page = Rect::from_xywh(0, 0, size.width, size.height);
+        self.pre.first_transparent_in(r.intersect(&page))
+    }
+
+    /// The surface format of the layer this stroke paints on.
+    pub fn target_format(&self) -> photocraft_color::PixelFormat {
+        self.pre.format()
+    }
+
+    /// The document's size in pixels.
+    pub fn document_size(&self) -> (u32, u32) {
+        (self.doc.size.width, self.doc.size.height)
+    }
+
+    pub fn take_preview_dabs(&mut self) -> (Vec<photocraft_paint::Dab>, Vec<photocraft_paint::Dab>) {
+        (std::mem::take(&mut self.preview_primary), std::mem::take(&mut self.preview_dual))
+    }
+
     /// Render more points; returns the rectangle that changed. The doc shows the stroke as
     /// committing it now would: with smoothing, the brush lags behind the pointer and catches up
     /// when the stroke ends, so that catch-up tail is drawn too (and redrawn on every step), and
@@ -717,7 +940,11 @@ impl LiveStroke {
     /// Invalid coordinates reject the whole batch without changing the preview.
     pub fn push(&mut self, pts: &[StrokePoint]) -> Result<Rect> {
         check_coords(pts, &self.cmd)?;
+        self.preview_only = false;
         self.points.extend_from_slice(pts);
+        if !self.renderer.draws_with_procraft() {
+            self.preview.push(pts, &mut self.preview_primary, &mut self.preview_dual);
+        }
         let cmyk = self.cmyk.clone();
         let dmg = photocraft_color::convert::with_cmyk_space(cmyk.as_ref(), || -> Result<Rect> {
             self.renderer.push(pts);
@@ -752,6 +979,7 @@ impl LiveStroke {
                 if let Some(colors) = self.colors {
                     crate::color_channels::restrict_region(&self.pre, surf, colors, dmg)?;
                 }
+                self.renderer_fed = self.points.len();
                 return Ok(dmg);
             }
             let mut dmg = Rect::EMPTY;
@@ -777,6 +1005,7 @@ impl LiveStroke {
             let (surf, _) = crate::channel_cmds::target_surface(std::sync::Arc::make_mut(&mut self.doc), self.layer, &self.params)?;
             crate::mode_cmds::keep_in_color_table(&table, &self.pre, surf, dmg);
         }
+        self.renderer_fed = self.points.len();
         Ok(dmg)
     }
 }

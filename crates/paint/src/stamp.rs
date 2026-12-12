@@ -333,25 +333,17 @@ pub struct TransportFrame<'a> {
     pub dabs: &'a [TransportDab],
 }
 
-/// One dab's transport work: the carrier the reference builds and lays, plus its coverage.
+/// One dab's transport work: the mixing colour it lays and the coverage it lands through. The colour
+/// is the Mixer Brush's — reservoir and pickup mixed by `mix × wet` — decided by
+/// `transport::Transport::mix_constants`, so a backend only has to composite it.
 #[derive(Clone, Debug)]
 pub struct TransportDab {
     /// The dab's rectangle in document pixels; `coverage` is row-major over it.
     pub rect: Rect,
-    pub center: [f64; 2],
-    pub radius: f32,
-    pub mix_strength: f32,
-    pub concentration: f32,
-    pub output_strength: f32,
-    /// How much of the previous carrier this dab keeps (`keep` in the reference).
-    pub keep: f32,
-    /// The previous carrier's radius as a fraction of this dab's (1 when it was the same).
-    pub scale: f32,
-    /// Whether a previous carrier exists at all (false on a stroke's first dab).
-    pub has_previous: bool,
-    /// This dab's actual travel in document pixels — the layer under it moves by this much
-    /// (C3's displacement, `direction × movement`).
-    pub shift: [f32; 2],
+    /// Native channels of the paint to lay (8 lanes, the widest a lane can be).
+    pub paint: [f32; 8],
+    /// The share of a pixel it lands with: `total × flow × ceiling`.
+    pub dep: f32,
     /// `val · alpha`, as `rasterize_into` leaves it.
     pub coverage: Vec<f32>,
 }
@@ -437,4 +429,120 @@ pub fn set_process_mask_batch(slot: MaskBatchSlot) {
 /// The process-wide batch backend, cloned for a new context.
 pub fn process_mask_batch() -> MaskBatchSlot {
     PROCESS_MASK_BATCH.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// One dab of a mixing stroke, as the backend runs it: the C3 carrier model's own numbers, so the
+/// three algorithms differ only in `pull` and `dep` — the same kernel, three constants.
+pub struct MixDab {
+    /// The dab's bounding rectangle in document pixels; `coverage` is row-major over it.
+    pub rect: photocraft_geom::Rect,
+    /// The Mixer Brush's own numbers for this dab (see [`MixParams`]).
+    pub paint: MixParams,
+    /// The dab itself, for the CPU fallback (it re-runs the same dab through the CPU kernel).
+    pub dab: Option<crate::Dab>,
+    /// Coverage over `rect`, 0..1.
+    pub coverage: Vec<f32>,
+}
+
+/// One dab's mixing, in C3's terms: the picture it moves, the colour it picks up, and — for the
+/// algorithm that lays the brush colour instead — the paint it deposits. Both backends take these
+/// same numbers, so the brush and the Mixer Brush agree.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MixParams {
+    /// The distance the pen travelled into this dab, in document pixels: what the picture moves by.
+    pub shift: [f32; 2],
+    /// How much of the moved picture lands, before the tip's coverage multiplies it.
+    pub amount: f32,
+    /// The alpha the tip lifted at its centre, capping what a dab may drag into a blank pixel.
+    pub carried: f32,
+    /// The straight colour the algorithms bias towards (what the tip picked up).
+    pub tint: [f32; 3],
+    /// How strongly the colour is biased, before the tip's coverage multiplies it.
+    pub tint_weight: f32,
+    /// The straight colour a dab deposits (C3's `sourcePigment`).
+    pub colour: [f32; 3],
+    /// The dab's flow: how fast its deposit builds up under the coverage.
+    pub flow: f32,
+    /// The opacity ceiling the deposit builds to (Transfer › Opacity).
+    pub ceiling: f32,
+    /// 1 lays `colour` and moves nothing (the pure-colour algorithm); 0 moves and deposits.
+    pub laying: f32,
+    /// 1 carries the picture and deposits nothing (a section set to output its smudge only).
+    pub smudge_only: f32,
+}
+
+/// The pixels a mixing stroke works on, and the dabs that move them.
+pub struct MixFrame<'a> {
+    /// Which lane these pixels belong to: the backend keeps one carrier per lane, so a dual brush's
+    /// two lanes never share one.
+    pub lane: u64,
+    /// The document rectangle `pixels` covers.
+    pub region: photocraft_geom::Rect,
+    /// Channels per pixel (3 or 4); `pixels` is row-major over `region`.
+    pub channels: usize,
+    /// The lane's working pixels, which the backend rewrites in place.
+    pub pixels: &'a mut Vec<f32>,
+    /// The layer as it was when the stroke started, same layout as `pixels`: what a deposit restores
+    /// where this stroke does not cover (C3's `strokeBase`).
+    pub snapshot: &'a [f32],
+    /// The lane's pixels as this frame began, same layout: what a transport dab samples, so a light
+    /// second pass drags the paint the stroke already laid instead of uncovering the canvas (C3
+    /// refreshes its sample tile every frame for the same reason).
+    pub current: &'a [f32],
+    /// `pixels` and `snapshot` are not on the GPU yet (a new or a grown region): take them now.
+    pub upload: bool,
+    /// The pixels this frame's dabs change: the only ones read back.
+    pub changed: photocraft_geom::Rect,
+    /// This frame's dabs, in submission order.
+    pub dabs: &'a [MixDab],
+}
+
+/// A backend that runs a frame's mixing dabs at once (on the GPU), so the per-dab kernel never runs
+/// on the CPU. `false` from [`mix`](DabMix::mix) means "keep to the CPU": the caller still has its
+/// own pixels and its own dabs, and runs them itself.
+pub trait DabMix: Send + Sync {
+    fn mix(&self, frame: &mut MixFrame<'_>) -> bool;
+}
+
+/// Where a [`StrokeRenderer`](crate::render::StrokeRenderer) keeps its mixing backend.
+#[derive(Clone, Default)]
+pub struct MixSlot(Option<std::sync::Arc<dyn DabMix>>);
+
+impl MixSlot {
+    pub fn new(mix: std::sync::Arc<dyn DabMix>) -> Self {
+        Self(Some(mix))
+    }
+
+    pub fn backend(&self) -> Option<&dyn DabMix> {
+        self.0.as_deref()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+impl fmt::Debug for MixSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() { "MixSlot(gpu)" } else { "MixSlot(none)" })
+    }
+}
+
+/// The mixing backend every new renderer starts with (empty: paint alone is all-CPU).
+static PROCESS_MIX: std::sync::RwLock<MixSlot> = std::sync::RwLock::new(MixSlot(None));
+
+/// Installs (or clears, with an empty slot) the process-wide mixing backend.
+pub fn set_process_mix(slot: MixSlot) {
+    *PROCESS_MIX.write().unwrap_or_else(std::sync::PoisonError::into_inner) = slot;
+}
+
+/// The process-wide mixing backend a new renderer takes.
+pub fn process_mix() -> MixSlot {
+    PROCESS_MIX.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// A lane number no other lane has had this run, so a backend's carrier can key on it.
+pub fn next_mix_lane() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }

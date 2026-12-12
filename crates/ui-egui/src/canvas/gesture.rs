@@ -23,7 +23,7 @@ fn finish(app: &mut PhotocraftApp, mut d: Drag, click: Option<bool>) {
     // Control can select a different tool and release before the next frame cancels the drag.
     // Cancel before even recording a Shift-stroke anchor, including the preview fallback paths.
     if d.tool == Tool::MixerBrush && app.ui.tool != Tool::MixerBrush {
-        app.live_stroke = None;
+        crate::canvas::strokes::discard_live_stroke(app);
         return;
     }
     if d.vector_owner.as_ref().is_some_and(|owner| !owner.valid(app)) {
@@ -89,7 +89,7 @@ fn finish(app: &mut PhotocraftApp, mut d: Drag, click: Option<bool>) {
         || crate::retouch_ui::dab_params(app, d.tool).is_some()
         || crate::retouch_ui::brush_mode(app, d.tool) != crate::retouch_ui::BrushMode::Normal
     {
-        app.live_stroke = None;
+        crate::canvas::strokes::discard_live_stroke(app);
     }
     // The stroke is over: flush the tablet response's delay line, so the next stroke starts clean.
     app.stylus.finish_pressure_filter();

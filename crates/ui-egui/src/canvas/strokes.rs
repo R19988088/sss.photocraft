@@ -239,6 +239,24 @@ pub(crate) struct LiveStroke {
     pub(super) damage: Vec<DRect>,
     /// Drag points rendered so far.
     fed: usize,
+    /// A GPU page for the common topmost plain-layer case. `None` means the CPU preview is the
+    /// only exact path (the brush uses pigment, mixing, patterns, or the layer is not a plain top).
+    pub(super) gpu: Option<GpuPreview>,
+    /// The page was refused after some preview-only dabs had been stamped; those dabs must be
+    /// rendered on the CPU once and the stroke must not try a fresh page again.
+    pub(super) gpu_failed: bool,
+}
+
+/// A live stroke's GPU page: it holds the same dabs the engine is rasterising, so the canvas can
+/// show them without waiting for the CPU coverage/composite.
+pub(super) struct GpuPreview {
+    page: photocraft_gpu::PaintTiles,
+    opacity: f32,
+    color_alpha: f32,
+    /// The brush colour: with no pattern, every dab carries it, so the page needn't keep a paint
+    /// lane and the pen-up readback is coverage alone.
+    color: [f32; 3],
+    pattern: Option<photocraft_paint::ColorPattern>,
 }
 
 impl LiveStroke {
@@ -290,6 +308,292 @@ impl CommittedStroke {
 pub(super) fn live_stroke(app: &PhotocraftApp, idx: usize) -> Option<&LiveStroke> {
     let st = app.session.documents().get(idx)?;
     app.live_stroke.as_ref().filter(|l| app.drag.is_some() && l.doc == st.doc.id && l.revision == st.revision)
+}
+
+/// The live stroke on document `idx`, mutable, while it is current.
+pub(super) fn live_stroke_mut(app: &mut PhotocraftApp, idx: usize) -> Option<&mut LiveStroke> {
+    let st = app.session.documents().get(idx)?;
+    let id = st.doc.id;
+    let revision = st.revision;
+    app.live_stroke.as_mut().filter(|l| app.drag.is_some() && l.doc == id && l.revision == revision)
+}
+
+/// The GPU page to draw over `doc` for this stroke, if the stroke and its layer are the case the
+/// overlay pass is exact for: a plain or sampled-pattern stroke on the topmost visible layer,
+/// Normal, opacity 1, fill 1, unmasked, unclipped and effect-free, without features the page
+/// shader does not reproduce (pigment, mixer transport, wet edges, dual brush, colour attributes,
+/// symmetry or selections). Locked transparency is allowed: `update_gpu_preview` then checks the
+/// pixels the stroke grows over are opaque, where a locked composite lands the same pixels.
+fn gpu_preview_for(l: &LiveStroke) -> Option<GpuPreview> {
+    macro_rules! refuse {
+        ($why:expr) => {{
+            log::info!("gpu preview: not for this stroke: {}", $why);
+            return None;
+        }};
+    }
+    let EngineStroke::Brush(s) = &l.stroke else { return None };
+    if s.has_symmetry() {
+        refuse!("symmetry");
+    }
+    if s.has_union() {
+        refuse!("a union");
+    }
+    if s.has_selection() {
+        refuse!("a selection");
+    }
+    let doc = s.doc.as_ref();
+    let layer_id = s.target_layer()?;
+    let index = doc.layers.iter().position(|layer| layer.id == layer_id)?;
+    if doc.layers.iter().rposition(|layer| layer.visible) != Some(index) {
+        refuse!("the target is not the topmost visible layer");
+    }
+    let layer = doc.layers.get(index)?;
+    if !layer.visible
+        || layer.clipped
+        || layer.mask.is_some()
+        || layer.vector_mask.is_some()
+        || layer.blend != photocraft_color::BlendMode::Normal
+        || layer.opacity < 0.999_99
+        || layer.fill_opacity < 0.999_99
+        || layer.excluded_channels != 0
+        || layer.blend_if != photocraft_doc::BlendIf::default()
+        || layer.advanced != photocraft_doc::AdvancedBlending::default()
+        || photocraft_compose::effects::has_effects(layer)
+        || !matches!(layer.content, photocraft_doc::LayerContent::Raster(_))
+    {
+        let mut why: Vec<&str> = Vec::new();
+        if !layer.visible { why.push("hidden"); }
+        if layer.clipped { why.push("clipped"); }
+        if layer.mask.is_some() { why.push("masked"); }
+        if layer.vector_mask.is_some() { why.push("vector-masked"); }
+        if layer.blend != photocraft_color::BlendMode::Normal { why.push("non-Normal blend"); }
+        if layer.opacity < 0.999_99 { why.push("layer opacity"); }
+        if layer.fill_opacity < 0.999_99 { why.push("fill opacity"); }
+        if layer.excluded_channels != 0 { why.push("excluded channels"); }
+        if layer.blend_if != photocraft_doc::BlendIf::default() { why.push("blend if"); }
+        if layer.advanced != photocraft_doc::AdvancedBlending::default() { why.push("advanced blending"); }
+        if photocraft_compose::effects::has_effects(layer) { why.push("layer effects"); }
+        if !matches!(layer.content, photocraft_doc::LayerContent::Raster(_)) { why.push("not raster"); }
+        refuse!(&format!("the layer is {}", why.join(", ")));
+    }
+    let brush = &s.brush_context().brush;
+    {
+        let mut why: Vec<&str> = Vec::new();
+        if brush.erase { why.push("erase"); }
+        if brush.behind { why.push("behind"); }
+        if brush.mode != photocraft_color::BlendMode::Normal { why.push("mode"); }
+        if brush.texture.enabled { why.push("texture"); }
+        if brush.dual_brush.enabled { why.push("dual brush"); }
+        if brush.wet_edges { why.push("wet edges"); }
+        if brush.wet_edge.is_some() { why.push("wet edge"); }
+        if brush.smoothing.enabled
+            && (brush.smoothing.amount > 0.0 || brush.smoothing.pulled_string || brush.smoothing.realtime > 0.0)
+        {
+            why.push("smoothing");
+        }
+        if brush.pigment.is_some() { why.push("pigment"); }
+        if brush.pigment_mix_strength > 0.0 { why.push("pigment mix"); }
+        if brush.canvas_material.is_some() { why.push("canvas material"); }
+        if brush.color_attributes.enabled { why.push("colour attributes"); }
+        // The page's shader stamps plain dabs and carries no transport, so a mixing brush previewed
+        // there would show paint without the mix, then jump to the mixed colour on pen-up. The
+        // stroke itself still mixes on the GPU (`paint_transport.wgsl`); only this preview stays on
+        // the CPU until the page learns the pickup.
+        if brush.mix_settings.enabled { why.push("mixing"); }
+        if brush.paints_in_place() { why.push("paints in place"); }
+        if !why.is_empty() {
+            refuse!(&format!("the brush {}", why.join(", ")));
+        }
+    }
+    let pattern = brush.paints_pattern().then(|| brush.sampled_pattern.clone()).flatten();
+    if pattern.as_ref().is_some_and(|p| !p.is_valid()) {
+        refuse!("the sampled pattern is not valid");
+    }
+    // A document without an alpha channel composites a translucent colour at full strength on the
+    // CPU (the layer has nowhere to put its alpha), while the page's shader applies it: keep such a
+    // stroke on the CPU rather than preview one thing and commit another.
+    if !doc.pixel_format().alpha && brush.color[3] < 0.999_99 {
+        refuse!("the document has no alpha and the colour is translucent");
+    }
+    let (width, height) = (doc.size.width as i32, doc.size.height as i32);
+    Some(GpuPreview {
+        page: photocraft_gpu::PaintTiles::new(width, height),
+        opacity: brush.opacity,
+        color_alpha: brush.color[3],
+        color: [brush.color[0], brush.color[1], brush.color[2]],
+        pattern,
+    })
+}
+
+/// Feed the dabs the engine just generated into the page. On any refusal, drop the page and leave
+/// the next frame to the CPU preview (the document copy the engine already maintains is untouched).
+fn update_gpu_preview(gpu: &crate::gpu_canvas::GpuCanvas, l: &mut LiveStroke) {
+    if l.gpu_failed {
+        if let EngineStroke::Brush(s) = &mut l.stroke {
+            let _ = s.take_preview_dabs();
+        }
+        return;
+    }
+    let mut fresh = if l.gpu.is_none() { gpu_preview_for(l) } else { None };
+    let mut page_reset = false;
+    if let Some(preview) = fresh.as_mut() {
+        let (w, h) = preview.page.size();
+        if preview.page.tile_count() == 0 {
+            if let Some(page) = gpu.take_live_page(w, h) {
+                preview.page = page;
+                page_reset = true;
+            }
+        }
+    }
+    let EngineStroke::Brush(s) = &mut l.stroke else { return };
+    let (dabs, dual) = s.take_preview_dabs();
+    if dabs.is_empty() && dual.is_empty() {
+        return;
+    }
+    if dabs.is_empty() || !dual.is_empty() || (fresh.is_none() && l.gpu.is_none()) {
+        l.gpu = None;
+        l.gpu_failed = true;
+        return;
+    }
+    if let Some(preview) = fresh {
+        l.gpu = Some(preview);
+    }
+    let Some(preview) = &mut l.gpu else { return };
+    let ctx = s.brush_context();
+    let stamps: Vec<_> = dabs
+        .iter()
+        .filter_map(|d| {
+            let job = ctx.stamp_job(d, true)?;
+            let rect = ctx.dab_rect(d, false);
+            // The dab's own `Transfer › Opacity` ceiling: pressure thins a dab by lowering it, and
+            // the page's coverage has to stop there exactly as `CoverageMap` does, or a soft press
+            // would build up to the stroke's opacity while it is drawn and then commit that.
+            Some(photocraft_gpu::DabStamp::of(&job, rect).with_ceil(d.opacity))
+        })
+        .collect();
+    if stamps.is_empty() {
+        l.gpu = None;
+        l.gpu_failed = true;
+        return;
+    }
+    // Locked transparency keeps the alpha under the stroke, while the page composites over it:
+    // only the pixels that are already opaque take the same result either way. The band this frame
+    // stamps is where the stroke grows, so checking it now covers every pixel the page paints.
+    if s.has_lock() {
+        let band = stamps.iter().fold(photocraft_geom::Rect::EMPTY, |acc, st| {
+            let [x0, y0, x1, y1] = st.rect;
+            let r = photocraft_geom::Rect::new(x0.floor() as i32, y0.floor() as i32, x1.ceil() as i32, y1.ceil() as i32);
+            acc.union(&r)
+        });
+        let doc_size = s.document_size();
+        if !s.paints_on_opaque_in(band) {
+            log::info!(
+                "gpu preview: the layer is transparent under the stroke (locked alpha) at {:?}, band {:?}, page {:?}, format {:?}, falling back to the CPU",
+                s.first_transparent_in(band),
+                band,
+                doc_size,
+                s.target_format()
+            );
+            l.gpu = None;
+            l.gpu_failed = true;
+            return;
+        }
+    }
+    let opacity = preview.opacity;
+    let pattern = preview.pattern.clone();
+    let new_page = preview.page.tile_count() == 0;
+    let stamped = gpu
+        .with_gpu(|device, queue| {
+            if page_reset {
+                preview.page.clear(device, queue);
+            }
+            if new_page || page_reset {
+                preview.page.set_pattern(device, queue, pattern.as_ref());
+            }
+            preview.page.set_ceiling(queue, opacity);
+            preview.page.stamp(device, queue, &stamps)
+        })
+        .unwrap_or_else(|| Err(photocraft_gpu::Unsupported("no GPU canvas".into())));
+    if stamped.is_err() {
+        log::warn!("gpu preview: the page refused the stroke ({} dabs), falling back to the CPU", stamps.len());
+        l.gpu = None;
+        l.gpu_failed = true;
+    } else if new_page || page_reset {
+        log::info!(
+            "gpu preview: live page {}x{} ({} px tiles), {} dabs this frame",
+            preview.page.size().0,
+            preview.page.size().1,
+            preview.page.side(),
+            stamps.len()
+        );
+    }
+}
+
+/// Hand the page's stroke pixels to the commit, once: the readback, the layer write and the damage
+/// the canvas still has to refresh. False when there is no page or no usable readback, so the
+/// caller runs the stroke command instead.
+fn take_page_pixels(app: &PhotocraftApp, l: &mut LiveStroke) -> bool {
+    let started = crate::gpu_canvas::now_ms();
+    let (color_alpha, preview_opacity, uniform, tiles) = match (l.gpu.as_ref(), app.gpu.as_ref()) {
+        (Some(p), Some(g)) => {
+            let pattern = p.pattern.is_some();
+            let uniform = (!pattern).then_some(p.color);
+            (p.color_alpha, p.opacity, uniform, g.with_gpu(|device, queue| p.page.read_tiles(device, queue, pattern)))
+        }
+        _ => return false,
+    };
+    let Some(Ok(tiles)) = tiles else { return false };
+    let count = tiles.len();
+    let bytes: usize = tiles
+        .iter()
+        .map(|t| if t.packed.is_empty() { t.cov.len() * 4 + t.paint.len() * 4 } else { t.packed.len() })
+        .sum();
+    let lanes: Vec<_> = tiles
+        .iter()
+        .map(|t| {
+            let packed = (!t.packed.is_empty()).then_some(photocraft_paint::PackedLanes { bytes: &t.packed, row: t.packed_row, paint: t.packed_paint });
+            (t.rect, photocraft_paint::PageLanes { cov: &t.cov, paint: &t.paint, packed })
+        })
+        .collect();
+    let EngineStroke::Brush(s) = &mut l.stroke else { return false };
+    match s.take_page_pixels(&lanes, color_alpha, preview_opacity, uniform) {
+        Ok(r) => {
+            log::info!(
+                "gpu preview: pen-up took {count} tiles ({:.1} MB, {} lanes) in {:.1} ms; nothing rendered again",
+                bytes as f64 / (1024.0 * 1024.0),
+                if uniform.is_some() { 1 } else { 2 },
+                crate::gpu_canvas::now_ms() - started
+            );
+            l.damage.push(r);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// The live page a canvas refresh should draw, when the stroke's GPU preview is active.
+pub(super) fn live_gpu_page(app: &PhotocraftApp, idx: usize) -> Option<(&photocraft_gpu::PaintTiles, f32, f32)> {
+    let l = live_stroke(app, idx)?;
+    let preview = l.gpu.as_ref()?;
+    Some((&preview.page, preview.opacity, preview.color_alpha))
+}
+
+impl LiveStroke {
+    /// Keep the page for the next stroke: clearing it costs less than allocating its tiles again.
+    pub(super) fn park_gpu_page(&mut self, gpu: Option<&crate::gpu_canvas::GpuCanvas>) {
+        if let Some(preview) = self.gpu.take()
+            && let Some(gpu) = gpu
+        {
+            gpu.park_live_page(preview.page);
+        }
+    }
+}
+
+/// Drop the current live stroke, keeping its GPU page for the next one.
+pub(super) fn discard_live_stroke(app: &mut PhotocraftApp) {
+    if let Some(mut l) = app.live_stroke.take() {
+        l.park_gpu_page(app.gpu.as_ref());
+    }
 }
 
 /// `paint.stroke` params for a Brush/Eraser drag (shared by the live preview and the commit). The
@@ -437,7 +741,7 @@ pub(super) fn begin_live_stroke(app: &PhotocraftApp) -> Option<LiveStroke> {
     };
     let n = STROKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xff_ffff;
     let damage = vec![stroke.bounds()];
-    Some(LiveStroke {
+    let mut live = LiveStroke {
         stroke,
         doc: st.doc.id,
         revision: st.revision,
@@ -445,7 +749,13 @@ pub(super) fn begin_live_stroke(app: &PhotocraftApp) -> Option<LiveStroke> {
         damage,
         fed: if d.tool == Tool::MixerBrush { 1 } else { d.points.len() },
         preview_failed: false,
-    })
+        gpu: None,
+        gpu_failed: false,
+    };
+    if let Some(gpu) = app.gpu.as_ref() {
+        update_gpu_preview(gpu, &mut live);
+    }
+    Some(live)
 }
 
 /// Cancel uncommitted mixer paint when its document, tool or input context goes away.
@@ -457,7 +767,9 @@ pub(crate) fn cancel_mixer_on_context_change(app: &mut PhotocraftApp, ctx: &egui
         || app.live_stroke.as_ref().is_some_and(|live| !app.session.active().is_some_and(|st| st.doc.id == live.doc && st.revision == live.revision));
     if changed || ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         app.drag = None;
-        app.live_stroke = None;
+        if let Some(mut l) = app.live_stroke.take() {
+            l.park_gpu_page(app.gpu.as_ref());
+        }
         return true;
     }
     false
@@ -493,9 +805,41 @@ pub(super) fn feed_live_stroke(app: &mut PhotocraftApp) {
     }
     l.fed = d.points.len();
     let started = crate::gpu_canvas::now_ms();
-    match l.stroke.push(&pts) {
+    let mut drop_live = false;
+    let gpu_active = l.gpu.is_some();
+    if !gpu_active {
+        // The page was dropped between frames (a layer change, a lost device): the dabs it had
+        // stamped are still only in `points`, so lay them on the CPU before feeding this frame.
+        if let EngineStroke::Brush(s) = &mut l.stroke
+            && s.is_preview_only()
+            && let Ok(r) = s.render_cpu_all()
+        {
+            l.damage.push(r);
+        }
+    }
+    let pushed = if gpu_active {
+        match &mut l.stroke {
+            EngineStroke::Brush(s) => s.push_preview_only(&pts),
+            _ => l.stroke.push(&pts),
+        }
+    } else {
+        l.stroke.push(&pts)
+    };
+    match pushed {
         Ok(r) => l.damage.push(r),
         Err(e) => {
+            if gpu_active {
+                // A preview-only page could not take these points: fall back to the CPU renderer
+                // for every dab the page had already stamped (the page is dropped, so its old
+                // pixels are no longer shown).
+                l.gpu = None;
+                l.gpu_failed = true;
+                let cpu = match &mut l.stroke {
+                    EngineStroke::Brush(s) => s.render_cpu_all(),
+                    _ => l.stroke.push(&pts),
+                };
+                cpu.map(|r| l.damage.push(r)).ok();
+            }
             if d.tool == Tool::MixerBrush {
                 // Keep the last valid preview and its document/revision guard. All input
                 // stays in the drag; release replays it without the preview tile budget.
@@ -503,8 +847,24 @@ pub(super) fn feed_live_stroke(app: &mut PhotocraftApp) {
                 app.ui.status = e.to_string();
                 app.ui.status_error = true;
             } else {
-                app.live_stroke = None;
+                drop_live = true;
             }
+        }
+    }
+    if let Some(gpu) = app.gpu.as_ref() {
+        update_gpu_preview(gpu, l);
+    }
+    if l.gpu_failed && l.gpu.is_none() {
+        if let EngineStroke::Brush(s) = &mut l.stroke
+            && s.is_preview_only()
+            && let Ok(r) = s.render_cpu_all()
+        {
+            l.damage.push(r);
+        }
+    }
+    if drop_live {
+        if let Some(mut l) = app.live_stroke.take() {
+            l.park_gpu_page(app.gpu.as_ref());
         }
     }
     app.perf.stage.stroke_ms += crate::gpu_canvas::now_ms() - started;
@@ -675,6 +1035,7 @@ pub(super) fn commit_brush_stroke(app: &mut PhotocraftApp, d: &Drag) {
         let _ = app.run(stroke_command(app, d.tool), p);
         return;
     };
+    let preview_only = matches!(&l.stroke, EngineStroke::Brush(s) if s.is_preview_only());
     // Points the live stroke hasn't rendered yet (the release frame's last moves).
     let t0 = app.stylus.point_ms(0);
     let rest: Vec<_> = (l.fed..d.points.len())
@@ -687,7 +1048,36 @@ pub(super) fn commit_brush_stroke(app: &mut PhotocraftApp, d: &Drag) {
             Some(sp)
         })
         .collect();
-    if !rest.is_empty() {
+    // A stroke that only ever ran on the GPU ends here: stamp its last dabs into the page, take the
+    // page's pixels once, and offer them. Nothing renders the stroke a second time on release.
+    if preview_only {
+        let mut tail_ok = true;
+        if !rest.is_empty() {
+            if let EngineStroke::Brush(s) = &mut l.stroke {
+                match s.push_preview_only(&rest) {
+                    Ok(_) => l.fed = d.points.len(),
+                    Err(_) => tail_ok = false,
+                }
+            }
+        }
+        // A tail the page can't take (or a page that just failed) means this stroke must be
+        // rendered once after all: the commit is then the stroke's only render.
+        if !tail_ok {
+            l.park_gpu_page(app.gpu.as_ref());
+            let _ = app.run(stroke_command(app, d.tool), p);
+            return;
+        }
+        if let Some(gpu) = app.gpu.as_ref() {
+            update_gpu_preview(gpu, &mut l);
+        }
+        if !take_page_pixels(app, &mut l) {
+            l.park_gpu_page(app.gpu.as_ref());
+            let _ = app.run(stroke_command(app, d.tool), p);
+            return;
+        }
+    }
+    l.park_gpu_page(app.gpu.as_ref());
+    if !preview_only {
         match l.stroke.push(&rest) {
             Ok(r) => l.damage.push(r),
             // The live stroke can't show these points: the commit renders the stroke itself.

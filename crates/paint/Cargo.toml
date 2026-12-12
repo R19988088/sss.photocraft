@@ -16,6 +16,8 @@ photocraft-raster = { workspace = true }
 procraft-engine = { path = "../procraft-engine" }
 serde = { workspace = true }
 rustc-hash = { workspace = true }
+# The commit reads the GPU page's packed half-float lanes without expanding them.
+half = "2"
 
 # Large tips rasterize, accumulate and composite in parallel (the same pixels as serially).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

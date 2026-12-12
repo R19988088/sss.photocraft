@@ -649,6 +649,7 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
             if from.is_some() {
                 app.stylus.record_point();
             }
+            crate::canvas::strokes::discard_live_stroke(app);
             app.live_stroke = if strokes_live(tool) { begin_live_stroke(app) } else { None };
             if tool == Tool::MixerBrush && app.live_stroke.is_none() {
                 use photocraft_engine::brush_cmds::mixer_live::LiveMixer;

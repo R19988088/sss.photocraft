@@ -1030,6 +1030,13 @@ impl DabBuilder {
                     },
                     r(29),
                 ),
+                // The Mixing section's three wet-paint knobs, each shaped by its own pressure
+                // curve. Unticked a curve keeps the slider's flat value: the reference bell that
+                // `pressure_value` falls back to would otherwise fade these knobs to zero at both
+                // ends of a pen stroke, which is right for Strength but not for a percentage.
+                mix_wet: mix_knob(b.mix_settings.wet_pressure_curve.as_ref(), b.mix_settings.wet, s),
+                mix_flow: mix_knob(b.mix_settings.flow_pressure_curve.as_ref(), b.mix_settings.flow, s),
+                mix_load: mix_knob(b.mix_settings.load_pressure_curve.as_ref(), b.mix_settings.load, s),
                 center: c,
                 radius,
                 alpha: resolved_flow(b, seed, i, s),
@@ -1052,6 +1059,15 @@ impl DabBuilder {
                     .map_or(crate::material::ResolvedWet::default(), |w| w.resolve(material_control_value(w.control, w.fade_steps, s), 2.0 * radius)),
             });
         }
+    }
+}
+
+/// One of the Mixing section's wet-paint knobs for this dab: with a curve attached the curve (and
+/// the pen pressure feeding it) sets the value; unticked the slider's own percentage stands.
+fn mix_knob(curve: Option<&crate::pigment_material::SignedCurve>, value: f32, s: &StepInput) -> f32 {
+    match curve {
+        Some(c) => crate::transport::pressure_value(Some(c), value, s.point.pressure, s.point.is_pen),
+        None => value.clamp(0.0, 1.0),
     }
 }
 
@@ -1109,6 +1125,9 @@ impl DualBuilder {
                 hardness: (d.hardness * scalar(&d.hardness_dynamic, s, rand01(seed, i, stream::HARDNESS))).clamp(0.0, 1.0),
                 mix_strength: 0.0,
                 mix_length: 0.5,
+                mix_wet: 1.0,
+                mix_flow: 1.0,
+                mix_load: 1.0,
                 blur_strength: 0.0,
                 center: c,
                 radius,
@@ -1428,6 +1447,48 @@ mod c3_full_secondary_tests {
         builder.build(&StepInput { point: StrokePoint::new(1., 0., 1.), step: 1, ..base }, &mut d);
         assert_eq!(d[0].color, [1., 0., 0., 0.4]);
         assert_eq!(d[1].color, [1., 1., 1., 0.4]);
+    }
+    #[test]
+    fn the_wet_flow_and_load_knobs_are_flat_until_their_pressure_curve_is_ticked() {
+        // Ticked: the curve drives the knob, so a light and a full dab differ.
+        let ramp = || crate::pigment_material::SignedCurve::from_legacy([[0.0, 0.0], [0.5, 0.5], [0.75, 0.8], [1.0, 0.8], [1.0, 0.8], [1.0, 0.8], [1.0, 0.8]]);
+        let mut settings = crate::transport::BrushMixSettings {
+            enabled: true,
+            strength: 0.6,
+            wet: 1.0,
+            wet_pressure_curve: Some(ramp()),
+            flow: 1.0,
+            flow_pressure_curve: Some(ramp()),
+            load: 1.0,
+            load_pressure_curve: Some(ramp()),
+            ..Default::default()
+        };
+        let brush = BrushSettings { mix_settings: settings.clone(), ..Default::default() };
+        let mut builder = DabBuilder::new(&brush);
+        let base =
+            StepInput { point: StrokePoint::new(0., 0., 0.2), direction: 0., initial_direction: 0., step: 0, speed: 0., pressure_released: false, distance: 0., tilt_angle: 0.0 };
+        let mut d = Vec::new();
+        builder.build(&base, &mut d);
+        builder.build(&StepInput { point: StrokePoint::new(1., 0., 1.), step: 1, ..base }, &mut d);
+        for (name, light, full) in [("wet", d[0].mix_wet, d[1].mix_wet), ("flow", d[0].mix_flow, d[1].mix_flow), ("load", d[0].mix_load, d[1].mix_load)] {
+            assert!(full > light + 0.1, "{name}: the curve follows pressure ({light} at 0.2, {full} at 1.0)");
+        }
+        // Unticked: the slider's percentage stands at every pressure, it does not fall into the
+        // reference bell (which reads zero at both ends of a stroke).
+        settings.wet_pressure_curve = None;
+        settings.flow_pressure_curve = None;
+        settings.load_pressure_curve = None;
+        settings.wet = 0.8;
+        settings.flow = 0.7;
+        settings.load = 0.4;
+        let brush = BrushSettings { mix_settings: settings, ..Default::default() };
+        let mut builder = DabBuilder::new(&brush);
+        let mut d = Vec::new();
+        builder.build(&base, &mut d);
+        builder.build(&StepInput { point: StrokePoint::new(1., 0., 1.), step: 1, ..base }, &mut d);
+        for dab in &d {
+            assert_eq!((dab.mix_wet, dab.mix_flow, dab.mix_load), (0.8, 0.7, 0.4));
+        }
     }
 }
 

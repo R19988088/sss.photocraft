@@ -24,6 +24,8 @@ struct Style {
     tex_origin: vec4<f32>,
     // The sampled tip: present, mip levels (0 = none), unused, unused.
     tip_flags: vec4<u32>,
+    // Pattern: the patch's longest side in pixels, present, unused, unused.
+    pattern: vec4<f32>,
 };
 
 // The stroke texture, sampled bilinearly with wrap (the CPU's `sample_bilinear_wrap`).
@@ -33,6 +35,10 @@ struct Style {
 // samples it: clamp at the edge, linear in between.
 @group(0) @binding(4) var tip_tex: texture_2d<f32>;
 @group(0) @binding(5) var tip_sampler: sampler;
+// The sampled colour pattern, in the dab's own frame (the CPU's `lane_colors`): linear between
+// texels, clamped at the patch edge. A 1×1 white patch stands in when the brush has none.
+@group(0) @binding(6) var pattern_tex: texture_2d<f32>;
+@group(0) @binding(7) var pattern_sampler: sampler;
 
 // One dab, as the brush engine resolved it (`StampJob` + its rectangle in surface pixels).
 struct Dab {
@@ -58,6 +64,10 @@ struct Dab {
     // The dab's own straight colour (rgb): colour dynamics give every dab its own, and the
     // folded frame's colour lane is what averages them.
     color: vec4<f32>,
+    // The dab's own coverage ceiling in x (`Transfer › Opacity`), 1 = the stroke's: the CPU's
+    // `c ← c + v·(ceil − c)` caps at the dab's opacity, so the surface has to as well. A `vec4`
+    // so every instance stays 16-byte aligned, the stride the host's array has.
+    ceil: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> s: Style;
@@ -463,8 +473,32 @@ fn fs(input: FIn, @builtin(position) pos: vec4<f32>) -> Frag {
     }
     var out: Frag;
     let cov = val * alpha;
-    out.cov = vec4<f32>(s.size.z * cov, 0.0, 0.0, cov);
-    out.paint = vec4<f32>(d.color.rgb * cov, cov);
+    // The stroke's opacity times this dab's own ceiling: the coverage lane accumulates
+    // `ceil·v`, and the composite's `k = cov/ceil·opacity` is the CPU's `k = c·opacity` — so
+    // with `ceil = op·D` the lane ends as `op·c` and a dab capped at `D < 1` builds up only that
+    // far, exactly like `CoverageMap`'s per-dab ceiling.
+    let ceil = s.size.z * d.ceil.x;
+    out.cov = vec4<f32>(ceil * cov, 0.0, 0.0, cov);
+    var paint_rgb = d.color.rgb;
+    if (s.pattern.y != 0.0) {
+        // `lane_colors`: the patch fills the dab's own diameter, sampled around its centre in
+        // document pixels (the CPU's scale is `max(w, h) / (2 · radius)`).
+        let scale = s.pattern.x / max(2.0 * d.center.z, 1.0);
+        let px = (doc.x - d.center.x) * scale;
+        let py = (doc.y - d.center.y) * scale;
+        let pw = f32(textureDimensions(pattern_tex).x);
+        let ph = f32(textureDimensions(pattern_tex).y);
+        let uv = vec2<f32>(px / pw + 0.5, py / ph + 0.5);
+        if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
+            // `ColorPattern::sample` is transparent outside the patch.
+            paint_rgb = vec3<f32>(0.0);
+        } else {
+            paint_rgb = textureSampleLevel(pattern_tex, pattern_sampler, uv, 0.0).rgb;
+        }
+    }
+    // Scaled by the same ceiling as the coverage lane, so `paint / cov` is the straight colour
+    // whether or not the dabs were capped: the masking `ceil` cancels in the composite either way.
+    out.paint = vec4<f32>(paint_rgb * ceil * cov, cov);
     // The stroke keeps the deepest any dab reaches each pixel (`CoverageMap::depth`) and applies
     // Wet Edges over the accumulated coverage itself, so a dab laid for a stroke is never shaped
     // by the rim here (the CPU path's `wet` only exists when it gets no depth buffer).

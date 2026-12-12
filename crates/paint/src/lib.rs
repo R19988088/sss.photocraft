@@ -26,6 +26,7 @@ pub mod curve;
 pub mod dynamics;
 mod mip_cache;
 pub mod mixer;
+pub mod sai_mix;
 pub mod outline;
 mod pattern_cache;
 pub mod presets;
@@ -54,7 +55,7 @@ pub use brush::{ColorAttributes, ColorPattern};
 pub use curve::ResponseCurve;
 pub use mip_cache::{mip_cache_bytes, purge_mip_cache};
 pub use mixer::MixerSettings;
-pub use render::{BrushContext, StrokeRenderer, UnionLive, grid_center, grid_square, render_stroke};
+pub use render::{BrushContext, StrokeRenderer, UnionLive, composite_page_tile, composite_page_tile_color, composite_page_tile_packed, grid_center, grid_square, render_stroke, PageLanes, PackedLanes};
 pub use tablet_pressure::{TabletPressureFilter, TabletPressureSettings};
 pub use stamp::{DabStamper, StampGeometry, StampJob, StamperSlot, process_stamper, set_process_stamper};
 pub use tile::{GrayTile, PatternImage, StoredTile};
@@ -105,6 +106,12 @@ pub struct Dab {
     pub pigment: crate::pigment_material::ResolvedPigment,
     pub mix_strength: f32,
     pub mix_length: f32,
+    /// The Mixing section's per-dab Wet / Flow / Load (each with its own pressure curve), 1 = as
+    /// set. Wet shapes how much fresh canvas a dab picks up, Flow how much it lays down, Load how
+    /// long the paint on the brush lasts (it drains along the stroke).
+    pub mix_wet: f32,
+    pub mix_flow: f32,
+    pub mix_load: f32,
     pub blur_strength: f32,
     pub center: Point,
     pub radius: f32,
@@ -144,6 +151,9 @@ impl Dab {
             pigment: crate::pigment_material::ResolvedPigment::default(),
             mix_strength: 0.0,
             mix_length: 0.5,
+            mix_wet: 1.0,
+            mix_flow: 1.0,
+            mix_load: 1.0,
             blur_strength: 0.0,
             center,
             radius,

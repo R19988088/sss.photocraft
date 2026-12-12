@@ -177,6 +177,10 @@ pub struct GpuCanvas {
     camera_raw_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
     compositor_build: compositor_build::Slot,
     compositor_completion: compositor_build::Completion,
+    /// One live-page allocation kept for the next stroke: a 3,000 px page is 36 tiles and takes
+    /// tens of milliseconds to allocate and clear, so the next stroke on the same-sized page
+    /// reuses it instead of paying that on its first dab.
+    live_page: std::sync::Arc<std::sync::Mutex<Option<photocraft_gpu::PaintTiles>>>,
 }
 
 /// Whether `regenerate_mips` builds each level in a scratch texture and copies it back: on
@@ -245,7 +249,29 @@ impl GpuCanvas {
             camera_raw_started: Default::default(),
             compositor_build: Default::default(),
             compositor_completion: Default::default(),
+            live_page: Default::default(),
         }
+    }
+
+    /// The spare live page for exactly this document size, if one was parked after the last
+    /// stroke. The caller clears it before the new stroke's first dab.
+    pub fn take_live_page(&self, width: i32, height: i32) -> Option<photocraft_gpu::PaintTiles> {
+        let mut slot = self.live_page.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.take().filter(|p| p.size() == (width, height) && p.tile_count() > 0)
+    }
+
+    /// Keep a finished stroke's page for the next one. Only one is kept, and only while it is a
+    /// reasonable working set (a 20k page's touched tiles can be hundreds of MB).
+    pub fn park_live_page(&self, page: photocraft_gpu::PaintTiles) {
+        if page.gpu_bytes() > 512 * 1024 * 1024 {
+            return;
+        }
+        let mut slot = self.live_page.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(page);
+    }
+
+    pub fn clear_live_page(&self) {
+        *self.live_page.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Start compositor compilation off the UI thread on native hardware.
@@ -582,6 +608,15 @@ impl GpuCanvas {
     }
 
     /// Whether document `doc` has been uploaded with this size.
+    /// The device and queue the canvas' textures live on, for a caller building a live page.
+    pub fn with_gpu<R>(&self, f: impl FnOnce(&wgpu::Device, &wgpu::Queue) -> R) -> Option<R> {
+        if self.fault().is_some() {
+            return None;
+        }
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        Some(f(device, queue))
+    }
+
     pub fn has(&self, doc: u64, size: [u32; 2]) -> bool {
         let r = self.rs.renderer.read();
         r.callback_resources.get::<Resources>().and_then(|res| res.docs.get(&doc)).is_some_and(|d| d.size == size)
@@ -690,6 +725,22 @@ impl GpuCanvas {
         doc: &photocraft_doc::Document,
         region: photocraft_geom::Rect,
         encode_srgb: bool,
+    ) -> Result<photocraft_gpu::Stats, photocraft_gpu::Unsupported> {
+        self.composite_with_live(doc, region, encode_srgb, None, 0.0, 0.0)
+    }
+
+    /// [`composite`](Self::composite), plus a live stroke page drawn over the finished document.
+    /// `live` is exact only when the stroke's layer is the topmost visible layer with Normal
+    /// blending, opacity 1, fill 1, no mask, no clipping and no effects; the caller must check
+    /// that and use the CPU preview otherwise. `opacity` and `color_alpha` are the stroke's.
+    pub fn composite_with_live(
+        &self,
+        doc: &photocraft_doc::Document,
+        region: photocraft_geom::Rect,
+        encode_srgb: bool,
+        live: Option<&photocraft_gpu::PaintTiles>,
+        opacity: f32,
+        color_alpha: f32,
     ) -> Result<photocraft_gpu::Stats, photocraft_gpu::Unsupported> {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let size = [doc.size.width, doc.size.height];
@@ -834,6 +885,20 @@ impl GpuCanvas {
             None => result,
         };
         if result.is_ok() {
+            if let Some(live) = live {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pc_live_overlay") });
+                for t in &d.tiles {
+                    let tile_doc = photocraft_geom::Rect::new(t.rect[0] as i32, t.rect[1] as i32, (t.rect[0] + t.rect[2]) as i32, (t.rect[1] + t.rect[3]) as i32);
+                    if tile_doc.intersect(&region).is_empty() {
+                        continue;
+                    }
+                    if let Err(e) = live.encode_overlay(device, &mut encoder, &t.levels[0], tile_doc, region, format, opacity, color_alpha) {
+                        res.compositor = Some(comp);
+                        return Err(e);
+                    }
+                }
+                queue.submit([encoder.finish()]);
+            }
             d.regenerate_mips(device, queue, res, [region.x0 as u32, region.y0 as u32, region.x1 as u32, region.y1 as u32]);
             if std::env::var_os("PHOTOCRAFT_GPU_SYNC").is_some() {
                 // Benchmarking: wait for the GPU so callers can time the whole refresh.
@@ -859,7 +924,7 @@ impl GpuCanvas {
         damage: Option<photocraft_geom::Rect>,
         display: Option<&photocraft_engine::display_color::CanvasDisplay>,
     ) -> Refresh {
-        self.refresh_with(key, doc, damage, display, false)
+        self.refresh_impl(key, doc, damage, display, false, None)
     }
 
     /// [`GpuCanvas::refresh`], except that with `defer`, a refresh of at least [`DEFER_PX`] the
@@ -872,6 +937,33 @@ impl GpuCanvas {
         damage: Option<photocraft_geom::Rect>,
         display: Option<&photocraft_engine::display_color::CanvasDisplay>,
         defer: bool,
+    ) -> Refresh {
+        self.refresh_impl(key, doc, damage, display, defer, None)
+    }
+
+    /// [`refresh_with`](Self::refresh_with) plus a live stroke page drawn over the finished
+    /// document. `live` is exact only for a topmost, Normal, opacity-1, fill-1, unmasked,
+    /// unclipped, effect-free layer; the caller must check that first.
+    pub fn refresh_with_live(
+        &self,
+        key: u64,
+        doc: &photocraft_doc::Document,
+        damage: Option<photocraft_geom::Rect>,
+        display: Option<&photocraft_engine::display_color::CanvasDisplay>,
+        defer: bool,
+        live: Option<(&photocraft_gpu::PaintTiles, f32, f32)>,
+    ) -> Refresh {
+        self.refresh_impl(key, doc, damage, display, defer, live)
+    }
+
+    fn refresh_impl(
+        &self,
+        key: u64,
+        doc: &photocraft_doc::Document,
+        damage: Option<photocraft_geom::Rect>,
+        display: Option<&photocraft_engine::display_color::CanvasDisplay>,
+        defer: bool,
+        live: Option<(&photocraft_gpu::PaintTiles, f32, f32)>,
     ) -> Refresh {
         if let Some(f) = self.fault() {
             // Nothing reaches the GPU any more; the app switches to the CPU canvas.
@@ -899,7 +991,11 @@ impl GpuCanvas {
         }
         let region = damage.unwrap_or(bounds);
         let encode_srgb = display.is_some_and(|d| d.encode_srgb);
-        let gpu = if key == doc.id.0 { self.composite(doc, region, encode_srgb) } else { Err(photocraft_gpu::Unsupported("preview texture".into())) };
+        let gpu = if key == doc.id.0 {
+            self.composite_with_live(doc, region, encode_srgb, live.map(|(page, _, _)| page), live.map_or(0.0, |(_, opacity, _)| opacity), live.map_or(0.0, |(_, _, alpha)| alpha))
+        } else {
+            Err(photocraft_gpu::Unsupported("preview texture".into()))
+        };
         match gpu {
             Ok(stats) => {
                 out.kind = if damage.is_some() { "gpu-rect" } else { "gpu-full" };
@@ -917,7 +1013,9 @@ impl GpuCanvas {
         }
         let t0 = now_ms();
         let px = region.width() as u64 * region.height() as u64;
-        if defer && px >= DEFER_PX && self.prepare_texture(key, doc).is_some() {
+        // A live page is drawn *over* freshly rendered document pixels (see `encode_overlay`), so it
+        // cannot wait for the background redraw: a deferred refresh leaves no clean pixels under it.
+        if defer && live.is_none() && px >= DEFER_PX && self.prepare_texture(key, doc).is_some() {
             out.kind = REFRESH_DEFERRED;
             out.px = px;
             return out;

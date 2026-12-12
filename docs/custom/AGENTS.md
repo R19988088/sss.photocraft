@@ -111,9 +111,30 @@ cargo build --release --locked -p photocraft -p photocraft-cli `
 ## 4. 测试
 
 ```bash
-cargo test -p photocraft-paint       # 应 209 passed / 0 failed / 1 ignored
+cargo test -p photocraft-paint       # 应 272 passed / 0 failed / 1 ignored
 cargo test -p photocraft-engine     # 应 3373 passed / 3 failed / 15 ignored
+cargo test -p photocraft-gpu --test it --release paint_surface::   # 应 18 passed
+cargo test -p photocraft-gpu --test it --release paint_transport:: # 已删除（两阶段 API 随"画笔直接用混合画笔内核"一起删掉）
 ```
+
+**混色（以及所有笔刷渲染）是 GPU 优先，CPU 只是兜底（2026-12-11 用户明确要求记档）**：
+
+> 画笔的任何渲染/合成路径，默认必须是 GPU 实现；CPU 实现只允许作为 backend 缺失时的兜底，
+> 且必须在同一套常量下与 GPU 逐像素一致（有对拍测试）。提交"只有 CPU 版本"的功能视为缺陷。
+
+不要再把已经 GPU 优先的模块关掉门控退回 CPU（混色 v1 就这么慢到"几乎没法用"过一次）。细节与
+演算见 `PAINT-GPU.md` 的「三种混色模式全部上 GPU」一节。
+
+**混色只有一份实现（2026-12-11 用户定案，别再自己造第二份）**：
+
+> 画笔的混色 = `mixer::apply_mixer_dab_region`，`Transport` 只持 `MixerState` 和由
+> `BrushMixSettings` 映射出来的 `MixerSettings`。给画笔另写一套混色数学（载体反馈、C3 位移、
+> 三算法各一套……）已经被用户否掉了三轮，不要再做。
+
+参数一律从 `Dab` 进（`mix_wet`/`mix_flow`/`mix_load`/`mix`/`alpha`/`opacity` 都是**绝对值**，
+内核自己会乘），`MixerSettings` 的四个旋钮写 1.0 当中性元，**不许再乘一遍滑块**（乘了就是
+`mix²`，混色直接变 0）。V1/V2/V3 走同一内核、观感一致，这是有意的；要拉开差别只能先在混合
+画笔里做出来。
 
 三条已知失败在本仓库里是既有的，与笔刷无关，别去「顺手修」：
 

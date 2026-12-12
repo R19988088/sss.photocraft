@@ -1236,9 +1236,27 @@ fn mix_settings(ui: &mut egui::Ui, m: &mut paint::transport::BrushMixSettings) {
     // The curves are the pressure response; without this percentage the response is scaled by
     // zero and all three algorithms (and the blur) do nothing at all.
     pct(ui, tl!("Strength"), &mut m.strength, 1.0);
+    // The wet-paint trio, on every algorithm: how much fresh canvas a dab picks up, how much it
+    // lays down, and how long the paint on the brush lasts. One row keeps the section short.
+    ui.horizontal(|ui| {
+        let width = ((ui.available_width() - 6.0 * ui.spacing().item_spacing.x) / 3.0 - 30.0).max(38.0);
+        for (label, value) in [(tl!("Wet"), &mut m.wet), (tl!("Flow"), &mut m.flow), (tl!("Load"), &mut m.load)] {
+            dim(ui, label);
+            let mut percent = (*value * 100.0).round();
+            if widgets::value_field_named(ui, label, &mut percent, 0.0..=100.0, "%", width).changed() {
+                *value = (percent.round() / 100.0).clamp(0.0, 1.0);
+            }
+        }
+    });
     pct(ui, tl!("Blur"), &mut m.blur_strength, 1.0);
     reference_effect_curve(ui, "mix-pressure-curve", tl!("Mixing Strength"), &mut m.mix_pressure_curve, m.strength);
     reference_effect_curve(ui, "blur-pressure-curve", tl!("Blur Strength"), &mut m.blur_pressure_curve, m.blur_strength);
+    // The three knobs' own pressure curves live under one header so the section stays compact.
+    ui.collapsing(tl!("Pressure"), |ui| {
+        reference_effect_curve(ui, "mix-wet-curve", tl!("Wet Pressure"), &mut m.wet_pressure_curve, m.wet);
+        reference_effect_curve(ui, "mix-flow-curve", tl!("Flow Pressure"), &mut m.flow_pressure_curve, m.flow);
+        reference_effect_curve(ui, "mix-load-curve", tl!("Load Pressure"), &mut m.load_pressure_curve, m.load);
+    });
     // The colour-output pipeline is its own lane: unticking it leaves a pure smudge that moves the
     // layer and paints no brush colour at all.
     widgets::checkbox(ui, &mut m.color_output, tl!("Color Output"));

@@ -42,7 +42,6 @@ pub const UNMAPPED: &[Unmapped] = &[
     Unmapped { param: "canvas_material", kind: Kind::Pink },
     Unmapped { param: "saturation_preserve_output", kind: Kind::Pink },
     Unmapped { param: "saturation_record_strength", kind: Kind::Pink },
-    Unmapped { param: "mix_settings", kind: Kind::Pink },
     Unmapped { param: "flow_algorithm_version", kind: Kind::Pink },
     Unmapped { param: "c3_preserved_parameters", kind: Kind::Pink },
     Unmapped { param: "mixer", kind: Kind::Pink },
@@ -128,6 +127,10 @@ pub fn enabled() -> bool {
 /// canvas restored over the stroke), so a mixing stroke keeps the app's own dabs, the way the
 /// 0.23.5 brushes did, and only a brush that lays paint comes from ProCraft.
 pub fn draws(brush: &crate::brush::BrushSettings) -> bool {
+    // A stroke that mixes keeps the app's own dabs. ProCraft's brush does have a wet mix, but its
+    // stroke builder only makes stamps: the picking-up and dragging happens in ProCraft's own GPU
+    // canvas, not in anything a `Stamp` carries (`Stamp::pick_up` is never filled here), so its
+    // stamps cannot drive the mixing lane.
     enabled() && !mixing(brush)
 }
 
@@ -306,6 +309,25 @@ pub fn brush(settings: &BrushSettings) -> Brush {
     // Transfer's opacity jitter is ProCraft's own.
     if settings.transfer.enabled {
         brush.shape.opacity_jitter = settings.transfer.opacity.jitter.clamp(0.0, 1.0);
+    }
+
+    // The mixing panel is ProCraft's own wet mix, not a second engine: `wet_dilution` is how much of
+    // the layer's paint the tip takes up (SAI's blending), `wet_charge` how far that paint lasts
+    // along the stroke (SAI's load), `wet_pull` how strongly the tip drags what it picked up.
+    // A section set to output only its smudge lays no colour of its own (`flow` 0) and takes the
+    // layer whole.
+    if settings.mix_settings.enabled && settings.mix_settings.smudge_enabled {
+        let m = &settings.mix_settings;
+        let strength = if m.outputs_smudge { 1.0 } else { m.strength.clamp(0.0, 1.0) };
+        brush.set_setting("wet_dilution", strength);
+        brush.set_setting("wet_charge", m.length.clamp(0.0, 1.0));
+        brush.set_setting("wet_pull", ((0.35 + 0.65 * m.water.clamp(0.0, 1.0)) * strength).clamp(0.0, 1.0));
+        if m.blur_strength > 0.0 {
+            brush.set_setting("wet_blur", m.blur_strength.clamp(0.0, 1.0));
+        }
+        if m.outputs_smudge {
+            brush.flow = 0.0;
+        }
     }
 
     // A wet edge's rule — overlapping dabs must not build up — is ProCraft's `Strongest`; the rim
@@ -522,13 +544,23 @@ mod tests {
     }
 
     #[test]
-    fn a_mixing_stroke_keeps_this_apps_own_dabs() {
+    fn a_mixing_stroke_is_procrafts_wet_mix() {
         let mut settings = BrushSettings::default();
-        assert!(mixing(&settings) == false);
-        assert!(draws(&settings) || !enabled());
+        assert!(!mixing(&settings));
+        assert_eq!(draws(&settings), enabled(), "a plain stroke is ProCraft only when its brush is on");
+
         settings.mix_settings.enabled = true;
+        settings.mix_settings.strength = 0.8;
+        settings.mix_settings.length = 0.3;
+        settings.mix_settings.water = 0.5;
         assert!(mixing(&settings), "a smudge or a mixer takes paint up as it goes");
-        assert!(!draws(&settings), "ProCraft's brush cannot carry the paint a mixing lane needs");
+        assert!(!draws(&settings), "ProCraft's stamps carry no pick-up, so the mixing lane stays this app's");
+
+        let brush = brush(&settings);
+        assert!((brush.setting("wet_dilution") - 0.8).abs() < 1e-6, "strength is how much paint the tip takes");
+        assert!((brush.setting("wet_charge") - 0.3).abs() < 1e-6, "length is how long that paint lasts");
+        assert!(brush.setting("wet_pull") > 0.0, "water is how hard the tip drags what it took");
+
         settings.mix_settings.enabled = false;
         settings.pigment_mix_strength = 0.4;
         assert!(mixing(&settings), "a pigment response mixes with what is under it");

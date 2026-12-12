@@ -16,6 +16,9 @@
 use bytemuck::{Pod, Zeroable};
 use photocraft_geom::Rect;
 use photocraft_paint::StampJob;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use wgpu::util::DeviceExt;
 
 use crate::Unsupported;
 
@@ -31,9 +34,16 @@ pub const PAINT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Wet Edges' depth, `R16Float`, blended with `max`.
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 
+/// The stroke-composite pass: `cov`/`paint` + the pre-stroke layer pixels → the layer's pixels.
+pub const STROKE_COMPOSITE_SHADER: &str = include_str!("stroke_composite.wgsl");
+
+/// Draw a live stroke page over the final document, for a topmost plain layer.
+pub const STROKE_OVERLAY_SHADER: &str = include_str!("stroke_overlay.wgsl");
+pub const STROKE_PACK_SHADER: &str = include_str!("stroke_pack.wgsl");
+
 /// One dab as the shader takes it: `StampJob`'s resolved numbers plus the surface rectangle.
 ///
-/// 28 floats, 112 bytes — the layout `Dab` in `paint_surface.wgsl` reads.
+/// 32 floats, 128 bytes — the layout `Dab` in `paint_surface.wgsl` reads.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct DabStamp {
@@ -58,6 +68,10 @@ pub struct DabStamp {
     /// The dab's own straight colour (rgb): colour dynamics give each dab its own, and the paint
     /// lane accumulates `colour × coverage` so a folded frame can hand back per-pixel colours.
     pub color: [f32; 4],
+    /// The dab's own coverage ceiling in x, 1 = the stroke's (`Transfer › Opacity`: the engine
+    /// caps each dab at `Dab::opacity`, so the surface must too or pressure would not thin the
+    /// paint). A `vec4` so the shader's `array<Dab>` stride stays a multiple of its alignment.
+    pub ceil: [f32; 4],
 }
 
 impl DabStamp {
@@ -74,7 +88,14 @@ impl DabStamp {
             geom: [g.ro, g.rm, g.reach_squared, g.small_reach_squared],
             atlas: [0.0; 4],
             color: job.color,
+            ceil: [1.0; 4],
         }
+    }
+
+    /// The same stamp under `ceil`, the dab's own `Transfer › Opacity` ceiling (1 = the stroke's).
+    pub fn with_ceil(mut self, ceil: f32) -> Self {
+        self.ceil = [ceil; 4];
+        self
     }
 }
 
@@ -95,6 +116,8 @@ struct Style {
     tex_origin: [f32; 4],
     /// The sampled tip: present, mip levels (0 = none), unused, unused.
     tip_flags: [u32; 4],
+    /// The sampled colour pattern: longest side in pixels, present, unused, unused.
+    pattern: [f32; 4],
 }
 
 /// What the surface holds once the dabs are laid: the coverage map's `cov` and `depth` lanes (what
@@ -119,8 +142,9 @@ pub struct PaintSurface {
     cov_view: wgpu::TextureView,
     paint_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
-    pipeline: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
+    /// The pipelines and layouts are shared by every tile of a page; a surface only owns its
+    /// textures and uniforms.
+    pipelines: Arc<SurfacePipelines>,
     style: wgpu::Buffer,
     dabs: wgpu::Buffer,
     /// Dabs the instance buffer holds (it grows by re-creating, with a fresh bind group).
@@ -137,6 +161,12 @@ pub struct PaintSurface {
     tip_flags: [u32; 4],
     tip_view: wgpu::TextureView,
     tip_sampler: wgpu::Sampler,
+    /// The sampled colour pattern's view and longest side (0 = none; a 1×1 white patch is bound
+    /// so the layout never changes).
+    pattern_view: Arc<wgpu::TextureView>,
+    pattern_sampler: wgpu::Sampler,
+    pattern: [f32; 4],
+    pattern_tex: Option<wgpu::Texture>,
     /// The mappable readback buffers, kept from one call to the next: a mask readback can ask for
     /// 26 MB, and allocating that several times a frame costs more than the copy.
     staging: std::sync::Mutex<Staging>,
@@ -158,21 +188,28 @@ enum Stage {
     Paint,
 }
 
-impl PaintSurface {
-    /// A `width × height` surface, cleared to nothing. A texture or pipeline the driver can't
-    /// build is an `Err`, so painting keeps to the CPU.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Result<Self, Unsupported> {
-        if width == 0 || height == 0 {
-            return Err(Unsupported("a paint surface needs a pixel".into()));
-        }
-        match crate::first_error(device, || Self::build(device, queue, width, height)) {
-            (Ok(surface), None) => Ok(surface),
-            (_, Some(e)) => Err(Unsupported(format!("couldn't build the paint surface: {e}"))),
-            (Err(e), None) => Err(e),
-        }
-    }
+/// Pipelines and layouts shared by every tile of a page. They depend only on the shaders and the
+/// fixed attachment formats, not on the surface size, so a page with a hundred tiles compiles the
+/// shaders once.
+pub(crate) struct SurfacePipelines {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    composite_pipeline: wgpu::RenderPipeline,
+    composite_layout: wgpu::BindGroupLayout,
+    overlay_module: wgpu::ShaderModule,
+    pub(crate) overlay_layout: wgpu::BindGroupLayout,
+    /// One overlay pipeline per display texture format; the page is drawn straight into the
+    /// canvas's own texture, whose format depends on the document depth.
+    overlay: Mutex<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
+    pack_module: wgpu::ShaderModule,
+    pub(crate) pack_layout: wgpu::BindGroupLayout,
+    /// Reads back a tile's lanes through the pack pass: coverage only, or coverage and paint.
+    pack_cover: Mutex<Option<wgpu::RenderPipeline>>,
+    pack_lanes: Mutex<Option<wgpu::RenderPipeline>>,
+}
 
-    fn build(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Result<Self, Unsupported> {
+impl SurfacePipelines {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pc_paint_surface"),
             source: wgpu::ShaderSource::Wgsl(PAINT_SURFACE_SHADER.into()),
@@ -183,31 +220,19 @@ impl PaintSurface {
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(size_of::<Style>() as u64),
-                    },
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: wgpu::BufferSize::new(size_of::<Style>() as u64) },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
@@ -219,15 +244,23 @@ impl PaintSurface {
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -260,6 +293,220 @@ impl PaintSurface {
             multiview_mask: None,
             cache: None,
         });
+        let composite_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pc_stroke_composite"),
+            source: wgpu::ShaderSource::Wgsl(STROKE_COMPOSITE_SHADER.into()),
+        });
+        let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pc_stroke_composite_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: wgpu::BufferSize::new(32) },
+                    count: None,
+                },
+            ],
+        });
+        let composite_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pc_stroke_composite_pipeline_layout"),
+            bind_group_layouts: &[Some(&composite_layout)],
+            immediate_size: 0,
+        });
+        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pc_stroke_composite_pipeline"),
+            layout: Some(&composite_pipeline_layout),
+            vertex: wgpu::VertexState { module: &composite_module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &composite_module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba16Float, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let overlay_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pc_stroke_overlay"),
+            source: wgpu::ShaderSource::Wgsl(STROKE_OVERLAY_SHADER.into()),
+        });
+        let overlay_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pc_stroke_overlay_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: wgpu::BufferSize::new(48) },
+                    count: None,
+                },
+            ],
+        });
+        let pack_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pc_stroke_pack"),
+            source: wgpu::ShaderSource::Wgsl(STROKE_PACK_SHADER.into()),
+        });
+        let pack_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pc_stroke_pack_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: wgpu::BufferSize::new(32) },
+                    count: None,
+                },
+            ],
+        });
+        Self {
+            pipeline,
+            layout,
+            composite_pipeline,
+            composite_layout,
+            overlay_module,
+            overlay_layout,
+            overlay: Mutex::new(HashMap::new()),
+            pack_module,
+            pack_layout,
+            pack_cover: Mutex::new(None),
+            pack_lanes: Mutex::new(None),
+        }
+    }
+
+    /// The pass that packs a tile's lanes for the readback: coverage alone into `R16Float`, or
+    /// coverage and paint into `Rgba16Float`. Nothing blends, so the target is replaced.
+    pub(crate) fn pack_pipeline(&self, device: &wgpu::Device, cover_only: bool) -> wgpu::RenderPipeline {
+        let slot = if cover_only { &self.pack_cover } else { &self.pack_lanes };
+        let mut pipelines = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(p) = pipelines.as_ref() {
+            return p.clone();
+        }
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pc_stroke_pack_pipeline_layout"),
+            bind_group_layouts: &[Some(&self.pack_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pc_stroke_pack_pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &self.pack_module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.pack_module,
+                entry_point: Some(if cover_only { "fs_cover" } else { "fs_lanes" }),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: if cover_only { wgpu::TextureFormat::R16Float } else { wgpu::TextureFormat::Rgba16Float },
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        *pipelines = Some(pipeline.clone());
+        pipeline
+    }
+
+    /// The overlay pipeline for `format`, built on first use. The blend is premultiplied
+    /// source-over: the shader writes `colour × sa` in rgb and `sa` in alpha.
+    pub(crate) fn overlay_pipeline(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+        let mut pipelines = self.overlay.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(p) = pipelines.get(&format) {
+            return p.clone();
+        }
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pc_stroke_overlay_pipeline_layout"),
+            bind_group_layouts: &[Some(&self.overlay_layout)],
+            immediate_size: 0,
+        });
+        let blend = wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+            alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+        };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pc_stroke_overlay_pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &self.overlay_module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &self.overlay_module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        pipelines.insert(format, pipeline.clone());
+        pipeline
+    }
+}
+
+impl PaintSurface {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Result<Self, Unsupported> {
+        Self::new_with(device, queue, width, height, Arc::new(SurfacePipelines::new(device)))
+    }
+
+    pub(crate) fn new_with(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32, pipelines: Arc<SurfacePipelines>) -> Result<Self, Unsupported> {
+        if width == 0 || height == 0 {
+            return Err(Unsupported("a paint surface needs a pixel".into()));
+        }
+        match crate::first_error(device, || Self::build(device, queue, width, height, pipelines)) {
+            (Ok(surface), None) => Ok(surface),
+            (_, Some(e)) => Err(Unsupported(format!("couldn't build the paint surface: {e}"))),
+            (Err(e), None) => Err(e),
+        }
+    }
+
+    fn build(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32, pipelines: Arc<SurfacePipelines>) -> Result<Self, Unsupported> {
         let texture = |label: &str, format| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -327,7 +574,19 @@ impl PaintSurface {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let bind = bind_group(device, &layout, &style, &dabs, &tex_view, &sampler, &tip_view, &tip_sampler);
+        // The sampled colour pattern: a 1×1 white patch until the stroke brings one.
+        let pattern_view = Arc::new(dummy_pattern(device, queue));
+        let pattern_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("pc_paint_surface_pattern_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let bind = bind_group(device, &pipelines.layout, &style, &dabs, &tex_view, &sampler, &tip_view, &tip_sampler, pattern_view.as_ref(), &pattern_sampler);
         Ok(Self {
             width,
             height,
@@ -337,8 +596,7 @@ impl PaintSurface {
             cov_view,
             paint_view,
             depth_view,
-            pipeline,
-            layout,
+            pipelines,
             style,
             dabs,
             capacity,
@@ -354,6 +612,10 @@ impl PaintSurface {
             tip_flags: [0, 0, 0, 0],
             tip_view,
             tip_sampler,
+            pattern_view,
+            pattern_sampler,
+            pattern: [1.0, 0.0, 0.0, 0.0],
+            pattern_tex: None,
             staging: std::sync::Mutex::new(Staging::default()),
         })
     }
@@ -392,8 +654,56 @@ impl PaintSurface {
         } else {
             self.tex_flags[0] = 0;
         }
-        self.bind = bind_group(device, &self.layout, &self.style, &self.dabs, &self.tex_view, &self.sampler, &self.tip_view, &self.tip_sampler);
+        self.bind = bind_group(device, &self.pipelines.layout, &self.style, &self.dabs, &self.tex_view, &self.sampler, &self.tip_view, &self.tip_sampler, self.pattern_view.as_ref(), &self.pattern_sampler);
     }
+
+    /// A sampled colour pattern (the patch a patterned brush paints with). It is read in each
+    /// dab's frame by the stamp shader, so a page's tiles share one texture; `None` returns to
+    /// each dab's own colour.
+    pub fn set_pattern(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pattern: Option<&photocraft_paint::ColorPattern>) {
+        let valid = pattern.filter(|p| p.is_valid() && p.width > 0 && p.height > 0);
+        if let Some(p) = valid {
+            let mut data = Vec::with_capacity(p.pixels.len() * 8);
+            for px in p.pixels.iter() {
+                for c in px {
+                    data.extend_from_slice(&half::f16::from_f32(*c).to_ne_bytes());
+                }
+            }
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("pc_paint_surface_pattern"),
+                size: wgpu::Extent3d { width: p.width, height: p.height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(p.width * 8), rows_per_image: Some(p.height) },
+                wgpu::Extent3d { width: p.width, height: p.height, depth_or_array_layers: 1 },
+            );
+            self.pattern_view = Arc::new(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+            self.pattern = [p.width.max(p.height) as f32, 1.0, 0.0, 0.0];
+            self.pattern_tex = Some(texture);
+        } else {
+            self.pattern_view = Arc::new(dummy_pattern(device, queue));
+            self.pattern = [1.0, 0.0, 0.0, 0.0];
+            self.pattern_tex = None;
+        }
+        self.bind = bind_group(device, &self.pipelines.layout, &self.style, &self.dabs, &self.tex_view, &self.sampler, &self.tip_view, &self.tip_sampler, self.pattern_view.as_ref(), &self.pattern_sampler);
+    }
+
+    /// Use a pattern texture already uploaded by a page: every tile of one stroke shares it.
+    pub(crate) fn set_pattern_view(&mut self, device: &wgpu::Device, view: Arc<wgpu::TextureView>, max_dim: f32, active: bool) {
+        self.pattern_view = view;
+        self.pattern = [max_dim, if active { 1.0 } else { 0.0 }, 0.0, 0.0];
+        self.pattern_tex = None;
+        self.bind = bind_group(device, &self.pipelines.layout, &self.style, &self.dabs, &self.tex_view, &self.sampler, &self.tip_view, &self.tip_sampler, self.pattern_view.as_ref(), &self.pattern_sampler);
+    }
+
 
     /// The brush's sampled tip (a `Shape` bitmap), uploaded with its mip chain the way `Mips`
     /// builds one, so dabs can sample it here instead of per pixel on the CPU. `None` clears it.
@@ -401,7 +711,7 @@ impl PaintSurface {
         let Some(tip) = tip.filter(|t| t.width > 0 && t.height > 0 && t.data.len() >= (t.width * t.height) as usize) else {
             self.tip_flags = [0, 0, 0, 0];
             self.tip_view = dummy_tip(device, queue);
-            self.bind = bind_group(device, &self.layout, &self.style, &self.dabs, &self.tex_view, &self.sampler, &self.tip_view, &self.tip_sampler);
+            self.bind = bind_group(device, &self.pipelines.layout, &self.style, &self.dabs, &self.tex_view, &self.sampler, &self.tip_view, &self.tip_sampler, self.pattern_view.as_ref(), &self.pattern_sampler);
             return;
         };
         let levels = mip_levels(tip.width, tip.height);
@@ -453,7 +763,7 @@ impl PaintSurface {
         }
         self.tip_flags = [1, levels, 0, 0];
         self.tip_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.bind = bind_group(device, &self.layout, &self.style, &self.dabs, &self.tex_view, &self.sampler, &self.tip_view, &self.tip_sampler);
+        self.bind = bind_group(device, &self.pipelines.layout, &self.style, &self.dabs, &self.tex_view, &self.sampler, &self.tip_view, &self.tip_sampler, self.pattern_view.as_ref(), &self.pattern_sampler);
     }
 
     /// The opacity ceiling coverage builds up to (the stroke's `ceil`, see
@@ -473,6 +783,59 @@ impl PaintSurface {
         (self.width, self.height)
     }
 
+    /// The two stroke lanes an overhead page pass samples; the caller owns the page's bind group.
+    pub(crate) fn cov_paint_views(&self) -> (&wgpu::TextureView, &wgpu::TextureView) {
+        (&self.cov_view, &self.paint_view)
+    }
+
+    /// Copy this surface's coverage and paint into a caller-owned buffer, on the caller's
+    /// encoder. A page reads all its tiles this way: one buffer, one submit, one wait, instead of
+    /// a submit and a stall per lane per tile.
+    pub(crate) fn encode_read_lanes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        cov: &wgpu::Buffer,
+        cov_offset: u64,
+        cov_row: u32,
+        paint: &wgpu::Buffer,
+        paint_offset: u64,
+        paint_row: u32,
+        origin: (u32, u32),
+        extent: (u32, u32),
+        with_paint: bool,
+    ) {
+        let extent = wgpu::Extent3d { width: extent.0, height: extent.1, depth_or_array_layers: 1 };
+        let origin = wgpu::Origin3d { x: origin.0, y: origin.1, z: 0 };
+        let mut lanes = vec![(&self.cov, cov, cov_offset, cov_row)];
+        if with_paint {
+            lanes.push((&self.paint, paint, paint_offset, paint_row));
+        }
+        for (texture, buffer, offset, row) in lanes {
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo {
+                    buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset,
+                        bytes_per_row: Some(row),
+                        rows_per_image: Some(extent.height),
+                    },
+                },
+                extent,
+            );
+        }
+    }
+
+    pub(crate) fn surface_pipelines(&self) -> &Arc<SurfacePipelines> {
+        &self.pipelines
+    }
+
+    /// Bytes its three lanes hold: coverage and paint are `Rgba16Float` (8 bytes each), depth is
+    /// `R16Float` (2). Driver padding and the tiny uniform buffers are excluded.
+    pub fn gpu_bytes(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height) * 18
+    }
+
     fn write_style(&self, queue: &wgpu::Queue) {
         let style = Style {
             size: [self.width as f32, self.height as f32, self.ceiling, 0.0],
@@ -482,6 +845,7 @@ impl PaintSurface {
             tex_mode: self.tex_mode,
             tex_origin: self.tex_origin,
             tip_flags: self.tip_flags,
+            pattern: self.pattern,
         };
         queue.write_buffer(&self.style, 0, bytemuck::bytes_of(&style));
     }
@@ -491,17 +855,28 @@ impl PaintSurface {
         if dabs.is_empty() {
             return Ok(());
         }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pc_paint_surface_encoder") });
+        self.encode_stamp(device, queue, &mut encoder, dabs)?;
+        queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// Records the stamp into a caller's encoder, without submitting. A page of tiles can put all
+    /// of its tile passes in one command buffer instead of one submit per tile.
+    pub(crate) fn encode_stamp(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, dabs: &[DabStamp]) -> Result<(), Unsupported> {
+        if dabs.is_empty() {
+            return Ok(());
+        }
         if dabs.len() > MAX_INSTANCES as usize {
             return Err(Unsupported(format!("{} dabs in one draw exceeds the {MAX_INSTANCES} instance budget", dabs.len())));
         }
         if dabs.len() as u32 > self.capacity {
             self.capacity = (dabs.len() as u32).max(INITIAL_CAPACITY).next_power_of_two();
             self.dabs = instance_buffer(device, self.capacity);
-            self.bind = bind_group(device, &self.layout, &self.style, &self.dabs, &self.tex_view, &self.sampler, &self.tip_view, &self.tip_sampler);
+            self.bind = bind_group(device, &self.pipelines.layout, &self.style, &self.dabs, &self.tex_view, &self.sampler, &self.tip_view, &self.tip_sampler, self.pattern_view.as_ref(), &self.pattern_sampler);
         }
         self.write_style(queue);
         queue.write_buffer(&self.dabs, 0, bytemuck::cast_slice(dabs));
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pc_paint_surface_encoder") });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pc_paint_surface_pass"),
@@ -530,10 +905,80 @@ impl PaintSurface {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(&self.pipelines.pipeline);
             pass.set_bind_group(0, &self.bind, &[]);
             pass.draw(0..6, 0..dabs.len() as u32);
         }
+        Ok(())
+    }
+
+    /// Composite this surface's coverage/paint over `pre` into `out` (`pre` any float texture,
+    /// `out` `Rgba16Float` sized to `rect`), on the GPU, with no readback and no wait. `rect` is
+    /// in surface pixels; `opacity` is the stroke's opacity (the per-dab flow already lives in
+    /// coverage) and `color_alpha` the brush colour's own alpha. This is the plain path; wet edges,
+    /// pigment, per-dab colour and non-Normal blend stay on the CPU until their own passes land.
+    /// Each call owns its 32-byte uniform, so a page can record every tile into one encoder and
+    /// submit once.
+    pub fn encode_composite(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        pre: &wgpu::TextureView,
+        out: &wgpu::TextureView,
+        rect: Rect,
+        opacity: f32,
+        color_alpha: f32,
+    ) -> Result<(), Unsupported> {
+        if rect.is_empty() {
+            return Ok(());
+        }
+        let mut values = [0.0f32; 8];
+        values[0] = self.ceiling.max(1e-6);
+        values[1] = opacity.clamp(0.0, 1.0);
+        values[2] = rect.x0 as f32;
+        values[3] = rect.y0 as f32;
+        values[4] = color_alpha.clamp(0.0, 1.0);
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pc_stroke_composite_uniform"),
+            contents: bytemuck::cast_slice(&values),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pc_stroke_composite_bind_group"),
+            layout: &self.pipelines.composite_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(pre) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.cov_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.paint_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: uniform.as_entire_binding() },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pc_stroke_composite_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: out,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipelines.composite_pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        Ok(())
+    }
+
+    /// [`encode_composite`](Self::encode_composite) in its own command buffer: one pass, one
+    /// submit.
+    pub fn composite(&self, device: &wgpu::Device, queue: &wgpu::Queue, pre: &wgpu::TextureView, out: &wgpu::TextureView, rect: Rect, opacity: f32, color_alpha: f32) -> Result<(), Unsupported> {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pc_stroke_composite") });
+        self.encode_composite(device, &mut encoder, pre, out, rect, opacity, color_alpha)?;
         queue.submit([encoder.finish()]);
         Ok(())
     }
@@ -626,9 +1071,9 @@ impl PaintSurface {
         Ok((cov, depth, color))
     }
 
-    /// Clears the surface back to nothing (a new stroke).
-    pub fn clear(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pc_paint_surface_clear") });
+    /// Records the clear of every lane into the caller's encoder, so a page's new tiles share
+    /// one submit instead of one per tile.
+    pub fn encode_clear(&self, encoder: &mut wgpu::CommandEncoder) {
         for (view, value) in
             [(&self.cov_view, wgpu::Color::TRANSPARENT), (&self.paint_view, wgpu::Color::TRANSPARENT), (&self.depth_view, wgpu::Color::TRANSPARENT)]
         {
@@ -646,6 +1091,12 @@ impl PaintSurface {
                 multiview_mask: None,
             });
         }
+    }
+
+    /// Clears the surface back to nothing (a new stroke).
+    pub fn clear(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pc_paint_surface_clear") });
+        self.encode_clear(&mut encoder);
         queue.submit([encoder.finish()]);
     }
 
@@ -738,7 +1189,7 @@ const INITIAL_CAPACITY: u32 = 64;
 /// `(one, one − src alpha)`: the coverage map's `c + v·(ceil − c)`.
 const COVERAGE_BLEND: wgpu::BlendComponent = wgpu::BlendComponent {
     src_factor: wgpu::BlendFactor::One,
-    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+    dst_factor: wgpu::BlendFactor::One,
     operation: wgpu::BlendOperation::Add,
 };
 /// `max`: the deepest a dab reaches a pixel.
@@ -791,6 +1242,8 @@ fn bind_group(
     sampler: &wgpu::Sampler,
     tip: &wgpu::TextureView,
     tip_sampler: &wgpu::Sampler,
+    pattern: &wgpu::TextureView,
+    pattern_sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("pc_paint_surface_bind"),
@@ -802,8 +1255,35 @@ fn bind_group(
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(sampler) },
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(tip) },
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(tip_sampler) },
+            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(pattern) },
+            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(pattern_sampler) },
         ],
     })
+}
+
+/// A 1×1 white colour pattern; `pattern.y` stays zero, so the shader keeps each dab's own colour.
+pub(crate) fn dummy_pattern(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pc_paint_surface_dummy_pattern"),
+        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut white = Vec::new();
+    for c in [1.0f32, 1.0, 1.0, 1.0] {
+        white.extend_from_slice(&half::f16::from_f32(c).to_ne_bytes());
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        &white,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(1) },
+        wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 /// The 1×1 white tip texture (an opaque `Shape` that leaves the dab's shape alone).

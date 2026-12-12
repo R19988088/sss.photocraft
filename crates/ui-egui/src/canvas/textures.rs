@@ -601,7 +601,30 @@ pub(super) fn ensure_gpu(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usiz
     gpu_budget(app, &gpu, idx, partial, visible);
     app.perf.stage.damage_ms += crate::gpu_canvas::now_ms() - budget_start;
     let defer = crate::background_redraw::enabled(app);
-    let r = gpu.refresh_with(id.0, &doc, if partial { damage } else { None }, display.as_deref(), defer);
+    let live = crate::canvas::strokes::live_gpu_page(app, idx);
+    let has_live = live.is_some();
+    let mut r = match live {
+        Some((page, opacity, color_alpha)) => {
+            gpu.refresh_with_live(id.0, &doc, if partial { damage } else { None }, display.as_deref(), defer, Some((page, opacity, color_alpha)))
+        }
+        None => gpu.refresh_with(id.0, &doc, if partial { damage } else { None }, display.as_deref(), defer),
+    };
+    if has_live && r.fallback.is_some() {
+        // The GPU path refused the live page: show the engine's CPU copy instead, not a base
+        // document with the stroke missing. A preview-only stroke has no CPU pixels yet, so
+        // render its points once here, on the fallback, not in the fast path.
+        if let Some(l) = crate::canvas::strokes::live_stroke_mut(app, idx) {
+            l.gpu = None;
+            l.gpu_failed = true;
+            if let crate::canvas::strokes::EngineStroke::Brush(s) = &mut l.stroke
+                && s.is_preview_only()
+            {
+                let _ = s.render_cpu_all();
+            }
+            let live_doc = l.stroke.doc().clone();
+            r = gpu.refresh_with(id.0, &live_doc, None, display.as_deref(), defer);
+        }
+    }
     app.perf.gpu_layer_fit = gpu.layer_fit();
     if r.kind == "lost" || r.kind == crate::gpu_canvas::REFRESH_OVER_BUDGET {
         // The device is gone (`gpu_status` then drops the GPU canvas) or the canvas is over the

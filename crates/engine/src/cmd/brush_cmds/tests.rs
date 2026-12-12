@@ -185,6 +185,78 @@ fn paint_commands_bound_hostile_time_and_reject_oversized_brushes() {
 }
 
 #[test]
+fn a_preview_only_fallback_does_not_draw_the_initial_points_twice() {
+    let base = json!({"points": [[10, 20]], "size": 6, "color": "#0000ff", "hardness": 1.0});
+    let live_session = session(80, 40);
+    let mut live = LiveStroke::begin_with(&live_session, "paint.stroke", &base).unwrap();
+    live.push_preview_only(&[StrokePoint::new(60.0, 20.0, 1.0)]).unwrap();
+    let _ = live.take_preview_dabs();
+    assert!(live.is_preview_only());
+    live.render_cpu_all().unwrap();
+    let commit = live.into_commit().unwrap();
+    let mut direct = session(80, 40);
+    direct
+        .execute(
+            "paint.stroke",
+            json!({"points": [[10, 20], [60, 20]], "size": 6, "color": "#0000ff", "hardness": 1.0}),
+        )
+        .unwrap();
+    for x in [10i32, 30, 60] {
+        assert_eq!(commit.surface.pixel(x, 20), surface(&direct).pixel(x, 20), "x={x}");
+    }
+    // The two endpoints are one continuous line, not a line whose first sample was laid twice.
+    assert!(rgba(&direct, 10, 26)[3] < 0.01, "the initial dab is not doubled vertically");
+}
+
+#[test]
+fn a_page_commit_takes_the_previewed_pixels_and_stops_the_stroke_rendering_again() {
+    let s = session(80, 40);
+    let base = json!({"points": [[10, 20]], "size": 6, "color": "#0000ff", "hardness": 1.0});
+    let mut live = LiveStroke::begin_with(&s, "paint.stroke", &base).unwrap();
+    live.push_preview_only(&[StrokePoint::new(60.0, 20.0, 1.0)]).unwrap();
+    let _ = live.take_preview_dabs();
+    // A page tile: half coverage of pure blue over a 20x20 square at (30, 10), the rest of the
+    // canvas untouched. One uniform colour, so the page hands over coverage alone.
+    let rect = Rect::from_xywh(30, 10, 20, 20);
+    let cov = vec![0.5f32; 20 * 20];
+    let lanes = photocraft_paint::PageLanes { cov: &cov, paint: &[], packed: None };
+    let bounds = live.take_page_pixels(&[(rect, lanes)], 1.0, 1.0, Some([0.0, 0.0, 1.0])).unwrap();
+    assert_eq!(bounds, rect);
+    assert!(!live.is_preview_only(), "the stroke is committed, not previewed");
+    // Every point counts as rendered: the commit has nothing left to draw.
+    assert_eq!(live.renderer_fed, 2);
+    let commit = live.into_commit().unwrap();
+    let inside = commit.surface.rgba(40, 20);
+    assert!((inside[2] - 1.0).abs() < 1e-3, "blue: {inside:?}");
+    // The layer is 8-bit, so half coverage lands on 128/255.
+    assert!((inside[3] - 0.5).abs() < 1.0 / 255.0, "half coverage: {inside:?}");
+    assert_eq!(commit.surface.rgba(5, 5)[3], 0.0, "outside the tile stays clear");
+}
+
+#[test]
+fn a_packed_page_reads_back_without_expanding_and_lands_the_same_pixels() {
+    let s = session(80, 40);
+    let base = json!({"points": [[10, 20]], "size": 6, "color": "#0000ff", "hardness": 1.0});
+    let mut live = LiveStroke::begin_with(&s, "paint.stroke", &base).unwrap();
+    live.push_preview_only(&[StrokePoint::new(60.0, 20.0, 1.0)]).unwrap();
+    let _ = live.take_preview_dabs();
+    // The same tile as the test above, but as the GPU hands it over: one packed buffer of half
+    // floats, coverage only (0.5 is `0x3800`), rows five pixels short of a power of two.
+    let rect = Rect::from_xywh(30, 10, 20, 20);
+    let row = 20 * 2;
+    let bytes = vec![0x00u8, 0x38].repeat(20 * 20);
+    let packed = photocraft_paint::PackedLanes { bytes: &bytes, row, paint: false };
+    let lanes = photocraft_paint::PageLanes { packed: Some(packed), ..Default::default() };
+    let bounds = live.take_page_pixels(&[(rect, lanes)], 1.0, 1.0, Some([0.0, 0.0, 1.0])).unwrap();
+    assert_eq!(bounds, rect);
+    let commit = live.into_commit().unwrap();
+    let inside = commit.surface.rgba(40, 20);
+    assert!((inside[2] - 1.0).abs() < 1e-3, "blue: {inside:?}");
+    assert!((inside[3] - 0.5).abs() < 1.0 / 255.0, "half coverage: {inside:?}");
+    assert_eq!(commit.surface.rgba(5, 5)[3], 0.0, "outside the tile stays clear");
+}
+
+#[test]
 fn replay_is_deterministic() {
     let params = json!({"points": [[10, 50], [60, 30, 0.7], [120, 60, 0.9], [180, 40]], "preset": "Spatter", "color": "#ff8800"});
     let run = || {
