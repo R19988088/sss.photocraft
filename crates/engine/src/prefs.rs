@@ -1806,6 +1806,17 @@ impl Session {
         // Pressure is no longer averaged over a window (that only dulled every change and read
         // too coarse at the lift): a file saved with the old five-sample window comes back at one.
         prefs.tools.tablet_pressure.pressure_window = 1;
+        // The day the brush engine came over from 0.23.5, its tablet response overwrote this
+        // page's defaults: elasticity 2.1 (the page shows 21) and full pressure at 76 % of the
+        // pen's own. Neither is a pen anyone tuned here, so a file still carrying them comes
+        // back at this build's response (elasticity 6, the pen's own maximum full press). A
+        // value the page has since been moved to is kept.
+        if (prefs.tools.tablet_pressure.elasticity - 2.1).abs() < 1e-9 {
+            prefs.tools.tablet_pressure.elasticity = 6.0;
+        }
+        if (prefs.tools.tablet_pressure.maximum_pressure - 0.76).abs() < 1e-9 {
+            prefs.tools.tablet_pressure.maximum_pressure = 1.0;
+        }
         if let Some(c) = color {
             self.color.settings = read_lenient(c, &["colorSettings"], &mut invalid);
             photocraft_compose::psblend::set_text_gamma(self.color.settings.blend_text_gamma);
