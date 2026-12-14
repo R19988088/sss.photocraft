@@ -47,6 +47,11 @@ fn finish(app: &mut PhotocraftApp, mut d: Drag, click: Option<bool>) {
     // A live retouching preview ends here; the commit below replaces it (the Clone Stamp's,
     // History Brush's and sequential-dab tools' with the pixels it already drew).
     offer_live_retouch(app, &d);
+    // The Mixer Brush's live preview is a copy of the document: its commit paints the stroke into
+    // the real one and the canvas then shows the committed pixels.
+    if d.tool == Tool::MixerBrush {
+        crate::canvas::strokes::discard_live_stroke(app);
+    }
     if live_retouch_command(d.tool).is_some()
         || crate::retouch_ui::dab_params(app, d.tool).is_some()
         || crate::retouch_ui::brush_mode(app, d.tool) != crate::retouch_ui::BrushMode::Normal

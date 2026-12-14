@@ -175,6 +175,8 @@ pub(super) fn draw_clone_preview(app: &mut PhotocraftApp, painter: &egui::Painte
 /// Healing Brush and History Brush composite their source.
 pub(super) enum EngineStroke {
     Brush(Box<photocraft_engine::brush_cmds::LiveStroke>),
+    /// The Mixer Brush: the engine's own dabs mixed into a copy of the document as they come.
+    Mixer(Box<photocraft_engine::brush_cmds::mixer_live::LiveMixer>),
     Retouch(Box<photocraft_engine::retouch_cmds::LiveRetouch>),
     Dab(Box<photocraft_engine::retouch_cmds::LiveDab>),
 }
@@ -185,6 +187,7 @@ impl EngineStroke {
     pub(super) fn wants_time(&self) -> bool {
         match self {
             EngineStroke::Brush(l) => l.wants_time(),
+            EngineStroke::Mixer(l) => l.wants_time(),
             EngineStroke::Retouch(_) | EngineStroke::Dab(_) => false,
         }
     }
@@ -192,6 +195,7 @@ impl EngineStroke {
     pub(super) fn doc(&self) -> &std::sync::Arc<photocraft_doc::Document> {
         match self {
             Self::Brush(s) => &s.doc,
+            Self::Mixer(s) => &s.doc,
             Self::Retouch(s) => &s.doc,
             Self::Dab(s) => &s.doc,
         }
@@ -199,6 +203,7 @@ impl EngineStroke {
     fn bounds(&self) -> DRect {
         match self {
             Self::Brush(s) => s.bounds(),
+            Self::Mixer(s) => s.bounds(),
             Self::Retouch(s) => s.bounds(),
             Self::Dab(s) => s.bounds(),
         }
@@ -206,6 +211,7 @@ impl EngineStroke {
     fn push(&mut self, pts: &[photocraft_engine::paint::StrokePoint]) -> photocraft_engine::Result<DRect> {
         match self {
             Self::Brush(s) => s.push(pts),
+            Self::Mixer(s) => s.push(pts),
             Self::Retouch(s) => s.push(pts),
             Self::Dab(s) => s.push(pts),
         }
@@ -214,6 +220,7 @@ impl EngineStroke {
     fn seed(&self) -> Option<u64> {
         match self {
             Self::Brush(s) => Some(s.seed),
+            Self::Mixer(_) => None,
             Self::Retouch(_) => None,
             Self::Dab(_) => None,
         }
@@ -335,6 +342,7 @@ pub(crate) fn strokes_live(tool: Tool) -> bool {
         Tool::Brush
             | Tool::Pencil
             | Tool::Eraser
+            | Tool::MixerBrush
             | Tool::ColorReplacement
             | Tool::Blur
             | Tool::Sharpen
@@ -382,7 +390,14 @@ pub(super) fn begin_live_stroke(app: &PhotocraftApp) -> Option<LiveStroke> {
     static STROKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let st = app.session.active()?;
     let d = app.drag.as_ref()?;
-    let stroke = if crate::retouch_ui::brush_mode(app, d.tool) == crate::retouch_ui::BrushMode::ColorReplace {
+    let stroke = if d.tool == Tool::MixerBrush {
+        // The params `retouch_ui::finish_stroke` commits.
+        let mut p = json!({});
+        p["points"] = json!(d.points);
+        p["target"] = paint_target(app);
+        unsmoothed_line(&mut p, d.line);
+        EngineStroke::Mixer(Box::new(photocraft_engine::brush_cmds::mixer_live::LiveMixer::begin(&app.session, &p).ok()?))
+    } else if crate::retouch_ui::brush_mode(app, d.tool) == crate::retouch_ui::BrushMode::ColorReplace {
         // The params `retouch_ui::finish_stroke` commits.
         let mut p = crate::retouch_ui::color_replacement_params(app);
         p["points"] = json!(d.points);
@@ -466,15 +481,20 @@ pub(super) fn feed_live_stroke(app: &mut PhotocraftApp) {
         return;
     }
     let pose = &app.stylus.stroke;
-    // The same times `stroke_points` gives the commit (from the drag's first point).
+    // The same times `stroke_points` gives the commit (from the drag's first point). The Mixer
+    // Brush's commit takes the drag points alone (`paint.mixerBrush` parses no tilt or time), so
+    // its preview feeds the same plain points and cannot drift from it.
     let t0 = app.stylus.point_ms(0);
+    let plain = d.tool == Tool::MixerBrush;
     let pts: Vec<_> = (l.fed..d.points.len())
         .filter_map(|i| {
             let p = d.points.get(i)?;
-            let t = pose.get(i).or(pose.last()).copied().unwrap_or_default();
             let mut sp = photocraft_engine::paint::StrokePoint::new(p[0], p[1], p[2] as f32);
-            (sp.tilt_x, sp.tilt_y, sp.rotation) = (t[0], t[1], t[2]);
-            sp.time = app.stylus.point_ms(i) - t0;
+            if !plain {
+                let t = pose.get(i).or(pose.last()).copied().unwrap_or_default();
+                (sp.tilt_x, sp.tilt_y, sp.rotation) = (t[0], t[1], t[2]);
+                sp.time = app.stylus.point_ms(i) - t0;
+            }
             Some(sp)
         })
         .collect();

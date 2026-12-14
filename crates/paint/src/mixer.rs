@@ -9,9 +9,11 @@
 use photocraft_raster::{Surface, from_rgba, to_rgba};
 use serde::{Deserialize, Serialize};
 
-use crate::Stroke;
-use crate::retouch::{alpha_index, apply_dab_stroke, over_native};
+use photocraft_color::PixelFormat;
 use photocraft_geom::Rect;
+
+use crate::Stroke;
+use crate::retouch::{Footprint, Region, alpha_index, apply_dab_stroke, over_native};
 
 /// Fraction of the way the pickup colour moves towards the canvas colour per dab at 100 % Wet.
 pub const PICKUP_RATE: f32 = 0.25;
@@ -70,11 +72,29 @@ pub fn apply_mixer_stroke(
     lock_transparency: bool,
 ) -> Rect {
     let fmt = target.format();
+    let mut st = stroke.clone();
+    st.brush.opacity = 1.0;
+    apply_dab_stroke(target, &st, selection, lock_transparency, 0, |work, fp| {
+        apply_mixer_dab(work, fp, &fmt, sample, m, state, lock_transparency);
+    })
+}
+
+/// Mix one dab into the working pixels `work`, carrying `state` from dab to dab: the per-dab half
+/// of [`apply_mixer_stroke`], shared with live previews that run the dabs as they come.
+pub fn apply_mixer_dab(
+    work: &mut Region,
+    fp: &Footprint,
+    fmt: &PixelFormat,
+    sample: Option<&Surface>,
+    m: &MixerSettings,
+    state: &mut MixerState,
+    lock_transparency: bool,
+) {
     let n = fmt.channels();
-    let a = alpha_index(&fmt);
+    let a = alpha_index(fmt);
     let nc = fmt.mode.color_channels();
     let native = |c: [f32; 4]| {
-        let mut v = from_rgba(&fmt, c);
+        let mut v = from_rgba(fmt, c);
         if let Some(ai) = a {
             v[ai] = 1.0;
         }
@@ -84,70 +104,65 @@ pub fn apply_mixer_stroke(
     let mut amount = if res.is_some() { state.amount.clamp(0.0, 1.0) } else { 0.0 };
     let mut pickup: Option<Vec<f32>> = state.pickup.map(native);
     let (wet, mix, flow, load) = (m.wet.clamp(0.0, 1.0), m.mix.clamp(0.0, 1.0), m.flow.clamp(0.0, 1.0), m.load.clamp(0.0, 1.0));
-    let mut st = stroke.clone();
-    st.brush.opacity = 1.0;
+    // Transfer › Wetness / Mix Jitter scale the settings per dab.
+    let (wet, mix) = (wet * fp.dab.wet.clamp(0.0, 1.0), mix * fp.dab.mix.clamp(0.0, 1.0));
     let mut acc = vec![0.0f32; n];
     let mut paint = vec![0.0f32; n];
-    let dmg = apply_dab_stroke(target, &st, selection, lock_transparency, 0, |work, fp| {
-        // Transfer › Wetness / Mix Jitter scale the settings per dab.
-        let (wet, mix) = (wet * fp.dab.wet.clamp(0.0, 1.0), mix * fp.dab.mix.clamp(0.0, 1.0));
-        // Sample the canvas under the dab.
-        acc.iter_mut().for_each(|v| *v = 0.0);
-        let (mut wsum, mut asum) = (0.0f32, 0.0f32);
-        let r = fp.rect.intersect(&work.rect);
+    // Sample the canvas under the dab.
+    acc.iter_mut().for_each(|v| *v = 0.0);
+    let (mut wsum, mut asum) = (0.0f32, 0.0f32);
+    let r = fp.rect.intersect(&work.rect);
+    for y in r.y0..r.y1 {
+        for x in r.x0..r.x1 {
+            let w = fp.at(x, y);
+            if w <= 0.0 {
+                continue;
+            }
+            let px: Vec<f32> = match sample {
+                Some(s) => {
+                    let v = s.pixel(x, y);
+                    if s.format() == *fmt { v } else { from_rgba(fmt, s.rgba(x, y)) }
+                }
+                None => work.px(x, y).to_vec(),
+            };
+            let al = a.map_or(1.0, |ai| px[ai]);
+            for c in 0..nc {
+                acc[c] += px[c] * w * al;
+            }
+            wsum += w;
+            asum += w * al;
+        }
+    }
+    if asum > 1e-6 && wet > 0.0 {
+        let ca = asum / wsum.max(1e-6);
+        let canvas: Vec<f32> = (0..n).map(|c| if c < nc { acc[c] / asum } else { 1.0 }).collect();
+        pickup = Some(match pickup.take() {
+            None => canvas,
+            Some(p) => p.iter().zip(&canvas).map(|(p, c)| p + (c - p) * PICKUP_RATE * wet * ca).collect(),
+        });
+    }
+    let wr = if res.is_some() { amount * (1.0 - mix * wet) } else { 0.0 };
+    let wp = if pickup.is_some() { mix * wet } else { 0.0 };
+    let total = wr + wp;
+    if total > 1e-6 {
+        for c in 0..n {
+            let rv = res.as_ref().map_or(0.0, |v| v[c]);
+            let pv = pickup.as_ref().map_or(0.0, |v| v[c]);
+            paint[c] = (rv * wr + pv * wp) / total;
+        }
+        let dep = total.min(1.0) * flow;
         for y in r.y0..r.y1 {
             for x in r.x0..r.x1 {
-                let w = fp.at(x, y);
-                if w <= 0.0 {
-                    continue;
-                }
-                let px: Vec<f32> = match sample {
-                    Some(s) => {
-                        let v = s.pixel(x, y);
-                        if s.format() == fmt { v } else { from_rgba(&fmt, s.rgba(x, y)) }
-                    }
-                    None => work.px(x, y).to_vec(),
-                };
-                let al = a.map_or(1.0, |ai| px[ai]);
-                for c in 0..nc {
-                    acc[c] += px[c] * w * al;
-                }
-                wsum += w;
-                asum += w * al;
-            }
-        }
-        if asum > 1e-6 && wet > 0.0 {
-            let ca = asum / wsum.max(1e-6);
-            let canvas: Vec<f32> = (0..n).map(|c| if c < nc { acc[c] / asum } else { 1.0 }).collect();
-            pickup = Some(match pickup.take() {
-                None => canvas,
-                Some(p) => p.iter().zip(&canvas).map(|(p, c)| p + (c - p) * PICKUP_RATE * wet * ca).collect(),
-            });
-        }
-        let wr = if res.is_some() { amount * (1.0 - mix * wet) } else { 0.0 };
-        let wp = if pickup.is_some() { mix * wet } else { 0.0 };
-        let total = wr + wp;
-        if total > 1e-6 {
-            for c in 0..n {
-                let rv = res.as_ref().map_or(0.0, |v| v[c]);
-                let pv = pickup.as_ref().map_or(0.0, |v| v[c]);
-                paint[c] = (rv * wr + pv * wp) / total;
-            }
-            let dep = total.min(1.0) * flow;
-            for y in r.y0..r.y1 {
-                for x in r.x0..r.x1 {
-                    let k = fp.at(x, y) * dep;
-                    if k > 0.0 {
-                        over_native(&fmt, work.px_mut(x, y), &paint, k, lock_transparency);
-                    }
+                let k = fp.at(x, y) * dep;
+                if k > 0.0 {
+                    over_native(fmt, work.px_mut(x, y), &paint, k, lock_transparency);
                 }
             }
         }
-        amount *= 1.0 - 0.08 * (1.0 - load);
-    });
+    }
+    amount *= 1.0 - 0.08 * (1.0 - load);
     state.amount = amount;
-    state.pickup = pickup.map(|p| to_rgba(&fmt, &p));
-    dmg
+    state.pickup = pickup.map(|p| to_rgba(fmt, &p));
 }
 
 #[cfg(test)]
