@@ -5,7 +5,10 @@
 //! [`Document`]:
 //!
 //! * raster layers come back as `RGBA32F` surfaces assembled from their tiles;
-//! * a 网点 (`kind: "halftone"`) adjustment maps onto [`Adjustment::Halftone`];
+//! * an adjustment layer renders the kinds C3 has switched on (`enabledKinds`, in
+//!   `processingOrder`): 网点 (`halftone`), 色相/饱和度, 渐变映射, CMYK 分色, 线条强化 and
+//!   曲线 (`curves`) map onto the matching adjustment, and a layer whose effects are all off
+//!   stays inert the way it is in C3;
 //! * every other adjustment kind keeps its JSON in [`Adjustment::Unsupported`], so a round trip
 //!   does not lose the stack C3 built (PSD cannot hold those kinds at all);
 //! * groups are imported as a warning-free flat list for now (C3's group nesting is recorded
@@ -230,8 +233,64 @@ fn halftone(adjustment: &Value) -> Option<Adjustment> {
     })
 }
 
-/// Namespace under which a layer keeps the whole C3 adjustment stack.
+/// `kind: "curves"`: C3's tone curves, four control-point lists in 0..255 (`rgb` master plus
+/// `r` / `g` / `b`), each point optionally carrying bezier handles.
 ///
+/// Every point becomes a [`CurvePoint`] in 0..1 and the master goes on the composite curve, the
+/// three channels on their own — the shape C3's `curveLUTs()` builds (`rgb` first, channel LUTs
+/// indexed by the master's output). C3 draws a spline through the handles and this build a
+/// natural spline through the points, so a hand-tuned handle pair lands a few levels off; the
+/// handles themselves stay in the layer's recorded stack.
+fn curves(adjustment: &Value) -> Option<Adjustment> {
+    use photocraft_doc::adjust::{CurvePoint, ToneSpace};
+    let payload = adjustment.get("payload")?.get("curves")?;
+    let points = payload.get("controlPoints")?;
+    let channel = |key: &str| -> Vec<CurvePoint> {
+        let mut out: Vec<CurvePoint> = points
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|point| {
+                        let input = number(point, "x")? / 255.0;
+                        let output = number(point, "y")? / 255.0;
+                        Some(CurvePoint {
+                            input: input.clamp(0.0, 1.0) as f32,
+                            output: output.clamp(0.0, 1.0) as f32,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by(|a, b| a.input.total_cmp(&b.input));
+        // A curve needs a strictly increasing input; C3 never writes a doubled point, but a
+        // corrupt one must not panic the spline.
+        out.dedup_by(|next, kept| (next.input - kept.input).abs() < 1e-6);
+        if out.len() < 2 {
+            return vec![
+                CurvePoint { input: 0.0, output: 0.0 },
+                CurvePoint { input: 1.0, output: 1.0 },
+            ];
+        }
+        out
+    };
+    let master = channel("rgb");
+    let per_channel = [channel("r"), channel("g"), channel("b")];
+    if photocraft_doc::adjust::is_identity_curve(&master)
+        && per_channel.iter().all(|c| photocraft_doc::adjust::is_identity_curve(c))
+    {
+        return None;
+    }
+    Some(Adjustment::Curves {
+        master,
+        per_channel,
+        space: ToneSpace::Rgb,
+        black: Vec::new(),
+        pencil: false,
+    })
+}
+
+/// Namespace under which a layer keeps the whole C3 adjustment stack.
 /// C3 merges every kind of an adjustment layer into **one** stack (`enabledKinds`,
 /// `strengths`, `processingOrder`, one payload per kind); a document here keeps one adjustment
 /// per layer and one panel per adjustment, so the stack has no place of its own. The original
@@ -274,13 +333,19 @@ fn adjustment_layer(layer: &Value, warnings: &mut Vec<String>) -> LayerContent {
         .and_then(Value::as_array)
         .map(|kinds| kinds.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    // A merged stack shows its own `kind` first; when this build has no panel for it, the first
-    // kind of the stack it does understand takes over (the rest stays in the recorded stack).
-    let candidates: Vec<&str> = std::iter::once(kind)
-        .chain(order.iter().copied())
-        .chain(enabled.iter().copied())
-        .filter(|k| !k.is_empty())
-        .collect();
+    // C3 renders exactly `processingKinds`: the kinds in `enabledKinds`, in `processingOrder`.
+    // The panel's own `kind` is only what the panel is titled — a merged panel reads "halftone"
+    // while only `lineArt` is switched on — and a layer saved without `enabledKinds` predates
+    // that key, where C3 falls back to `kind`. Everything else is off in C3 and must stay off.
+    let mut candidates: Vec<&str> = Vec::new();
+    if adjustment.get("enabledKinds").is_some() {
+        candidates.extend(order.iter().copied().filter(|k| enabled.contains(k)));
+        candidates.extend(enabled.iter().copied().filter(|k| !order.contains(k)));
+    } else {
+        candidates.push(kind);
+        candidates.extend(order.iter().copied());
+    }
+    candidates.retain(|k| !k.is_empty());
     for candidate in candidates {
         let mapped = match candidate {
             "halftone" => halftone(adjustment),
@@ -288,6 +353,7 @@ fn adjustment_layer(layer: &Value, warnings: &mut Vec<String>) -> LayerContent {
             "gradientMap" => gradient_map(adjustment),
             "cmykScreenPrint" => cmyk_screen_print(adjustment),
             "lineArt" => line_art(adjustment),
+            "curves" => curves(adjustment),
             _ => None,
         };
         if let Some(adjustment) = mapped {
@@ -301,6 +367,14 @@ fn adjustment_layer(layer: &Value, warnings: &mut Vec<String>) -> LayerContent {
         }
     }
     let raw = serde_json::to_vec(adjustment).unwrap_or_default();
+    // Every effect the panel holds is switched off: C3 renders nothing here, and so does this.
+    if enabled.is_empty() && adjustment.get("enabledKinds").is_some() {
+        warnings.push(format!("{name}: its effects are switched off in the project, so the layer stays as imported and shows nothing"));
+        return LayerContent::Adjustment(Adjustment::Unsupported {
+            psd_key: if kind.is_empty() { "adj?".to_string() } else { kind.to_string() },
+            raw: std::sync::Arc::from(raw),
+        });
+    }
     warnings.push(format!("{name}: the {kind} adjustment has no equivalent here and is kept as imported"));
     LayerContent::Adjustment(Adjustment::Unsupported {
         psd_key: if kind.is_empty() { "adj?".to_string() } else { kind.to_string() },
@@ -442,6 +516,64 @@ fn halftone_json(adjustment: &Adjustment) -> Option<Value> {
     }))
 }
 
+/// Write our curve points back into the recorded C3 payload.
+///
+/// A point that did not move keeps its original object, bezier handles included, so an untouched
+/// curve is written back exactly; only points the user added or dragged get a bare `{x, y}` and
+/// C3 rebuilds their handles.
+fn refresh_curves(
+    recorded: &mut Value,
+    master: &[photocraft_doc::adjust::CurvePoint],
+    per_channel: &[Vec<photocraft_doc::adjust::CurvePoint>; 3],
+) {
+    let Some(points) = recorded
+        .get_mut("payload")
+        .and_then(|payload| payload.get_mut("curves"))
+        .and_then(|curves| curves.get_mut("controlPoints"))
+    else {
+        return;
+    };
+    let channels: [(&str, &[photocraft_doc::adjust::CurvePoint]); 4] = [
+        ("rgb", master),
+        ("r", &per_channel[0]),
+        ("g", &per_channel[1]),
+        ("b", &per_channel[2]),
+    ];
+    for (key, curve) in channels {
+        let original: Vec<Value> = points
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let at = |value: &Value| (number(value, "x"), number(value, "y"));
+        let moved = original.len() != curve.len()
+            || curve.iter().zip(original.iter()).any(|(point, before)| {
+                let (x, y) = at(before);
+                let (x, y) = (x.unwrap_or(-1.0), y.unwrap_or(-1.0));
+                (x - point.input as f64 * 255.0).abs() > 0.5 || (y - point.output as f64 * 255.0).abs() > 0.5
+            });
+        if !moved {
+            continue;
+        }
+        let list: Vec<Value> = curve
+            .iter()
+            .map(|point| {
+                let x = (point.input as f64 * 255.0).round();
+                let y = (point.output as f64 * 255.0).round();
+                original
+                    .iter()
+                    .find(|before| {
+                        let (bx, by) = at(before);
+                        (bx.unwrap_or(-1.0) - x).abs() < 0.5 && (by.unwrap_or(-1.0) - y).abs() < 0.5
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({ "x": x, "y": y }))
+            })
+            .collect();
+        points[key] = Value::Array(list);
+    }
+}
+
 /// Save a document as an SSSP project C3 can open again.
 pub fn export(doc: &Document, ctl: &photocraft_raster::Interrupt) -> Result<ExportResult> {
     let width = doc.size.width;
@@ -543,6 +675,8 @@ pub fn export(doc: &Document, ctl: &photocraft_raster::Interrupt) -> Result<Expo
                         recorded["payload"]["psHueSaturation"] = serde_json::json!({
                             "colorize": colorize, "hue": hue, "saturation": saturation, "lightness": lightness,
                         });
+                    } else if let Adjustment::Curves { master, per_channel, .. } = adjustment {
+                        refresh_curves(&mut recorded, master, per_channel);
                     }
                     json["adjustment"] = recorded;
                     layers.push(json);
@@ -617,11 +751,17 @@ mod tests {
         assert_eq!(result.document.size.width, 5000);
         assert_eq!(result.document.size.height, 6000);
         assert_eq!(result.document.layers.len(), 8);
-        // The sample's adjustment layer is C3's own `psHueSaturation`, which maps onto ours.
-        assert!(result.document.layers.iter().any(|layer| matches!(
+        // The sample's adjustment layer is a `psHueSaturation` panel C3 has switched **off**
+        // (`enabledKinds: []`, saturation -100): C3 renders the artwork in colour, so importing it
+        // must not desaturate anything, and the settings stay in the recorded stack.
+        assert!(result.document.layers.iter().all(|layer| !matches!(
             &layer.content,
             LayerContent::Adjustment(Adjustment::HueSaturation { .. })
-        )), "the imported adjustment layer keeps working: {:?}", result.warnings);
+        )), "a switched-off panel must stay inert: {:?}", result.warnings);
+        assert!(result.document.layers.iter().any(|layer| matches!(
+            &layer.content,
+            LayerContent::Adjustment(Adjustment::Unsupported { psd_key, .. }) if psd_key == "psHueSaturation"
+        )));
         // A raster layer really carries pixels: the bottom one is the background.
         let raster = result.document.layers.iter().find_map(|layer| match &layer.content {
             LayerContent::Raster(surface) => Some(surface),
@@ -714,6 +854,89 @@ mod tests {
         let line_back = &project.layers()[1]["adjustment"]["payload"]["lineArt"];
         assert_eq!(line_back["blendMode"].as_str(), Some("multiply"));
         assert_eq!(line_back["thickness"], serde_json::json!(13.0));
+    }
+
+    /// A merged C3 panel renders only what it switched on: the panel reads "halftone" but the
+    /// halftone is off and only the line art is on, so nothing may be screened.
+    #[test]
+    fn a_merged_panel_renders_only_the_kinds_it_switched_on() {
+        let mut project = photocraft_sssp::Project::new_document(20, 20, 16);
+        project.metadata["layers"] = serde_json::json!([{
+            "id": "panel", "name": "调色 1", "type": "adjustment", "visible": true, "opacity": 1.0, "blendMode": "normal",
+            "adjustment": {
+                "kind": "halftone", "enabledKinds": ["lineArt"], "strengths": {},
+                "payload": {
+                    "halftone": { "frequency": 20, "angle": 45, "density": 88, "colorMode": "mono" },
+                    "lineArt": { "blendMode": "multiply", "color": "#112233", "intensity": 60,
+                        "sharpness": 40, "thickness": 8, "shadowsOpacity": 20, "midtonesOpacity": 30, "highlightsOpacity": 40 }
+                }
+            }
+        }]);
+        let bytes = photocraft_sssp::write_bytes(&project).expect("write");
+        let result = import("panel.sssp", &bytes).expect("import");
+        match &result.document.layers[0].content {
+            LayerContent::Adjustment(Adjustment::LineArt { intensity, .. }) => assert_eq!(*intensity, 60.0),
+            other => panic!("expected the line art the panel switched on, got {other:?}: {:?}", result.warnings),
+        }
+    }
+
+    /// A panel with every effect switched off does nothing in C3, so it must do nothing here —
+    /// not the `kind` the panel happens to be titled after.
+    #[test]
+    fn a_layer_whose_effects_are_switched_off_stays_inert() {
+        let mut project = photocraft_sssp::Project::new_document(20, 20, 16);
+        project.metadata["layers"] = serde_json::json!([{
+            "id": "off", "name": "色相/饱和度 1", "type": "adjustment", "visible": true, "opacity": 1.0, "blendMode": "normal",
+            "adjustment": {
+                "kind": "psHueSaturation", "enabledKinds": [], "processingOrder": ["psHueSaturation"], "strengths": {},
+                "payload": { "psHueSaturation": { "colorize": false, "hue": 0, "lightness": 0, "saturation": -100, "range": "master", "tolerance": 0 } }
+            }
+        }]);
+        let bytes = photocraft_sssp::write_bytes(&project).expect("write");
+        let result = import("off.sssp", &bytes).expect("import");
+        match &result.document.layers[0].content {
+            LayerContent::Adjustment(Adjustment::Unsupported { psd_key, .. }) => assert_eq!(psd_key, "psHueSaturation"),
+            other => panic!("a switched-off panel must not desaturate the artwork, got {other:?}"),
+        }
+        assert!(result.warnings.iter().any(|w| w.contains("switched off")), "{:?}", result.warnings);
+    }
+
+    #[test]
+    fn curve_points_become_a_curves_adjustment() {
+        let mut project = photocraft_sssp::Project::new_document(20, 20, 16);
+        project.metadata["layers"] = serde_json::json!([{
+            "id": "tone", "name": "调整图层", "type": "adjustment", "visible": true, "opacity": 1.0, "blendMode": "normal",
+            "adjustment": {
+                "kind": "curves", "enabledKinds": ["curves"], "strengths": {},
+                "payload": { "curves": { "controlPoints": {
+                    "rgb": [{ "x": 0, "y": 0 }, { "x": 135.5, "y": 87 }, { "x": 255, "y": 255 }],
+                    "r": [{ "x": 0, "y": 0 }, { "x": 57, "y": 76 }, { "x": 137, "y": 173 }, { "x": 255, "y": 255 }],
+                    "g": [{ "x": 0, "y": 0 }, { "x": 255, "y": 255 }],
+                    "b": [{ "x": 0, "y": 0 }, { "x": 255, "y": 255 }]
+                } } }
+            }
+        }]);
+        let bytes = photocraft_sssp::write_bytes(&project).expect("write");
+        let result = import("tone.sssp", &bytes).expect("import");
+        let (master, per_channel) = match &result.document.layers[0].content {
+            LayerContent::Adjustment(Adjustment::Curves { master, per_channel, .. }) => (master.clone(), per_channel.clone()),
+            other => panic!("expected a curves adjustment, got {other:?}: {:?}", result.warnings),
+        };
+        assert_eq!(master.len(), 3);
+        assert!((master[1].input - 135.5 / 255.0).abs() < 1e-4);
+        assert!((master[1].output - 87.0 / 255.0).abs() < 1e-4);
+        assert_eq!(per_channel[0].len(), 4);
+        assert!(photocraft_doc::adjust::is_identity_curve(&per_channel[1]));
+
+        // The points go back to C3 in 0..255, and the handles they already had stay with them.
+        let ctl = photocraft_raster::Interrupt::new(&|| false, &|_| {});
+        let saved = export(&result.document, &ctl).expect("export");
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("re-read");
+        let points = &project.layers()[0]["adjustment"]["payload"]["curves"]["controlPoints"];
+        // 135.5 went out as 135.5: the round trip does not round a point it did not move.
+        assert_eq!(points["rgb"][1]["x"], serde_json::json!(135.5));
+        assert_eq!(points["rgb"][1]["y"].as_f64(), Some(87.0));
+        assert_eq!(points["r"].as_array().map(Vec::len), Some(4));
     }
 
     #[test]

@@ -48,17 +48,19 @@ C3 把同类调整层里的所有效果合成**一个面板**：一层携带 `en
 
 处理方式：**导入时把整段 C3 栈原样记在层上**（`layer.xmp` 里的 `sssp.adjustment` 包，PSD 也保留层 XMP），导出时再写回容器——
 
-- 当前能渲染的那项（`halftone`、`cmykScreenPrint`、`lineArt`、`psHueSaturation`、`gradientMap`）在导出时用编辑后的值刷新对应 payload；
+- **只渲染 C3 真正开着的那几项**：`enabledKinds` 里有的 kind（按 `processingOrder` 排序）才是生效的；面板自己的 `kind` 只是面板标题——一个合并面板可以叫 `halftone` 而只开了 `lineArt`。没有 `enabledKinds` 字段的老文件按 C3 的解码规则退回 `kind`。
+- `enabledKinds` 存在但为空 = 这层在 C3 里整个关掉，这里同样不产生像素（存成 `Unsupported` 保真，并提示一句），**不能**按 `kind` 去套效果（`s2.sssp` 的 `psHueSaturation` 饱和度 -100 是关着的，套上去会把整幅画变灰）。
+- 当前能渲染的 kind：`halftone`、`cmykScreenPrint`、`lineArt`、`psHueSaturation`、`gradientMap`、`curves`（控制点 0..255 → 0..1，`rgb` 进 master、`r/g/b` 进分通道，对应 C3 的 `curveLUTs()`）；导出时用编辑后的值刷新对应 payload（曲线层里没动过的点连同 bezier handles 原样写回）。
 - 其余 kind（`enabledKinds`、`processingOrder`、`strengths`、各 payload）原样保留，C3 打开后仍是合并面板、顺序不变；
 - 因此「C3 → 这里改色相/饱和度/网点 → 存回 C3」不丢栈；将来补哪个 kind，就在映射表里加一条，记录结构不用动。
 
-真文件 `s2.sssp` 里那条调整层是 `psHueSaturation`（`enabledKinds=[]`），已直接映射成 `Adjustment::HueSaturation`（hue/saturation/lightness/colorize + 中性六段范围）而不是「仅保真」；导出的单元测试会比对原文件与导出文件的 `processingOrder` / `enabledKinds` 是否一致。
+真文件 `s2.sssp` 里那条调整层是 `psHueSaturation`，`enabledKinds=[]`（C3 里关着，`s2-4.sssp` 的预览是彩色的），所以导入成保真的 `Unsupported`、不生效；导出的单元测试会比对原文件与导出文件的 `processingOrder` / `enabledKinds` 是否一致。
 
 ## 接线（已完成）
 
 - `crates/io/src/lib.rs`：`route()` 识别 `.sssp` 后缀或 `SQLite format 3` 签名 → `Route::Sssp`；`IoError::Sssp`
 - `crates/io/src/sssp.rs`
-  - **打开**：`import(name, bytes)` → `Document`（画布取容器尺寸、`canvasDPI` 作分辨率）。栅格层 `assemble_layer` → `f16 → f32` → `Surface(RGBA32F)`；`kind=halftone` 映射成 `Adjustment::Halftone`（`frequency` → `size = max(2, 180/frequency)`，即 C3 着色器的 `cellSize`；`colorMode == "color"` 才彩色；shape 认 circle/square/line/ellipse，缺字段给默认值）；`kind=cmykScreenPrint` 映射成 `Adjustment::CmykScreenPrint`（payload 里平铺的 `cmykDotSize/cmykAngle/cmykCyan/cmykMagenta/cmykYellow/cmykBlack`）；`kind=lineArt` 映射成 `Adjustment::LineArt`（payload 的 `lineArt{blendMode,color,intensity,sharpness,thickness,*Opacity}`）；其它 kind 存成 `Adjustment::Unsupported { psd_key: kind, raw: 原始 JSON }` 并给一条提示，帧不乱、数据不丢；组暂拍平并提示
+  - **打开**：`import(name, bytes)` → `Document`（画布取容器尺寸、`canvasDPI` 作分辨率）。栅格层 `assemble_layer` → `f16 → f32` → `Surface(RGBA32F)`；调整层先按 `processingKinds`（`enabledKinds` 排序后）挑第一个能渲染的 kind——`halftone` → `Adjustment::Halftone`（`frequency` → `size = max(2, 180/frequency)`，即 C3 着色器的 `cellSize`；`colorMode == "color"` 才彩色；shape 认 circle/square/line/ellipse，缺字段给默认值）、`cmykScreenPrint` → `Adjustment::CmykScreenPrint`（payload 里平铺的 `cmykDotSize/cmykAngle/cmykCyan/cmykMagenta/cmykYellow/cmykBlack`）、`lineArt` → `Adjustment::LineArt`（payload 的 `lineArt{blendMode,color,intensity,sharpness,thickness,*Opacity}`）、`curves` → `Adjustment::Curves`（`controlPoints{rgb,r,g,b}` 0..255 → 0..1）；挑不出来时存成 `Adjustment::Unsupported { psd_key: kind, raw: 原始 JSON }` 并给一条提示，帧不乱、数据不丢；组暂拍平并提示
   - **另存为**：`export(doc, ctl)` → 重新生成容器（tile 256、栅格层 `split_layer` 按块写、调整层回写 JSON、`Halftone` 反向生成 payload）。`Unsupported` 原样写回 C3 的 `{kind, payload, enabledKinds, strengths, processingOrder}`，所以「C3 打开 → 改 → 存回 C3」不丢效果
   - **版本号**：每层的块 id 以层 id 做种子（`split_layer(..., &id)`），跨层不撞 `tile_payloads.version_id`（曾撞过：同名列的块互相覆盖，读回报 `tile falls outside the layer`）
 - `apps` 保存路径：`files.rs` 的 `writable` 认 `sssp`，`.sssp` 文档另存默认还是 `.sssp`
