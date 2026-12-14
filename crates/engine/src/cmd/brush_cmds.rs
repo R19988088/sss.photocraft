@@ -352,7 +352,8 @@ pub fn resolve_brush(s: &Session, p: &Value, cmd: &str) -> Result<BrushSettings>
     b.color = color(p.get("color"), s.tools.foreground);
     b.color_cmyk = s.tools.picked_cmyk([b.color[0], b.color[1], b.color[2]]).map(|k| ([b.color[0], b.color[1], b.color[2]], k));
     b.background = s.tools.background;
-    if b.pattern_enabled && !flag(p, "erase", false) && b.sampled_pattern.is_none() {
+    // A solid pick in 图案 mode paints the colour, so only the patch needs one sampled.
+    if b.pattern_enabled && !b.pattern_solid && !flag(p, "erase", false) && b.sampled_pattern.is_none() {
         return Err(bad(cmd, "sample a pattern with the eyedropper before painting"));
     }
     // Brush colour deposition is a tool property, even when an old preset disabled it.

@@ -220,9 +220,10 @@ pub(super) fn alt_eyedropper(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui:
 
 /// Sample the image or targeted raster mask at (x, y) using the configured Sample Size.
 /// Write a valid sample to the foreground swatch, or to the background swatch with Alt.
-/// With the Color panel's 图案 source on, the sample fills the brush's pattern instead and
-/// leaves the swatch alone (as the reference application's eyedropper does): the patch is the
-/// brush's own size at the sample point, so painting reproduces the pixels exactly.
+/// With the Color panel's 图案 source on, the sample fills the brush's pattern instead and the
+/// swatch takes the patch's average colour (the value the colour area shows, and the one a mono
+/// stroke paints): the patch is the brush's own size at the sample point, so painting reproduces
+/// the pixels exactly.
 pub(super) fn sample_eyedropper(app: &mut PhotocraftApp, x: f64, y: f64, mods: egui::Modifiers) {
     // ⌥ samples the colour, not the pattern: the background swatch has no pattern side.
     if app.session.tools.brush.pattern_enabled && !mods.alt {

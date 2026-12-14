@@ -5,6 +5,7 @@
 //! the brush's size and stores those pixels on the brush, so painting reproduces them exactly
 //! rather than through a reduced thumbnail.
 
+use photocraft_color::ColorMode;
 use photocraft_geom::Rect;
 use photocraft_paint::brush::ColorPattern;
 use serde_json::{Value, json};
@@ -33,8 +34,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(v) => v.as_bool().ok_or_else(|| bad("tools.setColorSource", "`solid` must be a boolean"))?,
                 };
                 s.tools.brush.pattern_enabled = pattern;
-                // 0.23.5 笔刷模型没有 pattern_solid（实色图案混合），保留默认。
-                let _ = solid;
+                s.tools.brush.pattern_solid = pattern && solid;
                 s.tools.brush_changed();
                 Ok(Value::Null)
             },
@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Sample Painting Pattern",
             menu: &[],
             shortcut: None,
-            params: r#"{"x":f64,"y":f64,"size":u32=brushSize (1..2048),"sampleLayer":"current"|"currentAndBelow"|"all"|"allNoAdjustments"|"currentAndBelowNoAdjustments"="all"} → {width,height}; stores a native-scale square RGBA patch, clamping canvas-edge pixels"#,
+            params: r#"{"x":f64,"y":f64,"size":u32=brushSize (1..2048),"sampleLayer":"current"|"currentAndBelow"|"all"|"allNoAdjustments"|"currentAndBelowNoAdjustments"="all"} → {width,height}; stores a native-scale square RGBA patch, clamps canvas-edge pixels, arms 图案 on the patch and sets the foreground to the patch's alpha-weighted average colour"#,
             enabled: |s| s.active().map(|_| ()).ok_or_else(|| "no document open".into()),
             run: sample,
             journal: true,
@@ -93,12 +93,21 @@ fn sample(s: &mut Session, p: &Value) -> crate::Result<Value> {
             pixels.push(pixel);
         }
     }
+    // The colour area shows the patch's average colour: the value a monochrome (图案 + solid)
+    // stroke would paint, as the reference palette does after a sample.
+    let average = sample_cmds::average(&pixels, ColorMode::Rgb, d.doc.depth);
     let pattern = ColorPattern { width: size, height: size, pixels: pixels.into() };
     if !pattern.is_valid() {
         return Err(bad(CMD, "sample contains invalid colour values"));
     }
     s.tools.brush.sampled_pattern = Some(pattern);
     s.tools.brush.pattern_enabled = true;
+    // A new sample brings the patch back, even when a solid colour had taken the output over.
+    s.tools.brush.pattern_solid = false;
+    // A fully transparent patch has no colour to show; the swatch keeps what it had.
+    if average[3] > 0.0 {
+        s.tools.foreground = [average[0].clamp(0.0, 1.0), average[1].clamp(0.0, 1.0), average[2].clamp(0.0, 1.0), 1.0];
+    }
     s.tools.brush_changed();
     Ok(json!({"width":size,"height":size}))
 }

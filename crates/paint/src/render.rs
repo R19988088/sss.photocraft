@@ -1180,7 +1180,7 @@ impl StrokeRenderer {
         let per_dab_color = (brush.saturation_record_strength > 0.0
             || brush.saturation_preserve_output > 0.0
             || brush.color_dynamics.enabled
-            || brush.pattern_enabled
+            || brush.paints_pattern()
             || brush.canvas_material.is_some()
             || brush.pigment.as_ref().is_some_and(|p| p.enabled)
             || single)
@@ -1257,7 +1257,7 @@ impl StrokeRenderer {
             self.ctx.rasterize_into(d, false, rect, &mut self.scratch, wet.then_some(&mut self.depth_scratch));
             let single =
                 self.ctx.brush.wet_edge.as_ref().filter(|w| wet && w.outline == WetOutline::Single && w.color_mode != crate::material::WetColorMode::Normal);
-            let pattern = self.ctx.brush.pattern_enabled.then_some(self.ctx.brush.sampled_pattern.as_ref()).flatten();
+            let pattern = self.ctx.brush.paints_pattern().then_some(self.ctx.brush.sampled_pattern.as_ref()).flatten();
             let col = if let (Some(pattern), Some(f)) = (pattern, self.fmt) {
                 colors.clear();
                 if single.is_some()
@@ -1390,7 +1390,7 @@ impl StrokeRenderer {
                     colors.clear();
                     let width = rect.width() as usize;
                     for (i, coverage) in self.scratch.iter_mut().enumerate() {
-                        let mut rgba = if ctx.brush.pattern_enabled {
+                        let mut rgba = if ctx.brush.paints_pattern() {
                             if let Some(p) = &ctx.brush.sampled_pattern {
                                 let rgba = p.sample_pigment(
                                     rect.x0 as f32 + (i % width) as f32 + 0.5 - d.center.x as f32,

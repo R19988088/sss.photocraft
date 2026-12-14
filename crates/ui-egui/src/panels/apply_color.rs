@@ -83,7 +83,7 @@ pub fn track_focus(ctx: &Context) {
 /// the patch back (`tools.setColorSource` with `solid`).
 fn keep_pattern_solid(app: &mut PhotocraftApp) {
     let b = &app.session.tools.brush;
-    if b.pattern_enabled {
+    if b.pattern_enabled && !b.pattern_solid {
         let _ = app.run("tools.setColorSource", json!({"pattern": true, "solid": true}));
     }
 }

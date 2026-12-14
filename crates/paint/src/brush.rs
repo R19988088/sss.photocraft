@@ -612,6 +612,9 @@ pub struct BrushSettings {
     pub color_attributes: ColorAttributes,
     pub pattern_enabled: bool,
     pub sampled_pattern: Option<ColorPattern>,
+    /// 图案 stays on while the solid foreground paints instead of the patch: a colour picked in
+    /// the palette keeps the mode (and gives a monochrome stroke) instead of leaving it.
+    pub pattern_solid: bool,
     /// Diameter in pixels.
     pub size: f32,
     /// 0 (soft) ..1 (hard). Computed tips only.
@@ -713,6 +716,7 @@ impl Default for BrushSettings {
             color_attributes: ColorAttributes::default(),
             pattern_enabled: false,
             sampled_pattern: None,
+            pattern_solid: false,
             size: 20.0,
             hardness: 1.0,
             hardness_dynamic: Dynamic::default(),
@@ -893,6 +897,12 @@ impl BrushSettings {
         brush
     }
 
+    /// Whether the stroke paints the sampled patch: 图案 is on, no solid colour was picked since
+    /// it was armed, and a patch was sampled. The brush's own tip still shapes every stamp.
+    pub fn paints_pattern(&self) -> bool {
+        self.pattern_enabled && !self.pattern_solid && self.sampled_pattern.is_some()
+    }
+
     /// This brush (a preset) picked while `current` is the tool's brush: Smoothing is a tool
     /// option, so it stays the tool's (Photoshop), a protected texture stays too, and so does every
     /// section `current` has locked (the locks themselves are tool state and carry over).
@@ -901,6 +911,7 @@ impl BrushSettings {
         b.smoothing = current.smoothing.clone();
         b.pattern_enabled = current.pattern_enabled;
         b.sampled_pattern = current.sampled_pattern.clone();
+        b.pattern_solid = current.pattern_solid;
         let l = &current.locks;
         if l.shape_dynamics {
             b.shape_dynamics = current.shape_dynamics.clone();
@@ -1131,6 +1142,7 @@ impl DualBrush {
         // C3's sampled colour patch belongs to the primary lane.
         b.pattern_enabled = false;
         b.sampled_pattern = None;
+        b.pattern_solid = false;
         b.erase = parent.erase;
         Some(b)
     }

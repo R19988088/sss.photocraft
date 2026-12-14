@@ -134,9 +134,15 @@ fn panels_srgb(h: egui::ecolor::Hsva) -> [f32; 3] {
 /// The 实线/图案 switch: the brush paints the solid foreground colour, or a pattern sampled from
 /// the canvas with the eyedropper. A click on the sampled patch selects it too. The colour value
 /// closes the row, flush with the hue strip's right edge under it.
+///
+/// 图案 can output a single colour too: a colour picked while it is armed keeps the mode and
+/// paints that colour (the patch is kept), and the patch's chip then shows the picked colour
+/// instead of the patch — a click on it brings the patch back.
 fn color_source(app: &mut PhotocraftApp, ui: &mut egui::Ui, scale: f32, readout_right: f32, color: &mut [f32; 4]) -> bool {
     let t = Tokens::get(ui.ctx());
     let pattern = app.session.tools.brush.pattern_enabled;
+    let solid_output = app.session.tools.brush.pattern_solid;
+    let foreground = app.session.tools.foreground;
     let mut changed = false;
     ui.horizontal(|ui| {
         if ui.selectable_label(!pattern, tl!("Solid")).clicked() {
@@ -148,8 +154,13 @@ fn color_source(app: &mut PhotocraftApp, ui: &mut egui::Ui, scale: f32, readout_
         if let Some(patch) = app.session.tools.brush.sampled_pattern.as_ref() {
             let (r, response) = ui.allocate_exact_size(vec2(26., 26.), Sense::click());
             ui.painter().rect_filled(r, t.radius_sm, t.field);
-            let tex = pattern_preview(ui, patch);
-            ui.painter().image(tex.id(), r.shrink(1.), Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
+            if solid_output {
+                // The mono stroke's colour, the value the colour area shows too.
+                ui.painter().rect_filled(r.shrink(1.), t.radius_sm, c32(foreground));
+            } else {
+                let tex = pattern_preview(ui, patch);
+                ui.painter().image(tex.id(), r.shrink(1.), Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
+            }
             ui.painter().rect_stroke(r, t.radius_sm, Stroke::new(1., if pattern { t.accent } else { t.field_border }), StrokeKind::Inside);
             response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Sampled Pattern"));
             if response.on_hover_text(tl!("Use Sampled Pattern")).clicked() {

@@ -112,7 +112,8 @@ fn alt_click_with_the_brush_samples_the_foreground() {
 }
 
 /// With the Color panel's 图案 source on, ⌥-click fills the brush's pattern instead of the
-/// foreground swatch: the canvas is what the brush then paints.
+/// foreground swatch's colour alone: the canvas is what the brush then paints, and the swatch
+/// shows the patch's average colour, the value a mono stroke would paint.
 #[test]
 fn alt_click_with_a_pattern_source_samples_the_pattern() {
     let mut h = harness(two_colours());
@@ -123,7 +124,7 @@ fn alt_click_with_a_pattern_source_samples_the_pattern() {
     click(&mut h, 50.0, 50.0, Modifiers::ALT);
     let patch = h.state().session.tools.brush.sampled_pattern.clone().expect("⌥-click sampled a pattern");
     assert!(h.state().session.tools.brush.pattern_enabled, "图案 stays armed");
-    assert_eq!(h.state().session.tools.foreground, [0.0, 0.0, 1.0, 1.0], "the swatch is left alone");
+    assert_eq!(h.state().session.tools.foreground, [1.0, 0.0, 0.0, 1.0], "the swatch shows the patch's average (red)");
     assert_eq!(h.state().session.active().unwrap().revision, rev, "nothing was painted");
     // A pixel in the patch's middle is the red under the sample point.
     let mid = (patch.height as usize / 2) * patch.width as usize + patch.width as usize / 2;

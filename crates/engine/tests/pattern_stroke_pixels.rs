@@ -52,3 +52,66 @@ fn a_sampled_mark_stamps_the_patch_graphic() {
     // The diamond fills about half of its square, so the stamp is the mark and not the page.
     assert!(painted < 76 * 28, "the stamp took the whole sample square, not the mark's shape: {painted} pixels");
 }
+
+/// 图案 can output a single colour too: a colour picked while the mode is armed keeps 图案 on and
+/// paints that colour (a monochrome stroke) instead of the patch, and the patch is kept for the
+/// way back.
+#[test]
+fn a_solid_pick_in_pattern_mode_paints_that_colour() {
+    let mut s = session_with_patch();
+    // The same stroke over a patch that cannot paint it: the diamond leaves its square empty.
+    let stroke = json!({"points":[[20,40],[100,40]],"size":24,"hardness":100});
+    s.execute("paint.stroke", stroke.clone()).unwrap();
+    let pattern_pixel = {
+        let st = s.active().unwrap();
+        let surf = st.doc.layer(st.active_layer.unwrap()).unwrap().surface().unwrap();
+        surf.rgba(60, 29)
+    };
+    assert!(pattern_pixel[3] < 0.1, "the patch's transparent corner shows through: {pattern_pixel:?}");
+    s.execute("layer.new.layer", json!({})).unwrap();
+    s.execute("tools.setColors", json!({"foreground": "#0000ff"})).unwrap();
+    s.execute("tools.setColorSource", json!({"pattern": true, "solid": true})).unwrap();
+    assert!(s.tools.brush.pattern_enabled && s.tools.brush.pattern_solid, "图案 stays armed, on the solid colour");
+    let patch = s.tools.brush.sampled_pattern.clone().expect("the patch is kept");
+    s.execute("paint.stroke", stroke).unwrap();
+    let st = s.active().unwrap();
+    let surf = st.doc.layer(st.active_layer.unwrap()).unwrap().surface().unwrap();
+    let p = surf.rgba(60, 29);
+    assert!(p[3] > 0.5, "the solid stroke fills the dab's whole disc: {p:?}");
+    assert!(p[2] > 0.9 && p[0] < 0.1 && p[1] < 0.1, "it paints the picked colour, not the patch: {p:?}");
+    assert_eq!(s.tools.brush.sampled_pattern, Some(patch), "the patch is kept");
+    // 图案 itself (the button) brings the patch back.
+    s.execute("tools.setColorSource", json!({"pattern": true})).unwrap();
+    assert!(!s.tools.brush.pattern_solid, "图案 paints the patch again");
+}
+
+/// Sampling a pattern puts its average colour on the swatch: the colour area has one value to
+/// show while 图案 paints the patch, and a mono stroke paints exactly that value.
+#[test]
+fn sampling_a_pattern_shows_its_average_colour() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width":8,"height":8,"depth":8,"mode":"rgb","background":"white"})).unwrap();
+    s.execute("select.rect", json!({"x":0,"y":0,"width":4,"height":8})).unwrap();
+    s.execute("edit.fill", json!({"color":"#ff0000"})).unwrap();
+    s.execute("select.rect", json!({"x":4,"y":0,"width":4,"height":8})).unwrap();
+    s.execute("edit.fill", json!({"color":"#0000ff"})).unwrap();
+    s.execute("select.deselect", json!({})).unwrap();
+    s.execute("tools.setColors", json!({"foreground": "#00ff00"})).unwrap();
+    s.execute("tools.setColorSource", json!({"pattern": true, "solid": true})).unwrap();
+    s.execute("document.samplePattern", json!({"x":4,"y":4,"size":8})).unwrap();
+    let fg = s.tools.foreground;
+    // Half red, half blue: the alpha-weighted mean, never the colour the swatch had before.
+    assert!((fg[0] - 0.5).abs() < 0.06 && (fg[2] - 0.5).abs() < 0.06 && fg[1] < 0.06, "the average shows: {fg:?}");
+    assert_eq!(fg[3], 1.0, "the swatch is opaque");
+    assert!(!s.tools.brush.pattern_solid, "a new sample brings the patch output back");
+}
+
+/// A fully transparent patch has no colour to show: the swatch keeps the colour it had.
+#[test]
+fn a_transparent_patch_leaves_the_swatch_alone() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width":4,"height":4,"depth":8,"mode":"rgb","background":"transparent"})).unwrap();
+    s.execute("tools.setColors", json!({"foreground": "#00ff00"})).unwrap();
+    s.execute("document.samplePattern", json!({"x":1,"y":1,"size":4})).unwrap();
+    assert_eq!(s.tools.foreground, [0.0, 1.0, 0.0, 1.0], "nothing visible to average");
+}

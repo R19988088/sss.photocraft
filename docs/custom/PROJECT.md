@@ -377,7 +377,10 @@ alpha / 覆盖率始终由各自的管线负责（`pigmentMergedPixel`、`carrie
 - 顶部 `实线 / 图案` 在 **C2 颜色** 布局里（面板菜单默认就是它）。图案模式下用吸管在画布上采样：
   `canvas::cursors::sample_eyedropper` 调 `document.samplePattern`（旧版同样逻辑），⌥ 采样图案、⌥ 之外按旧版行为。
 - 图案采样后按笔刷大小取原生分辨率方块存在 `brush.sampled_pattern`，绘制时原样还原，不经过缩略图。
-- 取纯色（场地/滑条/色块/数值）会退出图案来源但保留采样块，与旧版 `set_color` 一致。
+- 采样同时把方块的平均色（按 alpha 加权，取整到文档位深）设成前景色：颜色面板的色块/十六进制/场
+  因此显示一个平均色（参考版色板同口径），单色笔画画的就是这个值；全透明方块不改前景色。
+- 取纯色（场地/滑条/色块/数值）**不退出图案来源**：`brush.pattern_solid = true`，图案保持选中、笔画
+  输出这个纯色（单色输出），采样块保留；再点「图案」或重新采样恢复图案输出（`pattern_solid = false`）。
 - `混合强度` 在颜色面板右键菜单里（旧版位置），写 `painting.pigmentMixStrength`（0–100），
   引擎在偏好变化时同步到 `brush.pigment_mix_strength`（0–1），随机重启保留；
   不随无关偏好变动覆盖笔刷自身值。
