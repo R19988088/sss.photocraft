@@ -502,10 +502,10 @@ impl Adjustment {
             Adjustment::Threshold { .. } => "Threshold",
             Adjustment::GradientMap { .. } => "Gradient Map",
             Adjustment::SelectiveColor { .. } => "Selective Color",
-            Adjustment::Halftone { .. } => "Halftone",
-            Adjustment::CmykScreenPrint { .. } => "CMYK Screen Print",
-            Adjustment::LineArt { .. } => "Line Art",
-            Adjustment::ChromaticAberration { .. } => "Chromatic Aberration",
+            Adjustment::Halftone { .. } => "网点",
+            Adjustment::CmykScreenPrint { .. } => "CMYK",
+            Adjustment::LineArt { .. } => "线条强化",
+            Adjustment::ChromaticAberration { .. } => "色散",
             Adjustment::Unsupported { .. } => "Adjustment",
         }
     }

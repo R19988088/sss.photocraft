@@ -4,7 +4,7 @@ use super::enabled::{check_all_unlocked, is_mask_target, paint_surface};
 use super::layer_params::{layer_param, mask_new_layer};
 use super::{Adjustment, ColorMode, EngineError, Layer, LayerContent, Map, Result, Session, Value, json, pixels};
 
-/// Add an adjustment layer above the active one; it takes the mask `mask_new_layer` builds from `p` (a path, the selection, or the default white mask).
+/// Add an adjustment layer above the active one; it takes the mask `mask_new_layer` builds from `p` (a path or the selection). Without either it has no mask, as in Photoshop: a stray white mask would be what the Properties panel targets instead of the adjustment.
 /// Optional opacity is a 0..1 fraction, validated before the creation edit.
 pub(super) fn new_adjustment(s: &mut Session, adj: Adjustment, p: &Value, cmd: &str) -> Result<Value> {
     let opacity = match p.get("opacity") {
@@ -37,7 +37,7 @@ pub(super) fn new_adjustment(s: &mut Session, adj: Adjustment, p: &Value, cmd: &
         let mut l = Layer::new(name.clone().unwrap_or_else(|| doc.next_layer_name(&default_name)), LayerContent::Adjustment(adj));
         l.opacity = opacity;
         l.blend = mode;
-        mask_new_layer(doc, &mut l, p, cmd, true)?;
+        mask_new_layer(doc, &mut l, p, cmd, false)?;
         let id = crate::layer_place::insert_new(doc, *active, l, crate::layer_place::Place::Auto);
         crate::clip_group::settle(doc, &[id], &Default::default(), clip);
         *active = Some(id);

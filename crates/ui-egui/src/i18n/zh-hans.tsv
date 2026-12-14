@@ -3433,6 +3433,19 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Freeze every pixel	冻结所有像素
 	Mask Options: Mask None	蒙版选项：无蒙版
 
+# C3's CMYK / 色散 / 线条强化 adjustment panels
+	Intensity	强度
+	Sharpness	锐度
+	Line Color:	线条颜色：
+	Blend:	混合：
+	Dot Size	点尺寸
+	Line Art	线条强化
+	Chromatic Aberration	色散
+	CMYK Screen Print	CMYK
+	Edge Sharpen	边缘锐化
+	Corner Boost	角落增强
+	Dynamic Blur	动态模糊
+
 # Halftone (网点) adjustment layer
 	Halftone…	网点…
 	Screen:	网屏：
