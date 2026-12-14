@@ -290,6 +290,18 @@ fn curves(adjustment: &Value) -> Option<Adjustment> {
     })
 }
 
+/// `kind: "chromaticAberration"` (C3's 色散): one object under `payload.chromaticAberration`.
+fn chromatic_aberration(adjustment: &Value) -> Option<Adjustment> {
+    let payload = adjustment.get("payload")?.get("chromaticAberration")?;
+    Some(Adjustment::ChromaticAberration {
+        strength: number(payload, "strength").unwrap_or(35.0) as f32,
+        edge_sharpen: number(payload, "edgeSharpen").unwrap_or(40.0) as f32,
+        angle: number(payload, "angle").unwrap_or(0.0) as f32,
+        corner_boost: number(payload, "cornerBoost").unwrap_or(0.0) as f32,
+        dynamic_blur: number(payload, "dynamicBlur").unwrap_or(0.0) as f32,
+    })
+}
+
 /// Namespace under which a layer keeps the whole C3 adjustment stack.
 /// C3 merges every kind of an adjustment layer into **one** stack (`enabledKinds`,
 /// `strengths`, `processingOrder`, one payload per kind); a document here keeps one adjustment
@@ -353,6 +365,7 @@ fn adjustment_layer(layer: &Value, warnings: &mut Vec<String>) -> LayerContent {
             "gradientMap" => gradient_map(adjustment),
             "cmykScreenPrint" => cmyk_screen_print(adjustment),
             "lineArt" => line_art(adjustment),
+            "chromaticAberration" => chromatic_aberration(adjustment),
             "curves" => curves(adjustment),
             _ => None,
         };
@@ -474,6 +487,79 @@ fn blend_text(mode: BlendMode) -> &'static str {
         BlendMode::Luminosity => "luminosity",
         _ => "normal",
     }
+}
+
+/// The C3 stack JSON for an adjustment this build creates itself (not one imported from an
+/// `.sssp`): everything C3 needs to read the layer back as the kind it is.
+fn new_stack_json(adjustment: &Adjustment) -> Option<Value> {
+    halftone_json(adjustment)
+        .or_else(|| cmyk_screen_json(adjustment))
+        .or_else(|| line_art_json(adjustment))
+        .or_else(|| chromatic_aberration_json(adjustment))
+}
+
+/// `cmykScreenPrint`: C3 keeps the plates flat in the payload and turns the panel on with
+/// `cmykMode`.
+fn cmyk_screen_json(adjustment: &Adjustment) -> Option<Value> {
+    let Adjustment::CmykScreenPrint { dot_size, angle, cyan, magenta, yellow, black } = adjustment else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "kind": "cmykScreenPrint",
+        "payload": {
+            "cmykMode": true, "cmykDotSize": dot_size, "cmykAngle": angle,
+            "cmykCyan": cyan, "cmykMagenta": magenta, "cmykYellow": yellow, "cmykBlack": black,
+        },
+        "enabledKinds": ["cmykScreenPrint"],
+        "strengths": {},
+        "processingOrder": ["cmykScreenPrint"],
+    }))
+}
+
+/// `lineArt`: C3 keeps its object under `payload.lineArt`.
+fn line_art_json(adjustment: &Adjustment) -> Option<Value> {
+    let Adjustment::LineArt { intensity, sharpness, thickness, shadows, midtones, highlights, color, blend } = adjustment else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "kind": "lineArt",
+        "payload": { "lineArt": {
+            "blendMode": match blend {
+                photocraft_doc::adjust::LineArtBlend::Normal => "normal",
+                photocraft_doc::adjust::LineArtBlend::Multiply => "multiply",
+                photocraft_doc::adjust::LineArtBlend::Screen => "screen",
+                photocraft_doc::adjust::LineArtBlend::Overlay => "overlay",
+            },
+            "color": format!(
+                "#{:02X}{:02X}{:02X}",
+                (color[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (color[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (color[2] * 255.0).round().clamp(0.0, 255.0) as u8
+            ),
+            "intensity": intensity, "sharpness": sharpness, "thickness": thickness,
+            "shadowsOpacity": shadows, "midtonesOpacity": midtones, "highlightsOpacity": highlights,
+        }},
+        "enabledKinds": ["lineArt"],
+        "strengths": {},
+        "processingOrder": ["lineArt"],
+    }))
+}
+
+/// `chromaticAberration` (色散): C3 keeps its object under `payload.chromaticAberration`.
+fn chromatic_aberration_json(adjustment: &Adjustment) -> Option<Value> {
+    let Adjustment::ChromaticAberration { strength, edge_sharpen, angle, corner_boost, dynamic_blur } = adjustment else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "kind": "chromaticAberration",
+        "payload": { "chromaticAberration": {
+            "strength": strength, "edgeSharpen": edge_sharpen, "angle": angle,
+            "cornerBoost": corner_boost, "dynamicBlur": dynamic_blur,
+        }},
+        "enabledKinds": ["chromaticAberration"],
+        "strengths": {},
+        "processingOrder": ["chromaticAberration"],
+    }))
 }
 
 fn halftone_json(adjustment: &Adjustment) -> Option<Value> {
@@ -677,12 +763,14 @@ pub fn export(doc: &Document, ctl: &photocraft_raster::Interrupt) -> Result<Expo
                         });
                     } else if let Adjustment::Curves { master, per_channel, .. } = adjustment {
                         refresh_curves(&mut recorded, master, per_channel);
+                    } else if let Some(refreshed) = chromatic_aberration_json(adjustment) {
+                        recorded["payload"]["chromaticAberration"] = refreshed["payload"]["chromaticAberration"].clone();
                     }
                     json["adjustment"] = recorded;
                     layers.push(json);
                     continue;
                 }
-                match halftone_json(adjustment) {
+                match new_stack_json(adjustment) {
                     Some(adjustment) => json["adjustment"] = adjustment,
                     None => match adjustment {
                         Adjustment::Unsupported { psd_key, raw } => {
@@ -1023,6 +1111,85 @@ mod tests {
         assert_eq!(stack["processingOrder"], serde_json::json!(["gradientMap", "halftone"]));
         assert_eq!(stack["strengths"]["halftone"], serde_json::json!(0.5));
         assert!(stack["payload"]["halftone"]["size"].as_f64().is_some(), "the other kind's payload stays");
+    }
+
+    /// The three C3 kinds this build renders natively read all of their settings, and a layer
+    /// this build creates writes a stack C3 opens as the same kind.
+    #[test]
+    fn cmyk_line_art_and_chromatic_aberration_round_trip() {
+        let mut project = photocraft_sssp::Project::new_document(20, 20, 16);
+        project.metadata["layers"] = serde_json::json!([
+            {
+                "id": "cmyk", "name": "CMYK", "type": "adjustment", "visible": true, "opacity": 1.0, "blendMode": "normal",
+                "adjustment": {
+                    "kind": "cmykScreenPrint", "enabledKinds": ["cmykScreenPrint"], "strengths": {},
+                    "payload": { "cmykMode": true, "cmykDotSize": 60, "cmykAngle": 22,
+                                 "cmykCyan": 12, "cmykMagenta": -8, "cmykYellow": 4, "cmykBlack": 33 }
+                }
+            },
+            {
+                "id": "split", "name": "色散", "type": "adjustment", "visible": true, "opacity": 1.0, "blendMode": "normal",
+                "adjustment": {
+                    "kind": "chromaticAberration", "enabledKinds": ["chromaticAberration"], "strengths": {},
+                    "payload": { "chromaticAberration": { "strength": 62, "edgeSharpen": 18, "angle": -12, "cornerBoost": 250, "dynamicBlur": 40 } }
+                }
+            },
+            {
+                "id": "line", "name": "线条强化", "type": "adjustment", "visible": true, "opacity": 1.0, "blendMode": "normal",
+                "adjustment": {
+                    "kind": "lineArt", "enabledKinds": ["lineArt"], "strengths": {},
+                    "payload": { "lineArt": { "blendMode": "screen", "color": "#336699", "intensity": 120,
+                        "sharpness": 55, "thickness": 9, "shadowsOpacity": 10, "midtonesOpacity": 20, "highlightsOpacity": 30 } }
+                }
+            }
+        ]);
+        let bytes = photocraft_sssp::write_bytes(&project).expect("write");
+        let result = import("three.sssp", &bytes).expect("import");
+
+        let cmyk = result.document.layers.iter().find_map(|l| match &l.content {
+            LayerContent::Adjustment(Adjustment::CmykScreenPrint { dot_size, angle, cyan, magenta, yellow, black }) => {
+                Some((*dot_size, *angle, *cyan, *magenta, *yellow, *black))
+            }
+            _ => None,
+        })
+        .expect("a CMYK layer");
+        assert_eq!(cmyk, (60.0, 22.0, 12.0, -8.0, 4.0, 33.0));
+
+        let split = result.document.layers.iter().find_map(|l| match &l.content {
+            LayerContent::Adjustment(Adjustment::ChromaticAberration { strength, edge_sharpen, angle, corner_boost, dynamic_blur }) => {
+                Some((*strength, *edge_sharpen, *angle, *corner_boost, *dynamic_blur))
+            }
+            _ => None,
+        })
+        .expect("a 色散 layer");
+        assert_eq!(split, (62.0, 18.0, -12.0, 250.0, 40.0));
+
+        let line = result.document.layers.iter().find_map(|l| match &l.content {
+            LayerContent::Adjustment(Adjustment::LineArt { intensity, sharpness, thickness, highlights, blend, color, .. }) => {
+                Some((*intensity, *sharpness, *thickness, *highlights, *blend, *color))
+            }
+            _ => None,
+        })
+        .expect("a line art layer");
+        assert_eq!((line.0, line.1, line.2, line.3), (120.0, 55.0, 9.0, 30.0));
+        assert_eq!(line.4, photocraft_doc::adjust::LineArtBlend::Screen);
+        assert!((line.5[2] - 0x99 as f32 / 255.0).abs() < 0.01);
+
+        // Both directions: C3 opens the exported layers as the same kinds, with the same settings.
+        let ctl = photocraft_raster::Interrupt::new(&|| false, &|_| {});
+        let saved = export(&result.document, &ctl).expect("export");
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("re-read");
+        let stacks: Vec<&Value> = project.layers().iter().filter_map(|l| l.get("adjustment")).collect();
+        assert_eq!(stacks.len(), 3);
+        assert_eq!(stacks[0]["kind"].as_str(), Some("cmykScreenPrint"));
+        assert_eq!(stacks[0]["payload"]["cmykDotSize"], serde_json::json!(60.0));
+        assert_eq!(stacks[0]["payload"]["cmykMode"], serde_json::json!(true));
+        assert_eq!(stacks[1]["kind"].as_str(), Some("chromaticAberration"));
+        assert_eq!(stacks[1]["payload"]["chromaticAberration"]["strength"], serde_json::json!(62.0));
+        assert_eq!(stacks[1]["payload"]["chromaticAberration"]["cornerBoost"], serde_json::json!(250.0));
+        assert_eq!(stacks[2]["kind"].as_str(), Some("lineArt"));
+        assert_eq!(stacks[2]["payload"]["lineArt"]["blendMode"].as_str(), Some("screen"));
+        assert_eq!(stacks[2]["payload"]["lineArt"]["thickness"], serde_json::json!(9.0));
     }
 
     #[test]

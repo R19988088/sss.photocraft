@@ -977,8 +977,10 @@ fn adjust(c: vec3<f32>) -> vec3<f32> {
                 clamp(1.0 - md * 0.90, 0.0, 1.0),
                 clamp(1.0 - yd * 0.86, 0.0, 1.0),
             );
-            let paper = inked.x * inked.y * inked.z * (1.0 - kd * 0.94);
-            return clamp(rgb + (vec3<f32>(paper) - rgb) * 0.86, vec3(0.0), vec3(1.0));
+            // Per channel, as `webApplyCMYKScreenPrint`: cyan absorbs red, magenta green, yellow
+            // blue, and the black plate all three. A single scalar would blacken every colour.
+            let paper = inked * (1.0 - kd * 0.94);
+            return clamp(rgb + (paper - rgb) * 0.86, vec3(0.0), vec3(1.0));
         }
         case 18: {                                                              // Halftone (compose::adjust::halftone)
             // p3 = (flags, white, black, 0): bit 0 one screen per channel, bit 1 Preserve White.
@@ -1208,6 +1210,21 @@ fn zone_weights(tone: f32) -> vec3<f32> {
     return vec3(clamp((0.5 - t) * 2.0, 0.0, 1.0), clamp(1.0 - abs(t - 0.5) * 2.0, 0.0, 1.0), clamp((t - 0.5) * 2.0, 0.0, 1.0));
 }
 
+// The 色散 blur: the centre tap plus two steps either way along the blur axis, the weights C3's
+// `webApplyChromaticAberration` uses (0.4 / 0.22 / 0.08).
+fn tap5(centre: vec2<f32>, axis: vec2<f32>, channel: i32) -> f32 {
+    let a = sample_near(centre + axis);
+    let b = sample_near(centre - axis);
+    let c = sample_near(centre + axis * 2.0);
+    let d = sample_near(centre - axis * 2.0);
+    let mid = select(select(sample_near(centre).g, sample_near(centre).b, channel == 2), sample_near(centre).r, channel == 0);
+    let ca = select(select(a.g, a.b, channel == 2), a.r, channel == 0);
+    let cb = select(select(b.g, b.b, channel == 2), b.r, channel == 0);
+    let cc = select(select(c.g, c.b, channel == 2), c.r, channel == 0);
+    let cd = select(select(d.g, d.b, channel == 2), d.r, channel == 0);
+    return mid * 0.4 + ca * 0.22 + cb * 0.22 + cc * 0.08 + cd * 0.08;
+}
+
 fn smooth01(edge0: f32, edge1: f32, x: f32) -> f32 {
     if (edge0 >= edge1) { return select(0.0, 1.0, x >= edge0); }
     let t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
@@ -1291,6 +1308,51 @@ fn fs_adjust_near(in: VOut) -> @location(0) vec4<f32> {
                 }
             }
             return line_art_ink(c, clamp(acc / max(wsum, 0.00001), 0.0, 1.0), src);
+        }
+        case 30: {                                                          // 色散 (compose::adjust::chromatic_aberration)
+            // p0 = strength %, edge sharpen %, angle deg, corner boost; p1.x = dynamic blur %.
+            let strength = clamp(op.p0.x, 0.0, 100.0);
+            if (strength <= 1e-6) { return src; }
+            near_lo = vec2<i32>(i32(op.p3.x), i32(op.p3.y)) - chunk.origin;
+            near_hi = vec2<i32>(i32(op.p3.z) - 1, i32(op.p3.w) - 1) - chunk.origin;
+            let edge_sharpen = clamp(op.p0.y, 0.0, 100.0) / 100.0;
+            let angle_rad = op.p0.z * 3.14159265359 / 180.0;
+            let corner_boost = clamp(op.p0.w, 0.0, 500.0) / 500.0;
+            let dynamic_blur = clamp(op.p1.x, 0.0, 100.0) / 100.0;
+            let canvas_size = vec2<f32>(max(op.p3.z - op.p3.x, 1.0), max(op.p3.w - op.p3.y, 1.0));
+            let dp = vec2<f32>(f32(p.x) + 0.5, f32(p.y) + 0.5);
+            let base = src.rgb;
+            let center_luma = luma709(base);
+            var edge_mask = 0.0;
+            if (edge_sharpen > 1e-6) {
+                let left = sample_near(dp - vec2<f32>(1.0, 0.0));
+                let right = sample_near(dp + vec2<f32>(1.0, 0.0));
+                let up = sample_near(dp - vec2<f32>(0.0, 1.0));
+                let down = sample_near(dp + vec2<f32>(0.0, 1.0));
+                let grad_x = abs(luma709(right) - luma709(left));
+                let grad_y = abs(luma709(down) - luma709(up));
+                edge_mask = clamp((grad_x + grad_y) * 1.75, 0.0, 1.0);
+            }
+            let abs_coord = vec2<f32>(f32(chunk.origin.x + p.x - i32(op.p3.x)) + 0.5, f32(chunk.origin.y + p.y - i32(op.p3.y)) + 0.5);
+            let edge_distance = min(min(abs_coord.x, abs_coord.y), min(canvas_size.x - 1.0 - abs_coord.x, canvas_size.y - 1.0 - abs_coord.y));
+            let edge_t = 1.0 - clamp(edge_distance / max(1.0, min(canvas_size.x, canvas_size.y) * 0.5), 0.0, 1.0);
+            let edge_norm = smooth01(0.0, 1.0, edge_t);
+            let highlight_mask = smooth01(0.55, 1.0, center_luma);
+            let base_offset = max(0.25, (strength / 100.0) * 12.0);
+            let offset_scale = 1.0 + edge_mask * edge_sharpen * 1.5 + edge_norm * corner_boost * 5.25;
+            let offset = vec2<f32>(cos(angle_rad), sin(angle_rad)) * base_offset * offset_scale;
+            let blur_radius = base_offset * dynamic_blur * (0.35 + highlight_mask * 1.85);
+            let red_at = dp + round(offset);
+            let blue_at = dp - round(offset);
+            if (blur_radius <= 0.45) {
+                return vec4<f32>(sample_near(red_at).r, base.g, sample_near(blue_at).b, src.a);
+            }
+            let blur_offset = round(vec2<f32>(cos(angle_rad), sin(angle_rad)) * blur_radius);
+            let red_sample = tap5(red_at, blur_offset, 0);
+            let green_tap = tap5(dp, blur_offset, 1);
+            let green_weight = clamp(dynamic_blur * (0.15 + highlight_mask * 0.4), 0.0, 1.0);
+            let blue_sample = tap5(blue_at, blur_offset, 2);
+            return vec4<f32>(red_sample, mix(base.g, green_tap, green_weight), blue_sample, src.a);
         }
         case 29: {                                                          // Line art from the field
             // (C3's c2LineArtFieldKernel + webApplyLineArtField): p3 = field rect in document

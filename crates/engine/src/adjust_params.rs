@@ -248,6 +248,22 @@ pub fn from_params(kind: &str, p: &Value, base: Option<&Adjustment>, mode: Color
                 black: r.num("black", k0, -100.0, 100.0)?,
             }
         }
+        "chromaticAberration" => {
+            let defaults = photocraft_compose::adjust::ChromaticAberrationParams::defaults();
+            let (s0, e0, a0, c0, b0) = match base {
+                Some(Adjustment::ChromaticAberration { strength, edge_sharpen, angle, corner_boost, dynamic_blur }) => {
+                    (*strength, *edge_sharpen, *angle, *corner_boost, *dynamic_blur)
+                }
+                _ => (defaults.strength, defaults.edge_sharpen, defaults.angle, defaults.corner_boost, defaults.dynamic_blur),
+            };
+            Adjustment::ChromaticAberration {
+                strength: r.num("strength", s0, 0.0, 100.0)?,
+                edge_sharpen: r.num("edgeSharpen", e0, 0.0, 100.0)?,
+                angle: r.num("angle", a0, -180.0, 180.0)?,
+                corner_boost: r.num("cornerBoost", c0, 0.0, 500.0)?,
+                dynamic_blur: r.num("dynamicBlur", b0, 0.0, 100.0)?,
+            }
+        }
         "lineArt" => {
             let defaults = photocraft_compose::adjust::LineArtParams::defaults();
             let (i0, sh0, t0, sd0, m0, h0, col0, blend0) = match base {
@@ -287,6 +303,12 @@ pub fn to_params(adj: &Adjustment) -> Value {
     match adj {
         Adjustment::CmykScreenPrint { dot_size, angle, cyan, magenta, yellow, black } => {
             json!({"dotSize": dot_size, "angle": angle, "cyan": cyan, "magenta": magenta, "yellow": yellow, "black": black})
+        }
+        Adjustment::ChromaticAberration { strength, edge_sharpen, angle, corner_boost, dynamic_blur } => {
+            json!({
+                "strength": strength, "edgeSharpen": edge_sharpen, "angle": angle,
+                "cornerBoost": corner_boost, "dynamicBlur": dynamic_blur,
+            })
         }
         Adjustment::LineArt { intensity, sharpness, thickness, shadows, midtones, highlights, color, blend } => {
             let name = match blend {

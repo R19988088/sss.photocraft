@@ -181,6 +181,12 @@ impl<'a> Ctx<'a> {
             let extrapolate = adjust::float_tone_extrapolates(adj, Some(self.depth), self.mode);
             adjust::apply_tone(buf, *space, luts.get_or_init(|| adjust::tone_luts_depth(adj, Some(self.depth))), identity, extrapolate);
         } else {
+            if let photocraft_doc::Adjustment::ChromaticAberration { .. } = adj {
+                // The rim distance is measured on the canvas, never on this band or tile.
+                let params = adjust::chromatic_aberration_params(adj);
+                adjust::chromatic_aberration_apply_in_canvas(buf, &params, self.canvas);
+                return;
+            }
             if let photocraft_doc::Adjustment::LineArt { thickness, .. } = adj {
                 let field = self.line_field.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let shared = field.as_ref().and_then(|(t, f)| (*t == *thickness).then_some(&**f));

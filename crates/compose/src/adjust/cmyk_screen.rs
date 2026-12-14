@@ -70,14 +70,19 @@ pub fn apply(buf: &mut Buffer, dot_size: f32, angle: f32, strengths: [f32; 4]) {
         let m = dot(pos.0 - 0.25, pos.1 + 0.3, angle + 75.0, cell_size, cmy_only[1]);
         let y_ink = dot(pos.0 + 0.15, pos.1 + 0.18, angle, cell_size, cmy_only[2]);
         let black = dot(pos.0, pos.1, angle + 45.0, cell_size * 0.86, k);
+        // Each ink absorbs its own channel (cyan the red, magenta the green, yellow the blue) and
+        // the black plate absorbs all three, exactly as `webApplyCMYKScreenPrint` multiplies its
+        // `inked` vector. Folding the four plates into one scalar would turn every saturated
+        // colour near-black, because the three screens would each dim all three channels.
         let inked = [
             (1.0 - c * 0.92).clamp(0.0, 1.0),
             (1.0 - m * 0.90).clamp(0.0, 1.0),
             (1.0 - y_ink * 0.86).clamp(0.0, 1.0),
         ];
-        let paper = inked[0] * inked[1] * inked[2] * (1.0 - black * 0.94);
+        let black_k = (1.0 - black * 0.94).clamp(0.0, 1.0);
         for channel in 0..3 {
-            p[channel] = (rgb[channel] + (paper - rgb[channel]) * 0.86).clamp(0.0, 1.0);
+            let ink = inked[channel] * black_k;
+            p[channel] = (rgb[channel] + (ink - rgb[channel]) * 0.86).clamp(0.0, 1.0);
         }
     }
 }

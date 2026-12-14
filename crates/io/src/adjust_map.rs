@@ -709,7 +709,8 @@ pub fn write(adj: &Adjustment) -> Vec<([u8; 4], Vec<u8>)> {
         // C3's CMYK screen print and line art: no PSD layer type either, so the layer keeps its
         // pixels and settings without an adjustment block.
         | Adjustment::CmykScreenPrint { .. }
-        | Adjustment::LineArt { .. } => {}
+        | Adjustment::LineArt { .. }
+        | Adjustment::ChromaticAberration { .. } => {}
         Adjustment::Unsupported { psd_key, raw } => {
             let k = psd_key.as_bytes();
             if k.len() == 4 {

@@ -786,8 +786,13 @@ impl<'a> Planner<'a> {
         if let Adjustment::GradientMap { stops, .. } = adj {
             check_gradient_stops(stops)?;
         }
-        // Line art reads its neighbours, which its own pass (`fs_adjust_near`) samples from A.
-        let kernel = if matches!(adj, Adjustment::LineArt { .. }) { Kernel::AdjustNear } else { Kernel::Adjust };
+        // Line art and 色散 read their neighbours, which their own pass (`fs_adjust_near`) samples
+        // from A.
+        let kernel = if matches!(adj, Adjustment::LineArt { .. } | Adjustment::ChromaticAberration { .. }) {
+            Kernel::AdjustNear
+        } else {
+            Kernel::Adjust
+        };
         let mut p = Pass::new(kernel, 0);
         p.a = Some(src);
         let (kind, params, lut) = adjustment_program(adj, self.cx.transfer, self.cx.depth, self.cx.mode);

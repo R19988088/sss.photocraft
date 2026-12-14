@@ -11,12 +11,14 @@ use photocraft_doc::adjust::{CurvePoint, HueRange, LevelsChannel, ToneSpace, lut
 use crate::Buffer;
 
 mod channels;
+mod chromatic_aberration;
 mod cmyk_screen;
 mod color;
 mod halftone;
 mod line_art;
 mod tone;
 
+pub use chromatic_aberration::Params as ChromaticAberrationParams;
 pub use cmyk_screen::apply as cmyk_screen_print;
 pub use halftone::{HALFTONE_WHITE_MIN, HalftoneScreen, cell_noise};
 pub use line_art::{
@@ -40,6 +42,25 @@ pub fn line_art_params(adj: &Adjustment) -> Option<LineArtParams> {
         }),
         _ => None,
     }
+}
+
+/// 色散's parameters, when `adj` is a chromatic aberration adjustment.
+pub fn chromatic_aberration_params(adj: &Adjustment) -> ChromaticAberrationParams {
+    match adj {
+        Adjustment::ChromaticAberration { strength, edge_sharpen, angle, corner_boost, dynamic_blur } => ChromaticAberrationParams {
+            strength: *strength,
+            edge_sharpen: *edge_sharpen,
+            angle: *angle,
+            corner_boost: *corner_boost,
+            dynamic_blur: *dynamic_blur,
+        },
+        _ => ChromaticAberrationParams::defaults(),
+    }
+}
+
+/// 色散 applied to a band or tile of `buf`, measuring its rim on the document `canvas`.
+pub fn chromatic_aberration_apply_in_canvas(buf: &mut Buffer, params: &ChromaticAberrationParams, canvas: photocraft_geom::Rect) {
+    chromatic_aberration::apply_in_canvas(buf, params, canvas);
 }
 
 #[cfg(test)]
@@ -320,6 +341,19 @@ fn apply_depth_mode(adj: &Adjustment, buf: &mut Buffer, transfer: Transfer, dept
         Adjustment::CmykScreenPrint { dot_size, angle, cyan, magenta, yellow, black } => {
             // C3's four-ink screen print, ink by ink (see `cmyk_screen`).
             cmyk_screen::apply(buf, *dot_size, *angle, [*cyan, *magenta, *yellow, *black]);
+        }
+        Adjustment::ChromaticAberration { strength, edge_sharpen, angle, corner_boost, dynamic_blur } => {
+            // C3's 色散: red and blue split apart, green stays (see `chromatic_aberration`).
+            chromatic_aberration::apply(
+                buf,
+                &chromatic_aberration::Params {
+                    strength: *strength,
+                    edge_sharpen: *edge_sharpen,
+                    angle: *angle,
+                    corner_boost: *corner_boost,
+                    dynamic_blur: *dynamic_blur,
+                },
+            );
         }
         Adjustment::LineArt { .. } => {
             // C3's edge-grown ink lines (see `line_art`); it reads the artwork below as its source.

@@ -1266,6 +1266,11 @@ fn build() -> Vec<CommandSpec> {
             r##"{"dotSize":2..96=82,"angle":-180..180=15,"cyan":-100..100=0,"magenta":-100..100=0,"yellow":-100..100=0,"black":-100..100=0} (C3's four-plate screen print: dotSize = the dot period in pixels, angle = the shared screen angle (the plates sit at +15/+75/0 and the black at +45), cyan…black = how much ink each plate lays down (0 prints the artwork's own ink, negative thins it)"##,
         ),
         (
+            "chromaticAberration",
+            "色散…",
+            r##"{"strength":0..100=35,"edgeSharpen":0..100=40,"angle":-180..180=0,"cornerBoost":0..500=0,"dynamicBlur":0..100=0} (C3's 色散: red and blue ride apart along the angle, strength = how far apart in percent (12 px at 100 %), edgeSharpen = how much harder edges push them apart, cornerBoost = how much the canvas rim does (500 = 5.25x), dynamicBlur = a blur along the same axis, strongest in the highlights)"##,
+        ),
+        (
             "lineArt",
             "Line Art…",
             r##"{"intensity":0..300=100,"sharpness":0..100=100,"thickness":0.1..30=13,"shadows":0..100=24,"midtones":0..100=32,"highlights":0..100=90,"color":"#rrggbb"="#000000","blend":"normal|multiply|screen|overlay"="multiply"} (C3's 线条强化: ink grown along the edges of the layers below, intensity and thickness size it, sharpness narrows the edge it accepts, shadows/midtones/highlights are the tone zones it may touch, blend = how the ink meets the artwork)"##,

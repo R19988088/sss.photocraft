@@ -316,6 +316,13 @@ pub fn adjustment_program(adj: &Adjustment, transfer: Transfer, depth: photocraf
             p[1] = [*yellow, *black, 0.0, 0.0];
             (27, p, None)
         }
+        Adjustment::ChromaticAberration { strength, edge_sharpen, angle, corner_boost, dynamic_blur } => {
+            // C3's 色散, drawn by `fs_adjust_near` (it reads its neighbours; the planner fills
+            // `p3` with the canvas rect and `fs_adjust_near`'s sampler clamps to it).
+            p[0] = [strength.clamp(0.0, 100.0), edge_sharpen.clamp(0.0, 100.0), *angle, corner_boost.clamp(0.0, 500.0)];
+            p[1] = [dynamic_blur.clamp(0.0, 100.0), 0.0, 0.0, 0.0];
+            (30, p, None)
+        }
         Adjustment::LineArt { intensity, sharpness, thickness, shadows, midtones, highlights, color, blend } => {
             // C3's line art, drawn by `fs_adjust_near` (it samples the artwork's neighbours; the
             // planner fills `p3` with the artwork rect it clamps those reads to). Thickness keeps

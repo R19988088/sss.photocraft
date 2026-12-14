@@ -24,6 +24,7 @@ use crate::tone::{self, HistSource, Histograms};
 use crate::widgets::{self, hue_color};
 
 mod basic;
+mod chromatic_aberration;
 mod cmyk_screen;
 mod curves;
 mod gradient_map;
@@ -58,7 +59,7 @@ use selective_color::selective_color;
 pub use session::{layer_editor, layer_mem, properties_coalesce, properties_reset, session_start};
 
 /// Kinds edited here (Color Lookup has its own editor in `adjust_ui`; Invert has none).
-pub const KINDS: [&str; 17] = [
+pub const KINDS: [&str; 18] = [
     "brightnessContrast",
     "levels",
     "curves",
@@ -77,6 +78,8 @@ pub const KINDS: [&str; 17] = [
     // C3's separate CMYK layer and its 线条强化.
     "cmykScreenPrint",
     "lineArt",
+    // C3's 色散.
+    "chromaticAberration",
 ];
 
 pub fn has_editor(kind: &str) -> bool {
@@ -183,6 +186,7 @@ pub fn editor(ui: &mut egui::Ui, kind: &str, v: &mut Value, cx: &EditorCx) -> Ed
         "halftone" => halftone::halftone(ui, v, cx),
         "cmykScreenPrint" => cmyk_screen::cmyk_screen(ui, v, cx),
         "lineArt" => line_art::line_art(ui, v, cx),
+        "chromaticAberration" => chromatic_aberration::chromatic_aberration(ui, v, cx),
         _ => Edit::default(),
     }
 }

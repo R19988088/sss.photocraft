@@ -97,7 +97,8 @@ pub fn sssp_only(l: &Layer) -> bool {
         // C3's CMYK screen print and line art: no PSD layer type for either (PSD keeps its pixels
         // only), so they survive in an SSSP project too.
         | LayerContent::Adjustment(Adjustment::CmykScreenPrint { .. })
-        | LayerContent::Adjustment(Adjustment::LineArt { .. }) => true,
+        | LayerContent::Adjustment(Adjustment::LineArt { .. })
+        | LayerContent::Adjustment(Adjustment::ChromaticAberration { .. }) => true,
         // An adjustment imported from an `.sssp` project that nothing here evaluates: its key is a
         // C3 kind name (`gradientFault`, `screenPrint`), where a PSD adjustment keeps its 4 byte
         // key. Those too survive only in an SSSP project.

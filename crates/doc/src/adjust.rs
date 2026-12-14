@@ -458,6 +458,23 @@ pub enum Adjustment {
         #[serde(default)]
         blend: LineArtBlend,
     },
+    /// C3's 色散 (`chromaticAberration`): the red and blue channels ride apart along one axis,
+    /// pushed further by hard edges and by the canvas rim, with an optional directional blur that
+    /// bites hardest in the highlights. C3 evaluates `webApplyChromaticAberration`; this build
+    /// evaluates the same formula in `photocraft_compose::adjust::chromatic_aberration` and in the
+    /// shader's own case. PSD has no such layer.
+    ChromaticAberration {
+        /// Offset strength in percent (0..=100): the base offset is 12 × strength/100 pixels.
+        strength: f32,
+        /// Edge emphasis in percent (0..=100): harder edges push the offset further apart.
+        edge_sharpen: f32,
+        /// Direction of the split in degrees (C3's `angle`).
+        angle: f32,
+        /// Corner boost (0..=500): the canvas rim reaches up to 5.25× the base offset.
+        corner_boost: f32,
+        /// Directional blur in percent (0..=100), stronger in the highlights.
+        dynamic_blur: f32,
+    },
     /// A PSD adjustment we can't evaluate yet; preserved raw for round-trip, shared between
     /// document snapshots (#4535).
     Unsupported {
@@ -488,6 +505,7 @@ impl Adjustment {
             Adjustment::Halftone { .. } => "Halftone",
             Adjustment::CmykScreenPrint { .. } => "CMYK Screen Print",
             Adjustment::LineArt { .. } => "Line Art",
+            Adjustment::ChromaticAberration { .. } => "Chromatic Aberration",
             Adjustment::Unsupported { .. } => "Adjustment",
         }
     }
