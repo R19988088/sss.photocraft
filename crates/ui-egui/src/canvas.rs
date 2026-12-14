@@ -2285,7 +2285,14 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     // the elasticity, applied to every pen sample before the brush sees it. The curve is the pen
     // page's own (`tools.pressureCurve`) and travels inside the response, so the dead zone's start
     // and the curve always meet in the same mapping.
-    let tablet_response = app.session.prefs().tools.tablet_pressure.clamped();
+    //
+    // The whole response hangs behind Tablet optimization, which is off by default: with it off
+    // the dead zone, the calibration, the elasticity and stroke stability must not touch the pen
+    // at all — the chain stays the plain one (the pen's own reading, shaped only by the pressure
+    // curve in `Stylus::sample`). Only turning the optimization on hands the pen to the response.
+    let mut tablet_response = app.session.prefs().tools.tablet_pressure.clamped();
+    tablet_response.pressure_curve = photocraft_paint::ResponseCurve::new(&app.session.prefs().tools.pressure_curve);
+    tablet_response.enabled &= app.stylus.optimized;
     app.stylus.set_tablet_response(tablet_response);
     // The frame's clock before the pen samples are read: a sample's arrival time is aligned to it
     // (see `Stylus::update`), and this frame's moves spread between the last point and it.
