@@ -219,9 +219,6 @@ fn set_tool_mode(app: &mut PhotocraftApp, mode: Option<BlendMode>) {
     {
         brush.insert("mode".into(), m);
     }
-    if app.session.tools.brush.behind {
-        brush.insert("behind".into(), json!(false));
-    }
     if !brush.is_empty() {
         let _ = app.run("tools.setBrush", json!({ "brush": brush }));
     }

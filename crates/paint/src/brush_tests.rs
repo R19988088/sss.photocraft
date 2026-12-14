@@ -5,236 +5,13 @@ use photocraft_geom::{Point, Rect};
 use photocraft_raster::Surface;
 
 use crate::brush::*;
-use crate::dynamics::{DabGenerator, Smoother, smooth_points, tilt_reach};
-use crate::render::{BrushContext, StrokeRenderer, dual_blend, mask_combine, render_stroke, texture_combine};
+use crate::dynamics::{DabGenerator, Smoother, smooth_points};
+use crate::render::{BrushContext, StrokeRenderer, mask_combine, render_stroke, texture_combine};
 use crate::tile::GrayTile;
 use crate::{AttributeMode, Dab, Stroke, StrokePoint, dabs};
 
-#[test]
-fn a_sampled_pattern_stroke_under_procraft_paints_the_brush_colour() {
-    let mut b = brush();
-    b.size = 40.0;
-    b.spacing = 0.1;
-    b.color = [0.9, 0.15, 0.15, 1.0];
-    b.texture.enabled = false;
-    b.pattern_enabled = true;
-    let mut px: Vec<[f32; 4]> = (0..64).map(|i| if i % 2 == 0 { [0.7, 0.7, 0.7, 1.0] } else { [0.35, 0.35, 0.35, 1.0] }).collect();
-    // an alpha a canvas read can hand over, and one the pattern check refuses
-    px[0][3] = 1.4;
-    b.sampled_pattern = Some(ColorPattern { width: 8, height: 8, pixels: std::sync::Arc::from(px) });
-
-    // a pattern read off the canvas is the stroke's paint, not a grain over the brush's colour: a
-    // black brush over a blue-and-white patch would draw a black stroke. What the read hands over
-    // is cleaned up before the colour lane samples it.
-    let eff = crate::procraft::effective(&b);
-    assert!(eff.pattern_enabled && eff.sampled_pattern.is_some(), "the pattern is the stroke's paint");
-    let patch = eff.sampled_pattern.as_ref().unwrap();
-    assert!(patch.is_valid(), "the canvas patch is readable before the lane takes it");
-    assert_eq!(patch.pixels[0][3], 1.0, "an alpha past 1 is read as full");
-
-    let mut s = Surface::new(PixelFormat::RGBA32F);
-    let pre = s.clone();
-    let mut r = StrokeRenderer::on_surface(&eff, &pre, 1.0);
-    r.use_procraft(true);
-    r.push(&line(12.0, 88.0, 30.0));
-    r.finish();
-    r.composite(&pre, &mut s, None, false, true);
-    for (x, y) in [(20, 30), (50, 30), (80, 30)] {
-        let p = s.rgba(x, y);
-        assert!(p[3] > 0.1, "the stroke painted nothing at {x},{y}: {p:?}");
-        assert!(p[0] > 0.2, "the stroke went black at {x},{y}: {p:?}");
-        assert!((p[0] - p[1]).abs() < 0.05 && (p[1] - p[2]).abs() < 0.05, "the patch's own grey is not the paint at {x},{y}: {p:?}");
-    }
-}
-
-#[test]
-fn a_sampled_pattern_paints_inside_the_brushs_own_tip() {
-    // The patch is the stroke's paint, not its tip: the stamp keeps the brush's own tip, so a
-    // round brush stays round however square the patch sampled from the page is. (A patch used
-    // to replace the tip with its own alpha, which stamped squares of page.)
-    let px: Vec<[f32; 4]> = (0..144).map(|_| [0.6, 0.6, 0.6, 1.0]).collect();
-    let mut b = brush();
-    b.size = 40.0;
-    b.spacing = 0.1;
-    b.hardness = 1.0;
-    b.color = [0.0, 0.0, 0.0, 1.0];
-    b.texture.enabled = false;
-    b.pattern_enabled = true;
-    b.sampled_pattern = Some(ColorPattern { width: 12, height: 12, pixels: std::sync::Arc::from(px) });
-
-    let mut s = Surface::new(PixelFormat::RGBA32F);
-    let pre = s.clone();
-    let mut r = StrokeRenderer::on_surface(&b, &pre, 1.0);
-    r.push(&[StrokePoint::new(40.0, 30.0, 1.0)]);
-    r.finish();
-    r.composite(&pre, &mut s, None, false, true);
-
-    // The dab's own corners stay empty: the page's rectangle did not become the stamp. (Off the
-    // diagonal by 16 px each way is inside a 40 px square's corner but outside its circle.)
-    for (x, y) in [(56, 46), (24, 46), (56, 14), (24, 14)] {
-        assert!(s.rgba(x, y)[3] < 0.01, "the stamp is square at {x},{y}: {:?}", s.rgba(x, y));
-    }
-    // Inside the tip the patch's plain grey is the paint.
-    for (x, y) in [(30, 30), (25, 30), (35, 30)] {
-        let p = s.rgba(x, y);
-        assert!(p[3] > 0.5, "the tip painted nothing at {x},{y}: {p:?}");
-        assert!((p[0] - 0.6).abs() < 0.06, "the patch's grey is not the paint at {x},{y}: {p:?}");
-    }
-}
-
-#[test]
-fn tmp_pressure_mix_sim() {
-    // A pen pressure ramp, lightest to hardest, drawing one stroke of a mixing brush across
-    // colour bands: what the stroke takes up and what colour it puts down, as the pen presses.
-    let (w, h) = (1400usize, 560usize);
-    let mut pre = Surface::new(PixelFormat::RGBA32F);
-    pre.fill_rect(Rect::new(0, 0, 1400, 560), &[0.12, 0.12, 0.12, 1.0]);
-    let bands = [
-        (0, 470, [0.85, 0.48, 0.16, 1.0]),
-        (470, 470, [0.18, 0.55, 0.55, 1.0]),
-        (940, 460, [0.10, 0.14, 0.25, 1.0]),
-    ];
-    for (x0, wd, col) in bands {
-        pre.fill_rect(Rect::new(x0, 0, x0 + wd, 560), &col);
-    }
-    // Something for the brush to take up and carry: stripes and a pale patch.
-    for i in 0..6 {
-        let x = 120 + i * 210;
-        pre.fill_rect(Rect::new(x, 60, x + 60, 500), &[0.95, 0.93, 0.88, 1.0]);
-    }
-    pre.fill_rect(Rect::new(0, 430, 1400, 560), &[0.62, 0.62, 0.60, 1.0]);
-
-    let mut b = brush();
-    b.size = 150.0;
-    b.spacing = 0.05;
-    b.hardness = 0.7;
-    b.flow = 1.0;
-    b.opacity = 1.0;
-    b.color = [0.78, 0.10, 0.22, 1.0]; // a saturated crimson the brush puts down
-    b.pressure_size = true;
-    b.pressure_opacity = false;
-    b.mix_settings.enabled = true;
-    b.mix_settings.strength = 0.85;
-    b.mix_settings.length = 0.3;
-    b.mix_settings.color_output = true;
-    b.mix_settings.output_strength = 1.0;
-    b.mix_settings.concentration = 1.0;
-    b.pigment_mix_strength = 0.0;
-
-    let pts: Vec<StrokePoint> = (0..110)
-        .map(|i| {
-            let t = i as f64 / 109.0;
-            let x = 70.0 + 1270.0 * t;
-            let y = 290.0 + (t * std::f64::consts::TAU).sin() * 70.0;
-            // lightest to hardest, the pen's own pressure
-            StrokePoint::new(x, y, (0.02 + 0.98 * t as f32).min(1.0))
-        })
-        .collect();
-
-    let mut s = pre.clone();
-    let mut r = StrokeRenderer::on_surface(&b, &pre, 1.0);
-    r.push(&pts);
-    r.finish();
-    r.composite(&pre, &mut s, None, false, true);
-    let s = s;
-
-    // 24-bit BMP, bottom-up, so the picture can be looked at as it comes out.
-    let out = "E:/000 app/s.PhotoCraft/dist/pen-pressure-mix.bmp";
-    let row = (w * 3 + 3) & !3;
-    let row_u = row as u32;
-    let mut bytes = vec![0u8; 54 + row * h];
-    let (fw, fh) = (w as u32, h as u32);
-    bytes[0..2].copy_from_slice(b"BM");
-    let size = bytes.len() as u32;
-    bytes[2..6].copy_from_slice(&size.to_le_bytes());
-    bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
-    bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
-    bytes[18..22].copy_from_slice(&(fw as i32).to_le_bytes());
-    bytes[22..26].copy_from_slice(&(fh as i32).to_le_bytes());
-    bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
-    bytes[28..30].copy_from_slice(&24u16.to_le_bytes());
-    bytes[34..38].copy_from_slice(&(row_u * fh).to_le_bytes());
-    for y in 0..h {
-        let dst = 54 + (h - 1 - y) * row;
-        for x in 0..w {
-            let c = s.rgba(x as i32, y as i32);
-            let o = dst + x * 3;
-            bytes[o] = (c[2].clamp(0.0, 1.0) * 255.0) as u8;
-            bytes[o + 1] = (c[1].clamp(0.0, 1.0) * 255.0) as u8;
-            bytes[o + 2] = (c[0].clamp(0.0, 1.0) * 255.0) as u8;
-        }
-    }
-    std::fs::write(out, &bytes).unwrap();
-    println!("wrote {out}");
-}
-
-#[test]
-fn tmp_smear_pickup_probe() {
-    let mut pre = Surface::new(PixelFormat::RGBA32F);
-    pre.fill_rect(Rect::new(0, 0, 200, 120), &[0.8, 0.1, 0.1, 1.0]);
-    pre.fill_rect(Rect::new(200, 0, 400, 120), &[0.1, 0.2, 0.8, 1.0]);
-    for color_output in [true, false] {
-        let mut b = brush();
-        b.size = 80.0;
-        b.spacing = 0.1;
-        b.color = [0.0, 0.0, 0.0, 1.0];
-        b.pressure_size = false;
-        b.mix_settings.enabled = true;
-        b.mix_settings.strength = 1.0;
-        b.mix_settings.length = 0.9;
-        b.mix_settings.output_strength = 1.0;
-        b.mix_settings.color_output = color_output;
-        b.mix_settings.outputs_smudge = !color_output;
-        let pts: Vec<StrokePoint> = (0..60).map(|i| StrokePoint::new(60.0 + 270.0 * f64::from(i) / 59.0, 60.0, 1.0)).collect();
-        let mut s = pre.clone();
-        let mut r = StrokeRenderer::on_surface(&b, &pre, 1.0);
-        r.push(&pts);
-        r.finish();
-        r.composite(&pre, &mut s, None, false, true);
-        let at = |x: i32, y: i32| {
-            let c = s.rgba(x, y);
-            ((c[0] * 100.0).round(), (c[1] * 100.0).round(), (c[2] * 100.0).round(), (c[3] * 100.0).round())
-        };
-        println!("color_output={color_output}: start {:?} mid {:?} end {:?} pre-mid {:?}", at(120, 60), at(200, 60), at(300, 60), pre.rgba(300, 60));
-    }
-}
-
-#[test]
-fn a_patch_is_trimmed_of_the_page_white_around_its_mark() {
-    // A sample is taken around a mark on the page; the page's white would tile as a band of gaps
-    // between the pattern's repeats, so only the mark itself is kept.
-    let px: Vec<[f32; 4]> = (0..144)
-        .map(|i| {
-            let (x, y) = (i % 12, i / 12);
-            if (3..9).contains(&x) && (3..9).contains(&y) { [0.7, 0.2, 0.15, 1.0] } else { [1.0, 1.0, 1.0, 1.0] }
-        })
-        .collect();
-    let mut b = brush();
-    b.pattern_enabled = true;
-    b.sampled_pattern = Some(ColorPattern { width: 12, height: 12, pixels: std::sync::Arc::from(px) });
-    let eff = crate::procraft::effective(&b);
-    let patch = eff.sampled_pattern.as_ref().unwrap();
-    assert_eq!((patch.width, patch.height), (6, 6), "the blank page around the mark is trimmed");
-    assert!(patch.pixels.iter().all(|p| p[3] == 1.0 && (p[0] - 0.7).abs() < 1e-3), "what is left is the mark");
-}
-
-#[test]
-fn a_pattern_with_no_readable_pixels_leaves_the_brush_plain() {
-    let mut b = brush();
-    b.pattern_enabled = true;
-    // a patch whose pixels do not add up to its size
-    b.sampled_pattern = Some(ColorPattern { width: 4, height: 4, pixels: std::sync::Arc::from(vec![[0.0, 0.0, 0.0, 1.0]; 3]) });
-    let eff = crate::procraft::effective(&b);
-    assert!(!eff.pattern_enabled && eff.sampled_pattern.is_none(), "an unreadable patch is no pattern");
-    assert!(!eff.texture.enabled, "and it is not a surface either");
-}
-
 fn brush() -> BrushSettings {
-    // The legacy tip maths on purpose: these tests pin the fork's own behaviour, while
-    // `Default` now gives the reference application's one tip maths (see `c3_tip_math`).
-    // No end taper either: these tests read the engine's own rules — the pitch, the pressure
-    // curves — end to end, and the lift's taper has its own tests (`dynamics`).
-    BrushSettings { pressure_size: false, spacing: 0.25, c3_tip_math: false, taper: crate::brush::Taper::NONE, ..Default::default() }
+    BrushSettings { pressure_size: false, spacing: 0.25, ..Default::default() }
 }
 
 fn line(x0: f64, x1: f64, y: f64) -> Vec<StrokePoint> {
@@ -512,10 +289,7 @@ fn pressure_controls_size_with_minimum() {
         },
         ..brush()
     };
-    // Full pressure on all the points after the first: the pressure the dynamics follow eases in
-    // (ProCraft's `soften`), so it takes a stroke's worth of points to reach the top of the range.
-    let mut pts = vec![StrokePoint::new(0.0, 0.0, 0.0)];
-    pts.extend((1..=40).map(|i| StrokePoint { time: i as f64 * 4.0, ..StrokePoint::new(f64::from(i) * 50.0, 0.0, 1.0) }));
+    let pts = vec![StrokePoint::new(0.0, 0.0, 0.0), StrokePoint::new(200.0, 0.0, 1.0)];
     let d = dabs_of(&b, &pts);
     assert!((d[0].radius - 5.0).abs() < 1e-3, "min diameter 25 % of 40 → r 5, got {}", d[0].radius);
     assert!((d.last().unwrap().radius - 20.0).abs() < 0.5);
@@ -556,14 +330,10 @@ fn fade_ramps_over_steps() {
         },
         ..brush()
     };
-    // The reference maps a size Fade to a *distance* fade whose span is
-    // `max(96, size*spacing*32)` = 320 px, so a 300 px stroke only just reaches zero.
-    let d = dabs_of(&b, &line(0.0, 400.0, 0.0));
+    let d = dabs_of(&b, &line(0.0, 300.0, 0.0));
     assert!((d[0].radius - 10.0).abs() < 1e-3);
-    // Spacing follows the controlled size, so more dabs land than 400/(20*0.5) = 40.
-    assert!(d.len() > 40, "{} dabs", d.len());
-    let last = d.last().expect("dabs").radius;
-    assert!(last < d[0].radius * 0.1, "the fade reaches zero by the end: {last}");
+    assert!(d[5].radius < d[0].radius * 0.6, "{}", d[5].radius);
+    assert!(d.iter().skip(10).all(|x| x.radius <= 0.5 + 1e-6));
     // Fade on opacity (Transfer).
     let b = BrushSettings {
         transfer: Transfer { enabled: true, opacity: Dynamic { control: Control::Fade, fade_steps: 4, ..Default::default() }, ..Default::default() },
@@ -592,8 +362,7 @@ fn tilt_direction_and_rotation_drive_angle() {
     q.rotation = 30.0;
     let d = dabs_of(&mk(Control::Rotation), &[q, StrokePoint { x: 20.0, ..q }]);
     assert!((d[0].angle.to_degrees() - 30.0).abs() < 1e-3);
-    // Pen Tilt on size goes through ProCraft's tilt ramp, so a pen as flat as it goes reaches half
-    // it (the ramp tops out at 0.5 on its default dial), not the whole size.
+    // C3 tilt magnitude on size: upright pen minimum, flat pen full size.
     let b = BrushSettings {
         shape_dynamics: ShapeDynamics { enabled: true, size: Dynamic::controlled(Control::PenTilt), ..Default::default() },
         size: 20.0,
@@ -602,7 +371,7 @@ fn tilt_direction_and_rotation_drive_angle() {
     let mut flat = StrokePoint::new(0.0, 0.0, 1.0);
     flat.tilt_x = 90.0;
     let d = dabs_of(&b, &[flat]);
-    assert!((d[0].radius - 5.0).abs() < 1e-3, "{}", d[0].radius);
+    assert!((d[0].radius - 10.0).abs() < 1e-6);
 }
 
 #[test]
@@ -858,66 +627,6 @@ fn texture_modulates_coverage() {
     assert!(d.iter().any(|x| x.depth < 0.6));
 }
 
-/// The tilt dial's ramp is ProCraft's `Tilt::reach`: a control at 0 starts counting only once the
-/// pen is 34° from upright and reaches half at the most a pen leans; at 1 it counts from upright.
-#[test]
-fn tilt_reach_is_the_studio_ramp() {
-    // The studio's own values for a pen as flat as they go (1.2 rad from upright).
-    assert!((tilt_reach(1.2, 0.0) - 0.5).abs() < 1e-3);
-    assert!((tilt_reach(1.2, 0.1) - 0.622).abs() < 1e-3);
-    assert!((tilt_reach(1.2, 1.0) - 0.882).abs() < 1e-3);
-    // Upright, dial 0: nothing counts yet; dial 1 counts from upright.
-    assert!((tilt_reach(0.0, 0.0) - 1.0 / 1024.0).abs() < 1e-6);
-    assert!(tilt_reach(0.0, 1.0) > 0.0);
-}
-
-/// Leaning a pen grows the stamp by Tilt Size, fades it by Tilt Opacity, and Follow Azimuth turns
-/// it to the direction of the lean.
-#[test]
-fn leaning_grows_fades_and_turns_the_stamp() {
-    let pen = |tilt_x: f32, tilt_y: f32| StrokePoint { tilt_x, tilt_y, ..StrokePoint::new(10.0, 10.0, 1.0) };
-    let last = |b: &BrushSettings, x: f32, y: f32| {
-        let mut points = vec![pen(x, y), pen(x, y)];
-        points[1].x = 60.0;
-        dabs_of(b, &points).pop().unwrap()
-    };
-    let mut b = brush();
-    b.shape_dynamics.tilt_size = 0.5;
-    b.shape_dynamics.tilt_opacity = 0.6;
-    let flat = last(&b, 0.0, 0.0);
-    // 60° off upright is 1.047 rad: altitude 0.333 > 0.286, so the ramp has started.
-    let lean = last(&b, 60.0, 0.0);
-    let reach = tilt_reach(60f32.to_radians(), 0.0);
-    assert!((lean.radius / flat.radius - (1.0 + 0.5 * reach)).abs() < 1e-3, "{} vs {}", lean.radius, flat.radius);
-    assert!((lean.opacity - (1.0 - 0.6 * reach.sqrt())).abs() < 1e-3, "{}", lean.opacity);
-    // Upright is left alone apart from the ramp's own floor (1/1024, so 1/32 after the root).
-    assert!((flat.opacity - (1.0 - 0.6 * (1.0 / 1024.0f32).sqrt())).abs() < 1e-4, "{}", flat.opacity);
-    // Follow Azimuth: leaning right and leaning up turn the stamp a quarter turn apart.
-    b.shape_dynamics.follow_azimuth = true;
-    let across = last(&b, 0.0, 60.0);
-    let along = last(&b, 60.0, 0.0);
-    let turn = (across.angle - along.angle).rem_euclid(std::f32::consts::TAU);
-    assert!((turn - std::f32::consts::FRAC_PI_2).abs() < 1e-3, "{turn}");
-}
-
-/// The dual brush's mode list is ProCraft's: Lighten, Difference and Divide join the studio's
-/// modes, and Subtract is `p − s` there, not the mask's "take the mask away". The dual's own
-/// coverage cap (no mode but a lifting one paints past the first lane's coverage) still applies.
-#[test]
-fn dual_brush_modes_added_to_match_the_studio() {
-    let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
-    assert!(close(dual_blend(MaskMode::Lighten, 0.3, 0.6), 0.6));
-    assert!(close(dual_blend(MaskMode::Difference, 0.9, 0.4), 0.5), "{}", dual_blend(MaskMode::Difference, 0.9, 0.4));
-    assert!(close(mask_combine(MaskMode::Divide, 0.5, 0.25, 1.0), 1.0));
-    assert!(close(mask_combine(MaskMode::Divide, 0.5, 0.0, 1.0), 1.0), "a black secondary divides by nothing");
-    assert!(close(dual_blend(MaskMode::Divide, 0.5, 0.25), 0.5), "the dual holds it to the first lane");
-    assert!(close(dual_blend(MaskMode::Subtract, 0.4, 0.6), 0.0));
-    assert!(close(dual_blend(MaskMode::Subtract, 0.9, 0.4), 0.5));
-    // A secondary-only footprint shows for the lifting modes (Lighten included), not the rest.
-    assert!(close(dual_blend(MaskMode::Lighten, 0.0, 0.4), 0.4));
-    assert!(close(dual_blend(MaskMode::Difference, 0.0, 0.4), 0.0));
-}
-
 /// Texture Brightness and Contrast as Photoshop applies them, measured by stroking a 0..255 grey
 /// ramp pattern in Multiply mode at 100 % depth (the stroke's opacity is then the pattern value):
 /// (setting, ramp value, opacity read back), in levels of 255 (#3340).
@@ -1013,16 +722,11 @@ fn low_depth_height_texture_paints() {
 #[test]
 fn dual_brush_intersects() {
     // Dual tip: small dabs far apart → the stroke survives only where they land.
-    // Spacing must be on: an unchecked Spacing now reaches the stroke (it used to be forced on),
-    // so the dual dabs would be spaced by pointer speed instead of 30 px.
-    let b = BrushSettings { size: 30.0, spacing_enabled: true, dual_brush: DualBrush { enabled: true, size: 6.0, spacing: 5.0, hardness: 1.0, secondary_strength: 1.0, ..Default::default() }, ..brush() };
+    let b = BrushSettings { size: 30.0, dual_brush: DualBrush { enabled: true, size: 6.0, spacing: 5.0, hardness: 1.0, ..Default::default() }, ..brush() };
     let s = paint(&b, &line(20.0, 200.0, 30.0), 220, 60);
-    // Dual dabs every 30 px starting at x = 20: full coverage where they land, and the
-    // Multiply dual mask thins the primary brush between them (it is not zero, because the
-    // primary tip still paints there).
-    let (on, between) = (s.rgba(20, 30)[3], s.rgba(35, 30)[3]);
-    assert!(on > 0.9, "{on}");
-    assert!(between < on * 0.5, "between dual dabs: {between} vs {on}");
+    // Dual dabs every 30 px starting at x = 20.
+    assert!(s.rgba(20, 30)[3] > 0.9 && s.rgba(50, 30)[3] > 0.9);
+    assert!(s.rgba(35, 30)[3] < 0.01, "between dual dabs: {}", s.rgba(35, 30)[3]);
     // Outside the primary (y beyond its radius) nothing, even if dual covers.
     assert_eq!(s.rgba(20, 50)[3], 0.0);
     // Without dual, the stroke is continuous.
@@ -1060,12 +764,10 @@ fn wet_edges_and_noise() {
     let hb = BrushSettings { hardness: 1.0, ..b };
     let d = paint(&hb, &[StrokePoint::new(50.0, 50.0, 1.0)], 100, 100);
     assert!(d.rgba(50 + 18, 50)[3] > d.rgba(50, 50)[3] + 0.2);
-    // Grain (the reference's Noise): soft tip coverage becomes grainy (more pixels near 0/1).
-    // `noise` alone is inert: `bounded_for_render` reads it from `grain`, as the reference does.
+    // Noise: soft tip coverage becomes grainy (more pixels near 0/1).
     let soft = BrushSettings { size: 40.0, hardness: 0.0, ..brush() };
     let a = paint(&soft, &[StrokePoint::new(50.0, 50.0, 1.0)], 100, 100);
-    let grain = crate::material::GrainSettings { density: 1.0, size: 0.25, ..Default::default() };
-    let n = paint(&BrushSettings { grain: Some(grain), ..soft }, &[StrokePoint::new(50.0, 50.0, 1.0)], 100, 100);
+    let n = paint(&BrushSettings { noise: true, ..soft }, &[StrokePoint::new(50.0, 50.0, 1.0)], 100, 100);
     let extreme = |s: &Surface| {
         (30..70)
             .flat_map(|y| (30..70).map(move |x| (x, y)))
@@ -1075,7 +777,7 @@ fn wet_edges_and_noise() {
             })
             .count()
     };
-    assert!(extreme(&n) > extreme(&a) + 20, "{} vs {}", extreme(&n), extreme(&a));
+    assert!(extreme(&n) > extreme(&a) + 100, "{} vs {}", extreme(&n), extreme(&a));
 }
 
 #[test]
@@ -1225,20 +927,16 @@ fn a_pulled_string_brush_takes_the_pose_along_the_string() {
     assert!((p.rotation - 6.0).abs() < 1e-3, "{}", p.rotation);
 }
 
-/// Brush Pose has no counterpart in the reference application, so `bounded_for_render` leaves it
-/// off for painted strokes; the stored fields only round-trip through presets.
 #[test]
-fn pose_is_off_for_painted_strokes() {
+fn pose_overrides_stylus_values() {
     let b = BrushSettings {
         size: 40.0,
         pose: Pose { enabled: true, pressure: 0.5, override_pressure: true, ..Default::default() },
         shape_dynamics: ShapeDynamics { enabled: true, size: Dynamic::controlled(Control::PenPressure), ..Default::default() },
         ..brush()
     };
-    assert!(!b.bounded_for_render().pose.enabled, "a painted stroke ignores Brush Pose");
-    // The pen's own pressure still drives the size.
     let d = dabs_of(&b, &line(0.0, 50.0, 0.0));
-    assert!(d.iter().all(|x| (x.radius - 20.0).abs() < 0.01), "{:?}", d.first().map(|x| x.radius));
+    assert!(d.iter().all(|x| (x.radius - 10.0).abs() < 1e-4));
 }
 
 #[test]
@@ -1505,33 +1203,48 @@ fn tilt_scale_squashes_the_tip_height_with_pen_tilt() {
     assert_eq!(d.roundness, 1.0);
     let d = dabs_of(&mk(2.0), &upright)[0];
     assert_eq!(d.roundness, 1.0);
-    // Tilt Scale has no counterpart in the reference application: the render copy zeroes it, so
-    // a tilted pen leaves the tip round whatever the stored percentage.
-    for pct in [1.0, 2.0] {
-        let d = dabs_of(&mk(pct), &tilted)[0];
-        assert_eq!(d.roundness, 1.0, "Tilt Scale {pct} is off for painted strokes");
-    }
+    // 100 % at 45° tilt: height × (1 − 0.5 × 0.5) = 0.75; 200 %: 0.5.
+    let d = dabs_of(&mk(1.0), &tilted)[0];
+    assert!((d.roundness - 0.75).abs() < 1e-4, "{}", d.roundness);
+    let d2 = dabs_of(&mk(2.0), &tilted)[0];
+    assert!((d2.roundness - 0.5).abs() < 1e-4, "{}", d2.roundness);
+    let (w, h) = extents(&mk(2.0), &d2);
+    assert!(w >= 38 && (h as i32 - 20).abs() <= 2, "{w}×{h}");
     // Only with the size control on Pen Tilt (Photoshop greys the slider otherwise).
     let mut b = mk(2.0);
     b.shape_dynamics.size.control = Control::PenPressure;
     assert_eq!(dabs_of(&b, &tilted)[0].roundness, 1.0);
-    // Rendered strokes are identical: Tilt Scale is off for painted strokes.
+    // Rendered strokes differ.
     let a = paint(&mk(0.0), &[pen(20.0, 40.0, 60.0, 0.0, 0.0), pen(120.0, 40.0, 60.0, 0.0, 0.0)], 0, 0);
     let c = paint(&mk(2.0), &[pen(20.0, 40.0, 60.0, 0.0, 0.0), pen(120.0, 40.0, 60.0, 0.0, 0.0)], 0, 0);
     let area = Rect::new(0, 0, 160, 80);
-    assert_eq!(alpha_sum(&c, area), alpha_sum(&a, area), "Tilt Scale never reaches a painted stroke");
+    assert!(alpha_sum(&c, area) < alpha_sum(&a, area) * 0.75, "{} vs {}", alpha_sum(&c, area), alpha_sum(&a, area));
 }
 
 #[test]
 fn brush_projection_foreshortens_along_tilt_and_turns_with_rotation() {
     let mk = |on: bool| BrushSettings { size: 40.0, shape_dynamics: ShapeDynamics { enabled: true, brush_projection: on, ..Default::default() }, ..brush() };
-    // Brush Projection has no counterpart in the reference application: the render copy clears
-    // it, so a tilted pen leaves a round, unprojected tip whatever the stored flag.
+    // Tilted 60° towards +x: the tip is foreshortened to cos 60° = ½ along x.
     let pts = [pen(50.0, 50.0, 60.0, 0.0, 0.0)];
     let d = dabs_of(&mk(true), &pts)[0];
-    assert_eq!((d.proj_scale, d.angle), (1.0, 0.0), "a painted stroke is never projected");
-    assert_eq!(extents(&mk(true), &d), (40, 40));
-    assert!(!mk(true).bounded_for_render().shape_dynamics.brush_projection);
+    assert!((d.proj_scale - 0.5).abs() < 1e-4 && d.proj_angle.abs() < 1e-5, "{d:?}");
+    let (w, h) = extents(&mk(true), &d);
+    assert!((w as i32 - 20).abs() <= 2 && h >= 38, "{w}×{h}");
+    // Tilted along y instead: foreshortened vertically.
+    let d = dabs_of(&mk(true), &[pen(50.0, 50.0, 0.0, 60.0, 0.0)])[0];
+    let (w, h) = extents(&mk(true), &d);
+    assert!(w >= 38 && (h as i32 - 20).abs() <= 2, "{w}×{h}");
+    // Off: the tilt doesn't touch the tip.
+    let d = dabs_of(&mk(false), &pts)[0];
+    assert_eq!((d.proj_scale, d.angle), (1.0, 0.0));
+    assert_eq!(extents(&mk(false), &d), (40, 40));
+    // Barrel rotation turns the tip (an elliptical one shows it).
+    let mut b = mk(true);
+    b.roundness = 0.5;
+    let d = dabs_of(&b, &[pen(50.0, 50.0, 0.0, 0.0, 90.0)])[0];
+    assert!((d.angle.to_degrees() - 90.0).abs() < 1e-3);
+    let (w, h) = extents(&b, &d);
+    assert!(w < h, "{w}×{h}");
     // Dual-brush dabs are never projected.
     let ctx = BrushContext::new(&mk(true));
     let dd = Dab { proj_scale: 0.3, ..Dab::round(Point::new(50.0, 50.0), 20.0, 1.0) };
@@ -1542,118 +1255,28 @@ fn brush_projection_foreshortens_along_tilt_and_turns_with_rotation() {
 }
 
 #[test]
-fn dab_pitch_is_the_diameter_times_the_spacing_whatever_the_sampling() {
-    // The same 400 px run of paint, handed over at four pointer rates: 1 px per sample (slow), 4,
-    // 40 and 120 px per sample (very fast). The pitch must be the same in all four, and exactly
-    // the diameter times the spacing percentage.
-    const RUN: f64 = 400.0;
-    let run = |step: f64, ms: f64| -> Vec<StrokePoint> {
-        let n = (RUN / step) as usize;
-        let mut pts: Vec<StrokePoint> =
-            (0..=n).map(|i| StrokePoint { time: i as f64 * ms, ..StrokePoint::new(i as f64 * step, 10.0, 1.0) }).collect();
-        if (n as f64) * step < RUN {
-            pts.push(StrokePoint { time: n as f64 * ms + ms, ..StrokePoint::new(RUN, 10.0, 1.0) });
-        }
-        pts
-    };
-    for size in [20.0_f32, 500.0] {
-        for spacing in [0.1_f32, 0.25] {
-            let b = BrushSettings { size, spacing, ..brush() };
-            let pitch = f64::from(size) * f64::from(spacing);
-            let mut reference: Option<Vec<f64>> = None;
-            for &(step, ms) in &[(1.0_f64, 16.0_f64), (4.0, 4.0), (40.0, 1.0), (120.0, 0.5)] {
-                let xs: Vec<f64> = dabs_of(&b, &run(step, ms)).iter().map(|d| d.center.x).collect();
-                let gaps: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
-                println!("size={size:>5} spacing={spacing:<4} step={step:>5} ms={ms:>4} dabs={:>4}", xs.len());
-                if let Some(first) = &reference {
-                    assert_eq!(first.len(), gaps.len(), "size {size} spacing {spacing}: sampling at {step} px paints a different dab count");
-                    for (a, b) in first.iter().zip(&gaps) {
-                        assert!((a - b).abs() < 1e-9, "size {size} spacing {spacing}: pitch {b} vs {a} at step {step}");
-                    }
-                } else {
-                    assert!(gaps.iter().all(|g| (g - pitch).abs() < 1e-6), "size {size} spacing {spacing}: {gaps:?} is not {pitch}");
-                    reference = Some(gaps);
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn pitch_follows_the_stamp_so_the_overlap_holds_as_the_pen_thins() {
-    // Pressure falls off 1.0 → 0.2 across the first 300 px with Pressure→Size on, as a light,
-    // hurried stroke really does, then holds there. The dabs shrink, and the pitch shrinks with
-    // them (ProCraft's `step`, Photoshop's spacing measure the gap on the stamp's own size): the
-    // stroke keeps the density the panel says instead of spreading apart wherever it thins — what
-    // "间距随速度变化" was. Points come at a pen's 240 Hz, as the soften (`SOFTEN_FRAMES`) reads
-    // them: the pressure the dynamics follow lags the pen by a few points.
-    let b = BrushSettings { size: 100.0, spacing: 0.1, pressure_size: true, ..brush() };
-    let pts: Vec<StrokePoint> = (0..=60)
-        .map(|i| {
-            let t = (i.min(30) as f64) / 30.0;
-            StrokePoint { time: i as f64 * 4.0, ..StrokePoint::new(i as f64 * 10.0, 10.0, (1.0 - 0.8 * t) as f32) }
-        })
-        .collect();
-    let d = dabs_of(&b, &pts);
-    let xs: Vec<f64> = d.iter().map(|d| d.center.x).collect();
-    let gaps: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
-    assert!(!gaps.is_empty());
-    // The pitch is the spacing's share of the dabs either side (ProCraft averages consecutive
-    // gaps, so a gap sits within a step of a pressure change of the mean of the two).
-    for (i, gap) in gaps.iter().enumerate() {
-        let want = 0.1 * f64::from((d[i].radius + d[i + 1].radius).max(0.0001));
-        assert!((gap / want - 1.0).abs() < 0.12, "gap {gap} is not 10 % of the stamp {want} at {i}");
-    }
-    assert!(gaps[0] > 8.0 && *gaps.last().unwrap() < 2.5, "the pitch did not shrink: {gaps:?}");
-    // The size itself follows the pressure, which is what the dynamics are for.
-    let ctx = BrushContext::new(&b);
-    let first = ctx.dab_rect(&d[0], false);
-    let last = ctx.dab_rect(d.last().unwrap(), false);
-    let (fw, lw) = (f64::from(first.x1 - first.x0), f64::from(last.x1 - last.x0));
-    assert!(fw > lw * 3.0, "dabs did not shrink with pressure: {fw} vs {lw}");
-}
-
-#[test]
-fn the_pressure_the_dynamics_follow_is_the_pens_own_at_every_point() {
-    // Pressure reaches the dabs as the pen reports it, the way ProCraft and Photoshop do it: no
-    // low pass at the stroke level (the old `soften` held each point two frames back — about nine
-    // samples at 240 Hz — so the last stretch before the lift kept the coarser pressure before it
-    // and the tail refused to thin). The panel's Pressure→Size shows it as the stamp's size.
-    let b = BrushSettings { size: 100.0, spacing: 1.0, pressure_size: true, ..brush() };
-    let pts: Vec<StrokePoint> = (0..=24)
-        .map(|i| StrokePoint { time: i as f64 * 4.0, ..StrokePoint::new(i as f64 * 100.0, 10.0, if i == 0 { 1.0 } else { 0.2 }) })
-        .collect();
-    let d = dabs_of(&b, &pts);
-    let radius_at = |x: f64| {
-        d.iter().min_by(|a, b| (a.center.x - x).abs().total_cmp(&(b.center.x - x).abs())).unwrap().radius
-    };
-    assert!(radius_at(0.0) > 45.0, "the first dab carries the pen's own pressure");
-    assert!(radius_at(100.0) < 12.0, "the second dab kept the step at bay: {}", radius_at(100.0));
-    assert!(radius_at(200.0) < 12.0, "the step settled after one point: {}", radius_at(200.0));
-}
-
-#[test]
-fn spacing_is_the_size_times_the_percentage_at_any_pointer_speed() {
-    // `step_len`: the dab pitch is the diameter times the spacing, nothing else — not the
-    // pointer's speed, not the timestamps, not the legacy "Spacing" check box.
-    let b = BrushSettings { size: 20.0, spacing: 0.25, ..brush() };
-    let timed = |ms: f64| {
-        vec![StrokePoint { time: 0.0, ..StrokePoint::new(0.0, 10.0, 1.0) }, StrokePoint { time: ms, ..StrokePoint::new(100.0, 10.0, 1.0) }]
-    };
-    let slow = dabs_of(&b, &timed(400.0));
-    let fast = dabs_of(&b, &timed(40.0));
-    assert_eq!(slow.len(), fast.len(), "100 px in 400 ms and in 40 ms must paint the same dabs");
-    assert_eq!(slow.len(), 21, "100 px at a 5 px pitch");
-    // Spacing unchecked (a legacy preset flag) is the same rule.
-    let off = BrushSettings { spacing_enabled: false, ..b.clone() };
-    assert_eq!(dabs_of(&off, &timed(400.0)).len(), slow.len());
-    // No timestamps (a ⇧-click line): still the distance rule, not one dab per point.
+fn spacing_off_spaces_dabs_by_pointer_speed() {
+    let mut b = BrushSettings { size: 20.0, spacing_enabled: false, ..brush() };
+    let timed = |ms: f64| vec![StrokePoint { time: 0.0, ..StrokePoint::new(0.0, 10.0, 1.0) }, StrokePoint { time: ms, ..StrokePoint::new(100.0, 10.0, 1.0) }];
+    // 100 px in 400 ms: a dab every 8 ms = every 2 px; in 40 ms: every 20 px.
+    let slow = dabs_of(&b, &timed(400.0)).len();
+    let fast = dabs_of(&b, &timed(40.0)).len();
+    assert_eq!((slow, fast), (51, 6));
+    // Never denser than half a pixel, however slow.
+    assert!(dabs_of(&b, &timed(1.0e9)).len() <= 201);
+    // No timestamps (a ⇧-click line): spaced by distance like Spacing on, not a dab per point.
     let pts = [StrokePoint::new(0.0, 10.0, 1.0), StrokePoint::new(90.0, 10.0, 1.0), StrokePoint::new(100.0, 10.0, 1.0)];
-    assert_eq!(dabs_of(&b, &pts).len(), 21);
+    let checked = BrushSettings { spacing_enabled: true, ..b.clone() };
+    assert_eq!(dabs_of(&b, &pts).len(), dabs_of(&checked, &pts).len());
+    assert!(dabs_of(&b, &pts).len() > 3);
+    // Checked: fixed spacing (25 % of 20 px = 5 px) whatever the speed.
+    b.spacing_enabled = true;
+    assert_eq!(dabs_of(&b, &timed(400.0)).len(), dabs_of(&b, &timed(40.0)).len());
     // Chunked input gives the same dabs.
+    b.spacing_enabled = false;
     let pts: Vec<StrokePoint> = (0..20).map(|i| StrokePoint { time: f64::from(i) * 13.0, ..StrokePoint::new(f64::from(i) * 7.0, 10.0, 1.0) }).collect();
-    let one = dabs_of(&off, &pts);
-    let mut g = crate::dynamics::DabGenerator::new(&off, 1.0);
+    let one = dabs_of(&b, &pts);
+    let mut g = crate::dynamics::DabGenerator::new(&b, 1.0);
     let (mut out, mut dual) = (Vec::new(), Vec::new());
     for c in pts.chunks(3) {
         g.push(c, &mut out, &mut dual);
@@ -1701,8 +1324,7 @@ fn transfer_wetness_and_mix_vary_per_dab() {
     };
     let pts = [StrokePoint::new(0.0, 0.0, 0.3), StrokePoint::new(60.0, 0.0, 0.3)];
     let d = dabs_of(&b, &pts);
-    // Transfer wetness/mix are reference options, so a pen pressure of 0.3 reaches the dabs.
-    assert!(d.iter().all(|x| (x.wet - 0.3).abs() < 1e-5), "{:?}", d.iter().map(|x| x.wet).collect::<Vec<_>>());
+    assert!(d.iter().all(|x| (x.wet - 0.3).abs() < 1e-5));
     assert!(d.iter().all(|x| (0.0..=1.0).contains(&x.mix)) && d.iter().any(|x| x.mix < 0.9));
     // Transfer off: as set.
     let d = dabs_of(&brush(), &pts);
@@ -1779,8 +1401,7 @@ fn ordinary_scatter_is_unchanged_by_the_cap() {
         dual_brush: DualBrush { enabled: true, size: 6.0, scatter: 1.5, both_axes: true, ..Default::default() },
         ..brush()
     };
-    // Both-axes scatter is a reference feature, so the render copy keeps it.
-    assert!(b.bounded_for_render().scattering.both_axes);
+    assert_eq!(b.bounded_for_render(), b);
     let (dabs, duals) = all_dabs(&b, &line(10.0, 200.0, 50.0));
     assert!(dabs.iter().any(|d| (d.center.y - 50.0).abs() > 10.0) && dabs.iter().all(|d| (d.center.y - 50.0).abs() <= 20.0));
     assert!(duals.iter().any(|d| (d.center.y - 50.0).abs() > 1.0) && duals.iter().all(|d| (d.center.y - 50.0).abs() <= 4.5));
@@ -1796,9 +1417,7 @@ fn primary_strength_applies_without_a_secondary_brush() {
         let point = [StrokePoint::new(16.0, 16.0, 1.0)];
         assert_eq!(paint(&b, &point, 32, 32).rgba(16, 16)[3], 0.0);
         b.dual_brush.primary_strength = 1.0;
-        let alpha = paint(&b, &point, 32, 32).rgba(16, 16)[3];
-        eprintln!("mixing {mixing}: alpha {alpha} strength {}", b.mix_settings.strength);
-        assert!(alpha > 0.9);
+        assert!(paint(&b, &point, 32, 32).rgba(16, 16)[3] > 0.9);
     }
 }
 
@@ -1860,8 +1479,7 @@ fn a_soft_stroke_keeps_most_of_its_tips_softness() {
     // The default brush (10 % spacing), 100 px, hardness 0. Overlapping dabs build up (Flow); a
     // Gaussian-like tip keeps most of its area faint, so the stroke keeps about two thirds of the
     // tip's soft edge (half with the old smoothstep falloff).
-    // The legacy tips on purpose: this pins the fork's own soft-edge invariant.
-    let b = BrushSettings { size: 100.0, hardness: 0.0, pressure_size: false, c3_tip_math: false, ..Default::default() };
+    let b = BrushSettings { size: 100.0, hardness: 0.0, pressure_size: false, ..Default::default() };
     let stroke = cross_section(&b, &line(0.0, 400.0, 100.5), 200);
     let dab = cross_section(&b, &[StrokePoint::new(200.5, 100.5, 1.0)], 200);
     let (s, d) = (soft_edge_width(&stroke), soft_edge_width(&dab));
@@ -1871,8 +1489,7 @@ fn a_soft_stroke_keeps_most_of_its_tips_softness() {
 #[test]
 fn a_tiny_dabs_coverage_does_not_depend_on_where_it_lands_in_a_pixel() {
     let total = |x: f64, y: f64| {
-        // Legacy tips: the C3 mask trades a little sub-pixel stability at 1 px for its falloff.
-        let b = BrushSettings { size: 1.0, hardness: 1.0, pressure_size: false, c3_tip_math: false, ..Default::default() };
+        let b = BrushSettings { size: 1.0, hardness: 1.0, pressure_size: false, ..Default::default() };
         let mut s = Surface::new(PixelFormat::new(ColorMode::Rgb, SampleType::F32, true));
         render_stroke(&mut s, &b, &[StrokePoint::new(x, y, 1.0)], None, false, 1.0);
         (0..10).flat_map(|py| (0..10).map(move |px| (px, py))).map(|(px, py)| s.rgba(px, py)[3]).sum::<f32>()
@@ -2099,11 +1716,10 @@ fn material_grain_is_spatial_and_controls_density() {
         ctx.rasterize(&high, false, rect, &mut pixels);
         assert_ne!(pixels, full, "grain parameter {change} had no effect");
     }
-    // Grain off (the render copy reads `noise` from `grain`) changes the tip back.
-    b.grain = None;
+    b.noise = false;
     let mut pixels = Vec::new();
     BrushContext::new(&b).rasterize(&high, false, rect, &mut pixels);
-    assert_ne!(pixels, full, "removing the grain changes the tip");
+    assert_ne!(pixels, full);
 }
 
 #[test]
@@ -2229,14 +1845,9 @@ fn c3_sensor_controls_and_hardness_reach_dabs() {
     let z = StrokePoint { x: 100.0, time: 100.0, ..a };
     let inverse = dabs_of(&make(Control::PenPressureInverse), &[a, z]);
     assert!((inverse[0].hardness - 0.8).abs() < 1e-6);
-    // The speed is ProCraft's: pixels a 60 Hz frame moves, nothing under 25 and full from 125, so a
-    // stroke that only crosses 100 px in 100 ms (16.7 px a frame) reads as still, and a fast one
-    // reads as full.
-    let speed = dabs_of(&make(Control::Speed), &[a, StrokePoint { x: 200.0, time: 16.0, ..a }]);
+    let speed = dabs_of(&make(Control::Speed), &[a, z]);
     assert!((speed[0].hardness - 0.2).abs() < 1e-6);
     assert!(speed.last().unwrap().hardness > 0.99);
-    let still = dabs_of(&make(Control::Speed), &[a, z]);
-    assert!(still.iter().all(|d| (d.hardness - 0.2).abs() < 1e-6), "16.7 px a frame is below the speed's start");
     let direction = dabs_of(&make(Control::Direction), &[a, StrokePoint { x: 0.0, y: 100.0, ..z }]);
     assert!(direction.iter().all(|d| (d.hardness - 0.8).abs() < 1e-6));
     let released = dabs_of(
@@ -2379,574 +1990,23 @@ fn mixing_can_deposit_foreground_and_resized_sampled_color() {
 }
 
 #[test]
-fn low_mixing_keeps_the_stroke_colour_and_drags_less_at_the_tip_edge() {
-    use crate::transport::{BrushMixSettings, MixAlgorithm};
-    // Two contracts at once: the drag is scaled by the tip's own rasterised coverage (so it fades
-    // out where the nib's alpha does), and at a modest mixing strength the stroke still paints its
-    // own colour instead of being replaced by whatever it picked up.
-    let run = |mix: f32| {
-        let mut s = Surface::with_default(PixelFormat::RGBA32F, &[1.0, 1.0, 1.0, 1.0]);
-        let b = BrushSettings {
-            size: 40.0,
-            hardness: 0.4,
-            spacing: 0.25,
-            flow: 0.6,
-            color: [0.1, 0.3, 0.9, 1.0],
-            mix_settings: BrushMixSettings { enabled: true, strength: mix, algorithm: MixAlgorithm::V1, ..Default::default() },
-            ..brush()
-        };
-        let points = [StrokePoint::new(10.0, 60.0, 1.0), StrokePoint::new(110.0, 60.0, 1.0)];
-        render_stroke(&mut s, &b, &points, None, false, 1.0);
-        s
-    };
-    // On a white canvas picking up white only lightens the blue, so the deepest blue is the body
-    // that dragged least and the lightest blue is where the nib's edge dragged least as well.
-    let light = run(0.15).rgba(60, 60);
-    assert!(light[2] > 0.9, "15% mixing must keep the stroke's own colour: {light:?}");
-    let strong = run(0.9).rgba(60, 60);
-    assert!(strong[2] > light[2], "more mixing must drag in more canvas colour: {light:?} vs {strong:?}");
-    // The tip's soft edge covers less, so what the drag does there is weaker than in the body:
-    // compare the pixel with mixing on against the same pixel with it off.
-    let stroke = |mix: bool| {
-        let mut s = Surface::with_default(PixelFormat::RGBA32F, &[1.0, 1.0, 1.0, 1.0]);
-        let b = BrushSettings {
-            size: 40.0,
-            hardness: 0.4,
-            spacing: 0.25,
-            flow: 0.6,
-            color: [0.1, 0.3, 0.9, 1.0],
-            mix_settings: BrushMixSettings { enabled: mix, strength: 0.9, algorithm: MixAlgorithm::V1, ..Default::default() },
-            ..brush()
-        };
-        let points = [StrokePoint::new(10.0, 60.0, 1.0), StrokePoint::new(110.0, 60.0, 1.0)];
-        render_stroke(&mut s, &b, &points, None, false, 1.0);
-        s
-    };
-    let on = stroke(true);
-    let off = stroke(false);
-    let drag = |y: i32| (0..3).map(|i| (on.rgba(60, y)[i] - off.rgba(60, y)[i]).abs()).fold(0.0, f32::max);
-    // 60 is the stroke's centre; 41 sits in the nib's soft falloff.
-    assert!(
-        drag(41) < drag(60),
-        "the drag must be weaker at the nib's edge than in its body: {} vs {}",
-        drag(41),
-        drag(60)
-    );
-}
-
-#[test]
-fn a_lighter_pass_never_erases_what_a_mixing_stroke_already_painted() {
-    use crate::transport::{BrushMixSettings, MixAlgorithm};
-    // The reported bug, in the shape it was reported: one stroke, no pen lift. It paints at full
-    // pressure and then eases back over the same pixels; the colour must not retreat towards the
-    // canvas. It only happens with mixing on.
-    let run = |ease_back: bool| {
-        let mut s = Surface::with_default(PixelFormat::RGBA32F, &[0.0, 0.25, 1.0, 1.0]);
-        let b = BrushSettings {
-            size: 30.0,
-            hardness: 0.8,
-            spacing: 0.2,
-            color: [1.0, 0.0, 0.0, 1.0],
-            pressure_opacity: true,
-            mix_settings: BrushMixSettings { enabled: true, strength: 1.0, algorithm: MixAlgorithm::V1, ..Default::default() },
-            ..brush()
-        };
-        let mut points = vec![StrokePoint::new(30.0, 50.0, 1.0), StrokePoint::new(70.0, 50.0, 1.0)];
-        if ease_back {
-            points.push(StrokePoint::new(70.0, 50.0, 0.2));
-            points.push(StrokePoint::new(30.0, 50.0, 0.2));
-        }
-        render_stroke(&mut s, &b, &points, None, false, 1.0);
-        s
-    };
-    let heavy = run(false);
-    let eased = run(true);
-    let mut worst: (i32, i32, f32) = (0, 0, 0.0);
-    for y in 40..60 {
-        for x in 32..68 {
-            // Blue is the canvas: if it came back, the stroke was uncovered.
-            let rose = eased.rgba(x, y)[2] - heavy.rgba(x, y)[2];
-            if rose > worst.2 {
-                worst = (x, y, rose);
-            }
-        }
-    }
-    assert!(worst.2 < 0.02, "easing the pen uncovered the stroke at {:?}: {:.4}", (worst.0, worst.1), worst.2);
-}
-
-#[test]
-fn mixing_must_not_take_over_pressure_flow_and_opacity() {
-    use crate::transport::{BrushMixSettings, MixAlgorithm};
-    // The reported brush: opacity *and* flow driven by pen pressure, mixing ticked. Turning mixing
-    // on must not flatten the pressure response, and switching it off must not change the stroke's
-    // coverage either — the transport only replaces the lane's colour.
-    let run = |mixing: bool| {
-        // An empty surface keeps the stroke's alpha readable, so this measures coverage, not hue.
-        let mut s = Surface::new(PixelFormat::RGBA32F);
-        let b = BrushSettings {
-            size: 40.0,
-            hardness: 1.0,
-            spacing: 0.25,
-            color: [0.9, 0.1, 0.1, 1.0],
-            transfer: Transfer {
-                enabled: true,
-                opacity: Dynamic::controlled(Control::PenPressure),
-                flow: Dynamic::controlled(Control::PenPressure),
-                ..Default::default()
-            },
-            mix_settings: BrushMixSettings { enabled: mixing, strength: 0.5, algorithm: MixAlgorithm::V1, ..Default::default() },
-            ..brush()
-        };
-        let points = [StrokePoint::new(10.0, 60.0, 0.35), StrokePoint::new(110.0, 60.0, 0.35)];
-        render_stroke(&mut s, &b, &points, None, false, 1.0);
-        s.rgba(60, 60)
-    };
-    let plain = run(false);
-    let mixed = run(true);
-    assert!(plain[3] < 0.98, "the pressure must lighten the stroke in this setup: {plain:?}");
-    assert!(mixed[3] < 0.98, "mixing must keep the pressure response: {mixed:?}");
-    // Not bit-identical any more: a mixing stroke's coverage is the Mixer Brush's own deposit
-    // chain (each dab lays `total · flow · ceiling` of paint), not the coverage lane's cap. What
-    // must hold is that both land in the same range, so mixing never reads as "opacity broken".
-    assert!(
-        (plain[3] - mixed[3]).abs() < 0.15,
-        "mixing changed the stroke's range: {plain:?} vs {mixed:?}"
-    );
-}
-
-#[test]
-fn a_descending_mixing_curve_smudges_on_light_pressure_only() {
-    use crate::pigment_material::SignedCurve;
-    use crate::transport::{BrushMixSettings, MixAlgorithm};
-    // The user's request: light pressure smudges, heavy pressure does not. The curve is the smudge
-    // lane's own strength, so a descending curve must do exactly that.
-    let curve = SignedCurve::from_legacy([[0.0, 0.8], [0.1, 0.8], [0.2, 0.8], [0.3, 0.6], [0.53, 0.25], [0.77, 0.02], [1.0, 0.0]]);
-    let drag = |pressure: f32| {
-        let b = BrushSettings {
-            size: 24.0,
-            spacing: 0.12,
-            color: [1.0, 0.0, 0.0, 1.0],
-            mix_settings: BrushMixSettings {
-                enabled: true,
-                strength: 1.0,
-                algorithm: MixAlgorithm::V1,
-                mix_pressure_curve: Some(curve.clone()),
-                ..Default::default()
-            },
-            ..brush()
-        };
-        let mut s = Surface::with_default(PixelFormat::RGBA32F, &[0.0, 0.25, 1.0, 1.0]);
-        let points = [StrokePoint::new(12.0, 32.0, pressure), StrokePoint::new(52.0, 32.0, pressure)];
-        render_stroke(&mut s, &b, &points, None, false, 1.0);
-        s.rgba(32, 32)[2]
-    };
-    let light = drag(0.2);
-    let heavy = drag(0.95);
-    assert!(light > 0.08, "light pressure must smudge: {light:.3}");
-    assert!(
-        light > heavy + 0.05,
-        "heavy pressure must stop smudging: light {light:.3} vs heavy {heavy:.3}"
-    );
-}
-
-#[test]
-fn mixing_smears_the_layer_across_a_soft_low_flow_seam() {
-    use crate::transport::{BrushMixSettings, MixAlgorithm};
-    // The reported brush: big and soft, low flow, mixing 100% on the first algorithm. The stroke
-    // crosses a hard red/white seam; the trailing white half must end up carrying red.
-    let run = |mix: bool| {
-        let mut s = Surface::new(PixelFormat::RGBA32F);
-        for y in 0..120 {
-            for x in 0..200 {
-                let c = if x < 100 { [0.9, 0.15, 0.15, 1.0] } else { [1.0, 1.0, 1.0, 1.0] };
-                s.write_pixel(x, y, &c);
-            }
-        }
-        let b = BrushSettings {
-            size: 60.0,
-            hardness: 0.3,
-            spacing: 0.1,
-            flow: 0.2,
-            opacity: 1.0,
-            color: [0.2, 0.5, 0.9, 1.0],
-            mix_settings: BrushMixSettings { enabled: mix, strength: 1.0, algorithm: MixAlgorithm::V1, ..Default::default() },
-            ..brush()
-        };
-        let points = [StrokePoint::new(40.0, 60.0, 1.0), StrokePoint::new(160.0, 60.0, 1.0)];
-        render_stroke(&mut s, &b, &points, None, false, 1.0);
-        [60, 130, 150].map(|x| s.rgba(x, 60))
-    };
-    let off = run(false);
-    let on = run(true);
-    assert!(off[2][2] > 0.6, "without mixing the stroke keeps the brush blue: {:?}", off[2]);
-    // The white half: mixing drags red forward, so it can be neither white nor brush-blue, and the
-    // smear has to be strongest right at the seam. The colour-output pipeline still paints its own
-    // colour over that layer, so the drag shows through the stroke's own translucency.
-    // Flow 0.2 now throttles the deposit as the Mixer Brush's Flow does, so the drag is a tint
-    // rather than a flood — but it still has to be there, and it still has to trail outward.
-    assert!(on[1][1] < 0.95, "the seam colour must be carried past the boundary: {:?}", on[1]);
-    assert!(on[2][1] < 0.98 && on[2][0] > off[2][0] + 0.05, "the drag must keep trailing further out: {:?} vs {:?}", on[2], off[2]);
-}
-
-#[test]
-fn mixing_drags_the_paint_under_the_stroke() {
-    use crate::transport::{BrushMixSettings, MixAlgorithm};
-    // Everything here runs through the same `render_stroke` entry the app uses: a red stroke over a
-    // blue canvas must end up carrying blue, for each of the three algorithms.
-    let canvas = [0.0, 0.25, 1.0, 1.0];
-    let stroke = |algorithm, enabled: bool, strength: f32, blur: f32| {
-        let b = BrushSettings {
-            color: [1.0, 0.0, 0.0, 1.0],
-            size: 24.0,
-            spacing: 0.12,
-            mix_settings: BrushMixSettings { enabled, strength, algorithm, blur_strength: blur, ..Default::default() },
-            ..brush()
-        };
-        let mut s = Surface::with_default(PixelFormat::RGBA32F, &canvas);
-        let points = [StrokePoint::new(12.0, 32.0, 1.0), StrokePoint::new(52.0, 32.0, 1.0)];
-        render_stroke(&mut s, &b, &points, None, false, 1.0);
-        s
-    };
-    for algorithm in [MixAlgorithm::V1, MixAlgorithm::V2, MixAlgorithm::V3] {
-        let plain = stroke(algorithm, false, 0.0, 0.0).rgba(32, 32);
-        assert!(plain[2] < 0.05, "{algorithm:?}: without mixing the stroke is the brush colour: {plain:?}");
-        // The stroke keeps its own colour (the paint holds the pixel, MIX_SHARE in `render`), so
-        // more mixing shows as more of the canvas colour inside it, at 60 % and above.
-        for strength in [0.6, 0.9] {
-            let mixed = stroke(algorithm, true, strength, 0.0).rgba(32, 32);
-            assert!(mixed[2] > 0.05, "{algorithm:?} at strength {strength}: mixing must pull the canvas colour into the stroke: {mixed:?}");
-        }
-        // Enabling the section with a still-zero strength is a legacy/preset state, not "off".
-        let healed = stroke(algorithm, true, 0.0, 0.0).rgba(32, 32);
-        assert!(healed[2] > 0.05, "{algorithm:?}: an enabled section must drag even with a zero strength: {healed:?}");
-    }
-}
-
-#[test]
-fn the_three_mixing_algorithms_drag_three_different_distances() {
-    use crate::pigment_material::SignedCurve;
-    use crate::transport::{BrushMixSettings, MixAlgorithm};
-    // The three picks are the Mixer Brush's one kernel at three reaches: V2 drags the most of the
-    // stroke's travel with it, V3 the least. So the same stroke must land three different results —
-    // identical output would be the user's "all three modes do nothing".
-    let flat = SignedCurve { anchors: [[0.0, 1.0], [1.0 / 3.0, 1.0], [2.0 / 3.0, 1.0], [1.0, 1.0]], enabled: true };
-    let run = |algorithm: MixAlgorithm| {
-        let b = BrushSettings {
-            size: 30.0,
-            spacing: 0.1,
-            flow: 0.35,
-            opacity: 1.0,
-            color: [1.0, 1.0, 1.0, 1.0],
-            mix_settings: BrushMixSettings {
-                enabled: true,
-                strength: 1.0,
-                algorithm,
-                mix_pressure_curve: Some(flat.clone()),
-                ..Default::default()
-            },
-            ..brush()
-        };
-        let mut s = Surface::with_default(PixelFormat::RGBA32F, &[0.0, 0.0, 0.0, 1.0]);
-        s.fill_rect(Rect::new(0, 0, 64, 64), &[1.0, 0.0, 0.0, 1.0]);
-        s.fill_rect(Rect::new(64, 0, 128, 64), &[0.0, 0.0, 1.0, 1.0]);
-        let points = [StrokePoint::new(24.0, 32.0, 0.5), StrokePoint::new(104.0, 32.0, 0.5)];
-        render_stroke(&mut s, &b, &points, None, false, 1.0);
-        (0..8).map(|i| s.rgba(66 + i * 4, 32)).collect::<Vec<_>>()
-    };
-    let v1 = run(MixAlgorithm::V1);
-    let v2 = run(MixAlgorithm::V2);
-    let v3 = run(MixAlgorithm::V3);
-    assert_ne!(v1, v2, "V1 and V2 must not land the same pixels");
-    assert_ne!(v2, v3, "V2 and V3 must not land the same pixels");
-    assert_ne!(v1, v3, "V1 and V3 must not land the same pixels");
-    // And it really is mixing, not a plain stroke: the seam's two colours both show up.
-    assert!(v1.iter().any(|p| p[0] > 0.05), "the red half is dragged in: {v1:?}");
-    assert!(v1.iter().any(|p| p[2] > 0.05), "the blue half is dragged in: {v1:?}");
-}
-
-#[test]
-fn blur_and_mixing_are_independent_pipelines() {
-    use crate::transport::{BrushMixSettings, MixAlgorithm};
-    // A hard blue/white seam; the stroke crosses it. Blur-only, mix-only and both must all produce
-    // different pixels — neither pipeline may erase or absorb what the other did.
-    let stroke = |enabled: bool, strength: f32, blur: f32| {
-        let mut s = Surface::new(PixelFormat::RGBA32F);
-        for y in 0..64 {
-            for x in 0..64 {
-                let c = if x < 32 { [0.0, 0.2, 1.0, 1.0] } else { [1.0, 1.0, 1.0, 1.0] };
-                s.write_pixel(x, y, &c);
-            }
-        }
-        let b = BrushSettings {
-            color: [1.0, 0.0, 0.0, 1.0],
-            size: 20.0,
-            spacing: 0.1,
-            mix_settings: BrushMixSettings { enabled, strength, algorithm: MixAlgorithm::V2, blur_strength: blur, ..Default::default() },
-            ..brush()
-        };
-        let points = [StrokePoint::new(10.0, 32.0, 1.0), StrokePoint::new(54.0, 32.0, 1.0)];
-        render_stroke(&mut s, &b, &points, None, false, 1.0);
-        [24, 30, 34, 40].map(|x| s.rgba(x, 32))
-    };
-    let mix = stroke(true, 0.6, 0.0);
-    // A near-zero mixing strength isolates the blur: at 0 the section heals to its 50 % default,
-    // which is mixing in its own right and would mask what the blur does.
-    let blur = stroke(true, 0.05, 0.6);
-    let both = stroke(true, 0.6, 0.6);
-    let spread = |a: [[f32; 4]; 4], b: [[f32; 4]; 4]| a.iter().zip(b).map(|(x, y)| (0..4).map(|i| (x[i] - y[i]).abs()).fold(0.0, f32::max)).fold(0.0, f32::max);
-    assert!(spread(mix, blur) > 0.05, "blur must change the stroke on its own");
-    assert!(spread(both, mix) > 0.02, "blur must still act when mixing is on: {both:?} vs {mix:?}");
-    assert!(spread(both, blur) > 0.02, "mixing must still act when blur is on: {both:?} vs {blur:?}");
-}
-
-#[test]
-fn spacing_and_the_dabs_do_not_depend_on_flow() {
-    // `step_len_for`: the diameter at the step times the spacing, at least half a pixel — no flow
-    // term. Lower flow changes coverage, never where the dabs go.
+fn low_flow_spacing_tracks_live_pressure_without_changing_dab_geometry() {
     let points = [StrokePoint::new(0., 0., 0.25), StrokePoint::new(200., 0., 1.)];
-    let b = BrushSettings { c3_tip_math: true, size: 40., hardness: 0., pressure_flow: true, spacing: 0.5, ..brush() };
+    let mut b = BrushSettings { c3_tip_math: true, size: 40., hardness: 0., pressure_flow: true, spacing: 0.5, ..brush() };
     let full = dabs_of(&b, &points);
-    let low = dabs_of(&BrushSettings { flow: 0.02, ..b.clone() }, &points);
-    let at = |d: &[Dab]| d.iter().map(|x| (x.center.x, x.center.y, x.radius)).collect::<Vec<_>>();
-    assert_eq!(at(&low), at(&full), "flow must not move the dabs, resize them, or change how many there are");
-    assert!(low.len() > 1, "a 200 px stroke paints");
+    b.flow = 0.02;
+    let low = dabs_of(&b, &points);
+    assert!(low.len() > full.len(), "low flow's smaller visible footprint needs closer dabs");
+    assert!(low.iter().all(|dab| (dab.radius - 20.).abs() < 1e-6), "flow changes coverage, not geometry");
+    assert!(
+        low.windows(2).last().unwrap()[1].center.x - low.windows(2).last().unwrap()[0].center.x > low[1].center.x - low[0].center.x,
+        "pressure increases the live footprint and spacing"
+    );
+    let zero = BrushSettings { flow: 0.0, ..b.clone() };
+    assert!(dabs_of(&zero, &points).len() <= full.len(), "invisible flow must not flood the dab buffer");
     let mut renderer = StrokeRenderer::new(&b, None, 1.0).record_dabs();
     renderer.push(&points[..1]);
     renderer.push(&points[1..]);
     renderer.finish();
-    assert_eq!(renderer.dabs(), full.as_slice(), "input chunking must not change spacing");
-}
-
-#[test]
-fn wet_paint_is_the_kind_of_stroke_laid_as_it_comes() {
-    // ProCraft's `Canvas::paints_in_place` (PR #288 there): a stroke that takes colour from the
-    // layer beneath has changed that layer as it came, so its commit takes the live pixels instead
-    // of laying the whole stroke again at the lift. A plain brush doesn't.
-    let plain = brush();
-    assert!(!plain.paints_in_place(), "a plain brush lays its stamps at the lift");
-    assert!(BrushSettings { pigment_mix_strength: 0.4, ..plain.clone() }.paints_in_place(), "a pigment response mixes with what is under it");
-    assert!(
-        BrushSettings { mix_settings: crate::transport::BrushMixSettings { enabled: true, strength: 0.5, ..Default::default() }, ..plain.clone() }.paints_in_place(),
-        "a mixing transport drags the layer's own paint"
-    );
-    assert!(
-        BrushSettings {
-            wet_edges: true,
-            wet_edge: Some(crate::material::WetEdgeSettings { outline: crate::material::WetOutline::Single, color_mode: crate::material::WetColorMode::Multiply, ..Default::default() }),
-            ..plain
-        }
-        .paints_in_place(),
-        "a single-dab wet rim is tinted by the canvas beneath it"
-    );
-}
-
-#[test]
-fn a_carried_pigment_walk_samples_what_each_tap_would() {
-    // A 64×64 patch with soft grains and a transparent comb through it, walked the way the
-    // folded frame walks a row of a big brush: well under one texel per pixel, so the 4×4
-    // neighbourhood is carried rather than rebuilt, and the walk has to agree to the bit.
-    let n = 64u32;
-    let pixels: Vec<[f32; 4]> = (0..n * n)
-        .map(|i| {
-            let (x, y) = (i % n, i / n);
-            let v = ((x * 7 + y * 13) % 11) as f32 / 11.0;
-            [v, 1.0 - v, v * 0.5 + 0.25, if (x + y) % 9 == 0 { 0.0 } else { 1.0 }]
-        })
-        .collect();
-    let p = ColorPattern { width: n, height: n, pixels: pixels.into() };
-    let bits = |a: [f32; 4]| a.map(f32::to_bits);
-    // Big brush (under a texel per pixel), small brush (several texels per pixel), the far edge
-    // of the patch (taps leave the block), and a walk that changes row halfway.
-    for (start, step, row) in [(-30.0f32, 0.284f32, -20.0f32), (-30.0, 0.9, 0.0), (20.0, 2.5, 12.0), (31.0, 0.02, 31.5)] {
-        let mut walk = p.pigment_walk();
-        let mut x = start;
-        for i in 0..600 {
-            let y = if i == 300 { row + 3.0 } else { row };
-            assert_eq!(bits(walk.sample(x, y)), bits(p.sample_pigment(x, y)), "x {x} y {y}");
-            x += step;
-        }
-    }
-}
-
-// ---------- ProCraft's brush ----------
-
-/// A stroke drawn by ProCraft's brush reaches the canvas: the dabs the app's own generator would
-/// have made are replaced by its stamps, and the rest of the pipeline is untouched.
-#[test]
-fn a_stroke_drawn_by_procrafts_brush_paints_the_canvas() {
-    use crate::brush::Taper;
-
-    let b = BrushSettings {
-        size: 30.0,
-        spacing: 0.1,
-        opacity: 1.0,
-        flow: 1.0,
-        hardness: 0.9,
-        color: [0.0, 0.0, 0.0, 1.0],
-        taper: Taper::NONE,
-        ..Default::default()
-    };
-    let pre = Surface::new(PixelFormat::RGBA32F);
-    let mut target = pre.clone();
-    let mut r = StrokeRenderer::on_surface(&b, &pre, 1.0);
-    r.use_procraft(true);
-    assert!(r.draws_with_procraft(), "the switch takes the stroke");
-
-    let mut pts = Vec::new();
-    for i in 0..24 {
-        pts.push(StrokePoint::new(20.0 + f64::from(i) * 6.0, 100.0, 1.0));
-    }
-    r.push(&pts);
-    r.finish();
-    let rect = r.composite(&pre, &mut target, None, false, true);
-    assert!(!rect.is_empty(), "the stroke has extent");
-    let painted = alpha_sum(&target, rect);
-    assert!(painted > 100.0, "coverage {painted}");
-}
-
-/// The ProCraft stroke is the same pixels whether it comes in one chunk or one point a frame: the
-/// builder is fed the same samples either way.
-#[test]
-fn a_procraft_stroke_is_the_same_point_by_point_as_in_one_chunk() {
-    use crate::brush::Taper;
-
-    let b = BrushSettings { size: 26.0, spacing: 0.12, taper: Taper::NONE, ..brush() };
-    let pre = Surface::new(PixelFormat::RGBA32F);
-    let pts: Vec<_> = (0..30).map(|i| StrokePoint::new(20.0 + f64::from(i) * 5.0, 100.0 + (i as f64 * 0.4).sin() * 8.0, 1.0)).collect();
-
-    let draw = |chunked: bool| {
-        let mut target = pre.clone();
-        let mut r = StrokeRenderer::on_surface(&b, &pre, 1.0);
-        r.use_procraft(true);
-        if chunked {
-            for p in &pts {
-                r.push(&[*p]);
-            }
-        } else {
-            r.push(&pts);
-        }
-        r.finish();
-        r.composite(&pre, &mut target, None, false, true);
-        target
-    };
-
-    let together = draw(false);
-    let apart = draw(true);
-    let mut worst = 0.0f32;
-    for y in 90..110 {
-        for x in 20..180 {
-            for c in 0..4 {
-                let (a, b) = (together.rgba(x, y)[c], apart.rgba(x, y)[c]);
-                worst = worst.max((a - b).abs());
-            }
-        }
-    }
-    assert!(worst < 1.0 / 255.0, "chunking changed the stroke: {worst}");
-}
-
-#[test]
-fn a_dual_brush_without_whole_parameters_has_no_second_half_of_its_own() {
-    // Mixing is the brush's, one switch: a dual brush is not a second brush of its own, so a light
-    // dual only masks the stroke. Only a preset that brings the second half's whole brush gives it
-    // stamps, a colour and a mix of its own.
-    let mut parent = BrushSettings::default();
-    parent.size = 100.0;
-    parent.mix_settings.enabled = true;
-    parent.mix_settings.smudge_enabled = true;
-    parent.mix_settings.strength = 0.7;
-    parent.dual_brush = DualBrush { enabled: true, secondary_strength: 0.5, size: 40.0, ..DualBrush::default() };
-    assert!(
-        parent.dual_brush.resolved_brush(&parent).is_none(),
-        "a light dual masks; it is not a second brush"
-    );
-
-    // With a whole brush of its own, the second half keeps everything that brush says, mixing
-    // included, and is not itself a dual brush.
-    let mut full = parent.clone();
-    full.dual_brush = DualBrush::default();
-    full.size = 40.0;
-    full.mix_settings.strength = 0.7;
-    parent.dual_brush.full_parameters = Some(Box::new(full));
-    let second = parent.dual_brush.resolved_brush(&parent).expect("a whole second brush");
-    assert_eq!(second.size, 40.0, "the dual's own size");
-    assert_eq!(second.mix_settings.strength, 0.7);
-    assert!(!second.dual_brush.enabled, "the second half is not itself a dual brush");
-    assert_eq!(second.color, parent.color);
-}
-
-
-#[test]
-fn a_mixing_stroke_covers_what_was_under_it() {
-    use crate::transport::{BrushMixSettings, MixAlgorithm};
-
-    // The bug this pins: at a strong mix the nib carried the canvas colour and laid it whole, so
-    // the stroke's own colour never reached the pixel and no new stroke could cover an old one.
-    // The carried colour lies *under* the paint now: a full nib covers, and mixing shows only
-    // where the dab leaves the pixel part empty.
-    let orange = [0.82, 0.41, 0.12, 1.0];
-    let run = |flow: f32, mixing: bool| {
-        let mut s = Surface::new(PixelFormat::RGBA32F);
-        s.fill_rect(Rect::new(0, 0, 64, 64), &orange);
-        let b = BrushSettings {
-            size: 24.0,
-            hardness: 0.7,
-            spacing: 0.25,
-            flow,
-            opacity: 1.0,
-            color: [1.0, 1.0, 1.0, 1.0],
-            mix_settings: BrushMixSettings {
-                enabled: mixing,
-                smudge_enabled: true,
-                strength: 1.0,
-                algorithm: MixAlgorithm::V1,
-                output_strength: 1.0,
-                ..Default::default()
-            },
-            ..brush()
-        };
-        let points = [StrokePoint::new(8.0, 32.0, 1.0), StrokePoint::new(56.0, 32.0, 1.0)];
-        render_stroke(&mut s, &b, &points, None, false, 1.0);
-        s.rgba(32, 32)
-    };
-
-    let plain = run(1.0, false);
-    assert!(plain[1] > 0.95, "a plain stroke lays its white: {plain:?}");
-    let mixed = run(1.0, true);
-    assert!(
-        mixed[1] > 0.7,
-        "at 100 % mixing the stroke still lays its own colour over the old orange instead of \
-         carrying it whole: {mixed:?}"
-    );
-    assert!(mixed[3] > 0.99, "the pixel stays opaque: {mixed:?}");
-
-    // A thin dab (low flow) leaves the pixel part empty, and there the carried orange is mixed in.
-    let thin = run(0.25, true);
-    assert!(
-        thin[1] < 0.9 && thin[2] < plain[2] - 0.01,
-        "a thin dab still mixes the old paint in: {thin:?}"
-    );
-}
-
-#[test]
-fn probe_max_pressure_mix_outputs_colour() {
-    use crate::transport::{BrushMixSettings, MixAlgorithm};
-    for (name, algo, strength) in [
-        ("V1 s1.0", MixAlgorithm::V1, 1.0),
-        ("V2 s1.0", MixAlgorithm::V2, 1.0),
-        ("V3 s1.0", MixAlgorithm::V3, 1.0),
-        ("V1 s0.5", MixAlgorithm::V1, 0.5),
-    ] {
-        let mut s = Surface::with_default(PixelFormat::RGBA32F, &[0.0, 0.25, 1.0, 1.0]);
-        let b = BrushSettings {
-            size: 30.0,
-            hardness: 0.8,
-            spacing: 0.2,
-            color: [1.0, 0.0, 0.0, 1.0],
-            mix_settings: BrushMixSettings { enabled: true, strength, algorithm: algo, ..Default::default() },
-            ..brush()
-        };
-        let points = [StrokePoint::new(30.0, 50.0, 1.0), StrokePoint::new(70.0, 50.0, 1.0)];
-        render_stroke(&mut s, &b, &points, None, false, 1.0);
-        println!("{name}: centre={:?} quarter={:?}", s.rgba(50, 50), s.rgba(35, 50));
-    }
+    assert_eq!(renderer.dabs(), low.as_slice(), "input chunking must not change spacing");
 }

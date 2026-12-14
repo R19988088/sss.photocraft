@@ -56,7 +56,7 @@ fn orientation_degrees(params: &Value) -> f32 {
 fn blend(params: &Value) -> photocraft_paint::MaskMode {
     match params.get("dualBlendMode").and_then(Value::as_i64).unwrap_or(0) {
         1 => photocraft_paint::MaskMode::Darken,
-        2 => photocraft_paint::MaskMode::Lighten,
+        2 => photocraft_paint::MaskMode::Normal,
         _ => photocraft_paint::MaskMode::Multiply,
     }
 }

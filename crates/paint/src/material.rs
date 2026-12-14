@@ -26,19 +26,7 @@ macro_rules! choices {
         pub enum $name { #[default] $default, $($variant),* }
     };
 }
-/// The wet-edge styles. The first slot is ProCraft's wet edge: the stroke's coverage pools
-/// (`1 − |sin(4.5a)/(4.5a)|`) and the strength mixes the pooling in, so the rim comes from the
-/// coverage itself rather than from a width mask. The old `v4` style was that same curve under
-/// another name, so presets storing it load as the first slot (its value is kept for them).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum WetStyle {
-    #[default]
-    #[serde(alias = "v4")]
-    Photoshop,
-    Watercolor,
-    Watercolor2,
-}
+choices!(WetStyle, Photoshop, Watercolor, Watercolor2);
 choices!(WetWidthMode, Ratio, Fixed);
 choices!(WetOutline, Stroke, Single);
 choices!(WetEdgeControl, Expansion, SoftCoverage);
@@ -110,7 +98,7 @@ fn continuous(v: f32) -> f32 {
 
 impl WetEdgeSettings {
     pub fn resolve(&self, control: f32, diameter: f32) -> ResolvedWet {
-        let watercolor = matches!(self.style, WetStyle::Watercolor | WetStyle::Watercolor2);
+        let watercolor = self.style != WetStyle::Photoshop;
         let strength = self.minimum_strength.min(self.strength).max(0.0);
         let raw_width = match self.width_mode {
             WetWidthMode::Ratio => self.width.clamp(0.0, 5.0),
@@ -138,9 +126,8 @@ impl WetEdgeSettings {
         let t = self.width01(w);
         match self.style {
             WetStyle::Watercolor => smooth(0.008, mix(0.04, 0.12, t), a) * (1.0 - smooth(mix(0.45, 0.72, t), mix(0.78, 0.96, t), a)),
-            // ProCraft's style has no width mask: its pooling makes the rim from the coverage
-            // itself, so every dab keeps its whole coverage.
-            WetStyle::Photoshop | WetStyle::Watercolor2 => 1.0,
+            WetStyle::Photoshop => smooth(0.01, mix(0.06, 0.14, t), a) * (1.0 - smooth(mix(0.32, 0.58, t), mix(0.66, 0.90, t), a)),
+            WetStyle::Watercolor2 => 1.0,
         }
     }
     pub fn dab_edge(&self, a: f32, rn: f32, wet: ResolvedWet) -> f32 {
@@ -148,8 +135,6 @@ impl WetEdgeSettings {
             smooth((1.0 - wet.stamp_width).max(0.0), 1.0, rn)
         } else if self.style == WetStyle::Watercolor2 {
             smooth(1.0 - mix(0.10, 0.32, self.width01(wet.stamp_width)), 1.0, rn)
-        } else if self.style == WetStyle::Photoshop {
-            1.0
         } else {
             self.color_mask(a, wet.stamp_width)
         }
@@ -158,31 +143,20 @@ impl WetEdgeSettings {
         if a <= 0.0 || wet.strength <= 0.0001 {
             return a;
         }
-        // ProCraft's wet edge: paint pools, settling back to about 0.78 where it is full, rising
-        // back to full where it thins out and shows about 0.7 — a rim. The pooling is
-        // `1 − |sin(4.5a)/(4.5a)|` over the coverage, mixed in by the strength.
-        if self.style == WetStyle::Photoshop {
-            let s = unit(self.strength01(wet.strength));
-            if s <= 0.0 {
-                return unit(a);
-            }
-            let x = 4.5 * a.max(1e-4);
-            let pooled = 1.0 - (x.sin() / x).abs();
-            return unit(a * (1.0 - s) + s * pooled);
-        }
-        // The first slot returned above; only the watercolour styles lift and soften the coverage.
         let t = self.width01(wet.width);
         let lift_max = match self.style {
+            WetStyle::Photoshop => mix(0.55, 0.85, t),
             WetStyle::Watercolor => mix(0.40, 0.70, t),
-            WetStyle::Photoshop | WetStyle::Watercolor2 => mix(0.50, 0.85, t),
+            WetStyle::Watercolor2 => mix(0.50, 0.85, t),
         };
         let lift = self.strength01(wet.strength) * lift_max * edge;
         let t = self.width01(if self.outline == WetOutline::Single { wet.stamp_width } else { wet.width });
         let soften = match self.style {
+            WetStyle::Watercolor2 => edge,
             WetStyle::Watercolor => smooth(0.008, mix(0.03, 0.10, t), a) * (1.0 - smooth(mix(0.24, 0.42, t), mix(0.42, 0.68, t), a)),
-            WetStyle::Photoshop | WetStyle::Watercolor2 => edge,
+            WetStyle::Photoshop => smooth(0.01, mix(0.04, 0.11, t), a) * (1.0 - smooth(mix(0.18, 0.34, t), mix(0.34, 0.60, t), a)),
         };
-        let lifted = 1.0 - (1.0 - unit(a)).powf(1.0 + 3.0 * lift);
+        let lifted = if self.style == WetStyle::Photoshop { a + (1.0 - a) * lift } else { 1.0 - (1.0 - unit(a)).powf(1.0 + 3.0 * lift) };
         let filtered = unit(lifted * (1.0 - unit(self.softness / 5.0) * soften * 0.75));
         if self.edge_control == WetEdgeControl::Expansion { a.max(filtered) } else { filtered }
     }
@@ -230,7 +204,7 @@ impl WetEdgeSettings {
         if self.color_mode == WetColorMode::Normal || effect <= 0.0 {
             return paint;
         }
-        let watercolor = matches!(self.style, WetStyle::Watercolor | WetStyle::Watercolor2);
+        let watercolor = self.style != WetStyle::Photoshop;
         if watercolor && base[3] <= 0.0001 {
             return paint;
         }

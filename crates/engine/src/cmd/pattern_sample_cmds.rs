@@ -33,7 +33,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(v) => v.as_bool().ok_or_else(|| bad("tools.setColorSource", "`solid` must be a boolean"))?,
                 };
                 s.tools.brush.pattern_enabled = pattern;
-                s.tools.brush.pattern_solid = pattern && solid;
+                // 0.23.5 笔刷模型没有 pattern_solid（实色图案混合），保留默认。
+                let _ = solid;
                 s.tools.brush_changed();
                 Ok(Value::Null)
             },
@@ -98,7 +99,6 @@ fn sample(s: &mut Session, p: &Value) -> crate::Result<Value> {
     }
     s.tools.brush.sampled_pattern = Some(pattern);
     s.tools.brush.pattern_enabled = true;
-    s.tools.brush.pattern_solid = false;
     s.tools.brush_changed();
     Ok(json!({"width":size,"height":size}))
 }

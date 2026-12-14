@@ -129,7 +129,7 @@ pub(super) enum DabTool {
     Tone { burn: bool, range: ToneRange, exposure: f32, protect: bool },
     Sponge { saturate: bool, vibrance: bool },
     Focus { sharpen: bool, strength: f32, protect: bool, sigma: f32 },
-    Smudge { strength: f32, finger: Option<[f32; 4]>, max_size: f32, pigment: f32, mode: photocraft_color::BlendMode },
+    Smudge { strength: f32, finger: Option<[f32; 4]>, max_size: f32 },
 }
 
 /// One dab's edit of the working copy.
@@ -206,8 +206,6 @@ impl DabTool {
                         strength: num(p, "strength", 50.0).clamp(1.0, 100.0) / 100.0,
                         finger,
                         max_size: stroke.brush.size,
-                        pigment: stroke.brush.pigment_mix_strength,
-                        mode: stroke.brush.mode,
                     },
                     "Smudge Tool",
                 )
@@ -220,7 +218,7 @@ impl DabTool {
     fn neighborhood(&self) -> DabNeighborhood {
         match self {
             Self::Focus { sigma, .. } => DabNeighborhood::Halo((sigma * 3.0).ceil() as i32 + 1),
-            Self::Smudge { max_size, .. } => DabNeighborhood::Smudge(Smudge::sampling_radius(*max_size)),
+            Self::Smudge { max_size, .. } => DabNeighborhood::Smudge(((max_size / 2.0).ceil() as i32).saturating_add(2)),
             _ => DabNeighborhood::Halo(0),
         }
     }
@@ -265,10 +263,10 @@ impl DabTool {
                     });
                 })
             }
-            Self::Smudge { strength, finger, max_size, pigment, mode } => {
+            Self::Smudge { strength, finger, max_size } => {
                 let finger_px = finger.map(|fg| photocraft_raster::from_rgba(&fmt, fg));
                 // Premultiplied mixing: transparent pixels carry no colour, so no dark fringes.
-                let mut sm = Smudge::new(strength, finger_px, max_size).with_alpha(alpha_index(&fmt)).with_pigment(pigment).with_mode(mode);
+                let mut sm = Smudge::new(strength, finger_px, max_size).with_alpha(alpha_index(&fmt));
                 Box::new(move |work, fp| sm.dab(work, fp))
             }
         }
@@ -693,7 +691,6 @@ impl LiveDab {
         }
         let surface = surf.clone();
         Ok(crate::brush_cmds::LiveCommit {
-            mixer: None,
             cmd: self.cmd,
             base,
             params: self.params,

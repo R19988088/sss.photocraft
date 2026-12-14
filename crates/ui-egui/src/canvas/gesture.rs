@@ -44,44 +44,6 @@ fn finish(app: &mut PhotocraftApp, mut d: Drag, click: Option<bool>) {
     {
         app.last_stroke_end = Some((st.doc.id, end));
     }
-    if d.tool == Tool::MixerBrush {
-        // The release can carry a new endpoint, including moves deferred in this frame.
-        // Feed those samples before offering the already-rendered document for commit.
-        app.drag = Some(d);
-        let deferred = std::mem::replace(&mut app.defer_live_stroke, false);
-        feed_live_stroke(app);
-        app.defer_live_stroke = deferred;
-        let Some(d) = app.drag.take() else { return };
-        let live = app.live_stroke.take();
-        if let Some(l) = live {
-            let (doc, key, steps) = (l.doc, l.key, l.damage.len() as u64);
-            if let EngineStroke::Mixer(mixer) = l.stroke {
-                if l.preview_failed {
-                    let mut p = stroke_params(app, &d, &app.stylus.stroke_points(&d.points));
-                    p["seed"] = json!(mixer.seed);
-                    drop(mixer);
-                    let _ = app.run("paint.mixerBrush", p);
-                    return;
-                }
-                match mixer.prepare_commit(&mut app.session) {
-                    Ok(p) => {
-                        if app.run("paint.mixerBrush", p).is_ok() {
-                            shown_as_document(app, doc, |k| k == 0 || (key..=key + steps).contains(&k));
-                        }
-                    }
-                    Err(e) => {
-                        app.ui.status = e.to_string();
-                        app.ui.status_error = true;
-                    }
-                }
-            }
-        } else {
-            // No preview (a tip above its size): render the whole stroke now.
-            let p = stroke_params(app, &d, &app.stylus.stroke_points(&d.points));
-            let _ = app.run("paint.mixerBrush", p);
-        }
-        return;
-    }
     // A live retouching preview ends here; the commit below replaces it (the Clone Stamp's,
     // History Brush's and sequential-dab tools' with the pixels it already drew).
     offer_live_retouch(app, &d);

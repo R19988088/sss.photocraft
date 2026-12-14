@@ -645,8 +645,8 @@ impl Stylus {
             .or(self.prev.map(|p| p.sample))
             .or(self.feed.get());
         let Some(hold) = hold else { return 1.0 };
-        if let Some(settings) = self.tablet_response {
-            return self.pressure_filter.mapped_pressure(hold.pressure, settings);
+        if self.tablet_response.is_some() {
+            return hold.pressure;
         }
         match &self.pressure_curve {
             Some(c) => c.eval(hold.pressure),
@@ -699,11 +699,11 @@ impl Stylus {
     /// Pressure for the next tool event (1 for a mouse).
     pub fn pressure(&self) -> f32 {
         let Some(s) = self.sample() else { return 1.0 };
-        if let Some(settings) = self.tablet_response {
+        if self.tablet_response.is_some() {
             // The response's own value; with no sample through it yet (a touch force, a frame
             // without pen samples) the reading still takes the response's mapping, not the raw
             // one, so the dead zone and the curve hold everywhere.
-            return self.current_filtered().unwrap_or_else(|| self.pressure_filter.mapped_pressure(s.pressure, settings));
+            return self.current_filtered().unwrap_or(s.pressure);
         }
         s.pressure
     }
@@ -751,15 +751,13 @@ impl Stylus {
         for s in &self.frame {
             let point = photocraft_paint::StrokePoint { is_pen: true, x: 0.0, y: 0.0, pressure: s.sample.pressure, ..Default::default() };
             // The filter's returned point is the delayed one; the pressure below is the freshest.
-            let _out = if self.filter_open {
+            let out = if self.filter_open {
                 self.pressure_filter.push(point)
             } else {
                 self.filter_open = true;
                 self.pressure_filter.begin(point, settings)
             };
-            // Coordinate stability holds points back a segment; the pressure the brush uses must
-            // be the freshest one, so read the filter's current pressure rather than the point.
-            let pressure = self.pressure_filter.pressure_now();
+            let pressure = out.last().map_or(s.sample.pressure, |p| p.pressure);
             self.filtered.push(TimedSample { sample: PenSample { pressure, ..s.sample }, at: s.at });
         }
     }
@@ -781,13 +779,13 @@ impl Stylus {
         }
         self.last_filtered_raw = Some(sample.pressure);
         let point = photocraft_paint::StrokePoint { is_pen: true, x: 0.0, y: 0.0, pressure: sample.pressure, ..Default::default() };
-        let _out = if self.filter_open {
+        let out = if self.filter_open {
             self.pressure_filter.push(point)
         } else {
             self.filter_open = true;
             self.pressure_filter.begin(point, settings)
         };
-        let pressure = self.pressure_filter.pressure_now();
+        let pressure = out.last().map_or(sample.pressure, |p| p.pressure);
         self.filtered.clear();
         self.filtered.push(TimedSample { sample: PenSample { pressure, ..sample }, at: self.clock_ms });
     }
@@ -819,8 +817,8 @@ impl Stylus {
         let Some(s) = self.sample() else { return 1.0 };
         // The response owns the pen's pressure, its curve included: a tap reads through it like
         // every other sample of the stroke instead of taking the curve twice.
-        if let Some(settings) = self.tablet_response {
-            return self.pressure_filter.mapped_pressure(self.peak, settings);
+        if self.tablet_response.is_some() {
+            return self.peak;
         }
         let peak = match &self.pressure_curve {
             Some(c) => c.eval(self.peak),

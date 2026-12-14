@@ -2285,8 +2285,7 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     // the elasticity, applied to every pen sample before the brush sees it. The curve is the pen
     // page's own (`tools.pressureCurve`) and travels inside the response, so the dead zone's start
     // and the curve always meet in the same mapping.
-    let mut tablet_response = app.session.prefs().tools.tablet_pressure.clamped();
-    tablet_response.pressure_curve = photocraft_paint::ResponseCurve::new(&app.session.prefs().tools.pressure_curve);
+    let tablet_response = app.session.prefs().tools.tablet_pressure.clamped();
     app.stylus.set_tablet_response(tablet_response);
     // The frame's clock before the pen samples are read: a sample's arrival time is aligned to it
     // (see `Stylus::update`), and this frame's moves spread between the last point and it.

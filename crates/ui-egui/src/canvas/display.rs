@@ -194,14 +194,8 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Ar
     crate::transform_tool::follow_edits(app);
     let st = &app.session.documents()[idx];
     if let Some(l) = live_stroke(app, idx) {
-        // A GPU live page is drawn over the committed document: show that base, not the engine's
-        // CPU copy, or the stroke would appear twice. Without a page, the engine's copy is the
-        // preview (and the commit's exact pixels).
-        let shown = if crate::canvas::strokes::live_gpu_page(app, idx).is_some() {
-            app.session.documents()[idx].doc.clone()
-        } else {
-            l.stroke.doc().clone()
-        };
+        // The engine's copy is the preview (and the commit's exact pixels).
+        let shown = l.stroke.doc().clone();
         return (shown, l.display_key());
     }
     if let (Some(t), Some(pv)) = (&app.ui.transform, &app.transform_preview)

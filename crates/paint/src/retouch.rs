@@ -29,10 +29,6 @@ pub struct Region {
 }
 
 impl Region {
-    /// An empty region, for reuse buffers (`Region::new`/`read_into` grow it).
-    pub fn empty() -> Self {
-        Self { rect: Rect::EMPTY, ch: 0, data: Vec::new() }
-    }
     /// A zeroed region.
     pub fn new(rect: Rect, ch: usize) -> Self {
         Self { rect, ch, data: vec![0.0; rect.width() as usize * rect.height() as usize * ch] }
@@ -40,88 +36,6 @@ impl Region {
     /// Read `rect` from a surface.
     pub fn read(s: &Surface, rect: Rect) -> Self {
         Self { rect, ch: s.channels(), data: s.read_region(rect) }
-    }
-    /// [`read`](Self::read) into this buffer, reusing its allocation when the shape matches: a
-    /// per-dab working region must not allocate on every dab.
-    pub fn read_into(&mut self, s: &Surface, rect: Rect) {
-        let ch = s.channels();
-        let len = rect.width() as usize * rect.height() as usize * ch;
-        if self.rect != rect || self.ch != ch {
-            self.rect = rect;
-            self.ch = ch;
-            self.data = s.read_region(rect);
-            return;
-        }
-        self.data.clear();
-        self.data.resize(len, 0.0);
-        s.read_region_into(rect, &mut self.data);
-    }
-    /// Grow this buffer to cover `rect`, keeping the pixels it already has, and read from the
-    /// surface only what it did not have yet. A long dab sequence drags paint over nearly the same
-    /// pixels dab after dab: going back to the surface for them each time is the transport's
-    /// whole cost (see `LaneTransport`).
-    pub fn grow_to(&mut self, s: &Surface, rect: Rect) {
-        let ch = s.channels();
-        let covers = self.ch == ch && self.rect.x0 <= rect.x0 && self.rect.y0 <= rect.y0 && self.rect.x1 >= rect.x1 && self.rect.y1 >= rect.y1;
-        if covers || rect.is_empty() {
-            return;
-        }
-        if self.ch != ch || self.rect.is_empty() {
-            self.rect = rect;
-            self.ch = ch;
-            self.data = s.read_region(rect);
-            return;
-        }
-        let kept = self.rect;
-        let grown = kept.union(&rect);
-        let w = grown.width() as usize;
-        let mut data = vec![0.0f32; w * grown.height() as usize * ch];
-        let kept_w = kept.width() as usize;
-        for y in kept.y0..kept.y1 {
-            let src = ((y - kept.y0) as usize * kept_w) * ch;
-            let dst = (((y - grown.y0) as usize * w) + (kept.x0 - grown.x0) as usize) * ch;
-            data[dst..dst + kept_w * ch].copy_from_slice(&self.data[src..src + kept_w * ch]);
-        }
-        // The new pixels: the strips the old rectangle did not reach.
-        let bands = [
-            Rect::new(grown.x0, grown.y0, kept.x0, grown.y1),
-            Rect::new(kept.x1, grown.y0, grown.x1, grown.y1),
-            Rect::new(kept.x0, grown.y0, kept.x1, kept.y0),
-            Rect::new(kept.x0, kept.y1, kept.x1, grown.y1),
-        ];
-        for band in bands {
-            if band.is_empty() {
-                continue;
-            }
-            let pixels = s.read_region(band);
-            let bw = band.width() as usize;
-            for (k, y) in (band.y0..band.y1).enumerate() {
-                let src = k * bw * ch;
-                let dst = (((y - grown.y0) as usize * w) + (band.x0 - grown.x0) as usize) * ch;
-                data[dst..dst + bw * ch].copy_from_slice(&pixels[src..src + bw * ch]);
-            }
-        }
-        self.rect = grown;
-        self.ch = ch;
-        self.data = data;
-    }
-    /// Copy of the sub-rectangle `r` (clipped to `src`) into this buffer.
-    pub fn crop_into(&mut self, src: &Region, r: Rect) {
-        let r = r.intersect(&src.rect);
-        let (w, n) = (r.width() as usize, src.ch);
-        if self.rect != r || self.ch != n {
-            self.rect = r;
-            self.ch = n;
-            self.data = vec![0.0; w * r.height() as usize * n];
-        } else {
-            self.data.clear();
-            self.data.resize(w * r.height() as usize * n, 0.0);
-        }
-        for y in r.y0..r.y1 {
-            let s = src.index(r.x0, y) * n;
-            let d = (y - r.y0) as usize * w * n;
-            self.data[d..d + w * n].copy_from_slice(&src.data[s..s + w * n]);
-        }
     }
     pub fn width(&self) -> usize {
         self.rect.width() as usize
@@ -160,24 +74,6 @@ impl Region {
     /// Write this region into a surface.
     pub fn write(&self, s: &mut Surface) {
         s.write_region(self.rect, &self.data);
-    }
-    /// Write only the sub-rectangle `r` into a surface, through `buf` (reused, so a per-dab
-    /// write-back does not allocate).
-    pub fn write_sub_into(&self, s: &mut Surface, r: Rect, buf: &mut Vec<f32>) {
-        let r = r.intersect(&self.rect);
-        if r.is_empty() {
-            return;
-        }
-        let (w, n) = (r.width() as usize, self.ch);
-        let len = w * r.height() as usize * n;
-        buf.clear();
-        buf.resize(len, 0.0);
-        for (k, y) in (r.y0..r.y1).enumerate() {
-            let src = self.index(r.x0, y) * n;
-            let dst = k * w * n;
-            buf[dst..dst + w * n].copy_from_slice(&self.data[src..src + w * n]);
-        }
-        s.write_region(r, buf);
     }
 }
 
@@ -265,20 +161,15 @@ pub fn over_native(fmt: &PixelFormat, dst: &mut [f32], src: &[f32], k: f32, lock
     match alpha_index(fmt) {
         Some(a) => {
             let (da, sa) = (dst[a], src[a] * k);
-            if lock_transparency {
-                // Alpha kept: source atop, the colour moves by the source alpha alone (#5783).
-                for c in 0..a {
-                    dst[c] += (src[c] - dst[c]) * sa;
-                }
-                return;
-            }
             let oa = sa + da * (1.0 - sa);
             if oa > 0.0 {
                 for c in 0..a {
                     dst[c] = (src[c] * sa + dst[c] * da * (1.0 - sa)) / oa;
                 }
             }
-            dst[a] = oa;
+            if !lock_transparency {
+                dst[a] = oa;
+            }
         }
         None => {
             for c in 0..dst.len() {
@@ -311,22 +202,10 @@ pub fn apply_coverage(
     let mut region = target.read_region(rect);
     let w = rect.width() as usize;
     let a = alpha_index(&fmt);
-    // The selection row under the current coverage row, read once per row.
-    let mut sel_row = vec![1.0f32; if selection.is_some() { w } else { 0 }];
-    let mut sel_y = None;
     for (i, c) in cov.iter().enumerate() {
         let x = rect.x0 + (i % w) as i32;
         let y = rect.y0 + (i / w) as i32;
-        let sel = match selection {
-            Some(s) => {
-                if sel_y != Some(y) {
-                    s.sample_row_strided(y, rect.x0, 1, 0, &mut sel_row);
-                    sel_y = Some(y);
-                }
-                sel_row.get(i % w).copied().unwrap_or(1.0)
-            }
-            None => 1.0,
-        };
+        let sel = selection.map_or(1.0, |s| s.sample_channel(x, y, 0));
         let k = (c * opacity * sel).min(1.0);
         if k <= 0.0 {
             continue;
@@ -341,8 +220,10 @@ pub fn apply_coverage(
         } else {
             let d = to_rgba(&fmt, px);
             let s = to_rgba(&fmt, src);
-            let o =
-                if lock_transparency { photocraft_color::blend::composite_atop(blend, d, s, k) } else { photocraft_color::blend::composite(blend, d, s, k) };
+            let mut o = photocraft_color::blend::composite(blend, d, s, k);
+            if lock_transparency {
+                o[3] = d[3];
+            }
             let mut enc = [0.0f32; 8];
             from_rgba_into(&fmt, o, &mut enc);
             px.copy_from_slice(&enc[..n]);
@@ -391,24 +272,15 @@ pub fn mix_back(target: &mut Surface, orig: &Region, work: &Region, rect: Rect, 
     let mut out = orig.crop(rect);
     let n = out.ch;
     let opacity = opacity.clamp(0.0, 1.0);
-    let mut sel_row = vec![1.0f32; if selection.is_some() { rect.width() as usize } else { 0 }];
     for y in rect.y0..rect.y1 {
-        if let Some(s) = selection {
-            s.sample_row_strided(y, rect.x0, 1, 0, &mut sel_row);
-        }
         for x in rect.x0..rect.x1 {
-            let sel = if selection.is_some() { sel_row.get((x - rect.x0) as usize).copied().unwrap_or(1.0) } else { 1.0 };
-            let k = opacity * sel;
+            let k = opacity * selection.map_or(1.0, |s| s.sample_channel(x, y, 0));
             if k <= 0.0 {
                 continue;
             }
             let wv = work.px(x, y);
             let i = out.index(x, y) * n;
             let o = &mut out.data[i..i + n];
-            // Untouched by the dabs: keep the pixel exactly (the premultiplied mix can round it).
-            if *o == *wv {
-                continue;
-            }
             match a {
                 // Alpha changes: mix premultiplied, so colour under transparent pixels doesn't bleed in.
                 Some(a) if !lock_transparency => mix_premultiplied(o, wv, a, k),
@@ -458,37 +330,11 @@ pub struct Smudge {
     alpha: Option<usize>,
     /// Carried colour (premultiplied when `alpha` is set).
     carry: Option<Vec<f32>>,
-    /// 0..1 pigment-mixing strength. When set, the carried colour mixes with the paint under the
-    /// dab through the pigment LUT (the reference's transport response), not a linear blend; alpha
-    /// still comes from the plain premultiplied mix.
-    pigment: f32,
-    /// The blend mode the carried colour lands in (the options bar's Mode; Normal is the plain
-    /// lerp towards the carried colour).
-    mode: BlendMode,
 }
 
 impl Smudge {
-    /// Radius of the carried-colour buffer, including pixels outside a pressure-sized dab.
-    /// Both the first pickup and every subsequent pickup need this entire neighbourhood.
-    pub fn sampling_radius(max_brush_size: f32) -> i32 {
-        ((max_brush_size / 2.0).ceil() as i32).saturating_add(2)
-    }
-
     pub fn new(strength: f32, finger: Option<Vec<f32>>, max_brush_size: f32) -> Self {
-        Self { strength: strength.clamp(0.0, 1.0), finger, radius: Self::sampling_radius(max_brush_size), alpha: None, carry: None, pigment: 0.0, mode: BlendMode::Normal }
-    }
-
-    /// Mix the laid-down carried colour in `mode` (Normal lerps straight towards it).
-    pub fn with_mode(mut self, mode: BlendMode) -> Self {
-        self.mode = mode;
-        self
-    }
-
-    /// Mix the carried colour into the paint through the pigment LUT, as C3's transport does.
-    /// `strength` is the brush's pigment mixing (0 leaves the plain linear mix untouched).
-    pub fn with_pigment(mut self, strength: f32) -> Self {
-        self.pigment = strength.clamp(0.0, 1.0);
-        self
+        Self { strength: strength.clamp(0.0, 1.0), finger, radius: (max_brush_size / 2.0).ceil() as i32 + 2, alpha: None, carry: None }
     }
 
     /// Mix in premultiplied space using alpha channel `a` (the format's [`alpha_index`]).
@@ -497,63 +343,32 @@ impl Smudge {
         self
     }
 
-    /// The pigment response for one laid-down pixel: the carried colour mixes with the paint that
-    /// was already there through the LUT (`pigment::paint`), while alpha keeps the plain mix's value.
-    /// Only straight RGB pixels (three channels, or four with the alpha last) take the response.
-    fn pigment_response(pigment: f32, alpha: Option<usize>, px: &mut [f32], old: &[f32; 4], source: &[f32], k: f32, n: usize) {
-        if pigment <= 0.0 || px.len() < n {
-            return;
-        }
-        let (normal, dst, src, amount) = match (n, alpha) {
-            (3, None) => ([px[0], px[1], px[2], 1.0], [old[0], old[1], old[2], 1.0], [source[0], source[1], source[2], 1.0], k),
-            (4, Some(3)) => {
-                let (da, oa, sa) = (old[3], px[3], source[3]);
-                if sa <= 0.0 || oa <= 1e-6 {
-                    return;
-                }
-                // The carried colour is `sa * k` of the resulting pixel.
-                ([px[0], px[1], px[2], oa], [old[0], old[1], old[2], da], [source[0], source[1], source[2], sa], (sa * k / oa).clamp(0.0, 1.0))
-            }
-            _ => return,
-        };
-        let out = crate::pigment::paint(normal, dst, src, amount, pigment);
-        px[..3].copy_from_slice(&out[..3]);
-    }
-
     /// Apply one dab to the working copy.
     pub fn dab(&mut self, work: &mut Region, fp: &Footprint) {
         let (r, n) = (self.radius, work.ch);
-        if n == 0 {
-            return;
-        }
         let side = (2 * r + 1) as usize;
         let (cx, cy) = (fp.dab.center.x.floor() as i32, fp.dab.center.y.floor() as i32);
         let wr = work.rect;
         let alpha = self.alpha.filter(|a| *a < n);
-        // Copy out first: `self.carry` stays mutably borrowed for the rest of the dab.
-        let pigment = self.pigment;
-        let mode = self.mode;
+        let clamp_px = |work: &Region, x: i32, y: i32| -> Vec<f32> {
+            let mut v = work.px(x.clamp(wr.x0, wr.x1 - 1), y.clamp(wr.y0, wr.y1 - 1)).to_vec();
+            premultiply(&mut v, alpha);
+            v
+        };
         let carry = self.carry.get_or_insert_with(|| {
             let mut c = vec![0.0f32; side * side * n];
-            match &self.finger {
-                Some(f) => {
-                    let mut f = f.clone();
-                    f.resize(n, 1.0);
-                    premultiply(&mut f, alpha);
-                    for dst in c.chunks_exact_mut(n) {
-                        dst.copy_from_slice(&f);
-                    }
-                }
-                None => {
-                    // Straight into the buffer: no per-pixel allocation.
-                    for (qy, row) in c.chunks_exact_mut(side * n).enumerate() {
-                        let y = (cy + qy as i32 - r).clamp(wr.y0, wr.y1 - 1);
-                        for (qx, dst) in row.chunks_exact_mut(n).enumerate() {
-                            let x = (cx + qx as i32 - r).clamp(wr.x0, wr.x1 - 1);
-                            dst.copy_from_slice(work.px(x, y));
-                            premultiply(dst, alpha);
+            for qy in 0..side {
+                for qx in 0..side {
+                    let v = match &self.finger {
+                        Some(f) => {
+                            let mut f = f.clone();
+                            f.resize(n, 1.0);
+                            premultiply(&mut f, alpha);
+                            f
                         }
-                    }
+                        None => clamp_px(work, cx + qx as i32 - r, cy + qy as i32 - r),
+                    };
+                    c[(qy * side + qx) * n..(qy * side + qx + 1) * n].copy_from_slice(&v[..n]);
                 }
             }
             c
@@ -568,8 +383,6 @@ impl Smudge {
                 }
                 let q = (qy as usize * side + qx as usize) * n;
                 let px = work.px_mut(x, y);
-                // The pixel before the carried colour lands: the pigment response needs it.
-                let old: [f32; 4] = std::array::from_fn(|i| px.get(i).copied().unwrap_or(0.0));
                 match alpha {
                     Some(a) => {
                         // Back to straight for the mix (premultiplied lerp towards the carried colour).
@@ -585,56 +398,30 @@ impl Smudge {
                                 }
                             }
                         }
-                        // Mode: the carried colour lands in that mode over the pixel, then the same
-                        // premultiplied lerp mixes it in (alpha keeps the plain mix's value).
-                        if mode != BlendMode::Normal && a == 3 && n == 4 {
-                            let bl = photocraft_color::blend::blend_rgb(self.mode, [px[0], px[1], px[2]], [src[0], src[1], src[2]]);
-                            let target = [bl[0], bl[1], bl[2], ca];
-                            mix_premultiplied(px, &target, a, k);
-                        } else {
-                            mix_premultiplied(px, src, a, k);
-                        }
-                        Self::pigment_response(pigment, alpha, px, &old, src, k, n);
+                        mix_premultiplied(px, src, a, k);
                     }
                     None => {
-                        let mut src = [0.0f32; 4];
-                        let m = n.min(4);
-                        src[..m].copy_from_slice(&carry[q..q + m]);
-                        if mode != BlendMode::Normal && n == 3 {
-                            let bl = photocraft_color::blend::blend_rgb(self.mode, [px[0], px[1], px[2]], [src[0], src[1], src[2]]);
-                            for c in 0..3 {
-                                px[c] += (bl[c] - px[c]) * k;
-                            }
-                        } else {
-                            for c in 0..n {
-                                px[c] += (src[c] - px[c]) * k;
-                            }
-                        }
-                        if n == 3 {
-                            Self::pigment_response(pigment, None, px, &old, &src, k, n);
+                        for c in 0..n {
+                            px[c] += (carry[q + c] - px[c]) * k;
                         }
                     }
                 }
             }
         }
-        // Pick up: the carried colour keeps `strength` of itself. Row by row over the part of the
-        // square inside the working copy.
+        // Pick up: the carried colour keeps `strength` of itself.
         let keep = self.strength;
-        let (qx0, qx1) = (wr.x0.saturating_sub(cx - r).clamp(0, side as i32) as usize, wr.x1.saturating_sub(cx - r).clamp(0, side as i32) as usize);
-        if qx0 < qx1 {
-            for qy in 0..side {
-                let y = cy + qy as i32 - r;
-                if y < wr.y0 || y >= wr.y1 {
+        for qy in 0..side {
+            for qx in 0..side {
+                let (x, y) = (cx + qx as i32 - r, cy + qy as i32 - r);
+                if !wr.contains(x, y) {
                     continue;
                 }
-                let src = &work.data[work.index(cx - r + qx0 as i32, y) * n..][..(qx1 - qx0) * n];
-                let dst = &mut carry[(qy * side + qx0) * n..(qy * side + qx1) * n];
-                for (px, cv) in src.chunks_exact(n).zip(dst.chunks_exact_mut(n)) {
-                    let pa = alpha.map_or(1.0, |a| px[a]);
-                    for c in 0..n {
-                        let v = if alpha.is_some_and(|a| a != c) { px[c] * pa } else { px[c] };
-                        cv[c] = cv[c] * keep + v * (1.0 - keep);
-                    }
+                let q = (qy * side + qx) * n;
+                let px = work.px(x, y);
+                let pa = alpha.map_or(1.0, |a| px[a]);
+                for c in 0..n {
+                    let v = if alpha.is_some_and(|a| a != c) { px[c] * pa } else { px[c] };
+                    carry[q + c] = carry[q + c] * keep + v * (1.0 - keep);
                 }
             }
         }
@@ -695,23 +482,6 @@ mod tests {
     }
 
     #[test]
-    fn coverage_composite_under_lock_blends_source_atop() {
-        // Locked half-transparent white, black at coverage 0.5: colour halfway, alpha kept (#5783).
-        for fmt in [PixelFormat::RGBA8, PixelFormat::RGBA16, PixelFormat::RGBA32F] {
-            for mode in [BlendMode::Normal, BlendMode::Multiply] {
-                let mut s = Surface::new(fmt);
-                s.fill_rect(Rect::new(0, 0, 4, 4), &[1.0, 1.0, 1.0, 0.5]);
-                let r = Rect::new(0, 0, 4, 4);
-                let mut paint = Region::new(r, 4);
-                paint.data.chunks_mut(4).for_each(|p| p.copy_from_slice(&[0.0, 0.0, 0.0, 1.0]));
-                apply_coverage(&mut s, r, &[1.0; 16], 0.5, None, true, &paint, mode);
-                let p = s.rgba(1, 1);
-                assert!((p[0] - 0.5).abs() < 0.01 && (p[3] - 0.5).abs() < 0.01, "{fmt:?} {mode:?} {p:?}");
-            }
-        }
-    }
-
-    #[test]
     fn dab_stroke_runs_sequentially_and_respects_selection() {
         let mut s = Surface::new(PixelFormat::GRAY8);
         let mut sel = Surface::new(PixelFormat::GRAY8);
@@ -731,27 +501,6 @@ mod tests {
         assert!(seen.windows(2).all(|w| w[1] == w[0] + 1));
         assert!(s.pixel(20, 10)[0] > 0.1, "dabs accumulate");
         assert_eq!(s.pixel(40, 10)[0], 0.0, "outside the selection untouched");
-    }
-
-    #[test]
-    fn smudge_mixes_the_carried_colour_as_paint() {
-        // Finger painting from blue over yellow: without pigment mixing the carried colour ramps
-        // linearly (red and green fall together, so the pixel reads grey-blue); with it the pixel
-        // keeps a green channel above red, as paint does.
-        let fmt = PixelFormat::RGBA32F;
-        let run = |pigment: f32| {
-            let mut s = Surface::new(fmt);
-            s.fill_rect(Rect::new(0, 0, 60, 60), &[1.0, 1.0, 0.0, 1.0]);
-            let st = stroke(&[(30.0, 30.0)], 16.0, 1.0);
-            let mut sm = Smudge::new(0.5, Some(vec![0.0, 0.0, 1.0, 1.0]), 16.0).with_alpha(alpha_index(&fmt)).with_pigment(pigment);
-            apply_dab_stroke(&mut s, &st, None, false, 0, |w, fp| sm.dab(w, fp));
-            s.pixel(30, 30)
-        };
-        let linear = run(0.0);
-        assert!((linear[0] - linear[1]).abs() < 1e-5, "a plain mix moves red and green alike: {linear:?}");
-        let mixed = run(1.0);
-        assert!(mixed[1] > mixed[0] + 0.02, "pigment mixing should read green, not grey: {mixed:?}");
-        assert!((mixed[3] - 1.0).abs() < 1e-3, "alpha keeps the plain mix's value: {mixed:?}");
     }
 
     #[test]
@@ -806,230 +555,6 @@ mod tests {
             apply_dab_stroke(&mut s, &st, None, false, 0, |w, fp| sm.dab(w, fp));
             let p = s.rgba(34, 20);
             assert!(p[3] > 0.02 && p[0] > 0.97, "{fmt:?}: {p:?}");
-        }
-    }
-
-    /// A region without channels is left alone: the carry buffers would be chunked by zero.
-    #[test]
-    fn smudge_leaves_a_zero_channel_region_alone() {
-        let mut s = Surface::new(PixelFormat::RGBA8);
-        s.fill_rect(Rect::new(0, 0, 60, 40), &[1.0, 1.0, 1.0, 1.0]);
-        let st = stroke(&[(20.0, 20.0), (40.0, 20.0)], 12.0, 1.0);
-        let mut sm = Smudge::new(0.8, None, 12.0);
-        let mut calls = 0;
-        apply_dab_stroke(&mut s, &st, None, false, 0, |w, fp| {
-            let mut empty = Region::new(w.rect, 0);
-            sm.dab(&mut empty, fp);
-            assert!(empty.data.is_empty() && sm.carry.is_none(), "no carry is built for zero channels");
-            calls += 1;
-        });
-        assert!(calls > 0);
-    }
-
-    /// The pre-optimisation `Smudge::dab` (one `Vec` per carry pixel, per-pixel pick-up), kept as an oracle.
-    fn reference_dab(sm: &mut Smudge, work: &mut Region, fp: &Footprint) {
-        let (r, n) = (sm.radius, work.ch);
-        let side = (2 * r + 1) as usize;
-        let (cx, cy) = (fp.dab.center.x.floor() as i32, fp.dab.center.y.floor() as i32);
-        let wr = work.rect;
-        let alpha = sm.alpha.filter(|a| *a < n);
-        let clamp_px = |work: &Region, x: i32, y: i32| -> Vec<f32> {
-            let mut v = work.px(x.clamp(wr.x0, wr.x1 - 1), y.clamp(wr.y0, wr.y1 - 1)).to_vec();
-            premultiply(&mut v, alpha);
-            v
-        };
-        let carry = sm.carry.get_or_insert_with(|| {
-            let mut c = vec![0.0f32; side * side * n];
-            for qy in 0..side {
-                for qx in 0..side {
-                    let v = match &sm.finger {
-                        Some(f) => {
-                            let mut f = f.clone();
-                            f.resize(n, 1.0);
-                            premultiply(&mut f, alpha);
-                            f
-                        }
-                        None => clamp_px(work, cx + qx as i32 - r, cy + qy as i32 - r),
-                    };
-                    c[(qy * side + qx) * n..(qy * side + qx + 1) * n].copy_from_slice(&v[..n]);
-                }
-            }
-            c
-        });
-        for y in fp.rect.y0.max(wr.y0)..fp.rect.y1.min(wr.y1) {
-            for x in fp.rect.x0.max(wr.x0)..fp.rect.x1.min(wr.x1) {
-                let k = fp.at(x, y) * sm.strength;
-                let (qx, qy) = (x - cx + r, y - cy + r);
-                if k <= 0.0 || qx < 0 || qy < 0 || qx >= side as i32 || qy >= side as i32 {
-                    continue;
-                }
-                let q = (qy as usize * side + qx as usize) * n;
-                let px = work.px_mut(x, y);
-                match alpha {
-                    Some(a) => {
-                        let ca = carry[q + a];
-                        let mut buf = [0.0f32; 16];
-                        let m = n.min(buf.len());
-                        buf[..m].copy_from_slice(&carry[q..q + m]);
-                        let src = &mut buf[..m];
-                        if ca > 1e-6 {
-                            for (c, v) in src.iter_mut().enumerate() {
-                                if c != a {
-                                    *v /= ca;
-                                }
-                            }
-                        }
-                        mix_premultiplied(px, src, a, k);
-                    }
-                    None => {
-                        for c in 0..n {
-                            px[c] += (carry[q + c] - px[c]) * k;
-                        }
-                    }
-                }
-            }
-        }
-        let keep = sm.strength;
-        for qy in 0..side {
-            for qx in 0..side {
-                let (x, y) = (cx + qx as i32 - r, cy + qy as i32 - r);
-                if !wr.contains(x, y) {
-                    continue;
-                }
-                let q = (qy * side + qx) * n;
-                let px = work.px(x, y);
-                let pa = alpha.map_or(1.0, |a| px[a]);
-                for c in 0..n {
-                    let v = if alpha.is_some_and(|a| a != c) { px[c] * pa } else { px[c] };
-                    carry[q + c] = carry[q + c] * keep + v * (1.0 - keep);
-                }
-            }
-        }
-    }
-
-    /// A busy test image: gradients plus a hole, so alpha and colour both vary.
-    fn busy(fmt: PixelFormat) -> Surface {
-        let mut s = Surface::new(fmt);
-        let n = fmt.channels();
-        for y in 0..60 {
-            for x in 0..90 {
-                let mut v = vec![(x as f32 / 90.0).min(1.0); n];
-                v[0] = (y as f32 / 60.0).min(1.0);
-                if n > 1 {
-                    v[1] = ((x * 7 + y * 3) % 17) as f32 / 17.0;
-                }
-                if fmt.alpha {
-                    v[n - 1] = if (30..45).contains(&x) && (20..40).contains(&y) { 0.0 } else { 0.25 + 0.75 * (((x + y) % 5) as f32 / 4.0) };
-                }
-                s.fill_rect(Rect::new(x, y, x + 1, y + 1), &v);
-            }
-        }
-        s
-    }
-
-    #[test]
-    fn smudge_matches_the_per_pixel_reference_bit_for_bit() {
-        // Strokes that start and end at the page edge exercise the clamped start-up and the clipped pick-up.
-        let paths: [&[(f64, f64)]; 3] = [&[(2.0, 3.0), (45.0, 30.0), (88.0, 58.0)], &[(0.0, 0.0), (89.0, 0.0)], &[(40.0, 30.0), (50.0, 31.0)]];
-        for fmt in [PixelFormat::RGBA8, PixelFormat::RGBA32F, PixelFormat::GRAYA8, PixelFormat::GRAY8, PixelFormat::CMYKA8] {
-            let alpha = alpha_index(&fmt);
-            let n = fmt.channels();
-            for finger in [None, Some(vec![0.3; n])] {
-                for path in paths {
-                    let st = stroke(path, 14.0, 0.6);
-                    let mut a = busy(fmt);
-                    let mut b = a.clone();
-                    let mut sm_a = Smudge::new(0.7, finger.clone(), 14.0).with_alpha(alpha);
-                    let mut sm_b = sm_a.clone();
-                    apply_dab_stroke(&mut a, &st, None, false, 0, |w, fp| sm_a.dab(w, fp));
-                    apply_dab_stroke(&mut b, &st, None, false, 0, |w, fp| reference_dab(&mut sm_b, w, fp));
-                    let rect = Rect::new(-20, -20, 120, 90);
-                    assert_eq!(a.read_region(rect), b.read_region(rect), "{fmt:?} finger {} {path:?}", finger.is_some());
-                    assert_eq!(sm_a.carry, sm_b.carry, "{fmt:?} carry");
-                }
-            }
-        }
-    }
-
-    /// A selection that varies per pixel and has a gap, so a wrong row or column shows.
-    fn patterned_selection() -> Surface {
-        let mut sel = Surface::new(PixelFormat::GRAY8);
-        for y in 0..60 {
-            for x in 0..90 {
-                if (x + 2 * y) % 11 != 0 {
-                    sel.fill_rect(Rect::new(x, y, x + 1, y + 1), &[((x * 5 + y * 13) % 256) as f32 / 255.0]);
-                }
-            }
-        }
-        sel
-    }
-
-    #[test]
-    fn selection_rows_match_per_pixel_sampling() {
-        let sel = patterned_selection();
-        for fmt in [PixelFormat::RGBA8, PixelFormat::RGBA32F, PixelFormat::GRAY8] {
-            // Mix back: the selection weights each pixel of the stroke.
-            let st = stroke(&[(10.0, 10.0), (70.0, 40.0)], 16.0, 1.0);
-            let mut got = busy(fmt);
-            let mut want = got.clone();
-            let effect = |w: &mut Region, fp: &Footprint| {
-                for y in fp.rect.y0.max(w.rect.y0)..fp.rect.y1.min(w.rect.y1) {
-                    for x in fp.rect.x0.max(w.rect.x0)..fp.rect.x1.min(w.rect.x1) {
-                        w.px_mut(x, y).iter_mut().for_each(|v| *v = (*v * 0.5 + 0.1).min(1.0));
-                    }
-                }
-            };
-            let bounds = apply_dab_stroke(&mut got, &st, Some(&sel), false, 0, effect);
-            let orig = Region::read(&want, bounds);
-            let mut work = orig.clone();
-            let ctx = crate::BrushContext::new(&st.brush);
-            for (i, d) in dabs(&st).iter().enumerate() {
-                effect(&mut work, &ctx.footprint(d, i));
-            }
-            let a = alpha_index(&fmt);
-            let mut out = orig.clone();
-            for y in bounds.y0..bounds.y1 {
-                for x in bounds.x0..bounds.x1 {
-                    let k = st.brush.opacity.clamp(0.0, 1.0) * sel.sample_channel(x, y, 0);
-                    if k <= 0.0 {
-                        continue;
-                    }
-                    let wv = work.px(x, y).to_vec();
-                    let i = out.index(x, y) * out.ch;
-                    let o = &mut out.data[i..i + wv.len()];
-                    if *o == wv[..] {
-                        continue;
-                    }
-                    match a {
-                        Some(a) => mix_premultiplied(o, &wv, a, k),
-                        None => (0..wv.len()).for_each(|c| o[c] += (wv[c] - o[c]) * k),
-                    }
-                }
-            }
-            out.write(&mut want);
-            let rect = Rect::new(-20, -20, 120, 90);
-            assert_eq!(got.read_region(rect), want.read_region(rect), "mix_back {fmt:?}");
-
-            // Coverage composite with the same selection.
-            let r = Rect::new(-5, 3, 60, 50);
-            let w = r.width() as usize;
-            let cov: Vec<f32> = (0..w * r.height() as usize).map(|i| ((i * 7) % 10) as f32 / 9.0).collect();
-            let mut paint = Region::new(r, fmt.channels());
-            paint.data.iter_mut().enumerate().for_each(|(i, v)| *v = ((i * 3) % 7) as f32 / 6.0);
-            let mut got = busy(fmt);
-            let mut want = got.clone();
-            apply_coverage(&mut got, r, &cov, 0.8, Some(&sel), false, &paint, BlendMode::Normal);
-            let mut region = want.read_region(r);
-            let n = fmt.channels();
-            for (i, c) in cov.iter().enumerate() {
-                let (x, y) = (r.x0 + (i % w) as i32, r.y0 + (i / w) as i32);
-                let k = (c * 0.8 * sel.sample_channel(x, y, 0)).min(1.0);
-                if k > 0.0 {
-                    over_native(&fmt, &mut region[i * n..(i + 1) * n], paint.px(x, y), k, false);
-                }
-            }
-            want.write_region(r, &region);
-            assert_eq!(got.read_region(rect), want.read_region(rect), "apply_coverage {fmt:?}");
         }
     }
 

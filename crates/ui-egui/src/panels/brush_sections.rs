@@ -617,12 +617,7 @@ fn shape_dynamics(ui: &mut egui::Ui, b: &mut BrushSettings) {
     let sd = &mut b.shape_dynamics;
     parameter(ui, "brush-angle-ctl", tl!("Angle"), &mut b.angle, &mut sd.angle, -180.0..=180.0, false, true, true);
     parameter(ui, "brush-round-ctl", tl!("Roundness"), &mut b.roundness, &mut sd.roundness, 0.01..=1.0, true, false, true);
-    // Tilt controls (ProCraft): the dial where tilt starts to act, what leaning adds to the stamp,
-    // and how much it fades; Follow Azimuth turns the stamp to the direction the pen leans.
-    pct(ui, tl!("Tilt Angle"), &mut sd.tilt_angle, 1.0);
-    pct(ui, tl!("Tilt Size"), &mut sd.tilt_size, 2.0);
-    pct(ui, tl!("Tilt Opacity"), &mut sd.tilt_opacity, 1.0);
-    widgets::checkbox(ui, &mut sd.follow_azimuth, tl!("Follow Azimuth"));
+    // 0.23.5 的 ShapeDynamics 没有 Tilt Angle/Size/Opacity 与 Follow Azimuth，保留空白。
     let mut stroke = sd.stroke_jitter.jitter * 100.0;
     let mut minimum = sd.stroke_jitter.minimum * 100.0;
     if numeric_fields(ui, tl!("Stroke Jitter"), [(Some(&mut minimum), 0.0..=100.0, "%"), (Some(&mut stroke), 0.0..=1000.0, "%"), (None, 0.0..=100.0, "%")]) {
@@ -824,19 +819,16 @@ const LANE_VALUE: f32 = 52.0;
 /// The secondary colour's blend modes, for the mode picker in the panel's header row
 /// (`brush_panel`): it sits by the close button, not beside the percentages. The list is
 /// ProCraft's brush studio's: thirteen modes in its order.
-pub(crate) const DUAL_MODES: [(MaskMode, &str); 13] = [
+pub(crate) const DUAL_MODES: [(MaskMode, &str); 10] = [
     (MaskMode::Multiply, "Multiply"),
     (MaskMode::Darken, "Darken"),
     (MaskMode::ColorBurn, "Color Burn"),
     (MaskMode::LinearBurn, "Linear Burn"),
     (MaskMode::Normal, "Normal"),
-    (MaskMode::Lighten, "Lighten"),
     (MaskMode::ColorDodge, "Color Dodge"),
     (MaskMode::Overlay, "Overlay"),
     (MaskMode::HardMix, "Hard Mix"),
-    (MaskMode::Difference, "Difference"),
     (MaskMode::Subtract, "Subtract"),
-    (MaskMode::Divide, "Divide"),
     (MaskMode::LinearHeight, "Linear Height"),
 ];
 
@@ -918,8 +910,7 @@ fn pose(ui: &mut egui::Ui, b: &mut BrushSettings) {
     let p = &mut b.pose;
     tilt(ui, tl!("Tilt X"), &mut p.tilt_x);
     tilt(ui, tl!("Tilt Y"), &mut p.tilt_y);
-    widgets::checkbox(ui, &mut p.override_tilt_x, tl!("Override Tilt X"));
-    widgets::checkbox(ui, &mut p.override_tilt_y, tl!("Override Tilt Y"));
+    widgets::checkbox(ui, &mut p.override_tilt, tl!("Override Tilt"));
     ui.add_space(8.0);
     num(ui, tl!("Rotation"), &mut p.rotation, 0.0..=360.0, "°");
     widgets::checkbox(ui, &mut p.override_rotation, tl!("Override Rotation"));
@@ -1107,7 +1098,13 @@ pub(crate) fn section_body_with_canvas(
 }
 
 fn signed_curve(ui: &mut egui::Ui, id: &str, curve: &mut Option<paint::pigment_material::SignedCurve>) {
-    let mut value = curve.clone().unwrap_or_else(paint::pigment_material::SignedCurve::line);
+    let mut value = curve.clone().unwrap_or(paint::pigment_material::SignedCurve {
+        points: std::array::from_fn(|i| {
+            let x = i as f32 / 6.0;
+            [x, x]
+        }),
+        enabled: true,
+    });
     if effect_curve_graph(ui, id, &mut value, true) {
         *curve = Some(value);
     }
@@ -1126,31 +1123,15 @@ fn effect_curve_graph(ui: &mut egui::Ui, id: &str, curve: &mut paint::pigment_ma
         ui.painter().rect_filled(rect, t.radius_sm, t.field);
         ui.painter().line_segment([pos2(graph.left(), graph.center().y), pos2(graph.right(), graph.center().y)], Stroke::new(1.0, t.field_border));
         let to_pos = |p: [f32; 2]| pos2(graph.left() + p[0] * graph.width(), graph.bottom() - (p[1] - minimum) / (1.0 - minimum) * graph.height());
-        // `value` is 0 for a curve that is switched off, and drawing that would show a flat line at
-        // the bottom while the ends and handles stay where the brush has them: the same box then
-        // looks like two different curves. Sample the shape anyway and just dim it, as the section
-        // already greys out its other controls.
-        let mut shown = curve.clone();
-        shown.enabled = true;
-        let line = if curve.enabled { t.accent } else { t.text_dim };
         let points: Vec<_> = (0..=128)
             .map(|i| {
                 let x = i as f32 / 128.0;
-                to_pos([x, shown.value(x)])
+                to_pos([x, curve.value(x)])
             })
             .collect();
-        ui.painter().add(egui::Shape::line(points, Stroke::new(1.5, line)));
-        // The curve is one cubic: only its two ends and the two handles that shape it are shown,
-        // each handle joined to the end it pulls on by a thin line.
-        let [start, handle_start, handle_end, end] = curve.anchors;
-        for (from, to) in [(start, handle_start), (end, handle_end)] {
-            ui.painter().line_segment([to_pos(from), to_pos(to)], Stroke::new(1.0, t.text_dim));
-        }
-        for p in [start, end] {
-            ui.painter().circle_filled(to_pos(p), 4.0, t.text);
-        }
-        for p in [handle_start, handle_end] {
-            ui.painter().circle_filled(to_pos(p), 3.0, t.accent);
+        ui.painter().add(egui::Shape::line(points, Stroke::new(1.5, t.accent)));
+        for p in curve.points {
+            ui.painter().circle_filled(to_pos(p), 3.5, t.text);
         }
         if (response.dragged() || response.clicked())
             && let Some(pos) = response.interact_pointer_pos()
@@ -1158,7 +1139,7 @@ fn effect_curve_graph(ui: &mut egui::Ui, id: &str, curve: &mut paint::pigment_ma
             let key = ui.id().with("signed-curve-point");
             let selected = (if response.drag_started() || response.clicked() {
                 let nearest = curve
-                    .anchors
+                    .points
                     .iter()
                     .enumerate()
                     .min_by(|(_, a), (_, b)| to_pos(**a).distance_sq(pos).total_cmp(&to_pos(**b).distance_sq(pos)))
@@ -1168,20 +1149,19 @@ fn effect_curve_graph(ui: &mut egui::Ui, id: &str, curve: &mut paint::pigment_ma
             } else {
                 ui.data(|d| d.get_temp::<usize>(key)).unwrap_or(0)
             })
-            .min(3);
+            .min(6);
             let y = ((graph.bottom() - pos.y) / graph.height() * (1.0 - minimum) + minimum).clamp(minimum, 1.0);
-            // The ends keep their x; the handles keep their side of each other (and of the ends).
-            let x = match selected {
-                0 => 0.0,
-                3 => 1.0,
-                _ => {
-                    let lo = curve.anchors[selected - 1][0];
-                    let hi = curve.anchors[selected + 1][0];
-                    let margin = ((hi - lo) * 0.1).min(0.001);
-                    ((pos.x - graph.left()) / graph.width()).clamp(lo + margin, hi - margin)
-                }
+            let x = if selected == 0 {
+                0.0
+            } else if selected == 6 {
+                1.0
+            } else {
+                let lo = curve.points[selected - 1][0];
+                let hi = curve.points[selected + 1][0];
+                let margin = ((hi - lo) * 0.1).min(0.001);
+                ((pos.x - graph.left()) / graph.width()).clamp(lo + margin, hi - margin)
             };
-            curve.anchors[selected] = [x, y];
+            curve.points[selected] = [x, y];
             curve.normalize_handles_with_minimum(minimum);
         }
     });
@@ -1226,45 +1206,15 @@ pub(crate) fn pigment_settings(ui: &mut egui::Ui, settings: &mut Option<paint::p
 
 fn mix_settings(ui: &mut egui::Ui, m: &mut paint::transport::BrushMixSettings) {
     use paint::transport::MixAlgorithm as A;
-    // A brush saved with Mixing already on and `strength` still at zero (the old default) shows a
-    // ticked section that cannot move a pixel, because the transport stays gated behind
-    // `mix_strength > 0.0001`. Heal it to a usable strength the first time the section is drawn.
-    if m.enabled && m.strength <= 0.0 {
-        m.strength = 0.5;
-    }
     widgets::dropdown(ui, "mix-algorithm", "", &mut m.algorithm, &[(A::V1, "v1"), (A::V2, "v2"), (A::V3, "v3")], 130.0);
-    // The curves are the pressure response; without this percentage the response is scaled by
-    // zero and all three algorithms (and the blur) do nothing at all.
-    pct(ui, tl!("Strength"), &mut m.strength, 1.0);
-    // The wet-paint trio, on every algorithm: how much fresh canvas a dab picks up, how much it
-    // lays down, and how long the paint on the brush lasts. One row keeps the section short.
-    ui.horizontal(|ui| {
-        let width = ((ui.available_width() - 6.0 * ui.spacing().item_spacing.x) / 3.0 - 30.0).max(38.0);
-        for (label, value) in [(tl!("Wet"), &mut m.wet), (tl!("Flow"), &mut m.flow), (tl!("Load"), &mut m.load)] {
-            dim(ui, label);
-            let mut percent = (*value * 100.0).round();
-            if widgets::value_field_named(ui, label, &mut percent, 0.0..=100.0, "%", width).changed() {
-                *value = (percent.round() / 100.0).clamp(0.0, 1.0);
-            }
-        }
-    });
-    pct(ui, tl!("Blur"), &mut m.blur_strength, 1.0);
     reference_effect_curve(ui, "mix-pressure-curve", tl!("Mixing Strength"), &mut m.mix_pressure_curve, m.strength);
     reference_effect_curve(ui, "blur-pressure-curve", tl!("Blur Strength"), &mut m.blur_pressure_curve, m.blur_strength);
-    // The three knobs' own pressure curves live under one header so the section stays compact.
-    ui.collapsing(tl!("Pressure"), |ui| {
-        reference_effect_curve(ui, "mix-wet-curve", tl!("Wet Pressure"), &mut m.wet_pressure_curve, m.wet);
-        reference_effect_curve(ui, "mix-flow-curve", tl!("Flow Pressure"), &mut m.flow_pressure_curve, m.flow);
-        reference_effect_curve(ui, "mix-load-curve", tl!("Load Pressure"), &mut m.load_pressure_curve, m.load);
-    });
-    // The colour-output pipeline is its own lane: unticking it leaves a pure smudge that moves the
-    // layer and paints no brush colour at all.
-    widgets::checkbox(ui, &mut m.color_output, tl!("Color Output"));
 }
 
 fn reference_effect_curve(ui: &mut egui::Ui, id: &str, label: &str, curve: &mut Option<paint::pigment_material::SignedCurve>, strength: f32) {
-    let mut value = curve.clone().unwrap_or_else(|| {
-        paint::pigment_material::SignedCurve::from_legacy([[0.0, 0.0], [0.1, 0.0], [0.2, strength], [0.3, strength], [0.53, strength], [0.77, 0.0], [1.0, 0.0]])
+    let mut value = curve.clone().unwrap_or(paint::pigment_material::SignedCurve {
+        points: [[0.0, 0.0], [0.1, 0.0], [0.2, strength], [0.3, strength], [0.53, strength], [0.77, 0.0], [1.0, 0.0]],
+        enabled: true,
     });
     let before = value.clone();
     ui.push_id(id, |ui| {
@@ -1333,7 +1283,7 @@ fn motion_settings(ui: &mut egui::Ui, b: &mut BrushSettings) {
     // 运笔 › 笔迹平滑: ProCraft's stabilisation, smoothing the path where it is so the stamp stays
     // under the pen. The string below is the mode that deliberately paints behind the pointer.
     ui.add_enabled_ui(b.smoothing.enabled, |ui| {
-        pct(ui, tl!("Stroke Smoothing:"), &mut b.smoothing.realtime, 1.0);
+        // 0.23.5 的 Smoothing 没有独立的实时平滑百分比，保留空白。
     });
     ui.separator();
     let rope = &mut b.smoothing;
@@ -1420,12 +1370,19 @@ fn canvas_settings(ui: &mut egui::Ui, b: &mut BrushSettings, presets: &[BrushPre
     widgets::dropdown(ui, "canvas-material-mode", "", &mut m.blend_mode, &modes, 160.0);
     let mut curve = canvas_edit_curve(&m.curve);
     if effect_curve_graph(ui, "canvas-color-curve", &mut curve, false) {
-        m.set_curve(curve.anchors.to_vec());
+        m.set_curve(curve.points.to_vec());
     }
 }
 
 fn canvas_edit_curve(points: &[[f32; 2]]) -> paint::pigment_material::SignedCurve {
-    paint::pigment_material::SignedCurve::from_points(points)
+    let mut arr: [[f32; 2]; 7] = std::array::from_fn(|i| {
+        let x = i as f32 / 6.0;
+        [x, x]
+    });
+    for (slot, p) in arr.iter_mut().zip(points.iter()) {
+        *slot = *p;
+    }
+    paint::pigment_material::SignedCurve { points: arr, enabled: true }
 }
 
 #[cfg(test)]

@@ -53,21 +53,8 @@ pub enum Control {
 pub const REFERENCE_BASE_CONTROLS: &[Control] = &[Control::Off, Control::PenPressure, Control::Direction, Control::PenTilt, Control::Rotation];
 pub const REFERENCE_SHAPE_CONTROLS: &[Control] =
     &[Control::Off, Control::DistanceFade, Control::PenPressure, Control::Direction, Control::PenTilt, Control::Rotation];
-/// Transfer's opacity and flow keep the step-based `Fade` (only shape/size use a distance fade).
-pub const REFERENCE_TRANSFER_CONTROLS: &[Control] =
-    &[Control::Off, Control::Fade, Control::PenPressure, Control::Direction, Control::PenTilt, Control::Rotation];
-pub const REFERENCE_SIZE_CONTROLS: &[Control] = &[
-    Control::Off,
-    Control::DistanceFade,
-    Control::PenPressure,
-    Control::PenPressureInverse,
-    Control::Speed,
-    Control::PressureRelease,
-    Control::Direction,
-    Control::PenTilt,
-    Control::Rotation,
-    Control::InitialDirection,
-];
+pub const REFERENCE_SIZE_CONTROLS: &[Control] =
+    &[Control::Off, Control::DistanceFade, Control::PenPressure, Control::Direction, Control::PenTilt, Control::Rotation, Control::InitialDirection];
 pub const REFERENCE_SPACING_CONTROLS: &[Control] =
     &[Control::Off, Control::DistanceFade, Control::PenPressure, Control::PenPressureInverse, Control::Direction, Control::PenTilt, Control::Rotation];
 pub const REFERENCE_TEXTURE_CONTROLS: &[Control] = &[
@@ -199,15 +186,6 @@ pub struct ShapeDynamics {
     /// squashes the tip's height (before the tip angle is applied). At full tilt the height is
     /// scaled by `1 − tiltScale / 2`, so 0 leaves the tip alone and 200 % flattens it.
     pub tilt_scale: f32,
-    /// The tilt dial (0..1 of a quarter turn): where tilt controls start to act (ProCraft's
-    /// Tilt Angle; see [`crate::dynamics::tilt_reach`]). 0 starts at 34° from upright.
-    pub tilt_angle: f32,
-    /// What leaning adds to the stamp's diameter at the most lean, as a share of it (0..2).
-    pub tilt_size: f32,
-    /// How much the stamp fades as the pen leans (0..1), by the square root of how far it has gone.
-    pub tilt_opacity: f32,
-    /// Turn the stamp with the direction the pen leans (ProCraft's Follow Azimuth).
-    pub follow_azimuth: bool,
     /// Angle jitter (fraction of ±180°) / control.
     pub angle: Dynamic,
     /// Roundness jitter / control; `minimum` is Minimum Roundness.
@@ -255,49 +233,22 @@ impl Default for Scattering {
     }
 }
 
-/// How a grayscale mask (texture or dual tip) combines with the brush coverage, and how a dual
-/// brush's second lane blends into the first: the mode list ProCraft's brush studio offers.
+/// How a grayscale mask (texture or dual tip) combines with the brush coverage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MaskMode {
     Normal,
     #[default]
     Multiply,
+    Subtract,
     Darken,
+    Overlay,
+    ColorDodge,
     ColorBurn,
     LinearBurn,
-    Lighten,
-    ColorDodge,
-    Overlay,
     HardMix,
-    Difference,
-    Subtract,
-    Divide,
     LinearHeight,
     Height,
-}
-
-impl MaskMode {
-    /// The mode's number for the GPU shaders (`mask_combine` branches on it): a fixed mapping,
-    /// independent of the enum's own order, so adding a variant never renumbers existing ones.
-    pub fn code(self) -> u32 {
-        match self {
-            MaskMode::Normal => 0,
-            MaskMode::Multiply => 1,
-            MaskMode::Subtract => 2,
-            MaskMode::Lighten => 3,
-            MaskMode::Difference => 4,
-            MaskMode::Divide => 5,
-            MaskMode::Darken => 6,
-            MaskMode::Overlay => 7,
-            MaskMode::ColorDodge => 8,
-            MaskMode::ColorBurn => 9,
-            MaskMode::LinearBurn => 10,
-            MaskMode::HardMix => 11,
-            MaskMode::LinearHeight => 12,
-            MaskMode::Height => 13,
-        }
-    }
 }
 
 /// Procedural pattern styles (generated deterministically; no bundled pattern files).
@@ -378,17 +329,6 @@ pub enum TextureCoordinateMode {
     CanvasLocked,
     StrokeLocked,
     TipLocal,
-}
-
-impl TextureCoordinateMode {
-    /// The mode's number for the GPU shaders: 0 canvas-locked, 1 stroke-locked, 2 tip-local.
-    pub fn code(self) -> u32 {
-        match self {
-            TextureCoordinateMode::CanvasLocked => 0,
-            TextureCoordinateMode::StrokeLocked => 1,
-            TextureCoordinateMode::TipLocal => 2,
-        }
-    }
 }
 
 /// Texture.
@@ -597,9 +537,9 @@ pub struct SectionLocks {
     pub protect_texture: bool,
 }
 
-/// Brush Pose: fixed values used for the selected stylus-component overrides.
+/// Brush Pose: stylus values used instead of (override) or for missing device data.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(from = "PoseWire", into = "PoseWire")]
+#[serde(default, rename_all = "camelCase")]
 pub struct Pose {
     pub enabled: bool,
     /// Degrees, -90..90 (W3C Pointer Events convention).
@@ -609,8 +549,7 @@ pub struct Pose {
     pub rotation: f32,
     /// 0..1.
     pub pressure: f32,
-    pub override_tilt_x: bool,
-    pub override_tilt_y: bool,
+    pub override_tilt: bool,
     pub override_rotation: bool,
     pub override_pressure: bool,
 }
@@ -623,84 +562,9 @@ impl Default for Pose {
             tilt_y: 0.0,
             rotation: 0.0,
             pressure: 1.0,
-            override_tilt_x: false,
-            override_tilt_y: false,
-            override_rotation: false,
-            override_pressure: false,
-        }
-    }
-}
-
-// Old presets used one combined tilt flag. Keep that JSON input and readback while the model
-// has two independent sources of truth; explicit axis fields win.
-#[derive(Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct PoseWire {
-    enabled: bool,
-    tilt_x: f32,
-    tilt_y: f32,
-    rotation: f32,
-    pressure: f32,
-    override_tilt: bool,
-    #[serde(default, deserialize_with = "pose_axis_bool")]
-    override_tilt_x: Option<bool>,
-    #[serde(default, deserialize_with = "pose_axis_bool")]
-    override_tilt_y: Option<bool>,
-    override_rotation: bool,
-    override_pressure: bool,
-}
-
-// Missing axis keys migrate from the old flag; a present null/non-boolean is an error.
-fn pose_axis_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
-    bool::deserialize(d).map(Some)
-}
-
-impl Default for PoseWire {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            tilt_x: 0.0,
-            tilt_y: 0.0,
-            rotation: 0.0,
-            pressure: 1.0,
             override_tilt: false,
-            override_tilt_x: None,
-            override_tilt_y: None,
             override_rotation: false,
             override_pressure: false,
-        }
-    }
-}
-
-impl From<PoseWire> for Pose {
-    fn from(p: PoseWire) -> Self {
-        Self {
-            enabled: p.enabled,
-            tilt_x: p.tilt_x,
-            tilt_y: p.tilt_y,
-            rotation: p.rotation,
-            pressure: p.pressure,
-            override_tilt_x: p.override_tilt_x.unwrap_or(p.override_tilt),
-            override_tilt_y: p.override_tilt_y.unwrap_or(p.override_tilt),
-            override_rotation: p.override_rotation,
-            override_pressure: p.override_pressure,
-        }
-    }
-}
-
-impl From<Pose> for PoseWire {
-    fn from(p: Pose) -> Self {
-        Self {
-            enabled: p.enabled,
-            tilt_x: p.tilt_x,
-            tilt_y: p.tilt_y,
-            rotation: p.rotation,
-            pressure: p.pressure,
-            override_tilt: p.override_tilt_x && p.override_tilt_y,
-            override_tilt_x: Some(p.override_tilt_x),
-            override_tilt_y: Some(p.override_tilt_y),
-            override_rotation: p.override_rotation,
-            override_pressure: p.override_pressure,
         }
     }
 }
@@ -711,10 +575,6 @@ impl From<Pose> for PoseWire {
 pub struct Smoothing {
     /// Switch smoothing off without discarding its amount or mode. Old presets remain enabled.
     pub enabled: bool,
-    /// How much the path is smoothed where it is, 0..1: each point averaged with those either
-    /// side of it, so the stamp stays under the pen (ProCraft's stabilisation). Nothing is
-    /// pulled back, so this one costs the stroke no latency.
-    pub realtime: f32,
     /// String length, 0..1 of 100 screen pixels.
     pub amount: f32,
     /// Lazy-mouse: paint only when the pointer pulls a string of `amount × 100 px` taut.
@@ -729,49 +589,7 @@ pub struct Smoothing {
 
 impl Default for Smoothing {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            realtime: 0.0,
-            amount: 0.0,
-            pulled_string: false,
-            catch_up: true,
-            catch_up_on_end: true,
-            adjust_for_zoom: true,
-        }
-    }
-}
-
-/// The stroke's end taper (ProCraft's `Taper`, its default pen taper `{ end: 0.2, size: 0.8 }`,
-/// classic): the last `end` share of `CLASSIC_TAPER_SPAN` canvas pixels before the lift fades the
-/// pen's pressure to `1 - size` of it, so the lift thins into the stroke instead of stopping it.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Taper {
-    /// Off for a brush that ends at the pen's own lift.
-    pub enabled: bool,
-    /// Share of [`CLASSIC_TAPER_SPAN`] the end taper spans (0..1).
-    pub end: f32,
-    /// How much of the pen's pressure the end takes away: 0.8 leaves 20 %.
-    pub size: f32,
-}
-
-/// A classic taper of length 1 spans this many canvas pixels, whatever the brush's size
-/// (ProCraft's `CLASSIC_TAPER_SPAN`).
-pub const CLASSIC_TAPER_SPAN: f32 = 512.0;
-
-impl Default for Taper {
-    fn default() -> Self {
-        Self { enabled: true, end: 0.2, size: 0.8 }
-    }
-}
-
-impl Taper {
-    /// No taper at all (a brush that ends at the pen's own lift).
-    pub const NONE: Self = Self { enabled: false, end: 0.0, size: 0.0 };
-
-    /// How long the end taper is along the stroke, in document pixels.
-    pub fn span_px(&self) -> f64 {
-        if self.enabled { f64::from(self.end.clamp(0.0, 1.0)) * f64::from(CLASSIC_TAPER_SPAN) } else { 0.0 }
+        Self { enabled: true, amount: 0.0, pulled_string: false, catch_up: true, catch_up_on_end: true, adjust_for_zoom: true }
     }
 }
 
@@ -794,9 +612,6 @@ pub struct BrushSettings {
     pub color_attributes: ColorAttributes,
     pub pattern_enabled: bool,
     pub sampled_pattern: Option<ColorPattern>,
-    /// 图案 stays on while the solid foreground paints instead of the patch: a colour picked in
-    /// the palette keeps the mode (and gives a monochrome stroke) instead of leaving it.
-    pub pattern_solid: bool,
     /// Diameter in pixels.
     pub size: f32,
     /// 0 (soft) ..1 (hard). Computed tips only.
@@ -805,7 +620,7 @@ pub struct BrushSettings {
     /// Spacing between dabs as a fraction of the diameter.
     pub spacing: f32,
     /// Photoshop's Spacing checkbox. Off: the pointer's speed sets the spacing (one dab every
-    /// (kept for preset compatibility: spacing is always the size times this percentage).
+    /// [`crate::dynamics::SPEED_SPACING_MS`] of stroke time; without timestamps, by distance).
     pub spacing_enabled: bool,
     /// Maximum coverage for the whole stroke.
     pub opacity: f32,
@@ -831,8 +646,6 @@ pub struct BrushSettings {
     pub background: [f32; 4],
     /// Erase instead of paint.
     pub erase: bool,
-    /// Paint beneath existing pixels; opaque pixels and transparency-locked layers are unchanged.
-    pub behind: bool,
     /// Brush blend mode (Normal, Multiply, Dissolve…).
     pub mode: BlendMode,
     // --- Brush Tip Shape ---
@@ -881,8 +694,6 @@ pub struct BrushSettings {
     pub mixer: MixerSettings,
     /// Random seed for jitters (commands derive it from the stroke when not given), so strokes replay.
     pub seed: u64,
-    /// The stroke's end taper: the lift thins instead of stopping dead (ProCraft's pen taper).
-    pub taper: Taper,
 }
 
 impl Default for BrushSettings {
@@ -902,7 +713,6 @@ impl Default for BrushSettings {
             color_attributes: ColorAttributes::default(),
             pattern_enabled: false,
             sampled_pattern: None,
-            pattern_solid: false,
             size: 20.0,
             hardness: 1.0,
             hardness_dynamic: Dynamic::default(),
@@ -910,16 +720,13 @@ impl Default for BrushSettings {
             spacing_enabled: true,
             opacity: 1.0,
             flow: 1.0,
-            // Off, as the reference application leaves it after Reset Tool (#11809). Each
-            // parameter's own Control is Off by default too (Dynamic::default).
-            pressure_size: false,
+            pressure_size: true,
             pressure_opacity: false,
             pressure_flow: false,
             color: [0.0, 0.0, 0.0, 1.0],
             color_cmyk: None,
             background: [1.0, 1.0, 1.0, 1.0],
             erase: false,
-            behind: false,
             mode: BlendMode::Normal,
             tip: TipShape::Round,
             angle: 0.0,
@@ -928,10 +735,7 @@ impl Default for BrushSettings {
             flip_y: false,
             aliased: false,
             triangle: false,
-            // C3 has one tip maths (SimpleShaders.metal carries no switch), so a new brush —
-            // and one saved before the flag existed — renders like the reference. Brushes that
-            // carry the flag off keep the fork's legacy tips.
-            c3_tip_math: true,
+            c3_tip_math: false,
             square: false,
             shape_dynamics: ShapeDynamics::default(),
             scattering: Scattering::default(),
@@ -951,35 +755,11 @@ impl Default for BrushSettings {
             locks: SectionLocks::default(),
             mixer: MixerSettings::default(),
             seed: 0,
-            taper: Taper::default(),
         }
     }
 }
 
 impl BrushSettings {
-    /// Whether the stroke paints the sampled patch: 图案 is on, no solid colour was picked since
-    /// it was armed, and a patch was sampled. The brush's own tip still shapes every stamp.
-    pub fn paints_pattern(&self) -> bool {
-        self.pattern_enabled && !self.pattern_solid && self.sampled_pattern.is_some()
-    }
-
-    /// Whether the stroke paints in place: its dabs take colour from the layer beneath as they
-    /// come (a pigment response, a smudging or mixing transport, a single-dab wet rim tinted by
-    /// the canvas under it). Such a stroke is laid as it is drawn — the canvas already shows its
-    /// stamps — and laying the whole stroke again as the pen lifts only redoes that work, so its
-    /// commit takes the live pixels instead of rendering the stroke a second time (ProCraft's
-    /// `Canvas::paints_in_place`, PR #288 there: wet paint counts as laid for good).
-    pub fn paints_in_place(&self) -> bool {
-        self.pigment_mix_strength > 0.0
-            || self.pigment.as_ref().is_some_and(|p| p.may_be_visible())
-            || self.mix_settings.enabled
-            || (self.wet_edges
-                && self
-                    .wet_edge
-                    .as_ref()
-                    .is_some_and(|w| w.outline == crate::material::WetOutline::Single && w.color_mode != crate::material::WetColorMode::Normal))
-    }
-
     /// Resize the primary tip and keep an enabled Dual Brush tip at the same relative size.
     /// An explicit Dual Brush size edit should bypass this and retain the requested diameter.
     ///
@@ -1023,29 +803,38 @@ impl BrushSettings {
         // Hidden legacy options must not affect strokes loaded from older presets.
         brush.pose.enabled = false;
         brush.canvas_material = None;
+        brush.color_dynamics.fg_bg = Dynamic::default();
         brush.saturation_record_strength = 0.0;
         brush.saturation_preserve_output = 0.0;
         brush.flip_x = false;
         brush.flip_y = false;
-        // Tilt Scale and Brush Projection are this fork's own legacy options, with no counterpart
-        // in ProCraft: the render copy pins them off so older presets cannot change a stroke.
+        brush.shape_dynamics.flip_x_jitter = false;
+        brush.shape_dynamics.flip_y_jitter = false;
         brush.shape_dynamics.brush_projection = false;
         brush.contour = None;
-        brush.shape_dynamics.tilt_scale = 0.0;
         brush.noise = brush.grain.is_some();
+        brush.shape_dynamics.tilt_scale = 0.0;
+        brush.scattering.both_axes = false;
+        brush.dual_brush.both_axes = false;
+        brush.transfer.wetness = Dynamic::default();
+        brush.transfer.mix = Dynamic::default();
+        brush.spacing_enabled = true;
         brush.build_up = false;
         // Pulled string is an explicit Motion control; legacy exponential settings stay inert.
         brush.smoothing.enabled &= brush.smoothing.pulled_string;
+        if !brush.erase && !brush.aliased {
+            brush.mode = BlendMode::Normal;
+        }
         reference_control(&mut brush.dual_brush.hardness_dynamic.control, REFERENCE_SIZE_CONTROLS);
         for control in [
             &mut brush.shape_dynamics.size.control,
             &mut brush.hardness_dynamic.control,
+            &mut brush.transfer.opacity.control,
+            &mut brush.transfer.flow.control,
             &mut brush.shape_dynamics.angle.control,
         ] {
             reference_control(control, REFERENCE_SIZE_CONTROLS);
         }
-        reference_control(&mut brush.transfer.opacity.control, REFERENCE_TRANSFER_CONTROLS);
-        reference_control(&mut brush.transfer.flow.control, REFERENCE_TRANSFER_CONTROLS);
         for control in [
             &mut brush.shape_dynamics.roundness.control,
             &mut brush.shape_dynamics.stroke_jitter.control,
@@ -1086,6 +875,13 @@ impl BrushSettings {
         brush.mix_settings.length_pressure_inverted = false;
         brush.mix_settings.blur_dynamic = Dynamic::default();
         brush.mix_settings.blur_pressure_inverted = false;
+        brush.mix_settings.length = 0.5;
+        brush.mix_settings.concentration = 1.0;
+        brush.mix_settings.water = 0.0;
+        brush.mix_settings.smooth = 0.0;
+        brush.mix_settings.quality = 4.0;
+        brush.mix_settings.output_strength = 1.0;
+        brush.mix_settings.blur_color_target = None;
         brush.size = safe_size(brush.size);
         brush.dual_brush.size = safe_size(brush.dual_brush.size);
         brush.dual_brush.opacity = finite_unit(brush.dual_brush.opacity);
@@ -1094,16 +890,6 @@ impl BrushSettings {
         brush.dual_brush.secondary_strength = finite_unit(brush.dual_brush.secondary_strength);
         brush.scattering.scatter.jitter = safe_scatter(brush.scattering.scatter.jitter);
         brush.dual_brush.scatter = safe_scatter(brush.dual_brush.scatter);
-        // A NaN here would paint fully opaque (`f32::min` returns the other operand) or not at all;
-        // it falls back to the default. Every other value, infinities included, is left to the
-        // clamps downstream.
-        let nan_or = |v: f32, d: f32| if v.is_nan() { d } else { v };
-        brush.opacity = nan_or(brush.opacity, 1.0);
-        brush.flow = nan_or(brush.flow, 1.0);
-        brush.hardness = nan_or(brush.hardness, 1.0);
-        brush.spacing = nan_or(brush.spacing, 0.1);
-        brush.dual_brush.hardness = nan_or(brush.dual_brush.hardness, 1.0);
-        brush.dual_brush.spacing = nan_or(brush.dual_brush.spacing, 0.25);
         brush
     }
 
@@ -1114,7 +900,6 @@ impl BrushSettings {
         let mut b = self.with_protected_texture(current);
         b.smoothing = current.smoothing.clone();
         b.pattern_enabled = current.pattern_enabled;
-        b.pattern_solid = current.pattern_solid;
         b.sampled_pattern = current.sampled_pattern.clone();
         let l = &current.locks;
         if l.shape_dynamics {
@@ -1282,23 +1067,12 @@ impl ColorAttributes {
 }
 
 /// An RGBA patch sampled from the canvas. Its longest side scales to each dab diameter.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ColorPattern {
     pub width: u32,
     pub height: u32,
     pub pixels: std::sync::Arc<[[f32; 4]]>,
-}
-
-impl PartialEq for ColorPattern {
-    /// Compares the pixels only when the two do not share one buffer: the pattern is up to 2048²
-    /// pixels and the Brush Settings panel compares the brush on every frame of a drag, where the
-    /// two sides are clones of the same settings.
-    fn eq(&self, other: &Self) -> bool {
-        self.width == other.width
-            && self.height == other.height
-            && (std::sync::Arc::ptr_eq(&self.pixels, &other.pixels) || self.pixels == other.pixels)
-    }
 }
 impl ColorPattern {
     pub fn is_valid(&self) -> bool {
@@ -1315,63 +1089,12 @@ impl ColorPattern {
         if center[3] <= 0.0001 {
             return center;
         }
-        let (w, h) = (self.width as usize, self.height as usize);
-        let pixels = &self.pixels;
-        if pixels.len() < w * h {
-            return center;
-        }
-        let (hx, hy) = (self.width as f32 * 0.5, self.height as f32 * 0.5);
-        // Work in texture space. The center is in range (its alpha was positive), so the four
-        // cross taps are exactly one texel away: they share its fractional coordinates and only
-        // differ in index, which makes one clamped 4×4 neighbourhood enough for all five of them.
-        let px = x + hx - 0.5;
-        let py = y + hy - 0.5;
-        let base_x = (px.max(0.0)).floor();
-        let base_y = (py.max(0.0)).floor();
-        let (ix, iy) = (base_x as usize, base_y as usize);
-        if ix >= w || iy >= h {
-            return center;
-        }
-        let mut block = [[0.0f32; 4]; 16];
-        for by in 0..4usize {
-            let row = (iy + by).saturating_sub(1).min(h - 1);
-            for bx in 0..4usize {
-                let col = (ix + bx).saturating_sub(1).min(w - 1);
-                block[by * 4 + bx] = pixels[row * w + col];
-            }
-        }
-        // `sample` clamps each tap to `[0, dim - 1]` after ``-0.5 .. dim - 0.5`` bounds test and
-        // samples bilinearly between texels; index the neighbourhood the same way.
-        let tap = |tx: f32, ty: f32| -> Option<[f32; 4]> {
-            if tx >= w as f32 - 0.5 || ty >= h as f32 - 0.5 {
-                return None;
-            }
-            let (tx0, ty0) = (tx.floor(), ty.floor());
-            let (fx0, fy0) = (tx - tx0, ty - ty0);
-            let (ix0, iy0) = (tx0 as usize, ty0 as usize);
-            // Block index of texel (r, c) is `(r - iy + 1) * 4 + (c - ix + 1)`; the taps sit at
-            // most one texel away, so every neighbour below stays inside the block.
-            let (bx, by) = (ix0 + 1 - ix, iy0 + 1 - iy);
-            if bx > 2 || by > 2 {
-                return None;
-            }
-            let a = block[by * 4 + bx];
-            let b = block[by * 4 + bx + 1];
-            let c = block[(by + 1) * 4 + bx];
-            let d = block[(by + 1) * 4 + bx + 1];
-            let mut out = [0.0f32; 4];
-            for i in 0..4 {
-                out[i] = (a[i] + (b[i] - a[i]) * fx0) * (1.0 - fy0) + (c[i] + (d[i] - c[i]) * fx0) * fy0;
-            }
-            Some(out)
-        };
         let mut sum = [center[0] * center[3] * 4.0, center[1] * center[3] * 4.0, center[2] * center[3] * 4.0];
         let mut weight = center[3] * 4.0;
-        for (dx, dy) in [(-1.0f32, 0.0f32), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-            // Exactly the clamp-then-transform `sample` does, so the taps land on the same texels.
-            let tx = (x + dx).clamp(-hx + 0.5, hx - 0.5) + hx - 0.5;
-            let ty = (y + dy).clamp(-hy + 0.5, hy - 0.5) + hy - 0.5;
-            let Some(p) = tap(tx, ty) else { continue };
+        let hx = self.width as f32 * 0.5;
+        let hy = self.height as f32 * 0.5;
+        for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+            let p = self.sample((x + dx).clamp(-hx + 0.5, hx - 0.5), (y + dy).clamp(-hy + 0.5, hy - 0.5));
             weight += p[3];
             for i in 0..3 {
                 sum[i] += p[i] * p[3];
@@ -1379,56 +1102,6 @@ impl ColorPattern {
         }
         [sum[0] / weight.max(0.0001), sum[1] / weight.max(0.0001), sum[2] / weight.max(0.0001), center[3]]
     }
-    /// As [`ColorPattern::sample_pigment`], with the patch repeating across the canvas: the
-    /// coordinates wrap into the patch, so a stroke reads the same patch square at the same pixel
-    /// however many dabs cover it - no per-dab offsets to average into one muddy colour.
-    ///
-    /// Both the taps and their interpolation wrap, so the colours run across the patch border and
-    /// the repeat leaves no seam: `sample_pigment` clamps its taps to the edge, which puts a line
-    /// at every tile.
-    pub fn sample_pigment_tiled(&self, x: f32, y: f32) -> [f32; 4] {
-        let center = self.sample_wrapping(x, y);
-        if center[3] <= 0.0001 {
-            return center;
-        }
-        if self.width < 2 || self.height < 2 || self.pixels.len() < (self.width * self.height) as usize {
-            return center;
-        }
-        let mut sum = [center[0] * center[3] * 4.0, center[1] * center[3] * 4.0, center[2] * center[3] * 4.0];
-        let mut weight = center[3] * 4.0;
-        for (dx, dy) in [(-1.0f32, 0.0f32), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-            let p = self.sample_wrapping(x + dx, y + dy);
-            weight += p[3];
-            for i in 0..3 {
-                sum[i] += p[i] * p[3];
-            }
-        }
-        [sum[0] / weight.max(0.0001), sum[1] / weight.max(0.0001), sum[2] / weight.max(0.0001), center[3]]
-    }
-
-    /// Bilinear sample of the patch seen as an endless plane: the texels behind the taps and behind
-    /// the interpolation wrap around the border instead of clamping.
-    pub fn sample_wrapping(&self, x: f32, y: f32) -> [f32; 4] {
-        let (w, h) = (self.width as usize, self.height as usize);
-        if w == 0 || h == 0 || self.pixels.len() < w * h {
-            return [0.0; 4];
-        }
-        let tx = x + w as f32 * 0.5 - 0.5;
-        let ty = y + h as f32 * 0.5 - 0.5;
-        let fx = tx.floor();
-        let fy = ty.floor();
-        let (ux, uy) = (tx - fx, ty - fy);
-        let ix = (fx as i64).rem_euclid(w as i64) as usize;
-        let iy = (fy as i64).rem_euclid(h as i64) as usize;
-        let (ix1, iy1) = ((ix + 1) % w, (iy + 1) % h);
-        let at = |xx: usize, yy: usize| self.pixels[yy * w + xx];
-        let a = at(ix, iy);
-        let b = at(ix1, iy);
-        let c = at(ix, iy1);
-        let d = at(ix1, iy1);
-        std::array::from_fn(|i| (a[i] + (b[i] - a[i]) * ux) * (1.0 - uy) + (c[i] + (d[i] - c[i]) * ux) * uy)
-    }
-
     pub fn sample(&self, x: f32, y: f32) -> [f32; 4] {
         let (x, y) = (x + self.width as f32 * 0.5 - 0.5, y + self.height as f32 * 0.5 - 0.5);
         if x < -0.5 || y < -0.5 || x >= self.width as f32 - 0.5 || y >= self.height as f32 - 0.5 {
@@ -1445,119 +1118,7 @@ impl ColorPattern {
         let d = at(ix + 1, iy + 1);
         std::array::from_fn(|i| (a[i] + (b[i] - a[i]) * x.fract()) * (1.0 - y.fract()) + (c[i] + (d[i] - c[i]) * x.fract()) * y.fract())
     }
-
-    /// A sampler that walks a run of taps in +x, as the folded frame's pattern colour does.
-    ///
-    /// [`ColorPattern::sample_pigment`] gathers a whole 4×4 texel neighbourhood per tap, and at a
-    /// big brush the taps advance well under one texel per pixel, so that gather is the same
-    /// neighbourhood almost every pixel. The walker keeps it and shifts it by the columns the
-    /// integer tap actually moved — same texels, same arithmetic, a quarter of the loads.
-    pub fn pigment_walk(&self) -> PigmentWalk<'_> {
-        PigmentWalk { pattern: self, ix: 0, iy: 0, ready: false, block: [[0.0; 4]; 16] }
-    }
 }
-
-/// See [`ColorPattern::pigment_walk`].
-pub struct PigmentWalk<'a> {
-    pattern: &'a ColorPattern,
-    ix: usize,
-    iy: usize,
-    ready: bool,
-    block: [[f32; 4]; 16],
-}
-
-impl PigmentWalk<'_> {
-    /// The neighbourhood `sample_pigment` would build at `(ix, iy)`, shifted from the last one
-    /// when the walk only moved right by a few texels.
-    fn block(&mut self, ix: usize, iy: usize) -> &[[f32; 4]; 16] {
-        let (w, h) = (self.pattern.width as usize, self.pattern.height as usize);
-        let pixels = &self.pattern.pixels;
-        if self.ready && self.iy == iy && ix >= self.ix && ix - self.ix < 4 {
-            let shift = ix - self.ix;
-            if shift > 0 {
-                // Cell (bx, by) is texel `(ix + bx - 1, iy + by - 1)` clamped; shifting the
-                // window right by `shift` moves the old cell `bx + shift` in and appends
-                // `shift` texels on the right.
-                for by in 0..4usize {
-                    let row = (iy + by).saturating_sub(1).min(h - 1);
-                    for bx in 0..4usize {
-                        let from = bx + shift;
-                        self.block[by * 4 + bx] = if from < 4 {
-                            self.block[by * 4 + from]
-                        } else {
-                            let col = (ix + bx - 1).min(w - 1);
-                            pixels[row * w + col]
-                        };
-                    }
-                }
-                self.ix = ix;
-            }
-            return &self.block;
-        }
-        for by in 0..4usize {
-            let row = (iy + by).saturating_sub(1).min(h - 1);
-            for bx in 0..4usize {
-                let col = (ix + bx).saturating_sub(1).min(w - 1);
-                self.block[by * 4 + bx] = pixels[row * w + col];
-            }
-        }
-        self.ix = ix;
-        self.iy = iy;
-        self.ready = true;
-        &self.block
-    }
-
-    /// [`ColorPattern::sample_pigment`], carrying the neighbourhood between taps.
-    pub fn sample(&mut self, x: f32, y: f32) -> [f32; 4] {
-        let pattern = self.pattern;
-        let center = pattern.sample(x, y);
-        if center[3] <= 0.0001 {
-            return center;
-        }
-        let (w, h) = (pattern.width as usize, pattern.height as usize);
-        if pattern.pixels.len() < w * h {
-            return center;
-        }
-        let (hx, hy) = (pattern.width as f32 * 0.5, pattern.height as f32 * 0.5);
-        let px = x + hx - 0.5;
-        let py = y + hy - 0.5;
-        let base_x = (px.max(0.0)).floor();
-        let base_y = (py.max(0.0)).floor();
-        let (ix, iy) = (base_x as usize, base_y as usize);
-        if ix >= w || iy >= h {
-            return center;
-        }
-        let block = self.block(ix, iy);
-        let mut sum = [center[0] * center[3] * 4.0, center[1] * center[3] * 4.0, center[2] * center[3] * 4.0];
-        let mut weight = center[3] * 4.0;
-        for (dx, dy) in [(-1.0f32, 0.0f32), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-            let tx = (x + dx).clamp(-hx + 0.5, hx - 0.5) + hx - 0.5;
-            let ty = (y + dy).clamp(-hy + 0.5, hy - 0.5) + hy - 0.5;
-            if tx >= w as f32 - 0.5 || ty >= h as f32 - 0.5 {
-                continue;
-            }
-            let (tx0, ty0) = (tx.floor(), ty.floor());
-            let (fx0, fy0) = (tx - tx0, ty - ty0);
-            let (bx, by) = ((tx0 as usize) + 1 - ix, (ty0 as usize) + 1 - iy);
-            if bx > 2 || by > 2 {
-                continue;
-            }
-            // The four texels of the tap, channel by channel — no [f32; 4] value is copied.
-            let (r0, r1) = (by * 4 + bx, (by + 1) * 4 + bx);
-            let (a, b, c, d) = (block[r0], block[r0 + 1], block[r1], block[r1 + 1]);
-            let mut v = [0.0f32; 4];
-            for i in 0..4 {
-                v[i] = (a[i] + (b[i] - a[i]) * fx0) * (1.0 - fy0) + (c[i] + (d[i] - c[i]) * fx0) * fy0;
-            }
-            weight += v[3];
-            for i in 0..3 {
-                sum[i] += v[i] * v[3];
-            }
-        }
-        [sum[0] / weight.max(0.0001), sum[1] / weight.max(0.0001), sum[2] / weight.max(0.0001), center[3]]
-    }
-}
-
 
 impl DualBrush {
     pub fn resolved_brush(&self, parent: &BrushSettings) -> Option<BrushSettings> {
@@ -1570,7 +1131,6 @@ impl DualBrush {
         // C3's sampled colour patch belongs to the primary lane.
         b.pattern_enabled = false;
         b.sampled_pattern = None;
-        b.pattern_solid = false;
         b.erase = parent.erase;
         Some(b)
     }

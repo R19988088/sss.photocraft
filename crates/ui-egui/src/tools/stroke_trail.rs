@@ -127,7 +127,7 @@ impl Trail {
         let renderer = &dabs.renderer;
         let full = |c: f32| if dabs.reach && c > 0.0 { 1.0 } else { c };
         let reach = dabs.reach;
-        let touches = |r| renderer.touches(r) || tail.as_ref().is_some_and(|t| t.touches(r));
+        let touches = |r| !renderer.coverage_in(r).iter().all(|c| *c <= 0.0) || tail.as_ref().is_some_and(|t| !t.coverage_in(r).iter().all(|c| *c <= 0.0));
         self.restamp(changed, reach, touches, |x, y| full(renderer.coverage_at(x, y).max(tail.as_ref().map_or(0.0, |t| t.coverage_at(x, y)))));
         self.dabs = Some(dabs);
     }

@@ -20,51 +20,43 @@ use serde::{Deserialize, Serialize};
 
 pub mod attributes;
 pub mod bg_erase;
-pub mod canvas_material;
 pub mod brush;
+pub mod canvas_material;
 pub mod curve;
 pub mod dynamics;
-mod mip_cache;
+pub mod material;
 pub mod mixer;
-pub mod sai_mix;
+pub mod motion;
 pub mod outline;
-mod pattern_cache;
+pub mod pigment;
+pub mod pigment_material;
 pub mod presets;
-pub mod procraft;
 pub mod procedural;
 pub mod render;
 pub mod replace;
 pub mod retouch;
 pub mod rng;
-pub mod stamp;
-pub mod material;
-pub mod motion;
-pub mod pigment;
-pub mod pigment_material;
 pub mod symmetry;
 pub mod tablet_pressure;
-pub mod transport;
 pub mod tile;
+pub mod transport;
 
+pub use attributes::AttributeMode;
 pub use brush::{
     BrushPreset, BrushSettings, ColorDynamics, Control, DualBrush, Dynamic, MAX_BRUSH_SIZE, MAX_SCATTER, MaskMode, Pattern, PatternStyle, Pose, PresetCaptures,
     Scattering, SectionLocks, ShapeDynamics, Smoothing, Texture, TipShape, Transfer,
 };
-pub use attributes::AttributeMode;
 pub use brush::{ColorAttributes, ColorPattern};
 pub use curve::ResponseCurve;
-pub use mip_cache::{mip_cache_bytes, purge_mip_cache};
 pub use mixer::MixerSettings;
-pub use render::{BrushContext, StrokeRenderer, UnionLive, composite_page_tile, composite_page_tile_color, composite_page_tile_packed, grid_center, grid_square, render_stroke, PageLanes, PackedLanes};
+pub use render::{BrushContext, StrokeRenderer, UnionLive, grid_center, grid_square, render_stroke};
 pub use tablet_pressure::{TabletPressureFilter, TabletPressureSettings};
-pub use stamp::{DabStamper, StampGeometry, StampJob, StamperSlot, process_stamper, set_process_stamper};
-pub use tile::{GrayTile, PatternImage, StoredTile};
+pub use tile::{GrayTile, StoredTile};
 
 /// One input sample. Missing stylus data defaults to "mouse": full pressure, no tilt/rotation.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct StrokePoint {
-    /// The sample came from a pen (stylus contact), not a mouse.
     pub is_pen: bool,
     pub x: f64,
     pub y: f64,
@@ -77,7 +69,7 @@ pub struct StrokePoint {
     pub rotation: f32,
     /// Airbrush stylus wheel 0..1.
     pub wheel: f32,
-    /// Timestamp in milliseconds (airbrush build-up and smoothing catch-up).
+    /// Timestamp in milliseconds (airbrush build-up).
     pub time: f64,
 }
 
@@ -106,18 +98,12 @@ pub struct Dab {
     pub pigment: crate::pigment_material::ResolvedPigment,
     pub mix_strength: f32,
     pub mix_length: f32,
-    /// The Mixing section's per-dab Wet / Flow / Load (each with its own pressure curve), 1 = as
-    /// set. Wet shapes how much fresh canvas a dab picks up, Flow how much it lays down, Load how
-    /// long the paint on the brush lasts (it drains along the stroke).
-    pub mix_wet: f32,
-    pub mix_flow: f32,
-    pub mix_load: f32,
     pub blur_strength: f32,
     pub center: Point,
     pub radius: f32,
     /// Flow: per-dab build-up amount.
     pub alpha: f32,
-    /// Radians, counter-clockwise.
+    /// Radians; clockwise for C3 tips, counter-clockwise for legacy tips.
     pub angle: f32,
     pub roundness: f32,
     pub flip_x: bool,
@@ -135,12 +121,10 @@ pub struct Dab {
     pub proj_angle: f32,
     pub proj_scale: f32,
     /// Mixer Brush multipliers of Wet and Mix (Transfer › Wetness/Mix Jitter), 1 = as set.
-    /// `mix` also carries the Mixing section's per-dab strength (its Mixing Strength curve), the
-    /// mixer's own mixing response to pressure.
     pub wet: f32,
     pub mix: f32,
     pub grain_density: f32,
-    pub wet_edge: crate::material::ResolvedWet,
+    pub wet_edge: material::ResolvedWet,
 }
 
 impl Dab {
@@ -151,9 +135,6 @@ impl Dab {
             pigment: crate::pigment_material::ResolvedPigment::default(),
             mix_strength: 0.0,
             mix_length: 0.5,
-            mix_wet: 1.0,
-            mix_flow: 1.0,
-            mix_load: 1.0,
             blur_strength: 0.0,
             center,
             radius,
@@ -171,7 +152,7 @@ impl Dab {
             wet: 1.0,
             mix: 1.0,
             grain_density: 0.0,
-            wet_edge: crate::material::ResolvedWet::default(),
+            wet_edge: material::ResolvedWet::default(),
         }
     }
 }
@@ -211,45 +192,6 @@ pub fn tip_shape(radius: f32, hardness: f32) -> (f32, f32) {
     ((r0 * radius).min(radius - edge).max(0.0), (s * radius).max(edge).max(1e-3))
 }
 
-/// Dab-invariant round-tip geometry, shared by all pixels and subpixel samples.
-#[derive(Clone, Copy)]
-pub(crate) struct TipProfile {
-    core: f32,
-    shoulder: f32,
-    reach: f32,
-}
-
-impl TipProfile {
-    #[inline]
-    pub(crate) fn new(radius: f32, hardness: f32) -> Self {
-        let (core, shoulder) = tip_shape(radius, hardness);
-        Self { core, shoulder, reach: core + 2.6 * shoulder }
-    }
-
-    #[inline]
-    pub(crate) fn reach(self) -> f32 {
-        self.reach
-    }
-
-    #[inline]
-    pub(crate) fn falloff(self, d: f32) -> f32 {
-        if d <= self.core {
-            return 1.0;
-        }
-        // Keep division: multiplying by a cached reciprocal changes coverage bits.
-        let x = (d - self.core) / self.shoulder;
-        soft_exp(x * x)
-    }
-
-    #[inline]
-    pub(crate) fn coverage(self, d: f32) -> f32 {
-        if d.is_nan() || d >= self.reach + 0.5 {
-            return 0.0;
-        }
-        self.falloff(d)
-    }
-}
-
 /// `exp(-u)` as `(1 − u/64)⁶⁴` by six squarings: within 1/255 of `exp` where it matters, exact
 /// arithmetic (the same on every platform) and exactly 0 from `u = 64`.
 #[inline]
@@ -264,7 +206,12 @@ fn soft_exp(u: f32) -> f32 {
 /// Opacity of a round tip at distance `d` from its centre, edge included (see [`tip_shape`]).
 #[inline]
 pub fn tip_falloff(d: f32, radius: f32, hardness: f32) -> f32 {
-    TipProfile::new(radius, hardness).falloff(d)
+    let (r0, s) = tip_shape(radius, hardness);
+    if d <= r0 {
+        return 1.0;
+    }
+    let x = (d - r0) / s;
+    soft_exp(x * x)
 }
 
 /// How far from its centre a round tip still paints (where [`tip_falloff`] drops below ~0.1 %).
@@ -286,32 +233,17 @@ pub fn half_coverage_radius(radius: f32, hardness: f32) -> f32 {
 /// Coverage of a round dab at distance `d` from its centre.
 #[inline]
 pub fn dab_coverage(d: f32, radius: f32, hardness: f32) -> f32 {
-    TipProfile::new(radius, hardness).coverage(d)
+    // NaN distances paint nothing.
+    if d.is_nan() || d >= tip_reach(radius, hardness) + 0.5 {
+        return 0.0;
+    }
+    tip_falloff(d, radius, hardness)
 }
 
 /// Rasterize a stroke onto `target`, optionally limited by a selection (grayscale coverage surface).
 /// Returns the damaged rectangle.
 pub fn apply_stroke(target: &mut Surface, stroke: &Stroke, selection: Option<&Surface>, lock_transparency: bool) -> Rect {
     render_stroke(target, &stroke.brush, &stroke.points, selection, lock_transparency, 1.0)
-}
-
-/// Exponential moving-average smoothing of input points (Photoshop's "Smoothing" %, simplified).
-pub fn smooth(points: &[StrokePoint], amount: f32) -> Vec<StrokePoint> {
-    let a = (1.0 - amount.clamp(0.0, 0.95)) as f64;
-    let mut out = Vec::with_capacity(points.len());
-    let mut cur: Option<StrokePoint> = None;
-    for p in points {
-        let n = match cur {
-            None => *p,
-            Some(c) => StrokePoint { x: c.x + (p.x - c.x) * a, y: c.y + (p.y - c.y) * a, ..*p },
-        };
-        out.push(n);
-        cur = Some(n);
-    }
-    if let (Some(last), Some(end)) = (out.last_mut(), points.last()) {
-        *last = *end;
-    }
-    out
 }
 
 #[cfg(test)]
@@ -357,6 +289,48 @@ mod tests {
     }
 
     #[test]
+    fn pigment_stroke_mixes_overlap_and_keeps_coverage() {
+        let mut base = Surface::new(PixelFormat::RGBA8);
+        base.fill_rect(Rect::new(0, 0, 32, 32), &[1.0, 1.0, 0.0, 1.0]);
+        let mut st = stroke(&[(8.0, 16.0), (24.0, 16.0)], 8.0);
+        st.brush.color = [0.0, 0.0, 1.0, 1.0];
+        st.brush.opacity = 0.5;
+        let pre = base.clone();
+        let mut normal = base.clone();
+        apply_stroke(&mut normal, &st, None, false);
+        st.brush.pigment_mix_strength = 1.0;
+        apply_stroke(&mut base, &st, None, false);
+        let mut live = pre.clone();
+        let mut renderer = crate::render::StrokeRenderer::on_surface(&st.brush, &pre, 1.0);
+        for point in &st.points {
+            renderer.push(&[*point]);
+            renderer.composite(&pre, &mut live, None, false, false);
+        }
+        renderer.finish();
+        renderer.composite(&pre, &mut live, None, false, false);
+        assert_eq!(base.read_region(Rect::new(0, 0, 32, 32)), live.read_region(Rect::new(0, 0, 32, 32)));
+        let mixed = base.pixel(16, 16);
+        assert!(mixed[1] > mixed[0] && mixed[1] > mixed[2], "{mixed:?}");
+        assert_ne!(mixed, normal.pixel(16, 16));
+        assert_eq!(mixed[3], normal.pixel(16, 16)[3]);
+        let mut empty = Surface::new(PixelFormat::RGBA8);
+        apply_stroke(&mut empty, &st, None, false);
+        assert!((empty.pixel(16, 16)[3] - 0.5).abs() < 0.02);
+        let mut transparent = pre.clone();
+        st.brush.color[3] = 0.0;
+        apply_stroke(&mut transparent, &st, None, false);
+        assert_eq!(transparent.pixel(16, 16), pre.pixel(16, 16));
+        st.brush.color[3] = 0.5;
+        let mut half_alpha = pre.clone();
+        apply_stroke(&mut half_alpha, &st, None, false);
+        st.brush.color[3] = 1.0;
+        st.brush.opacity *= 0.5;
+        let mut half_opacity = pre.clone();
+        apply_stroke(&mut half_opacity, &st, None, false);
+        assert_eq!(half_alpha.pixel(16, 16), half_opacity.pixel(16, 16));
+    }
+
+    #[test]
     fn opacity_caps_overlap() {
         let mut s = Surface::new(PixelFormat::RGBA8);
         let mut st = stroke(&[(10.0, 10.0), (60.0, 10.0), (10.0, 10.0)], 10.0);
@@ -397,22 +371,6 @@ mod tests {
     }
 
     #[test]
-    fn lock_transparency_blends_source_atop_on_semi_transparent_pixels() {
-        // Half-transparent white under a black stroke at 50%: the colour moves halfway (Photoshop's
-        // source-atop), not by the source-over weight 0.5 / 0.75 (#5783). Normal only: a stored
-        // brush blend mode now reaches the stroke, so Multiply is its own case elsewhere.
-        for f in [PixelFormat::RGBA8, PixelFormat::RGBA16, PixelFormat::RGBA32F] {
-            let mut s = Surface::new(f);
-            s.fill_rect(Rect::new(0, 0, 100, 20), &[1.0, 1.0, 1.0, 0.5]);
-            let mut st = stroke(&[(10.0, 10.0), (90.0, 10.0)], 8.0);
-            st.brush.opacity = 0.5;
-            apply_stroke(&mut s, &st, None, true);
-            let p = s.rgba(50, 10);
-            assert!((p[0] - 0.5).abs() < 0.01 && (p[3] - 0.5).abs() < 0.01, "{f:?} {p:?}");
-        }
-    }
-
-    #[test]
     fn pressure_changes_size() {
         let mut st = stroke(&[(0.0, 0.0), (100.0, 0.0)], 20.0);
         st.brush.pressure_size = true;
@@ -420,17 +378,6 @@ mod tests {
         st.points[1].pressure = 1.0;
         let d = dabs(&st);
         assert!(d.first().unwrap().radius < d.last().unwrap().radius);
-    }
-
-    #[test]
-    fn smoothing_keeps_endpoints() {
-        let pts: Vec<StrokePoint> = (0..20).map(|i| StrokePoint::new(i as f64, if i % 2 == 0 { 0.0 } else { 10.0 }, 1.0)).collect();
-        let s = smooth(&pts, 0.8);
-        assert_eq!(s.first(), pts.first());
-        assert_eq!(s.last(), pts.last());
-        let jitter: f64 = s[1..19].iter().map(|p| (p.y - 5.0).abs()).sum();
-        let orig: f64 = pts[1..19].iter().map(|p| (p.y - 5.0).abs()).sum();
-        assert!(jitter < orig);
     }
 
     #[test]

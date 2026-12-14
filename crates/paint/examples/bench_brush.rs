@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use photocraft_color::{PixelFormat, SampleType};
 use photocraft_geom::Rect;
-use photocraft_paint::{BrushSettings, Dynamic, Scattering, ShapeDynamics, StrokePoint, StrokeRenderer, Texture, presets};
+use photocraft_paint::*;
 use photocraft_raster::Surface;
 
 fn run(fmt: PixelFormat, label: &str, brush: &BrushSettings) {
@@ -27,9 +27,8 @@ fn run(fmt: PixelFormat, label: &str, brush: &BrushSettings) {
         .collect();
     let pre = s.clone();
     let start = Instant::now();
-    let mut r = StrokeRenderer::new(brush, Some(fmt), 1.0);
+    let mut r = StrokeRenderer::on_surface(brush, &pre, 1.0);
     let mut worst = 0.0f64;
-    let (mut worst_push, mut worst_comp) = (0.0f64, 0.0f64);
     let mut chunks = 0;
     let (mut t_push, mut t_comp) = (0.0f64, 0.0f64);
     for ch in pts.chunks(16) {
@@ -41,21 +40,47 @@ fn run(fmt: PixelFormat, label: &str, brush: &BrushSettings) {
         t_push += tp;
         t_comp += tt - tp;
         worst = worst.max(tt);
-        worst_push = worst_push.max(tp);
-        worst_comp = worst_comp.max(tt - tp);
         chunks += 1;
     }
     r.finish();
     r.composite(&pre, &mut s, None, false, false);
     let total = start.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "{label:<34} dabs {:>5}  total {total:>7.1} ms (dabs {t_push:>6.1}, composite {t_comp:>6.1})  mean/chunk {:>6.2} ms  worst/chunk {worst:>6.2} ms  worst push/chunk {worst_push:>6.2} ms  worst composite/chunk {worst_comp:>6.2} ms",
+        "{label:<34} dabs {:>5}  total {total:>7.1} ms (dabs {t_push:>6.1}, composite {t_comp:>6.1})  mean/chunk {:>6.2} ms  worst/chunk {worst:>6.2} ms",
         r.dab_count(),
         total / chunks as f64
     );
 }
 
 fn main() {
+    if std::env::args().any(|v| v == "--materials") {
+        use photocraft_paint::material::*;
+        let base = BrushSettings { size: 80.0, hardness: 0.5, flow: 0.35, pressure_size: false, ..Default::default() };
+        run(PixelFormat::RGBA8, "RGBA8 baseline 80px", &base);
+        run(
+            PixelFormat::RGBA8,
+            "RGBA8 grain 80px",
+            &BrushSettings {
+                noise: true,
+                grain: Some(GrainSettings { density: 0.8, size: 40.0, size_jitter: 0.4, density_jitter: 0.5, ..Default::default() }),
+                ..base.clone()
+            },
+        );
+        for style in [WetStyle::Photoshop, WetStyle::Watercolor, WetStyle::Watercolor2] {
+            for outline in [WetOutline::Stroke, WetOutline::Single] {
+                run(
+                    PixelFormat::RGBA8,
+                    &format!("RGBA8 {style:?}/{outline:?} 80px"),
+                    &BrushSettings {
+                        wet_edges: true,
+                        wet_edge: Some(WetEdgeSettings { style, outline, color_mode: WetColorMode::Hsl, width: 2.0, ..Default::default() }),
+                        ..base.clone()
+                    },
+                );
+            }
+        }
+        return;
+    }
     let brush = BrushSettings {
         size: 200.0,
         hardness: 0.5,

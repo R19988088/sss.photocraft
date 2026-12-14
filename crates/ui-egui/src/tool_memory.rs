@@ -223,7 +223,7 @@ fn persist_brushes(app: &mut PhotocraftApp) {
             continue;
         }
         let Ok(Value::String(key)) = serde_json::to_value(tool) else { continue };
-        if let Some(v) = photocraft_engine::brush_cmds::remembered_settings(brush).or_else(|| old.get(&key).cloned()) {
+        if let Some(v) = serde_json::to_value(brush).ok().or_else(|| old.get(&key).cloned()) {
             saved.insert(key, v);
         }
     }
@@ -272,9 +272,9 @@ fn restore_brushes(app: &mut PhotocraftApp) {
             log::warn!("Preferences: ignoring the remembered brush of `{k}`");
             continue;
         };
-        match photocraft_engine::brush_cmds::restored_settings(&app.session, v) {
-            Some(b) => brushes.push((t, b)),
-            None => log::warn!("Preferences: ignoring the remembered brush of `{k}`: it doesn't read back"),
+        match serde_json::from_value::<photocraft_engine::paint::BrushSettings>(v.clone()) {
+            Ok(b) => brushes.push((t, b)),
+            Err(_) => log::warn!("Preferences: ignoring the remembered brush of `{k}`: it doesn't read back"),
         }
     }
     app.ui.tool_brushes = brushes;

@@ -11,18 +11,7 @@ workspace = true
 photocraft-geom = { workspace = true }
 photocraft-color = { workspace = true }
 photocraft-raster = { workspace = true }
-# The brush system is ProCraft's (vendored verbatim in `crates/procraft-engine`); `procraft.rs` is
-# the seam between its brush and this app's settings.
-procraft-engine = { path = "../procraft-engine" }
 serde = { workspace = true }
-rustc-hash = { workspace = true }
-# The commit reads the GPU page's packed half-float lanes without expanding them.
-half = "2"
-
-# Large tips rasterize, accumulate and composite in parallel (the same pixels as serially).
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rayon = { workspace = true }
 
 [dev-dependencies]
-photocraft-cms = { workspace = true }
 serde_json = { workspace = true }

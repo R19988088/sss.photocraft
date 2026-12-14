@@ -331,7 +331,7 @@ fn model_angle(rotation: f32) -> f32 {
 fn blend(mode: i64) -> photocraft_paint::MaskMode {
     match mode {
         1 => photocraft_paint::MaskMode::Darken,
-        2 => photocraft_paint::MaskMode::Lighten,
+        2 => photocraft_paint::MaskMode::Normal,
         _ => photocraft_paint::MaskMode::Multiply,
     }
 }

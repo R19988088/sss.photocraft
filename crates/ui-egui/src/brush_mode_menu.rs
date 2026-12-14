@@ -132,8 +132,6 @@ pub(crate) fn current(app: &PhotocraftApp, tool: Tool) -> Option<Item> {
     let painting = |clear: bool| {
         if clear {
             Item::Clear
-        } else if brush.behind {
-            Item::Behind
         } else {
             Item::Blend(brush.mode)
         }

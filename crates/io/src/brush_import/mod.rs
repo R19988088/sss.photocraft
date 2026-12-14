@@ -221,11 +221,8 @@ impl ImportedBrush {
                 ..Default::default()
             };
         }
-        if let Some((end, size)) = self.taper {
-            b.taper.enabled = true;
-            b.taper.end = end.clamp(0.0, 1.0);
-            b.taper.size = size.clamp(0.0, 1.0);
-        }
+        // 0.23.5 笔刷模型没有 taper 字段，保留默认（面板留空）。
+        let _ = self.taper;
         b
     }
 }

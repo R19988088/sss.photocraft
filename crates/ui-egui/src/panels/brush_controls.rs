@@ -18,14 +18,11 @@ pub(super) fn paint_mode_dropdown(ui: &mut egui::Ui, id: &str, b: &mut photocraf
     let opts = crate::brush_mode_menu::choices();
     let mut mode = if *clear || held {
         (None, false)
-    } else if b.behind {
-        (None, true)
     } else {
         (Some(b.mode), false)
     };
     if !widgets::dropdown_wheel_grouped(ui, id, tl!("Mode"), &mut mode, &opts, 96.0, |m| m.0.is_some_and(starts_blend_group)).0.is_empty() {
         *clear = mode == (None, false);
-        b.behind = mode.1;
         if mode.1 {
             b.mode = BlendMode::Normal;
         }

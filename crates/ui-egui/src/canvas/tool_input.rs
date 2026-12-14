@@ -380,23 +380,6 @@ fn handle_eyedropper_event(app: &mut PhotocraftApp, tool: Tool, ev: ToolEvent, m
 }
 
 /// A Mixer Brush press the engine refused: Indexed Color and Bitmap documents answer it with the
-/// reference's alert (#11958); anything else goes to the status bar, as before.
-fn mixer_press_failed(app: &mut PhotocraftApp, message: String) {
-    use photocraft_engine::brush_cmds::mixer_live::{BITMAP_REFUSAL, INDEXED_REFUSAL};
-    if message == INDEXED_REFUSAL || message == BITMAP_REFUSAL {
-        // One alert, even if more presses arrive while it is open (`ui.pointer` can send them).
-        let shown =
-            app.ui.dialogs.iter().any(|d| d.kind == crate::state::DialogKind::Error && d.fields.get("message").and_then(|m| m.as_str()) == Some(&message));
-        if !shown {
-            let params = json!({ "message": message }).as_object().cloned().unwrap_or_default();
-            app.ui.open_dialog(crate::state::DialogKind::Error, params);
-        }
-    } else {
-        app.ui.status = message;
-        app.ui.status_error = true;
-    }
-}
-
 /// The Brush's chosen Clear paints as Normal on the Background, and its Mode then reads Normal
 /// (#11897): at the press of a Brush stroke on the Background's own pixels, Clear (chosen in the
 /// options bar, not a held `C`) is turned off, so the stroke is sent as Normal. A Background whose
@@ -651,20 +634,7 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
             }
             crate::canvas::strokes::discard_live_stroke(app);
             app.live_stroke = if strokes_live(tool) { begin_live_stroke(app) } else { None };
-            if tool == Tool::MixerBrush && app.live_stroke.is_none() {
-                use photocraft_engine::brush_cmds::mixer_live::LiveMixer;
-                let p = app.drag.as_ref().map(|d| stroke_params(app, d, &app.stylus.stroke_points(&d.points)));
-                // A tip above the preview size keeps the drag: `finish_gesture` renders it on release.
-                // Otherwise the first dab itself is invalid. Do not queue an unexpected release edit.
-                if let Some(p) = p
-                    && !LiveMixer::defers_to_release(&app.session, &p).is_ok_and(|deferred| deferred)
-                {
-                    if let Err(e) = LiveMixer::begin(&app.session, &p) {
-                        mixer_press_failed(app, e.to_string());
-                    }
-                    app.drag = None;
-                }
-            } else if tool == Tool::MixerBrush {
+            if app.live_stroke.is_some() {
                 feed_live_stroke(app);
             }
         }

@@ -315,15 +315,6 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
             opt_label(ui, tl!("Size"));
             widgets::value_field_integer(ui, &mut b.size, 1.0..=photocraft_engine::paint::MAX_BRUSH_SIZE, "px", 76.0);
             widgets::vline(ui, 22.0);
-            let m = &mut b.mixer;
-            for (icon, on, tip) in [
-                ("brush", &mut m.load_after_stroke, tl!("Load the brush after each stroke")),
-                ("brush-cleaning", &mut m.clean_after_stroke, tl!("Clean the brush after each stroke")),
-            ] {
-                if icons::button(ui, icon, 24.0, *on, tip).clicked() {
-                    *on = !*on;
-                }
-            }
             if let Some(r) = mixer_combination_dropdown(ui, &mut app.ui.tool_options.mixer_combination, &mut b.mixer) {
                 r.on_hover_text(tl!("Useful mixer brush combinations"));
             }
