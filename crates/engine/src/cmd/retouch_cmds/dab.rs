@@ -698,6 +698,7 @@ impl LiveDab {
             points: self.points,
             surface,
             bounds: self.bounds,
+            mixer: None,
         })
     }
 }

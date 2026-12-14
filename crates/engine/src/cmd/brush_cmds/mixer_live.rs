@@ -5,8 +5,8 @@
 //! commit's `apply_mixer_stroke`; the dabs come from the same `DabGenerator` `paint.mixerBrush`
 //! renders, so the stroke ends on the pixels the release commits.
 use super::{
-    EngineError, MixerSettings, Result, Session, StrokePoint, Surface, Value, bad, check_coords, color, flag, has_paintable, layer_id, parse_points, pct,
-    resolve_brush,
+    EngineError, LiveCommit, MixerSettings, Result, Session, StrokePoint, Surface, Value, bad, check_coords, color, flag, has_paintable, layer_id, parse_points,
+    pct, resolve_brush,
 };
 use photocraft_doc::{Document, LayerId};
 use photocraft_geom::Rect;
@@ -106,12 +106,40 @@ impl LiveMixer {
         self.points.extend_from_slice(pts);
         let (mut dabs, mut dual) = (Vec::new(), Vec::new());
         self.generator.push(pts, &mut dabs, &mut dual);
+        self.apply_dabs(&dabs)
+    }
+
+    /// End of stroke: the catch-up dabs the commit's `dabs(stroke)` ends with.
+    pub fn finish(&mut self) -> Result<Rect> {
+        let (mut dabs, mut dual) = (Vec::new(), Vec::new());
+        self.generator.finish(&mut dabs, &mut dual);
+        self.apply_dabs(&dabs)
+    }
+
+    fn apply_dabs(&mut self, dabs: &[Dab]) -> Result<Rect> {
         let mut damage = Rect::EMPTY;
-        for dab in &dabs {
+        for dab in dabs {
             damage = damage.union(&self.mix_dab(dab)?);
         }
         self.bounds = self.bounds.union(&damage);
         Ok(damage)
+    }
+
+    /// The stroke as its commit takes it: the pixels rendered so far, which the commit stores
+    /// instead of painting the stroke again.
+    pub fn into_commit(self) -> Result<LiveCommit> {
+        let mut doc = (*self.doc).clone();
+        let (surf, _) = crate::channel_cmds::target_surface(&mut doc, self.layer, &self.params)?;
+        Ok(LiveCommit {
+            cmd: CMD.into(),
+            base: self.base,
+            params: self.params,
+            seed: None,
+            points: self.points.clone(),
+            surface: surf.clone(),
+            bounds: self.bounds,
+            mixer: Some(self.state.clone()),
+        })
     }
 
     fn mix_dab(&mut self, dab: &Dab) -> Result<Rect> {

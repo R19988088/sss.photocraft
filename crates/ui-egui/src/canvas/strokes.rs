@@ -555,6 +555,25 @@ pub(super) fn offer_live_retouch(app: &mut PhotocraftApp, d: &Drag) {
     }
 }
 
+/// Offer the Mixer Brush's live stroke to `paint.mixerBrush`: its last drag points and catch-up
+/// dabs are mixed into the preview, then its pixels and paint load go with the offer, so the
+/// release stores exactly what the canvas showed instead of mixing the stroke again. False when
+/// the preview could not take the last points (the commit then mixes the stroke itself).
+pub(super) fn offer_live_mixer(app: &mut PhotocraftApp, d: &Drag) -> bool {
+    let Some(LiveStroke { stroke, fed, preview_failed, .. }) = app.live_stroke.take() else { return false };
+    let EngineStroke::Mixer(mut live) = stroke else { return false };
+    if preview_failed {
+        return false;
+    }
+    // The commit parses the drag points alone (no tilt or time), so the preview does too.
+    let pts: Vec<_> =
+        d.points.get(fed..).unwrap_or_default().iter().map(|q| photocraft_engine::paint::StrokePoint::new(q[0], q[1], q[2] as f32)).collect();
+    if (!pts.is_empty() && live.push(&pts).is_err()) || live.finish().is_err() {
+        return false;
+    }
+    app.session.offer_live_mixer(*live).is_ok()
+}
+
 /// A pen tap (a drag still at its one press point when released) paints its dab at the highest
 /// pressure the pen reached during the contact, not just the first sample's (#1798). A mouse is
 /// unchanged at full pressure.

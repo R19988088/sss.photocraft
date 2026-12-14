@@ -54,6 +54,13 @@ impl Session {
         Ok(())
     }
 
+    /// [`Self::offer_live_stroke`] for a live Mixer Brush stroke: `paint.mixerBrush` stores its
+    /// pixels and the paint load they left instead of mixing the stroke again.
+    pub fn offer_live_mixer(&mut self, live: brush_cmds::mixer_live::LiveMixer) -> Result<()> {
+        self.live_commit = Some(live.into_commit()?);
+        Ok(())
+    }
+
     /// Withdraw an offer the command didn't take.
     pub fn clear_live_stroke(&mut self) {
         self.live_commit = None;

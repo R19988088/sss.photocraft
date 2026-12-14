@@ -53,3 +53,41 @@ fn live_mixer_ends_on_the_committed_pixels() {
     assert!(worst <= 4.0 / 255.0, "sampleAllLayers {sample_all}: preview vs commit differ by {worst}");
     }
 }
+#[test]
+fn live_mixer_offer_is_taken_and_release_is_the_preview() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 240, "height": 120, "background": "white"})).unwrap();
+    s.execute("select.rect", json!({"x": 0, "y": 0, "width": 110, "height": 120})).unwrap();
+    s.execute("edit.fill", json!({"color": [0.1, 0.3, 0.9, 1.0]})).unwrap();
+    s.execute("select.deselect", json!({})).unwrap();
+
+    let settings = json!({
+        "size": 36.0,
+        "hardness": 0.6,
+        "wet": 80,
+        "mix": 80,
+        "load": 100,
+        "flow": 100,
+        "color": [0.9, 0.2, 0.1, 1.0],
+    });
+    let mut press = settings.clone();
+    press["points"] = json!([[40.0, 60.0]]);
+    let mut live = LiveMixer::begin(&s, &press).unwrap();
+    live.push(&[photocraft_engine::paint::StrokePoint::new(200.0, 60.0, 1.0)]).unwrap();
+    live.finish().unwrap();
+    let id = s.active().unwrap().active_layer.unwrap();
+    let preview = live.doc.layer(id).unwrap().surface().unwrap().clone();
+    let bounds = live.bounds();
+    s.offer_live_mixer(live).unwrap();
+
+    let mut release = settings.clone();
+    release["points"] = json!([[40.0, 60.0], [200.0, 60.0]]);
+    let r = s.execute("paint.mixerBrush", release).unwrap();
+    assert_eq!(r["fromLive"], json!(true), "the commit stores the preview: {r}");
+    let committed = layer_surface(&s);
+    for y in bounds.y0..bounds.y1 {
+        for x in bounds.x0..bounds.x1 {
+            assert_eq!(preview.rgba(x, y), committed.rgba(x, y), "pixel {x},{y}");
+        }
+    }
+}

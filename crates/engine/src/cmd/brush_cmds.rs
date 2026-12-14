@@ -607,6 +607,9 @@ pub struct LiveCommit {
     pub(crate) points: Vec<StrokePoint>,
     pub(crate) surface: Surface,
     pub(crate) bounds: Rect,
+    /// The Mixer Brush's paint load and pickup after the stroke, which its commit stores in the
+    /// session (`tools.mixer`) instead of recomputing by painting the stroke again.
+    pub(crate) mixer: Option<photocraft_paint::mixer::MixerState>,
 }
 
 impl LiveCommit {
@@ -690,7 +693,7 @@ impl LiveStroke {
     pub fn into_commit(mut self) -> Result<LiveCommit> {
         let bounds = self.bounds();
         let (surf, _) = crate::channel_cmds::target_surface(std::sync::Arc::make_mut(&mut self.doc), self.layer, &self.params)?;
-        Ok(LiveCommit { cmd: self.cmd, base: self.base, params: self.params, seed: Some(self.seed), points: self.points, surface: surf.clone(), bounds })
+        Ok(LiveCommit { cmd: self.cmd, base: self.base, params: self.params, seed: Some(self.seed), points: self.points, surface: surf.clone(), bounds, mixer: None })
     }
 
     /// Everything the stroke has touched so far.
@@ -801,8 +804,19 @@ fn mixer_brush(s: &mut Session, p: &Value) -> Result<Value> {
         state.load(color(p.get("color"), s.tools.foreground));
     }
     let id = if crate::channel_cmds::is_channel_target(p) { None } else { Some(layer_id(s, p)?) };
+    // The live stroke the canvas already mixed for exactly these params: take its pixels and the
+    // paint load they left, instead of mixing the whole stroke again (the hitch at pen-up, and a
+    // second result that can differ from the one on screen).
+    let live = s.live_commit.take().filter(|l| l.matches(s, cmd, p, &pts));
+    let live_state = live.as_ref().and_then(|l| l.mixer.clone());
+    let from_live = live.is_some();
     let stroke = Stroke { brush, points: pts };
     let dmg = s.edit("Mixer Brush", |doc, _| {
+        if let Some(l) = live {
+            let (surf, _) = crate::channel_cmds::target_surface(doc, id, p)?;
+            *surf = l.surface;
+            return Ok(l.bounds);
+        }
         let sel = doc.selection.clone();
         let sample = if sample_all {
             let ds = photocraft_paint::dabs(&stroke);
@@ -821,11 +835,18 @@ fn mixer_brush(s: &mut Session, p: &Value) -> Result<Value> {
         let (surf, lock) = crate::channel_cmds::target_surface(doc, id, p)?;
         Ok(apply_mixer_stroke(surf, sample.as_ref(), &stroke, &m, &mut state, sel.as_ref(), lock))
     })?;
+    if let Some(st) = live_state {
+        state = st;
+    }
     if clean {
         state.clean();
     }
     s.tools.mixer = state;
-    Ok(damage_json(s, dmg))
+    let mut r = damage_json(s, dmg);
+    if from_live {
+        r["fromLive"] = json!(true);
+    }
+    Ok(r)
 }
 
 /// `paint.colorReplacement`'s stroke and settings. The replacement colour is the brush colour
