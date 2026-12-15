@@ -1054,6 +1054,9 @@ pub(crate) fn section_body_with_canvas(
             parameter(ui, "brush-size-ctl", tl!("Size"), &mut b.size, &mut b.shape_dynamics.size, 1.0..=MAX_BRUSH_SIZE, false, false, true);
             parameter(ui, "brush-opacity-ctl", tl!("Opacity"), &mut b.opacity, &mut b.transfer.opacity, 0.0..=1.0, true, false, true);
             parameter(ui, "brush-flow-ctl", tl!("Flow"), &mut b.flow, &mut b.transfer.flow, 0.0..=1.0, true, false, true);
+            // Flow stops at 0.01 % : the field shows whole percents, so its bottom reads
+            // `0` while the brush keeps the faintest flow instead of going dry.
+            b.flow = if b.flow.is_finite() { b.flow.max(paint::brush::FLOW_FLOOR) } else { paint::brush::FLOW_FLOOR };
             ui.horizontal(|ui| {
                 let width = ui.available_width() * 0.31;
                 parameter_label(ui, tl!("Flow Algorithm:"), width);

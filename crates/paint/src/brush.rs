@@ -24,6 +24,10 @@ pub const MAX_BRUSH_SIZE: f32 = 5000.0;
 pub const MAX_SCATTER: f32 = 10.0;
 pub const MAX_C3_SCATTER: f32 = 50.0;
 
+/// The lowest Flow a stroke keeps: 0.01 % (0.0001). The Flow fields show whole percents, so their
+/// bottom reads `0` while the brush still lays the faintest dab instead of going dry.
+pub const FLOW_FLOOR: f32 = 0.0001;
+
 /// What drives a dynamic parameter (Photoshop's "Control" pop-ups).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -622,8 +626,8 @@ pub struct BrushSettings {
     pub hardness_dynamic: Dynamic,
     /// Spacing between dabs as a fraction of the diameter.
     pub spacing: f32,
-    /// Photoshop's Spacing checkbox. Off: the pointer's speed sets the spacing (one dab every
-    /// [`crate::dynamics::SPEED_SPACING_MS`] of stroke time; without timestamps, by distance).
+    /// Photoshop's Spacing checkbox, kept for older presets: the dab step always follows the dab's
+    /// own diameter (`spacing` above), never the pointer's speed or the stroke's time.
     pub spacing_enabled: bool,
     /// Maximum coverage for the whole stroke.
     pub opacity: f32,

@@ -13,15 +13,9 @@ use crate::{Dab, StrokePoint};
 /// Maximum pulled-string length at 100 % smoothing, in screen pixels.
 pub const MAX_STRING_PX: f64 = 100.0;
 
-/// With Spacing unchecked, one dab per this many milliseconds of stroke time, so faster strokes
-/// space their dabs further apart (Photoshop: "the speed of the cursor determines the spacing").
-pub const SPEED_SPACING_MS: f64 = 8.0;
-
 /// Longest pixel-grid segment (in pixels) before falling back to distance spacing.
 const MAX_GRID_STEPS: f64 = 1e7;
 
-/// Densest speed spacing, in pixels between dabs (a slow, long stroke never floods the buffer).
-const MIN_SPEED_STEP: f64 = 0.5;
 /// Maximum airbrush catch-up dabs for one input segment.
 const MAX_AIRBRUSH_DABS_PER_SEGMENT: usize = 512;
 
@@ -187,9 +181,6 @@ pub struct PathWalker {
     /// Airbrush interval in ms (None = off).
     interval: Option<f64>,
     time_acc: f64,
-    /// Speed spacing (Spacing unchecked): one step per this many ms of stroke time.
-    speed: Option<f64>,
-    speed_acc: f64,
     /// Pixel-grid stepping for small aliased tips: the dab-centre offset inside a pixel (see
     /// [`PathWalker::pixel_grid`]).
     grid: Option<f64>,
@@ -211,8 +202,6 @@ impl PathWalker {
             step: 0,
             interval: build_up_interval_ms,
             time_acc: 0.0,
-            speed: None,
-            speed_acc: 0.0,
             grid: None,
             sensor_point: None,
             sensor_speed: 0.0,
@@ -260,13 +249,6 @@ impl PathWalker {
             self.emit(q, out);
         }
         true
-    }
-
-    /// Space steps by stroke time instead of distance ([`SPEED_SPACING_MS`]): faster movement
-    /// spreads them out. Segments without timestamps are spaced by distance.
-    pub fn speed_spacing(mut self, interval_ms: f64) -> Self {
-        self.speed = Some(interval_ms.max(0.1));
-        self
     }
 
     fn input(&self, point: StrokePoint) -> StepInput {
@@ -323,34 +305,15 @@ impl PathWalker {
             self.emit(f, out);
         }
         if len > 1e-9 {
-            // Speed spacing needs the segment's duration; without timestamps (a straight ⇧-click
-            // line, or input that carries no times) the segment is spaced by distance instead.
-            let dt = p.time - a.time;
-            match self.speed.filter(|_| dt > 0.0 && dt.is_finite()) {
-                None => {
-                    if !self.grid.is_some_and(|g| self.grid_steps(&a, &p, g, out)) {
-                        while self.next_at <= len + 1e-9 {
-                            let q = lerp_pt(&a, &p, (self.next_at / len).min(1.0));
-                            self.emit(q, out);
-                            self.next_at += step_len(&self.input(q)).max(0.25);
-                        }
-                        self.next_at -= len;
-                    }
+            // The dab step follows the dab's own size (`step_len`), never the stroke's time: a
+            // slow stroke and a fast one lay the same dabs over the same distance.
+            if !self.grid.is_some_and(|g| self.grid_steps(&a, &p, g, out)) {
+                while self.next_at <= len + 1e-9 {
+                    let q = lerp_pt(&a, &p, (self.next_at / len).min(1.0));
+                    self.emit(q, out);
+                    self.next_at += step_len(&self.input(q)).max(0.25);
                 }
-                Some(iv) => {
-                    self.speed_acc += dt;
-                    let max_n = (len / MIN_SPEED_STEP).ceil().max(1.0) as usize;
-                    let mut n = 0;
-                    while self.speed_acc >= iv && n < max_n {
-                        self.speed_acc -= iv;
-                        let f = ((dt - self.speed_acc) / dt).clamp(0.0, 1.0);
-                        self.emit(lerp_pt(&a, &p, f), out);
-                        n += 1;
-                    }
-                    if n == max_n {
-                        self.speed_acc = self.speed_acc.rem_euclid(iv);
-                    }
-                }
+                self.next_at -= len;
             }
         }
         if let Some(iv) = self.interval {
@@ -965,7 +928,7 @@ impl DabGenerator {
         let brush = brush.bounded_for_render();
         let interval = None;
         let dual_on = brush.dual_brush.enabled;
-        let mut walker = if brush.spacing_enabled { PathWalker::new(interval) } else { PathWalker::new(interval).speed_spacing(SPEED_SPACING_MS) };
+        let mut walker = PathWalker::new(interval);
         // A small aliased tip whose dabs are at most a pixel apart steps pixel by pixel (#2139).
         if brush.aliased && brush.size * brush.spacing.max(0.01) <= 1.0 {
             walker = walker.pixel_grid(f64::from(crate::render::grid_center(0.0, 0.0, brush.size).0));
@@ -973,10 +936,7 @@ impl DabGenerator {
         Self {
             smoother: Smoother::new(&brush.smoothing, zoom),
             walker,
-            dual_walker: dual_on.then(|| {
-                let secondary = brush.dual_brush.resolved_brush(&brush);
-                if secondary.as_ref().is_none_or(|b| b.spacing_enabled) { PathWalker::new(None) } else { PathWalker::new(None).speed_spacing(SPEED_SPACING_MS) }
-            }),
+            dual_walker: dual_on.then(|| PathWalker::new(None)),
             dual_smoother: dual_on.then(|| {
                 let secondary = brush.dual_brush.resolved_brush(&brush);
                 Smoother::new(secondary.as_ref().map_or(&brush.smoothing, |b| &b.smoothing), zoom)

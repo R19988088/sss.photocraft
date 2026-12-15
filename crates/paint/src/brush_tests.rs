@@ -1255,28 +1255,32 @@ fn brush_projection_foreshortens_along_tilt_and_turns_with_rotation() {
 }
 
 #[test]
-fn spacing_off_spaces_dabs_by_pointer_speed() {
-    let mut b = BrushSettings { size: 20.0, spacing_enabled: false, ..brush() };
+fn flow_stops_at_one_hundredth_of_a_percent() {
+    // The Flow fields show whole percents, so their bottom reads `0` while the brush keeps
+    // 0.01 %: the floor is what the panel's Flow field stops at (`brush_sections`).
+    assert_eq!((crate::brush::FLOW_FLOOR * 100.0).round(), 0.0, "0.01 % is shown as 0");
+    assert!(crate::brush::FLOW_FLOOR > 0.0, "the brush never goes dry");
+}
+
+#[test]
+fn spacing_off_still_steps_by_the_dab_diameter() {
+    // The Spacing checkbox only stays for older presets: with it off the dabs still step by the
+    // dab's own diameter (25 % of 20 px = 5 px), never by the stroke's time.
+    let off = BrushSettings { size: 20.0, spacing_enabled: false, ..brush() };
+    let on = BrushSettings { spacing_enabled: true, ..off.clone() };
     let timed = |ms: f64| vec![StrokePoint { time: 0.0, ..StrokePoint::new(0.0, 10.0, 1.0) }, StrokePoint { time: ms, ..StrokePoint::new(100.0, 10.0, 1.0) }];
-    // 100 px in 400 ms: a dab every 8 ms = every 2 px; in 40 ms: every 20 px.
-    let slow = dabs_of(&b, &timed(400.0)).len();
-    let fast = dabs_of(&b, &timed(40.0)).len();
-    assert_eq!((slow, fast), (51, 6));
-    // Never denser than half a pixel, however slow.
-    assert!(dabs_of(&b, &timed(1.0e9)).len() <= 201);
-    // No timestamps (a ⇧-click line): spaced by distance like Spacing on, not a dab per point.
+    // Slow and fast strokes lay the same dabs: 100 px at 5 px apart, the first at the start.
+    let slow = dabs_of(&off, &timed(400.0));
+    assert_eq!(slow, dabs_of(&off, &timed(40.0)));
+    assert_eq!(slow, dabs_of(&on, &timed(400.0)));
+    assert_eq!(slow.len(), 21);
+    // No timestamps (a ⇧-click line): the same dabs again.
     let pts = [StrokePoint::new(0.0, 10.0, 1.0), StrokePoint::new(90.0, 10.0, 1.0), StrokePoint::new(100.0, 10.0, 1.0)];
-    let checked = BrushSettings { spacing_enabled: true, ..b.clone() };
-    assert_eq!(dabs_of(&b, &pts).len(), dabs_of(&checked, &pts).len());
-    assert!(dabs_of(&b, &pts).len() > 3);
-    // Checked: fixed spacing (25 % of 20 px = 5 px) whatever the speed.
-    b.spacing_enabled = true;
-    assert_eq!(dabs_of(&b, &timed(400.0)).len(), dabs_of(&b, &timed(40.0)).len());
+    assert_eq!(dabs_of(&off, &pts), dabs_of(&on, &pts));
     // Chunked input gives the same dabs.
-    b.spacing_enabled = false;
     let pts: Vec<StrokePoint> = (0..20).map(|i| StrokePoint { time: f64::from(i) * 13.0, ..StrokePoint::new(f64::from(i) * 7.0, 10.0, 1.0) }).collect();
-    let one = dabs_of(&b, &pts);
-    let mut g = crate::dynamics::DabGenerator::new(&b, 1.0);
+    let one = dabs_of(&off, &pts);
+    let mut g = crate::dynamics::DabGenerator::new(&off, 1.0);
     let (mut out, mut dual) = (Vec::new(), Vec::new());
     for c in pts.chunks(3) {
         g.push(c, &mut out, &mut dual);
