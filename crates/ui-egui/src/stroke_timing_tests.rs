@@ -192,6 +192,29 @@ fn the_pressure_curve_shapes_the_committed_stroke() {
     assert!(pts.iter().all(|p| (p[2] - 0.6).abs() < 1e-3), "pen 0.3 through the curve is 0.6: {pts:?}");
 }
 
+#[test]
+fn the_tablet_response_shapes_the_pressure_with_the_optimization_off() {
+    use crate::stylus::PenSample;
+    // The optimization only times the samples; it must not switch the response off. Folding the
+    // flag into `enabled` handed the brush the raw reading — the old chain — and read the light
+    // pressure at a stroke's start and its lift badly off.
+    let mut h = harness();
+    h.state_mut().session.prefs.edit(|p| p.tools.tablet_pressure.enabled = true);
+    assert!(!h.state().session.prefs().tools.tablet_optimization, "the optimization stays opt-in");
+    h.state().stylus.feed.set(Some(PenSample { pressure: 0.3, ..Default::default() }));
+    move_to(&mut h, 20.0, 50.0);
+    button(&mut h, 20.0, 50.0, true);
+    for x in [40.0, 60.0] {
+        h.state().stylus.feed.set(Some(PenSample { pressure: 0.3, ..Default::default() }));
+        move_to(&mut h, x, 50.0);
+    }
+    button(&mut h, 60.0, 50.0, false);
+    h.run_steps(2);
+    let pts = committed_points(&h);
+    // Elasticity 6 maps a 30 % press to about 8 %; the raw reading would be 30 %.
+    assert!(pts.iter().all(|p| p[2] < 0.15), "the response shapes the press: {pts:?}");
+    assert!(pts.iter().all(|p| p[2] >= 0.0095), "nothing paints below the 1 % floor: {pts:?}");
+}
 /// A Brush whose size follows pen pressure, painting on a new empty layer.
 fn pressure_sized_brush(h: &mut Harness<'static, PhotocraftApp>) {
     let app = h.state_mut();
