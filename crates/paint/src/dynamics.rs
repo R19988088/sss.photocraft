@@ -525,10 +525,20 @@ pub fn dynamic_color(b: &BrushSettings, s: &StepInput, seed: u64, index: u64) ->
 }
 
 /// Base (pre-jitter) diameter at a step: size × size control (pressure etc.). Drives spacing.
+///
+/// The pen's pressure has one owner in this app: the options bar's 压感 button (`pressure_size`).
+/// A brush that carries Shape Dynamics with its Size control on Pen Pressure (a C3/Photoshop
+/// brush's usual "Size Jitter › Control: Pen Pressure", minimum 0) used to thin the same way —
+/// every stroke opened at the pen's touch pressure (about 1 %) and closed at its lift (about
+/// 15 %), a 45 px brush painting 0.5 px for the first stretch and 8 px at the end. Honoring that
+/// control while the button is off is what made both ends of every stroke collapse, so with the
+/// button off the Size Dynamics' Pen Pressure no longer touches the diameter; its other controls
+/// (Fade, Tilt, Wheel, Rotation) still do.
 pub fn base_diameter(b: &BrushSettings, s: &StepInput) -> f32 {
     let sd = &b.shape_dynamics;
     let mut f = 1.0;
-    if sd.enabled && sd.size.control != Control::Off {
+    let pressure_control = sd.size.control == Control::PenPressure && !b.pressure_size;
+    if sd.enabled && sd.size.control != Control::Off && !pressure_control {
         let min = sd.size.minimum.clamp(0.0, 1.0);
         f = min + (1.0 - min) * dynamic_value(&sd.size, s);
     } else if b.pressure_size {
@@ -1167,5 +1177,69 @@ mod c3_full_secondary_tests {
         builder.build(&StepInput { point: StrokePoint::new(1., 0., 1.), step: 1, ..base }, &mut d);
         assert_eq!(d[0].color, [1., 0., 0., 0.4]);
         assert_eq!(d[1].color, [1., 1., 1., 0.4]);
+    }
+}
+
+#[cfg(test)]
+mod size_pressure_tests {
+    use super::*;
+
+    fn step(pressure: f32) -> StepInput {
+        StepInput {
+            point: StrokePoint::new(0.0, 0.0, pressure),
+            direction: 0.0,
+            initial_direction: 0.0,
+            step: 0,
+            speed: 1.0,
+            pressure_released: false,
+            distance: 0.0,
+        }
+    }
+
+    fn pen_pressure_brush(pressure_size: bool, minimum: f32) -> BrushSettings {
+        BrushSettings {
+            size: 45.0,
+            pressure_size,
+            shape_dynamics: crate::ShapeDynamics {
+                enabled: true,
+                size: crate::Dynamic { control: Control::PenPressure, minimum, ..Default::default() },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_shape_dynamics_pen_pressure_control_needs_the_pressure_button() {
+        // A C3/Photoshop brush's usual "Size › Pen Pressure, Minimum 0" with the options bar's
+        // 压感 off: the pen's touch (1 %) and lift (15 %) have no say, so both ends keep the
+        // brush's own width instead of collapsing to a hairline.
+        let brush = pen_pressure_brush(false, 0.0);
+        for p in [0.01_f32, 0.05, 0.15, 0.5, 1.0] {
+            assert!((base_diameter(&brush, &step(p)) - 45.0).abs() < 1e-4, "pressure {p} moved the diameter");
+        }
+        // With the button on the control does drive the size, floor included (50 % Minimum).
+        let brush = pen_pressure_brush(true, 0.5);
+        assert!((base_diameter(&brush, &step(0.0)) - 22.5).abs() < 1e-3);
+        assert!((base_diameter(&brush, &step(1.0)) - 45.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_other_size_controls_still_shape_the_diameter() {
+        // Only Pen Pressure is the button's business: Fade keeps shaping the size with the button
+        // off, so a tapering brush is not flattened by the change.
+        let brush = BrushSettings {
+            size: 40.0,
+            pressure_size: false,
+            shape_dynamics: crate::ShapeDynamics {
+                enabled: true,
+                size: crate::Dynamic { control: Control::Fade, fade_steps: 4, ..Default::default() },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let first = base_diameter(&brush, &step(1.0));
+        let last = base_diameter(&brush, &StepInput { step: 4, ..step(1.0) });
+        assert!(first > last, "fade did nothing: {first} then {last}");
     }
 }
