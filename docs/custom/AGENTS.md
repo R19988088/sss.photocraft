@@ -161,6 +161,11 @@ cargo test -p photocraft-gpu --test it --release paint_transport:: # 已删除�
    `PathWalker` 里仍然**没有**按时间/速度出 dab 的分支（`speed_spacing`、`SPEED_SPACING_MS`、
    `MIN_SPEED_STEP` 已删除）；`spacing_enabled` 只为老预设兼容，不再改变规则。
    慢画、快画、带时间戳、不带时间戳、分块送入，dab 列表必须一致（`brush_tests::pitch_follows_...`）。
+   **2026-12-15：换 0.23.5 引擎时这段速度间距被带回**（`spacing_enabled` 为 false 就每 8 ms 一个
+   dab，快画变稀、慢画变密），用户判定「间距必须和实际尺寸绑定，按单位时间是错误的」，已再次删除；
+   `brush_tests::spacing_off_still_steps_by_the_dab_diameter` 守住它（快慢笔、带不带时间戳都是 21 个 dab）。
+   Flow 的下限同时定在 0.01%（`paint::brush::FLOW_FLOOR`，0.0001）：面板的百分比字段只显示整数，
+   所以底部读作 `0`，但笔不会完全干掉。
 2. **输入点之间沿向心 Catmull–Rom 曲线走**（ProCraft `walk_curve` 口径，2026-11-19 用户
    「尽量跟 procraft 一样」后改定）：`PathWalker::push` 把「上一个点 → 这个点」这一段交给
    `curve_pieces`，切成最多 `MOST_CURVE_PIECES=64` 段、每段不超过 `CURVE_STEP=4` px，段内位置取
