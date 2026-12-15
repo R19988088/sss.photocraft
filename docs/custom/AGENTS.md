@@ -171,7 +171,11 @@ cargo test -p photocraft-gpu --test it --release paint_transport:: # 已删除�
    `curve_pieces`，切成最多 `MOST_CURVE_PIECES=64` 段、每段不超过 `CURVE_STEP=4` px，段内位置取
    `curve_point`（ProCraft `catmull_rom`，只有前邻点时是过三点的抛物线——和参考项目 `flush` 里
    `d: None` 的那一段同式），压力/倾斜/旋转/轮沿段线性变化，最后一段正好落在输入点上；
-   dab 间距仍按每段长度累加推进（`next_at += 0.5*(gap+gap)`），只是段更细。
+   dab 间距仍按每段长度累加推进（现引擎是 `next_at += step_len(这个 dab)`，ProCraft 口径是
+   `next_at += 0.5*(上一个 gap + 这个 gap)`，两者差不到一个 dab），只是段更细。
+   **2026-12-15：换 0.23.5 引擎时这段曲线也被换成直线 `lerp_pt`**，快画（点数稀）就成了折线，
+   起笔/尖角处能看出硬拐点；已按本节把 `curve_pieces`/`curve_point`/`CURVE_STEP`/`MOST_CURVE_PIECES`
+   原样搬回，`brush_tests::a_sparse_corner_is_walked_as_a_curve` 守住它（第一段前面没有点，仍走弦）。
    **速度与软化仍在真实输入点上结算**（不按曲线小段结算）：段内时间被切碎会让
    `frames_since` 小到 0.04 帧，`soften` 的 `2/frames` 会把起笔压力拉毛成上百像素。
    这是「笔点稀（快画、60Hz WinTab）却看起来是折线」的解：曲线只补段内长度，端点一个不动。
@@ -206,6 +210,10 @@ cargo test -p photocraft-gpu --test it --release paint_transport:: # 已删除�
    强制成 `true`，脚本/整段写入/旧文件都关不掉。压感曲线的编辑器搬到了 `数位板` 页
    （`prefs_ui::fields::tablet_fields` 直接调 `crate::pressure_curve_ui::editor`），
    存回 `tools.pressureCurve`（`tablet_storage_path` 负责映射）。
+   **2026-12-15：形状动态的 Size 控制（Pen Pressure 等）本身就是压感→大小的开关**——
+   `dynamics::base_diameter` 不再要求 `pressure_size` 同时为真（该按钮在本 build 被隐藏，等于永远关，
+   于是压力完全改不了笔刷尺寸）；`67b48c133`「Pen Pressure 要压感按钮」的写法已撤销。
+   选项栏的压感按钮只对没有 Size 控制的笔刷单独起作用。
 9. **压感不做窗口平均，抬笔读笔自己的最后读数**（2026-11-19，用户报「抬笔有错误的压力提升」）：
    - `TabletPressureSettings::pressure_window` 默认从 5 改成 **1**（ProCraft 的压力就是原始读数，
      ProCraft 只有一段 3 样本的一阶软化，没有均值窗口）；`load_prefs_json` 把旧文件里存的

@@ -16,6 +16,13 @@ pub const MAX_STRING_PX: f64 = 100.0;
 /// Longest pixel-grid segment (in pixels) before falling back to distance spacing.
 const MAX_GRID_STEPS: f64 = 1e7;
 
+/// The path between two input points bends along a centripetal Catmull–Rom stretch (ProCraft's
+/// `walk_curve`), walked in chords of at most `CURVE_STEP` pixels. This is what makes a stroke
+/// whose points are far apart — a fast stroke, a sparse tablet — read as a curve instead of a
+/// polyline of straight chords.
+const CURVE_STEP: f64 = 4.0;
+const MOST_CURVE_PIECES: usize = 64;
+
 /// Maximum airbrush catch-up dabs for one input segment.
 const MAX_AIRBRUSH_DABS_PER_SEGMENT: usize = 512;
 
@@ -42,6 +49,60 @@ fn lerp_pt(a: &StrokePoint, b: &StrokePoint, f: f64) -> StrokePoint {
         wheel: a.wheel + (b.wheel - a.wheel) * ff,
         time: a.time + (b.time - a.time) * f,
     }
+}
+
+/// The point at `t` (0 at `b`, 1 at `c`) of the centripetal Catmull–Rom stretch that runs from `b`
+/// to `c` with `a` before it — ProCraft's `catmull_rom` with no point after the stretch, which is
+/// the parabola through the three there are. The curve passes through the points and bends as the
+/// path runs in from them, with no loops or cusps where they bunch up.
+fn curve_point(a: Option<[f64; 2]>, b: [f64; 2], c: [f64; 2], t: f64) -> [f64; 2] {
+    if !t.is_finite() || t <= 0.0 {
+        return b;
+    }
+    if t >= 1.0 {
+        return c;
+    }
+    let knot = |x: [f64; 2], y: [f64; 2]| {
+        let d = ((x[0] - y[0]).powi(2) + (x[1] - y[1]).powi(2)).sqrt();
+        d.sqrt().max(1e-4)
+    };
+    let t2 = knot(b, c);
+    let u = t2 * t;
+    let mix = |x: [f64; 2], y: [f64; 2], from: f64, to: f64| {
+        let share = (u - from) / (to - from);
+        [x[0] + (y[0] - x[0]) * share, x[1] + (y[1] - x[1]) * share]
+    };
+    let middle = mix(b, c, 0.0, t2);
+    match a {
+        Some(a) => {
+            let t0 = -knot(a, b);
+            mix(mix(a, b, t0, 0.0), middle, t0, t2)
+        }
+        None => middle,
+    }
+}
+
+/// The stretch from `a` to `p` walked along the centripetal Catmull–Rom curve (`walk_curve`), bent
+/// by the point `before` that ran in to `a`: `a` first, then pieces of at most `CURVE_STEP`
+/// pixels, the last one `p` itself. Pressure, tilt, rotation and wheel change evenly along each
+/// piece (`lerp_pt`). A stretch short enough to be one piece is the chord itself, so nothing
+/// changes for dense input.
+fn curve_pieces(before: Option<[f64; 2]>, a: &StrokePoint, p: &StrokePoint) -> Vec<StrokePoint> {
+    let whole = ((p.x - a.x).powi(2) + (p.y - a.y).powi(2)).sqrt();
+    let pieces = if whole.is_finite() { ((whole / CURVE_STEP).ceil() as usize).clamp(1, MOST_CURVE_PIECES) } else { 1 };
+    let mut out = Vec::with_capacity(pieces + 1);
+    out.push(*a);
+    for i in 1..=pieces {
+        let t = i as f64 / pieces as f64;
+        let mut q = lerp_pt(a, p, t);
+        if i < pieces {
+            let at = curve_point(before, [a.x, a.y], [p.x, p.y], t);
+            q.x = at[0];
+            q.y = at[1];
+        }
+        out.push(q);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -187,6 +248,9 @@ pub struct PathWalker {
     sensor_point: Option<StrokePoint>,
     sensor_speed: f32,
     sensor_distance: f32,
+    /// The point the path ran through before `last`: the bend of the curve between `last` and the
+    /// point coming in (see [`curve_pieces`]).
+    before: Option<[f64; 2]>,
     release_reference: f32,
     pressure_released: bool,
 }
@@ -206,6 +270,7 @@ impl PathWalker {
             sensor_point: None,
             sensor_speed: 0.0,
             sensor_distance: 0.0,
+            before: None,
             release_reference: 1.0,
             pressure_released: false,
         }
@@ -306,14 +371,26 @@ impl PathWalker {
         }
         if len > 1e-9 {
             // The dab step follows the dab's own size (`step_len`), never the stroke's time: a
-            // slow stroke and a fast one lay the same dabs over the same distance.
+            // slow stroke and a fast one lay the same dabs over the same distance. The stretch is
+            // walked along the curve through the input points (see [`curve_pieces`]), so a stroke
+            // whose points came far apart bends through them instead of turning at each one.
             if !self.grid.is_some_and(|g| self.grid_steps(&a, &p, g, out)) {
-                while self.next_at <= len + 1e-9 {
-                    let q = lerp_pt(&a, &p, (self.next_at / len).min(1.0));
-                    self.emit(q, out);
-                    self.next_at += step_len(&self.input(q)).max(0.25);
+                let pieces = curve_pieces(self.before, &a, &p);
+                let mut from = a;
+                for to in pieces.iter().skip(1) {
+                    let (pdx, pdy) = (to.x - from.x, to.y - from.y);
+                    let piece = (pdx * pdx + pdy * pdy).sqrt();
+                    if piece > 1e-9 {
+                        self.dir = (-pdy).atan2(pdx) as f32;
+                        while self.next_at <= piece + 1e-9 {
+                            let q = lerp_pt(&from, to, (self.next_at / piece).min(1.0));
+                            self.emit(q, out);
+                            self.next_at += step_len(&self.input(q)).max(0.25);
+                        }
+                        self.next_at -= piece;
+                        from = *to;
+                    }
                 }
-                self.next_at -= len;
             }
         }
         if let Some(iv) = self.interval {
@@ -323,6 +400,7 @@ impl PathWalker {
                     // A stalled or hostile timestamp must not replay an arbitrarily long backlog.
                     self.time_acc = 0.0;
                     self.emit(p, out);
+                    self.before = Some([a.x, a.y]);
                     self.last = Some(p);
                     return;
                 }
@@ -336,6 +414,7 @@ impl PathWalker {
                 }
             }
         }
+        self.before = Some([a.x, a.y]);
         self.last = Some(p);
     }
 
@@ -489,19 +568,16 @@ pub fn dynamic_color(b: &BrushSettings, s: &StepInput, seed: u64, index: u64) ->
 
 /// Base (pre-jitter) diameter at a step: size × size control (pressure etc.). Drives spacing.
 ///
-/// The pen's pressure has one owner in this app: the options bar's 压感 button (`pressure_size`).
-/// A brush that carries Shape Dynamics with its Size control on Pen Pressure (a C3/Photoshop
-/// brush's usual "Size Jitter › Control: Pen Pressure", minimum 0) used to thin the same way —
-/// every stroke opened at the pen's touch pressure (about 1 %) and closed at its lift (about
-/// 15 %), a 45 px brush painting 0.5 px for the first stretch and 8 px at the end. Honoring that
-/// control while the button is off is what made both ends of every stroke collapse, so with the
-/// button off the Size Dynamics' Pen Pressure no longer touches the diameter; its other controls
-/// (Fade, Tilt, Wheel, Rotation) still do.
+/// Shape Dynamics' Size control is the brush's own answer to "what thins this stroke": when a
+/// preset says Pen Pressure, the pen's pressure drives the diameter — the options bar's 压感
+/// button is a shortcut for the same thing, not a permission slip. (The buttons are hidden in
+/// this build, so a gate on `pressure_size` left every pressure brush painting one width.)
+/// Its other controls (Fade, Tilt, Wheel, Rotation) shape the diameter whether or not the button
+/// is on, and the button alone still works for brushes with no Size control.
 pub fn base_diameter(b: &BrushSettings, s: &StepInput) -> f32 {
     let sd = &b.shape_dynamics;
     let mut f = 1.0;
-    let pressure_control = sd.size.control == Control::PenPressure && !b.pressure_size;
-    if sd.enabled && sd.size.control != Control::Off && !pressure_control {
+    if sd.enabled && sd.size.control != Control::Off {
         let min = sd.size.minimum.clamp(0.0, 1.0);
         f = min + (1.0 - min) * dynamic_value(&sd.size, s);
     } else if b.pressure_size {
@@ -1170,24 +1246,27 @@ mod size_pressure_tests {
     }
 
     #[test]
-    fn the_shape_dynamics_pen_pressure_control_needs_the_pressure_button() {
-        // A C3/Photoshop brush's usual "Size › Pen Pressure, Minimum 0" with the options bar's
-        // 压感 off: the pen's touch (1 %) and lift (15 %) have no say, so both ends keep the
-        // brush's own width instead of collapsing to a hairline.
+    fn the_shape_dynamics_pen_pressure_control_drives_the_diameter() {
+        // A C3/Photoshop brush's usual "Size › Pen Pressure, Minimum 0" thins with the pen even
+        // with the options bar's 压感 button off (it is hidden in this build): 1 % of pressure is
+        // 1 % of the diameter, full pressure the brush's own width.
         let brush = pen_pressure_brush(false, 0.0);
-        for p in [0.01_f32, 0.05, 0.15, 0.5, 1.0] {
-            assert!((base_diameter(&brush, &step(p)) - 45.0).abs() < 1e-4, "pressure {p} moved the diameter");
+        let full = base_diameter(&brush, &step(1.0));
+        assert!((full - 45.0).abs() < 1e-3, "full pressure is not the brush width: {full}");
+        for p in [0.05_f32, 0.15, 0.5] {
+            let d = base_diameter(&brush, &step(p));
+            assert!((d - 45.0 * p).abs() < 1e-3, "pressure {p} gave {d}");
         }
-        // With the button on the control does drive the size, floor included (50 % Minimum).
-        let brush = pen_pressure_brush(true, 0.5);
+        assert!(base_diameter(&brush, &step(0.01)) < 1.0, "the touch leaves a hairline");
+        // A Minimum floor still holds the lightest pressure up (50 % Minimum).
+        let brush = pen_pressure_brush(false, 0.5);
         assert!((base_diameter(&brush, &step(0.0)) - 22.5).abs() < 1e-3);
         assert!((base_diameter(&brush, &step(1.0)) - 45.0).abs() < 1e-3);
     }
 
     #[test]
     fn the_other_size_controls_still_shape_the_diameter() {
-        // Only Pen Pressure is the button's business: Fade keeps shaping the size with the button
-        // off, so a tapering brush is not flattened by the change.
+        // Fade keeps shaping the size too, so a tapering brush still tapers.
         let brush = BrushSettings {
             size: 40.0,
             pressure_size: false,

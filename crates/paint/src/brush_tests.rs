@@ -1263,6 +1263,22 @@ fn flow_stops_at_one_hundredth_of_a_percent() {
 }
 
 #[test]
+fn a_sparse_corner_is_walked_as_a_curve() {
+    // A fast stroke's points come tens of pixels apart; walking the chords turns at each point
+    // (the polyline in the bug report). The stretch bends through the points instead, and the
+    // first stretch — nothing before it — stays the chord.
+    let b = BrushSettings { size: 4.0, spacing: 0.25, ..brush() };
+    let pts = [StrokePoint::new(0.0, 0.0, 1.0), StrokePoint::new(100.0, 0.0, 1.0), StrokePoint::new(100.0, 100.0, 1.0)];
+    let dabs = dabs_of(&b, &pts);
+    let along = dabs.iter().filter(|d| d.center.y.abs() < 2.0 && d.center.x < 90.0);
+    assert!(along.clone().count() > 3, "the first stretch painted nothing");
+    assert!(along.clone().all(|d| d.center.y.abs() < 0.01), "the first stretch bent with nothing before it");
+    let bend: Vec<_> = dabs.iter().filter(|d| d.center.y > 2.0).collect();
+    assert!(!bend.is_empty(), "the second stretch painted nothing");
+    assert!(bend.iter().any(|d| (d.center.x - 100.0).abs() > 1.0), "the corner turned as sharply as the chords did");
+}
+
+#[test]
 fn spacing_off_still_steps_by_the_dab_diameter() {
     // The Spacing checkbox only stays for older presets: with it off the dabs still step by the
     // dab's own diameter (25 % of 20 px = 5 px), never by the stroke's time.
