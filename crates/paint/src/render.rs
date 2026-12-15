@@ -7,7 +7,7 @@
 //! buffer is sparse and compositing always starts from the pre-stroke pixels, strokes can be fed in
 //! chunks and re-composited incrementally for interactive painting (see [`StrokeRenderer`]).
 
-use crate::material::{GrainCache, GrainField, ResolvedWet, WetOutline, WetStyle};
+use crate::material::{GrainCache, GrainField, ResolvedWet, WetEdgeSettings, WetOutline, WetStyle, WetWidthMode};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -72,11 +72,35 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Wet Edges: how much paint stays at a pixel whose nearest dab reaches it at `rn` (0 at a dab's
-/// centre, 1 at its rim). The interior keeps half the paint, the rim all of it.
+/// Default width of the rim gradient as a fraction of the dab radius. The legacy (settings-less)
+/// wet edge used 0.5; C3's wet edge reads noticeably wider, so the default starts at 0.72 and the
+/// width control scales it from there (5.0 on the reference slider reaches the full radius).
+const WET_BAND_DEFAULT: f32 = 0.72;
+
+/// [`wet_factor`] with a configurable rim width. `dp` is 1 at a dab's centre and 0 at its rim;
+/// `band` is how much of the radius the gradient takes (0 = no shaping at all).
 #[inline]
-fn wet_factor(rn: f32) -> f32 {
-    0.5 + 0.5 * smoothstep(0.5, 1.0, rn)
+fn wet_depth_factor(dp: f32, band: f32) -> f32 {
+    if band <= 0.001 {
+        return 1.0;
+    }
+    0.5 + 0.5 * smoothstep(1.0 - band.min(1.0), 1.0, 1.0 - dp)
+}
+
+/// Rim width for a resolved wet edge. Ratio widths follow the reference slider (1.0 = the
+/// default, 5.0 = the whole radius); fixed widths are absolute pixels, so they map straight to a
+/// fraction of the radius.
+fn wet_band(settings: Option<&WetEdgeSettings>, wet: ResolvedWet) -> f32 {
+    let Some(s) = settings else { return WET_BAND_DEFAULT };
+    let unit = if s.style == WetStyle::Photoshop { 0.4 } else { 0.7 };
+    if s.width_mode == WetWidthMode::Fixed {
+        // `resolve` scales the diameter fraction by `unit`; undo that and turn it into a radius
+        // fraction (a 24 px rim on a 120 px brush covers 40 % of the radius).
+        return (2.0 * wet.width / unit).clamp(0.0, 1.0);
+    }
+    let ratio = (wet.width / unit).max(0.0);
+    let band = if ratio <= 1.0 { WET_BAND_DEFAULT * ratio } else { WET_BAND_DEFAULT + 0.07 * (ratio - 1.0) };
+    band.clamp(0.0, 1.0)
 }
 
 /// Combine brush coverage `v` with a mask value `t` (texture/dual tip) at `depth`.
@@ -403,6 +427,7 @@ impl BrushContext {
         // rendering records depth and applies the factor once over the whole stroke, so overlapping
         // dabs cannot saturate the interior back to full opacity.
         let wet = b.wet_edges && !dual && depth.is_none() && single_wet.is_none();
+        let band = wet_band(wet_settings, d.wet_edge);
         let grain = if dual { b.dual_brush.grain.as_ref() } else { b.noise.then_some(b.grain.as_ref()).flatten() };
         let grain_field = match (grain, grain_cache) {
             (Some(g), Some((cache, field))) if d.grain_density > 0.0001 => {
@@ -577,7 +602,7 @@ impl BrushContext {
                     val = b.texture.combine(val, self.texture_at_point(x as f32 + 0.5, y as f32 + 0.5, Some(d)), d.depth);
                 }
                 if wet {
-                    val *= wet_factor(rn);
+                    val *= wet_depth_factor(1.0 - rn, band);
                 }
                 if let Some(dp) = depth_row.as_deref_mut() {
                     dp[xx] = single_edge.unwrap_or_else(|| (1.0 - rn).clamp(0.0, 1.0));
@@ -642,7 +667,7 @@ impl BrushContext {
         }
         let c = c * b.dual_brush.primary_strength.clamp(0.0, 1.0);
         let mut m = match depth {
-            Some(dp) if b.wet_edge.is_none() => c * wet_factor(1.0 - dp),
+            Some(dp) if b.wet_edge.is_none() => c * wet_depth_factor(dp, WET_BAND_DEFAULT),
             Some(_) => c,
             None => c,
         };
@@ -2548,12 +2573,13 @@ impl StrokeRenderer {
         // A configured Wet Edge keeps the stroke-wide depth shaping the legacy (settings-less)
         // wet edge had: the interior thins out, the rim stays solid. Doing it here, once over the
         // stroke, is what makes enabling the section and then moving any control look the same —
-        // per-dab shaping saturated back to full opacity wherever dabs overlapped.
+        // per-dab shaping saturated back to full opacity wherever dabs overlapped. The width
+        // control widens the rim gradient from the C3-aligned default.
         if b.wet_edges && !b.erase && b.wet_edge.as_ref().is_some_and(|w| w.outline != WetOutline::Single)
             && primary_wet.strength > 0.0001
             && let Some(dp) = ps.depth(x, y)
         {
-            c *= wet_factor(1.0 - dp);
+            c *= wet_depth_factor(dp, wet_band(b.wet_edge.as_ref(), primary_wet));
         }
         let dual = ds.map(|d| self.wet_pixel_sampled(true, x, y, d).0);
         self.ctx.stroke_mask_wet(c, ps.depth(x, y), dual, x, y)

@@ -799,6 +799,12 @@ fn configured_wet_edge_keeps_the_stroke_shaping_after_parameter_edits() {
     }
     let off = interior(&shaped(WetEdgeSettings { strength: 0.0, ..Default::default() }));
     assert!((off - interior(&plain)).abs() < 1e-4, "zero strength must be a no-op: {off} vs {}", interior(&plain));
+    // The width control widens the rim gradient: at half the radius a wide setting keeps more
+    // paint than a narrow one.
+    let rim = |s: &Surface| s.rgba(100, 78)[3];
+    let narrow = shaped(WetEdgeSettings { width: 0.5, ..Default::default() });
+    let wide = shaped(WetEdgeSettings { width: 5.0, ..Default::default() });
+    assert!(rim(&wide) > rim(&narrow) + 0.05, "width must widen the wet rim: {} vs {}", rim(&wide), rim(&narrow));
 }
 
 #[test]
