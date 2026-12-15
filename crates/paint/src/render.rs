@@ -7,7 +7,7 @@
 //! buffer is sparse and compositing always starts from the pre-stroke pixels, strokes can be fed in
 //! chunks and re-composited incrementally for interactive painting (see [`StrokeRenderer`]).
 
-use crate::material::{ResolvedWet, WetOutline, WetStyle};
+use crate::material::{GrainCache, GrainField, ResolvedWet, WetOutline, WetStyle};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -21,6 +21,7 @@ use crate::retouch::{Footprint, alpha_index, over_native};
 use crate::rng::hash2;
 use crate::tile::{Mips, PatternImage};
 use crate::{Dab, StrokePoint, dab_coverage, tip_falloff, tip_reach};
+use rayon::prelude::*;
 
 /// Salt of the 8-bit dither's per-pixel noise.
 const DITHER_SALT: u64 = 0x0000_6469_7468_6572;
@@ -310,11 +311,69 @@ impl BrushContext {
         self.rasterize_into(d, dual, rect, out, None);
     }
 
+    /// A dab the fused round path can draw directly into the coverage tiles. Requires the plain round
+/// tip used by ordinary wet-edge strokes (no bitmap tip, texture, grain, scatter, tilt or dual).
+    fn round_batch_dab(&self, d: &Dab) -> Option<RoundDab> {
+        let b = &self.brush;
+        if b.erase
+            || b.c3_tip_math
+            || b.triangle
+            || b.aliased
+            || b.noise
+            || b.grain.is_some()
+            || self.tip.is_some()
+            || b.texture.enabled
+            || b.dual_brush.enabled
+            || d.angle != 0.0
+            || d.proj_scale < 0.999
+            || (d.roundness - 1.0).abs() > 1e-6
+        {
+            return None;
+        }
+        b.wet_edge.as_ref().filter(|w| b.wet_edges && w.outline == WetOutline::Stroke)?;
+        let hardness = if b.hardness_dynamic.is_active() || b.pigment.is_some() || b.contour.is_some() { d.hardness } else { b.hardness };
+        let ro = d.roundness.max(0.5 / d.radius).min(1.0);
+        let rm = (d.radius * ro).max(0.5);
+        if rm < SMALL_TIP_RADIUS {
+            return None;
+        }
+        let reach = crate::tip_reach(rm, hardness).max(rm);
+        if !d.center.x.is_finite() || !d.center.y.is_finite() || ![rm, hardness, d.alpha].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(RoundDab {
+            rect: rect_around(d, reach),
+            cx: d.center.x as f32,
+            cy: d.center.y as f32,
+            rm,
+            reach2: (reach + 0.5) * (reach + 0.5),
+            hardness,
+            alpha: d.alpha,
+            ceil: d.opacity,
+            wet: d.wet_edge,
+        })
+    }
+
     /// [`rasterize`](Self::rasterize); with `depth`, Wet Edges is left out of `out` and each
     /// painted pixel's depth inside the dab (`1 − rn`) goes to `depth`, for the stroke to apply it.
-    pub fn rasterize_into(&self, d: &Dab, dual: bool, rect: Rect, out: &mut Vec<f32>, mut depth: Option<&mut Vec<f32>>) {
+    pub fn rasterize_into(&self, d: &Dab, dual: bool, rect: Rect, out: &mut Vec<f32>, depth: Option<&mut Vec<f32>>) {
+        self.rasterize_into_cached(d, dual, rect, out, depth, None, true);
+    }
+
+    /// [`rasterize_into`](Self::rasterize_into) with a per-stroke grain memo. The renderer passes
+    /// its cache here; direct callers keep the uncached path.
+    pub fn rasterize_into_cached(
+        &self,
+        d: &Dab,
+        dual: bool,
+        rect: Rect,
+        out: &mut Vec<f32>,
+        mut depth: Option<&mut Vec<f32>>,
+        grain_cache: Option<(&mut GrainCache, &mut GrainField)>,
+        row_parallel: bool,
+    ) {
         if dual && let Some(ctx) = &self.secondary {
-            ctx.rasterize_into(d, false, rect, out, depth);
+            ctx.rasterize_into_cached(d, false, rect, out, depth, grain_cache, row_parallel);
             return;
         }
         let (w, h) = (rect.width() as usize, rect.height() as usize);
@@ -342,6 +401,13 @@ impl BrushContext {
         let single_wet = wet_settings.filter(|w| !b.erase && w.outline == WetOutline::Single);
         let wet = b.wet_edges && b.wet_edge.is_none() && !dual && depth.is_none();
         let grain = if dual { b.dual_brush.grain.as_ref() } else { b.noise.then_some(b.grain.as_ref()).flatten() };
+        let grain_field = match (grain, grain_cache) {
+            (Some(g), Some((cache, field))) if d.grain_density > 0.0001 => {
+                field.fill(cache, g, rect.x0, rect.y0, w, h);
+                Some(&*field)
+            }
+            _ => None,
+        };
         let noise = b.noise && b.grain.is_none() && !dual;
         let tex_tip = !dual && b.texture.enabled && b.texture.each_tip && self.texture.is_some();
         let (cx, cy) = if aliased { grid_center(d.center.x, d.center.y, 2.0 * d.radius) } else { (d.center.x as f32, d.center.y as f32) };
@@ -415,7 +481,7 @@ impl BrushContext {
             rasterize_round(d, rect, out, hardness, aliased);
             return;
         }
-        for yy in 0..h {
+        let render_row = |yy: usize, out_row: &mut [f32], mut depth_row: Option<&mut [f32]>| {
             let y = rect.y0 + yy as i32;
             let dy = y as f32 + 0.5 - cy;
             for xx in 0..w {
@@ -495,7 +561,9 @@ impl BrushContext {
                     let hard = if n < val { 1.0 } else { 0.0 };
                     val += (hard - val) * 0.7;
                 }
-                if let Some(g) = grain {
+                if let Some(f) = grain_field {
+                    val = f.alpha_at(val, d.grain_density, yy * w + xx);
+                } else if let Some(g) = grain {
                     val = g.alpha(val, d.grain_density, x, y);
                 }
                 let single_edge = single_wet.map(|ws| ws.dab_edge(val, rn, d.wet_edge));
@@ -508,10 +576,32 @@ impl BrushContext {
                 if wet {
                     val *= wet_factor(rn);
                 }
-                if let Some(slot) = depth.as_deref_mut().and_then(|dp| dp.get_mut(yy * w + xx)) {
-                    *slot = single_edge.unwrap_or_else(|| (1.0 - rn).clamp(0.0, 1.0));
+                if let Some(dp) = depth_row.as_deref_mut() {
+                    dp[xx] = single_edge.unwrap_or_else(|| (1.0 - rn).clamp(0.0, 1.0));
                 }
-                out[yy * w + xx] = val * d.alpha;
+                out_row[xx] = val * d.alpha;
+            }
+        };
+        if w == 0 {
+            return;
+        }
+        if row_parallel && h > 1 && w * h >= 4096 {
+            match depth.as_deref_mut() {
+                Some(dp) => out.par_chunks_mut(w).zip(dp.par_chunks_mut(w)).enumerate().for_each(|(yy, (row, drow))| render_row(yy, row, Some(drow))),
+                None => out.par_chunks_mut(w).enumerate().for_each(|(yy, row)| render_row(yy, row, None)),
+            }
+        } else {
+            match depth.as_deref_mut() {
+                Some(dp) => {
+                    for yy in 0..h {
+                        render_row(yy, &mut out[yy * w..(yy + 1) * w], Some(&mut dp[yy * w..(yy + 1) * w]));
+                    }
+                }
+                None => {
+                    for yy in 0..h {
+                        render_row(yy, &mut out[yy * w..(yy + 1) * w], None);
+                    }
+                }
             }
         }
     }
@@ -590,6 +680,311 @@ pub struct CoverageMap {
     nc: usize,
     bounds: Rect,
     dirty: HashSet<(i32, i32)>,
+}
+
+/// A [`CoverageMap::get`] sampler that keeps the last 64² tile it looked at. Wet Edges' Watercolor 2
+/// stencil takes 48 bilinear taps per pixel, nearly all inside the same tile; this turns the
+/// per-tap `HashMap` lookup into one comparison.
+struct TileSampler<'a> {
+    map: &'a CoverageMap,
+    key: (i32, i32),
+    tile: Option<&'a CovTile>,
+}
+impl<'a> TileSampler<'a> {
+    #[inline]
+    fn new(map: &'a CoverageMap) -> Self {
+        Self { map, key: (i32::MIN, i32::MIN), tile: None }
+    }
+    #[inline]
+    fn tile(&mut self, x: i32, y: i32) -> Option<&'a CovTile> {
+        let (tx, ty) = (x.div_euclid(COV_TILE), y.div_euclid(COV_TILE));
+        if (tx, ty) != self.key {
+            self.key = (tx, ty);
+            self.tile = self.map.tiles.get(&self.key);
+        }
+        self.tile
+    }
+    #[inline]
+    fn get(&mut self, x: i32, y: i32) -> f32 {
+        let (tx, ty) = (x.div_euclid(COV_TILE), y.div_euclid(COV_TILE));
+        self.tile(x, y).map_or(0.0, |t| t.cov[((y - ty * COV_TILE) * COV_TILE + (x - tx * COV_TILE)) as usize])
+    }
+    #[inline]
+    fn depth(&mut self, x: i32, y: i32) -> Option<f32> {
+        let (tx, ty) = (x.div_euclid(COV_TILE), y.div_euclid(COV_TILE));
+        self.tile(x, y).and_then(|t| t.depth.get(((y - ty * COV_TILE) * COV_TILE + (x - tx * COV_TILE)) as usize).copied())
+    }
+    #[inline]
+    fn material_at(&mut self, x: i32, y: i32) -> (ResolvedWet, f32) {
+        let (tx, ty) = (x.div_euclid(COV_TILE), y.div_euclid(COV_TILE));
+        let i = ((y - ty * COV_TILE) * COV_TILE + (x - tx * COV_TILE)) as usize;
+        let m = self.tile(x, y).and_then(|t| t.material.get(i)).copied().unwrap_or([0.0; 4]);
+        (ResolvedWet { strength: m[0], width: m[1], stamp_width: m[2] }, m[3])
+    }
+}
+
+struct AccTileParams<'a> {
+    rect: Rect,
+    vals: &'a [f32],
+    ceil: f32,
+    color: Option<(&'a [f32], bool)>,
+    depth: Option<&'a [f32]>,
+    wet: Option<(ResolvedWet, Option<f32>)>,
+    saturation: Option<(f32, f32, f32, PixelFormat)>,
+    nc: usize,
+}
+
+/// One dab's contribution to a chunk-level accumulation batch (simple strokes only).
+struct AccumJob<'a> {
+    rect: Rect,
+    vals: &'a [f32],
+    ceil: f32,
+    depth: Option<&'a [f32]>,
+    wet: Option<(ResolvedWet, Option<f32>)>,
+}
+
+/// A plain round dab whose coverage can be evaluated while accumulating, with no scratch buffer.
+struct RoundDab {
+    rect: Rect,
+    cx: f32,
+    cy: f32,
+    rm: f32,
+    reach2: f32,
+    hardness: f32,
+    alpha: f32,
+    ceil: f32,
+    wet: ResolvedWet,
+}
+
+fn accumulate_round_tile(tile: &mut CovTile, tr: Rect, d: &RoundDab) {
+    let (tx, ty) = (tr.x0.div_euclid(COV_TILE), tr.y0.div_euclid(COV_TILE));
+    for y in tr.y0..tr.y1 {
+        let dy = y as f32 + 0.5 - d.cy;
+        let trow = ((y - ty * COV_TILE) * COV_TILE) as usize;
+        for x in tr.x0..tr.x1 {
+            let dx = x as f32 + 0.5 - d.cx;
+            let dist2 = dx * dx + dy * dy;
+            if dist2 >= d.reach2 {
+                continue;
+            }
+            let dist = dist2.sqrt();
+            let rn = (dist / d.rm).min(1.0);
+            let mut v = crate::dab_coverage(dist, d.rm, d.hardness) * d.alpha;
+            // The raster path shapes every wet-edge dab the same way.
+            v *= wet_factor(rn);
+            if v <= 0.0 {
+                continue;
+            }
+            let ti = trow + (x - tx * COV_TILE) as usize;
+            let depth = (1.0 - dist / d.rm).clamp(0.0, 1.0);
+            if let Some(slot) = tile.depth.get_mut(ti) {
+                *slot = slot.max(depth);
+            }
+            let c = tile.cov[ti];
+            let nv = if d.ceil > c { c + v * (d.ceil - c) } else { c };
+            if let Some(slot) = tile.material.get_mut(ti) {
+                let incoming = [d.wet.strength, d.wet.width, d.wet.stamp_width, 0.0];
+                let weight = if nv > 0.0 { (nv - c) / nv } else { 0.0 };
+                for (dst, src) in slot.iter_mut().zip(incoming) {
+                    *dst += (src - *dst) * weight;
+                }
+            }
+            tile.cov[ti] = nv;
+        }
+    }
+}
+
+/// Accumulate one dab into one 64² tile. Tiles are disjoint, so a dab's tiles can run in parallel.
+fn accumulate_tile(tile: &mut CovTile, tr: Rect, p: &AccTileParams) {
+    let w = p.rect.width() as usize;
+    let want_col = p.color.is_some() && p.nc > 0;
+    let (tx, ty) = (tr.x0.div_euclid(COV_TILE), tr.y0.div_euclid(COV_TILE));
+    for y in tr.y0..tr.y1 {
+        let row = (y - p.rect.y0) as usize * w;
+        let trow = ((y - ty * COV_TILE) * COV_TILE) as usize;
+        for x in tr.x0..tr.x1 {
+            let v = p.vals[row + (x - p.rect.x0) as usize];
+            if v <= 0.0 {
+                continue;
+            }
+            let ti = trow + (x - tx * COV_TILE) as usize;
+            let dv = p.depth.and_then(|dp| dp.get(row + (x - p.rect.x0) as usize)).copied();
+            if let (Some(dv), Some(slot)) = (dv, tile.depth.get_mut(ti)) {
+                *slot = slot.max(dv);
+            }
+            let c = tile.cov[ti];
+            let nv = if p.ceil > c { c + v * (p.ceil - c) } else { c };
+            if let (Some((wet, single)), Some(slot)) = (p.wet, tile.material.get_mut(ti)) {
+                let edge = single.map_or(0.0, |strength| strength * dv.unwrap_or(0.0));
+                let incoming = [wet.strength, wet.width, wet.stamp_width, edge];
+                let weight = if nv > 0.0 { (nv - c) / nv } else { 0.0 };
+                for (dst, src) in slot.iter_mut().zip(incoming) {
+                    *dst += (src - *dst) * weight;
+                }
+            }
+            if let (true, Some((colors, per_pixel))) = (want_col, p.color) {
+                let offset = if per_pixel { (row + (x - p.rect.x0) as usize) * p.nc } else { 0 };
+                let col = &colors[offset..offset + p.nc];
+                let incoming = nv.min(p.ceil * v);
+                let retained = (nv - incoming).max(0.0);
+                let q = &mut tile.col[ti * p.nc..(ti + 1) * p.nc];
+                for i in 0..p.nc {
+                    q[i] = col[i] * incoming + if c > 0.0001 { q[i] / c * retained } else { 0.0 };
+                }
+                if let Some((record, preserve, opacity, fmt)) = p.saturation {
+                    let mut native = [0.0; 8];
+                    native[..p.nc].copy_from_slice(q);
+                    if fmt.alpha {
+                        native[p.nc] = 1.0;
+                    }
+                    let mut rgba = to_rgba(&fmt, &native[..fmt.channels()]);
+                    for channel in &mut rgba[..3] {
+                        *channel *= opacity;
+                    }
+                    let memory = &mut tile.saturation[ti];
+                    let previous = if memory[1] > 0.0001 { memory[0] / memory[1] } else { 0.0 };
+                    let rgb = crate::attributes::preserve_saturation([rgba[0], rgba[1], rgba[2]], previous, preserve);
+                    rgba[..3].copy_from_slice(&rgb.map(|v| v / opacity.max(0.000001)));
+                    from_rgba_into(&fmt, rgba, &mut native);
+                    q.copy_from_slice(&native[..p.nc]);
+                    native[..p.nc].copy_from_slice(col);
+                    if fmt.alpha {
+                        native[p.nc] = 1.0;
+                    }
+                    let source = to_rgba(&fmt, &native[..fmt.channels()]);
+                    let sat = crate::attributes::saturation([source[0], source[1], source[2]]);
+                    let weight = (incoming * opacity * record).clamp(0.0, 1.0);
+                    *memory = [memory[0] * (1.0 - weight) + sat * weight, memory[1] * (1.0 - weight) + weight];
+                }
+            }
+            tile.cov[ti] = nv;
+        }
+    }
+}
+
+fn accumulate_batch(cov: &mut CoverageMap, jobs: &[AccumJob], bounds: Rect) {
+    if jobs.is_empty() {
+        return;
+    }
+    cov.bounds = cov.bounds.union(&bounds);
+    let mut keys = Vec::new();
+    for j in jobs {
+        for ty in j.rect.y0.div_euclid(COV_TILE)..=(j.rect.y1 - 1).div_euclid(COV_TILE) {
+            for tx in j.rect.x0.div_euclid(COV_TILE)..=(j.rect.x1 - 1).div_euclid(COV_TILE) {
+                keys.push((tx, ty));
+            }
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let want_depth = jobs.iter().any(|j| j.depth.is_some());
+    let want_wet = jobs.iter().any(|j| j.wet.is_some());
+    let mut tiles: Vec<((i32, i32), CovTile)> = keys
+        .into_iter()
+        .map(|key| {
+            let mut tile = cov.tiles.remove(&key).unwrap_or_else(|| CovTile {
+                cov: vec![0.0; (COV_TILE * COV_TILE) as usize],
+                depth: Vec::new(),
+                material: Vec::new(),
+                pigment: Vec::new(),
+                pigment_settings: Vec::new(),
+                pigment_motion: Vec::new(),
+                saturation: Vec::new(),
+                col: Vec::new(),
+            });
+            if want_depth && tile.depth.is_empty() {
+                tile.depth = vec![0.0; (COV_TILE * COV_TILE) as usize];
+            }
+            if want_wet && tile.material.is_empty() {
+                tile.material = vec![[0.0; 4]; (COV_TILE * COV_TILE) as usize];
+            }
+            (key, tile)
+        })
+        .collect();
+    let nc = cov.nc;
+    tiles.par_iter_mut().for_each(|((tx, ty), tile)| {
+        let tile_rect = Rect::new(*tx * COV_TILE, *ty * COV_TILE, (*tx + 1) * COV_TILE, (*ty + 1) * COV_TILE);
+        for j in jobs {
+            let tr = tile_rect.intersect(&j.rect);
+            if tr.is_empty() {
+                continue;
+            }
+            let p = AccTileParams { rect: j.rect, vals: j.vals, ceil: j.ceil, color: None, depth: j.depth, wet: j.wet, saturation: None, nc };
+            accumulate_tile(tile, tr, &p);
+        }
+    });
+    for (key, tile) in tiles {
+        cov.tiles.insert(key, tile);
+        cov.dirty.insert(key);
+    }
+}
+
+#[cfg(test)]
+pub(crate) static ROUND_BATCH_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests switch the fused path off to compare it against rasterise-then-accumulate.
+#[inline]
+fn round_batch_disabled() -> bool {
+    #[cfg(test)]
+    {
+        ROUND_BATCH_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+fn accumulate_round_batch(cov: &mut CoverageMap, dabs: &[RoundDab], bounds: Rect) {
+    if dabs.is_empty() {
+        return;
+    }
+    cov.bounds = cov.bounds.union(&bounds);
+    let mut keys = Vec::new();
+    for d in dabs {
+        for ty in d.rect.y0.div_euclid(COV_TILE)..=(d.rect.y1 - 1).div_euclid(COV_TILE) {
+            for tx in d.rect.x0.div_euclid(COV_TILE)..=(d.rect.x1 - 1).div_euclid(COV_TILE) {
+                keys.push((tx, ty));
+            }
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let mut tiles: Vec<((i32, i32), CovTile)> = keys
+        .into_iter()
+        .map(|key| {
+            let mut tile = cov.tiles.remove(&key).unwrap_or_else(|| CovTile {
+                cov: vec![0.0; (COV_TILE * COV_TILE) as usize],
+                depth: vec![0.0; (COV_TILE * COV_TILE) as usize],
+                material: vec![[0.0; 4]; (COV_TILE * COV_TILE) as usize],
+                pigment: Vec::new(),
+                pigment_settings: Vec::new(),
+                pigment_motion: Vec::new(),
+                saturation: Vec::new(),
+                col: Vec::new(),
+            });
+            if tile.depth.is_empty() {
+                tile.depth = vec![0.0; (COV_TILE * COV_TILE) as usize];
+            }
+            if tile.material.is_empty() {
+                tile.material = vec![[0.0; 4]; (COV_TILE * COV_TILE) as usize];
+            }
+            (key, tile)
+        })
+        .collect();
+    tiles.par_iter_mut().for_each(|((tx, ty), tile)| {
+        let tile_rect = Rect::new(*tx * COV_TILE, *ty * COV_TILE, (*tx + 1) * COV_TILE, (*ty + 1) * COV_TILE);
+        for d in dabs {
+            let tr = tile_rect.intersect(&d.rect);
+            if !tr.is_empty() {
+                accumulate_round_tile(tile, tr, d);
+            }
+        }
+    });
+    for (key, tile) in tiles {
+        cov.tiles.insert(key, tile);
+        cov.dirty.insert(key);
+    }
 }
 
 impl CoverageMap {
@@ -745,6 +1140,8 @@ impl CoverageMap {
         let (t0x, t0y) = (rect.x0.div_euclid(COV_TILE), rect.y0.div_euclid(COV_TILE));
         let (t1x, t1y) = ((rect.x1 - 1).div_euclid(COV_TILE), (rect.y1 - 1).div_euclid(COV_TILE));
         let want_col = color.is_some() && nc > 0;
+        let params = AccTileParams { rect, vals, ceil, color, depth, wet, saturation, nc };
+        let mut jobs: Vec<((i32, i32), Rect, CovTile)> = Vec::new();
         for ty in t0y..=t1y {
             for tx in t0x..=t1x {
                 let tr = Rect::new(tx * COV_TILE, ty * COV_TILE, (tx + 1) * COV_TILE, (ty + 1) * COV_TILE).intersect(&rect);
@@ -759,7 +1156,7 @@ impl CoverageMap {
                 if !any {
                     continue;
                 }
-                let tile = self.tiles.entry((tx, ty)).or_insert_with(|| CovTile {
+                let mut tile = self.tiles.remove(&(tx, ty)).unwrap_or_else(|| CovTile {
                     cov: vec![0.0; (COV_TILE * COV_TILE) as usize],
                     depth: Vec::new(),
                     material: Vec::new(),
@@ -781,68 +1178,26 @@ impl CoverageMap {
                 if saturation.is_some() && tile.saturation.is_empty() {
                     tile.saturation = vec![[0.0; 2]; (COV_TILE * COV_TILE) as usize];
                 }
-                self.dirty.insert((tx, ty));
-                for y in tr.y0..tr.y1 {
-                    let row = (y - rect.y0) as usize * w;
-                    let trow = ((y - ty * COV_TILE) * COV_TILE) as usize;
-                    for x in tr.x0..tr.x1 {
-                        let v = vals[row + (x - rect.x0) as usize];
-                        if v <= 0.0 {
-                            continue;
-                        }
-                        let ti = trow + (x - tx * COV_TILE) as usize;
-                        if let (Some(dv), Some(slot)) = (depth.and_then(|dp| dp.get(row + (x - rect.x0) as usize)), tile.depth.get_mut(ti)) {
-                            *slot = slot.max(*dv);
-                        }
-                        let c = tile.cov[ti];
-                        let nv = if ceil > c { c + v * (ceil - c) } else { c };
-                        if let (Some((wet, single)), Some(slot)) = (wet, tile.material.get_mut(ti)) {
-                            let edge =
-                                single.map_or(0.0, |strength| strength * depth.and_then(|v| v.get(row + (x - rect.x0) as usize)).copied().unwrap_or(0.0));
-                            let incoming = [wet.strength, wet.width, wet.stamp_width, edge];
-                            let weight = if nv > 0.0 { (nv - c) / nv } else { 0.0 };
-                            for (dst, src) in slot.iter_mut().zip(incoming) {
-                                *dst += (src - *dst) * weight;
-                            }
-                        }
-                        if let (true, Some((colors, per_pixel))) = (want_col, color) {
-                            let offset = if per_pixel { (row + (x - rect.x0) as usize) * nc } else { 0 };
-                            let col = &colors[offset..offset + nc];
-                            let incoming = nv.min(ceil * v);
-                            let retained = (nv - incoming).max(0.0);
-                            let p = &mut tile.col[ti * nc..(ti + 1) * nc];
-                            for i in 0..nc {
-                                p[i] = col[i] * incoming + if c > 0.0001 { p[i] / c * retained } else { 0.0 };
-                            }
-                            if let Some((record, preserve, opacity, fmt)) = saturation {
-                                let mut native = [0.0; 8];
-                                native[..nc].copy_from_slice(p);
-                                if fmt.alpha {
-                                    native[nc] = 1.0;
-                                }
-                                let mut rgba = to_rgba(&fmt, &native[..fmt.channels()]);
-                                for channel in &mut rgba[..3] {
-                                    *channel *= opacity;
-                                }
-                                let memory = &mut tile.saturation[ti];
-                                let previous = if memory[1] > 0.0001 { memory[0] / memory[1] } else { 0.0 };
-                                let rgb = crate::attributes::preserve_saturation([rgba[0], rgba[1], rgba[2]], previous, preserve);
-                                rgba[..3].copy_from_slice(&rgb.map(|v| v / opacity.max(0.000001)));
-                                from_rgba_into(&fmt, rgba, &mut native);
-                                p.copy_from_slice(&native[..nc]);
-                                native[..nc].copy_from_slice(col);
-                                if fmt.alpha {
-                                    native[nc] = 1.0;
-                                }
-                                let source = to_rgba(&fmt, &native[..fmt.channels()]);
-                                let sat = crate::attributes::saturation([source[0], source[1], source[2]]);
-                                let weight = (incoming * opacity * record).clamp(0.0, 1.0);
-                                *memory = [memory[0] * (1.0 - weight) + sat * weight, memory[1] * (1.0 - weight) + weight];
-                            }
-                        }
-                        tile.cov[ti] = nv;
-                    }
-                }
+                jobs.push(((tx, ty), tr, tile));
+            }
+        }
+        if jobs.len() > 1 {
+            let done: Vec<_> = jobs
+                .into_par_iter()
+                .map(|(key, tr, mut tile)| {
+                    accumulate_tile(&mut tile, tr, &params);
+                    (key, tile)
+                })
+                .collect();
+            for (key, tile) in done {
+                self.tiles.insert(key, tile);
+                self.dirty.insert(key);
+            }
+        } else {
+            for (key, tr, mut tile) in jobs {
+                accumulate_tile(&mut tile, tr, &params);
+                self.tiles.insert(key, tile);
+                self.dirty.insert(key);
             }
         }
     }
@@ -932,20 +1287,191 @@ impl UnionLive {
 /// Each colour-transport lane owns its carrier and sparse working pixels.
 #[derive(Clone, Debug)]
 struct LaneTransport {
-    work: Surface,
+    work: MixTiles,
     state: crate::transport::Transport,
+    region: crate::retouch::Region,
+    /// V1 batches the chunk's dabs onto one dense window: overlapping dabs then share a single
+    /// read/write of the working layer instead of copying each dab rectangle in and out.
+    pending: Vec<(Dab, Rect, Vec<f32>)>,
+    batch_v1: bool,
+    deposit_color: bool,
 }
+
+/// Sparse float tiles holding a mix stroke's working layer: only the tiles a dab touches are
+/// loaded from the pre-stroke surface and converted once. Reading and writing the working layer
+/// per dab then stays in f32 memory instead of re-encoding the surface around every dab.
+const MIX_TILE: i32 = COV_TILE;
+#[derive(Clone, Debug)]
+struct MixTiles {
+    ch: usize,
+    tiles: HashMap<(i32, i32), Vec<f32>>,
+    pre: Surface,
+}
+impl MixTiles {
+    fn new(pre: &Surface) -> Self {
+        Self { ch: pre.channels(), tiles: HashMap::new(), pre: pre.clone() }
+    }
+    fn ensure(&mut self, tx: i32, ty: i32) -> &mut Vec<f32> {
+        if !self.tiles.contains_key(&(tx, ty)) {
+            let r = Rect::new(tx * MIX_TILE, ty * MIX_TILE, (tx + 1) * MIX_TILE, (ty + 1) * MIX_TILE);
+            let mut v = Vec::new();
+            self.pre.read_region_into(r, &mut v);
+            self.tiles.insert((tx, ty), v);
+        }
+        self.tiles.get_mut(&(tx, ty)).unwrap()
+    }
+    fn read_into(&mut self, rect: Rect, out: &mut Vec<f32>) {
+        let ch = self.ch;
+        let w = rect.width() as usize;
+        out.clear();
+        out.resize(w * rect.height() as usize * ch, 0.0);
+        if rect.is_empty() {
+            return;
+        }
+        for ty in rect.y0.div_euclid(MIX_TILE)..=(rect.y1 - 1).div_euclid(MIX_TILE) {
+            for tx in rect.x0.div_euclid(MIX_TILE)..=(rect.x1 - 1).div_euclid(MIX_TILE) {
+                let tr = Rect::new(tx * MIX_TILE, ty * MIX_TILE, (tx + 1) * MIX_TILE, (ty + 1) * MIX_TILE).intersect(&rect);
+                if tr.is_empty() {
+                    continue;
+                }
+                let tile = self.ensure(tx, ty);
+                let span = tr.width() as usize * ch;
+                for y in tr.y0..tr.y1 {
+                    let src = (((y - ty * MIX_TILE) as usize) * MIX_TILE as usize + (tr.x0 - tx * MIX_TILE) as usize) * ch;
+                    let dst = ((y - rect.y0) as usize * w + (tr.x0 - rect.x0) as usize) * ch;
+                    out[dst..dst + span].copy_from_slice(&tile[src..src + span]);
+                }
+            }
+        }
+    }
+    fn write_from(&mut self, rect: Rect, src: Rect, data: &[f32]) {
+        let ch = self.ch;
+        let w = src.width() as usize;
+        if rect.is_empty() {
+            return;
+        }
+        for ty in rect.y0.div_euclid(MIX_TILE)..=(rect.y1 - 1).div_euclid(MIX_TILE) {
+            for tx in rect.x0.div_euclid(MIX_TILE)..=(rect.x1 - 1).div_euclid(MIX_TILE) {
+                let tr = Rect::new(tx * MIX_TILE, ty * MIX_TILE, (tx + 1) * MIX_TILE, (ty + 1) * MIX_TILE).intersect(&rect);
+                if tr.is_empty() {
+                    continue;
+                }
+                let tile = self.ensure(tx, ty);
+                let span = tr.width() as usize * ch;
+                for y in tr.y0..tr.y1 {
+                    let s = ((y - src.y0) as usize * w + (tr.x0 - src.x0) as usize) * ch;
+                    let dst = (((y - ty * MIX_TILE) as usize) * MIX_TILE as usize + (tr.x0 - tx * MIX_TILE) as usize) * ch;
+                    tile[dst..dst + span].copy_from_slice(&data[s..s + span]);
+                }
+            }
+        }
+    }
+    fn read_region(&mut self, rect: Rect) -> Vec<f32> {
+        let mut v = Vec::new();
+        self.read_into(rect, &mut v);
+        v
+    }
+    /// A region whose tiles are already materialised (every dab writes its rectangle).
+    fn read_region_ro(&self, rect: Rect) -> Vec<f32> {
+        let ch = self.ch;
+        let w = rect.width() as usize;
+        let mut out = self.pre.read_region(rect);
+        for ty in rect.y0.div_euclid(MIX_TILE)..=(rect.y1 - 1).div_euclid(MIX_TILE) {
+            for tx in rect.x0.div_euclid(MIX_TILE)..=(rect.x1 - 1).div_euclid(MIX_TILE) {
+                let Some(tile) = self.tiles.get(&(tx, ty)) else { continue };
+                let tr = Rect::new(tx * MIX_TILE, ty * MIX_TILE, (tx + 1) * MIX_TILE, (ty + 1) * MIX_TILE).intersect(&rect);
+                if tr.is_empty() {
+                    continue;
+                }
+                let span = tr.width() as usize * ch;
+                for y in tr.y0..tr.y1 {
+                    let s = (((y - ty * MIX_TILE) as usize) * MIX_TILE as usize + (tr.x0 - tx * MIX_TILE) as usize) * ch;
+                    let d = ((y - rect.y0) as usize * w + (tr.x0 - rect.x0) as usize) * ch;
+                    out[d..d + span].copy_from_slice(&tile[s..s + span]);
+                }
+            }
+        }
+        out
+    }
+    /// A pixel of the working layer. Only tiles a dab has touched are asked for pixels.
+    fn rgba(&self, x: i32, y: i32) -> [f32; 4] {
+        let (tx, ty) = (x.div_euclid(MIX_TILE), y.div_euclid(MIX_TILE));
+        if let Some(tile) = self.tiles.get(&(tx, ty)) {
+            let i = (((y - ty * MIX_TILE) as usize) * MIX_TILE as usize + (x - tx * MIX_TILE) as usize) * self.ch;
+            to_rgba(&self.pre.format(), &tile[i..i + self.ch])
+        } else {
+            self.pre.rgba(x, y)
+        }
+    }
+    #[cfg(test)]
+    fn write_pixel(&mut self, x: i32, y: i32, px: &[f32]) {
+        let (tx, ty) = (x.div_euclid(MIX_TILE), y.div_euclid(MIX_TILE));
+        let ch = self.ch;
+        let tile = self.ensure(tx, ty);
+        let i = (((y - ty * MIX_TILE) as usize) * MIX_TILE as usize + (x - tx * MIX_TILE) as usize) * ch;
+        tile[i..i + ch].copy_from_slice(&px[..ch]);
+    }
+}
+
 impl LaneTransport {
     fn new(brush: &BrushSettings, pre: &Surface) -> Option<Self> {
         let m = &brush.mix_settings;
-        (!brush.erase && m.enabled).then(|| Self { work: pre.clone(), state: crate::transport::Transport::new(brush, alpha_index(&pre.format())) })
+        (!brush.erase && m.enabled).then(|| Self {
+            work: MixTiles::new(pre),
+            state: crate::transport::Transport::new(brush, alpha_index(&pre.format())),
+            region: crate::retouch::Region::new(Rect::EMPTY, 0),
+            pending: Vec::new(),
+            batch_v1: matches!(m.algorithm, crate::transport::MixAlgorithm::V1)
+                && std::env::var_os("PC_NO_V1_BATCH").is_none(),
+            deposit_color: m.color_output,
+        })
+    }
+    /// Blur has to see the whole dab rect, so such a dab flushes the queue and runs directly.
+    fn queueable(&self, d: &Dab) -> bool {
+        self.batch_v1 && d.blur_strength <= 0.0001
+    }
+    fn queue(&mut self, d: &Dab, rect: Rect, mask: &[f32]) {
+        self.pending.push((*d, rect, mask.to_vec()));
+    }
+    /// Run the queued dabs on one dense window over their union, then write it back once.
+    fn process_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let bbox = self.pending.iter().fold(Rect::EMPTY, |r, (_, rect, _)| r.union(rect));
+        let mut win = crate::retouch::Region::new(bbox, self.work.ch);
+        self.work.read_into(bbox, &mut win.data);
+        for (d, rect, cov) in std::mem::take(&mut self.pending) {
+            let fp = Footprint { dab: d, index: 0, rect, cov };
+            self.state.smudge_dab_in(&mut win, &fp, rect);
+            if self.deposit_color {
+                deposit_mask(&mut win, rect, &fp.cov, &d, self.work.pre.format());
+            }
+        }
+        self.work.write_from(bbox, bbox, &win.data);
     }
     fn dab(&mut self, ctx: &BrushContext, d: &Dab, rect: Rect, mask: &[f32], color: Option<(&[f32], bool)>) {
-        let halo = ((d.radius * (0.18 + d.blur_strength * 0.82)).clamp(1.5, 127.0) + d.radius * 2.0 * ctx.brush.spacing).ceil() as i32;
-        let mut region = crate::retouch::Region::read(&self.work, rect.inflate(halo));
-        let footprint = Footprint { dab: *d, index: 0, rect, cov: mask.to_vec() };
-        self.state.smudge_dab(&mut region, &footprint);
-        let fmt = self.work.format();
+        let m = &ctx.brush.mix_settings;
+        // V1's carry and V2/V3 only need the dab rectangle; blur samples a halo around it.
+        let halo = if m.blur_enabled {
+            ((d.radius * (0.18 + d.blur_strength * 0.82)).clamp(1.5, 127.0) + d.radius * 2.0 * ctx.brush.spacing).ceil() as i32
+        } else {
+            0
+        };
+        let read_rect = rect.inflate(halo);
+        self.work.read_into(read_rect, &mut self.region.data);
+        self.region.rect = read_rect;
+        self.region.ch = self.work.ch;
+        let region = &mut self.region;
+        let footprint = Footprint {
+            dab: *d,
+            index: 0,
+            rect,
+            // V3 only reads the dab and its rectangle; V1/V2 and blur need the coverage mask.
+            cov: if matches!(m.algorithm, crate::transport::MixAlgorithm::V3) && !m.blur_enabled { Vec::new() } else { mask.to_vec() },
+        };
+        self.state.smudge_dab(region, &footprint);
+        let fmt = self.work.pre.format();
         let nc = fmt.mode.color_channels();
         let n = fmt.channels();
         if ctx.brush.mix_settings.color_output {
@@ -969,9 +1495,39 @@ impl LaneTransport {
                 }
             }
         }
-        self.state.blur_dab(&mut region, &footprint);
-        region.crop(rect).write(&mut self.work);
+        self.state.blur_dab(region, &footprint);
+        self.work.write_from(rect, self.region.rect, &self.region.data);
     }
+}
+
+/// Deposit the dab's colour into `region` over its coverage mask, rows in parallel.
+fn deposit_mask(region: &mut crate::retouch::Region, rect: Rect, cov: &[f32], d: &Dab, fmt: PixelFormat) {
+    let n = fmt.channels();
+    let mut native = [0.0; 8];
+    from_rgba_into(&fmt, d.color, &mut native);
+    let src = &native[..n];
+    let w = region.width();
+    let row_len = w * region.ch;
+    let (x0, y0) = (region.rect.x0, region.rect.y0);
+    let row_start = (rect.y0 - y0) as usize;
+    let cov_w = rect.width() as usize;
+    region
+        .data
+        .par_chunks_mut(row_len)
+        .skip(row_start)
+        .take(rect.height() as usize)
+        .enumerate()
+        .for_each(|(r, row)| {
+            let y = rect.y0 + r as i32;
+            for x in rect.x0..rect.x1 {
+                let k = cov[(y - rect.y0) as usize * cov_w + (x - rect.x0) as usize] * d.opacity;
+                if k <= 0.0 {
+                    continue;
+                }
+                let off = (x - x0) as usize * region.ch;
+                over_native(&fmt, &mut row[off..off + n], src, k, false);
+            }
+        });
 }
 
 /// Incremental stroke rendering: feed points, composite dirty tiles from the pre-stroke pixels.
@@ -991,6 +1547,11 @@ pub struct StrokeRenderer {
     scratch: Vec<f32>,
     /// Wet Edges depth of the dab being accumulated (see [`CovTile::depth`]).
     depth_scratch: Vec<f32>,
+    /// Per-stroke grain memo and the field built from it for the dab being rasterised.
+    grain_cache: GrainCache,
+    grain_field: GrainField,
+    grain_cache_dual: GrainCache,
+    grain_field_dual: GrainField,
     dab_buf: Vec<Dab>,
     dual_buf: Vec<Dab>,
     all_dabs: Option<Vec<Dab>>,
@@ -1011,7 +1572,7 @@ impl StrokeRenderer {
             *to = Some(source.clone());
             return;
         };
-        let channels = target.work.format().channels();
+        let channels = target.work.ch;
         for (&(tx, ty), tile) in &incoming.tiles {
             let rect = Rect::new(tx * COV_TILE, ty * COV_TILE, (tx + 1) * COV_TILE, (ty + 1) * COV_TILE);
             let previous = coverage.tiles.get(&(tx, ty));
@@ -1019,15 +1580,15 @@ impl StrokeRenderer {
             if !(0..tile.cov.len()).any(owns) {
                 continue;
             }
-            let mut pixels = target.work.read_region(rect);
-            let values = source.work.read_region(rect);
+            let mut pixels = target.work.read_region_ro(rect);
+            let values = source.work.read_region_ro(rect);
             for i in 0..tile.cov.len() {
                 if owns(i) {
                     let start = i * channels;
                     pixels[start..start + channels].copy_from_slice(&values[start..start + channels]);
                 }
             }
-            target.work.write_region(rect, &pixels);
+            target.work.write_from(rect, rect, &pixels);
         }
     }
 
@@ -1127,6 +1688,10 @@ impl StrokeRenderer {
                         dabs_done: p.dabs_done,
                         scratch: Vec::new(),
                         depth_scratch: Vec::new(),
+                        grain_cache: GrainCache::default(),
+                        grain_field: GrainField::default(),
+                        grain_cache_dual: GrainCache::default(),
+                        grain_field_dual: GrainField::default(),
                         dab_buf: Vec::new(),
                         dual_buf: Vec::new(),
                         all_dabs: None,
@@ -1204,6 +1769,10 @@ impl StrokeRenderer {
             dabs_done: 0,
             scratch: Vec::new(),
             depth_scratch: Vec::new(),
+            grain_cache: GrainCache::default(),
+            grain_field: GrainField::default(),
+            grain_cache_dual: GrainCache::default(),
+            grain_field_dual: GrainField::default(),
             dab_buf: Vec::new(),
             dual_buf: Vec::new(),
             all_dabs: None,
@@ -1248,13 +1817,106 @@ impl StrokeRenderer {
         let mut colors = Vec::new();
         let mut base_pixels = Vec::new();
         let mut canvas_colors = Vec::new();
-        for d in &dabs {
-            self.ctx.texture_origin.get_or_insert(d.center);
-            self.ctx.texture_tip = Some(*d);
-            let rect = self.ctx.dab_rect(d, false);
-            // Wet Edges acts on the whole stroke (#2088): the dab records how deep it reaches each
-            // pixel and the stroke darkens its own rim when composited, not every dab's.
-            self.ctx.rasterize_into(d, false, rect, &mut self.scratch, wet.then_some(&mut self.depth_scratch));
+        // Simple strokes have no grain or stroke texture state: rasterise the whole chunk's dabs in
+        // parallel, then accumulate them in order. A chunk is many dabs, so this fills the cores
+        // without paying rayon's dispatch cost once per 80 px dab.
+        let simple_accum = self.transports.iter().all(Option::is_none)
+            && self.dual.is_none()
+            && !self.per_dab_color
+            && self.ctx.brush.pigment.is_none()
+            && !self.ctx.brush.paints_pattern()
+            && self.ctx.brush.canvas_material.is_none()
+            && self.ctx.brush.saturation_record_strength <= 0.0
+            && self.ctx.brush.saturation_preserve_output <= 0.0;
+        // Wet edges carrying depth need the sequential accumulation to stay bit-identical; the
+        // Watercolor style is the hot path this fusion exists for, so only it keeps the fused
+        // round dabs.
+        let wet_fusible = !wet
+            || self
+                .ctx
+                .brush
+                .wet_edge
+                .as_ref()
+                .is_some_and(|w| w.style == WetStyle::Watercolor && w.strength.max(w.minimum_strength) > 0.0);
+        if simple_accum && !round_batch_disabled() && wet_fusible {
+            let rounds: Option<Vec<RoundDab>> = dabs.iter().map(|d| self.ctx.round_batch_dab(d)).collect();
+            if let Some(rounds) = rounds {
+                let bounds = rounds.iter().fold(Rect::EMPTY, |r, d| r.union(&d.rect));
+                accumulate_round_batch(&mut self.cov, &rounds, bounds);
+                self.dabs_done += dabs.len();
+                if let Some(all) = self.all_dabs.as_mut() {
+                    all.extend_from_slice(&dabs);
+                }
+                dabs.clear();
+                duals.clear();
+                self.dab_buf = dabs;
+                self.dual_buf = duals;
+                return;
+            }
+        }
+        let mut batch = (dabs.len() > 1 && !self.ctx.brush.noise && self.ctx.brush.grain.is_none() && !self.ctx.brush.texture.enabled).then(|| {
+            dabs.par_iter()
+                .map(|d| {
+                    let rect = self.ctx.dab_rect(d, false);
+                    let mut out = Vec::new();
+                    let mut dep = Vec::new();
+                    self.ctx.rasterize_into_cached(d, false, rect, &mut out, if wet { Some(&mut dep) } else { None }, None, false);
+                    (rect, out, dep)
+                })
+                .collect::<Vec<_>>()
+        });
+        if simple_accum && let Some(b) = batch.as_ref() {
+            let brush = &self.ctx.brush;
+            let jobs: Vec<AccumJob> = dabs
+                .iter()
+                .zip(b.iter())
+                .map(|(d, (rect, out, dep))| AccumJob {
+                    rect: *rect,
+                    vals: out,
+                    ceil: d.opacity,
+                    depth: if wet && !dep.is_empty() { Some(dep.as_slice()) } else { None },
+                    wet: if wet {
+                        brush.wet_edge.as_ref().map(|w| (d.wet_edge, (w.outline == WetOutline::Single).then(|| w.color_strength(d.wet_edge.strength))))
+                    } else {
+                        None
+                    },
+                })
+                .collect();
+            let bounds = dabs.iter().fold(Rect::EMPTY, |r, d| r.union(&self.ctx.dab_rect(d, false)));
+            accumulate_batch(&mut self.cov, &jobs, bounds);
+            self.dabs_done += dabs.len();
+            if let Some(all) = self.all_dabs.as_mut() {
+                all.extend_from_slice(&dabs);
+            }
+            dabs.clear();
+            duals.clear();
+            self.dab_buf = dabs;
+            self.dual_buf = duals;
+            return;
+        }
+        for (dab_index, d) in dabs.iter().enumerate() {
+            let rect = if let Some(b) = batch.as_mut() {
+                let (rect, out, dep) = std::mem::replace(&mut b[dab_index], (Rect::EMPTY, Vec::new(), Vec::new()));
+                self.scratch = out;
+                self.depth_scratch = dep;
+                rect
+            } else {
+                self.ctx.texture_origin.get_or_insert(d.center);
+                self.ctx.texture_tip = Some(*d);
+                let rect = self.ctx.dab_rect(d, false);
+                // Wet Edges acts on the whole stroke (#2088): the dab records how deep it reaches each
+                // pixel and the stroke darkens its own rim when composited, not every dab's.
+                self.ctx.rasterize_into_cached(
+                    d,
+                    false,
+                    rect,
+                    &mut self.scratch,
+                    wet.then_some(&mut self.depth_scratch),
+                    Some((&mut self.grain_cache, &mut self.grain_field)),
+                    true,
+                );
+                rect
+            };
             let single =
                 self.ctx.brush.wet_edge.as_ref().filter(|w| wet && w.outline == WetOutline::Single && w.color_mode != crate::material::WetColorMode::Normal);
             let pattern = self.ctx.brush.paints_pattern().then_some(self.ctx.brush.sampled_pattern.as_ref()).flatten();
@@ -1344,7 +2006,12 @@ impl StrokeRenderer {
                 None
             };
             if let Some(transport) = self.transports[0].as_mut() {
-                transport.dab(&self.ctx, d, rect, &self.scratch, col);
+                if transport.queueable(d) && col.is_none() {
+                    transport.queue(d, rect, &self.scratch);
+                } else {
+                    transport.process_pending();
+                    transport.dab(&self.ctx, d, rect, &self.scratch, col);
+                }
             }
             self.cov.accumulate_wet(
                 rect,
@@ -1373,7 +2040,15 @@ impl StrokeRenderer {
                 let secondary_brush = secondary.map(|ctx| &ctx.brush);
                 let wet_settings = secondary_brush.map_or(self.ctx.brush.dual_brush.wet_edge.as_ref(), |b| b.wet_edge.as_ref());
                 let wet = secondary_brush.map_or(self.ctx.brush.dual_brush.wet_edges, |b| b.wet_edges) && !self.ctx.brush.erase;
-                self.ctx.rasterize_into(d, true, rect, &mut self.scratch, wet.then_some(&mut self.depth_scratch));
+                self.ctx.rasterize_into_cached(
+                    d,
+                    true,
+                    rect,
+                    &mut self.scratch,
+                    wet.then_some(&mut self.depth_scratch),
+                    Some((&mut self.grain_cache_dual, &mut self.grain_field_dual)),
+                    true,
+                );
                 let material = if wet {
                     wet_settings.map(|w| (d.wet_edge, (w.outline == WetOutline::Single).then(|| w.color_strength(d.wet_edge.strength))))
                 } else {
@@ -1451,6 +2126,9 @@ impl StrokeRenderer {
         self.dabs_done += dabs.len();
         if let Some(all) = self.all_dabs.as_mut() {
             all.extend_from_slice(&dabs);
+        }
+        for t in self.transports.iter_mut().flatten() {
+            t.process_pending();
         }
         dabs.clear();
         duals.clear();
@@ -1532,6 +2210,10 @@ impl StrokeRenderer {
             dabs_done: self.dabs_done,
             scratch: Vec::new(),
             depth_scratch: Vec::new(),
+            grain_cache: GrainCache::default(),
+            grain_field: GrainField::default(),
+            grain_cache_dual: GrainCache::default(),
+            grain_field_dual: GrainField::default(),
             dab_buf: dabs,
             dual_buf: duals,
             all_dabs: None,
@@ -1597,9 +2279,14 @@ impl StrokeRenderer {
     }
 
     fn wet_pixel(&self, dual: bool, x: i32, y: i32) -> (f32, f32, ResolvedWet) {
-        let b = &self.ctx.brush;
         let map = if dual { self.dual.as_ref().unwrap_or(&self.cov) } else { &self.cov };
-        let c = map.get(x, y);
+        let mut sampler = TileSampler::new(map);
+        self.wet_pixel_sampled(dual, x, y, &mut sampler)
+    }
+
+    fn wet_pixel_sampled(&self, dual: bool, x: i32, y: i32, sampler: &mut TileSampler) -> (f32, f32, ResolvedWet) {
+        let b = &self.ctx.brush;
+        let c = sampler.get(x, y);
         let ws = if dual {
             if let Some(ctx) = &self.ctx.secondary {
                 ctx.brush.wet_edges.then_some(ctx.brush.wet_edge.as_ref()).flatten()
@@ -1609,7 +2296,7 @@ impl StrokeRenderer {
         } else {
             b.wet_edges.then_some(b.wet_edge.as_ref()).flatten()
         };
-        let (wet, single_edge) = map.material_at(x, y);
+        let (wet, single_edge) = sampler.material_at(x, y);
         let Some(ws) = ws.filter(|_| !b.erase) else { return (c, 0.0, wet) };
         if c <= 0.0 {
             return (0.0, 0.0, wet);
@@ -1617,11 +2304,19 @@ impl StrokeRenderer {
         if ws.outline == WetOutline::Single {
             return (c, single_edge, wet);
         }
-        let edge = if ws.style == WetStyle::Watercolor2 { ws.spatial_edge(c, wet.width, x, y, |px, py| map.get(px, py)) } else { ws.color_mask(c, wet.width) };
+        let edge = if ws.style == WetStyle::Watercolor2 {
+            ws.spatial_edge(c, wet.width, x, y, |px, py| sampler.get(px, py))
+        } else {
+            ws.color_mask(c, wet.width)
+        };
         (ws.alpha(c, edge, wet), edge, wet)
     }
 
-    fn material_color(&self, mut src: [f32; 4], base: [f32; 4], x: i32, y: i32) -> [f32; 4] {
+    fn material_color(&self, src: [f32; 4], base: [f32; 4], x: i32, y: i32) -> [f32; 4] {
+        self.material_color_wet(src, base, x, y, None)
+    }
+
+    fn material_color_wet(&self, mut src: [f32; 4], base: [f32; 4], x: i32, y: i32, primary: Option<(f32, f32, ResolvedWet)>) -> [f32; 4] {
         let b = &self.ctx.brush;
         if b.erase {
             return src;
@@ -1629,7 +2324,7 @@ impl StrokeRenderer {
         if b.wet_edges
             && let Some(ws) = b.wet_edge.as_ref().filter(|w| w.outline != WetOutline::Single)
         {
-            let (_, edge, wet) = self.wet_pixel(false, x, y);
+            let (_, edge, wet) = primary.unwrap_or_else(|| self.wet_pixel(false, x, y));
             src = ws.color(src, base, edge, wet);
         }
         if self.ctx.secondary.is_none()
@@ -1648,6 +2343,20 @@ impl StrokeRenderer {
             return normal;
         }
         let brush = &self.ctx.brush;
+        // Plain mix strokes (single lane, no wet edges, texture, material or attributes) output the
+        // transported pixel unchanged: coverage already shaped it, opacity is 1.
+        if self.dual.is_none()
+            && !brush.color_attributes.enabled
+            && brush.wet_edge.is_none()
+            && !brush.texture.enabled
+            && self.ctx.texture.is_none()
+            && brush.canvas_material.is_none()
+            && brush.dual_brush.primary_strength >= 1.0
+            && brush.opacity >= 0.999
+            && let Some(t) = &self.transports[0]
+        {
+            return t.work.rgba(x, y);
+        }
         let lane_source = |map: &CoverageMap, b: &BrushSettings| {
             let c = map.get(x, y);
             let mut source = b.color;
@@ -1800,17 +2509,38 @@ impl StrokeRenderer {
 
     /// Final stroke coverage at a pixel (stroke-level masks applied, before opacity/selection).
     pub fn coverage_at(&self, x: i32, y: i32) -> f32 {
-        let c = self.cov.get(x, y);
+        self.coverage_at_wet(None, x, y)
+    }
+
+    /// [`coverage_at`](Self::coverage_at) with an already-resolved primary Wet Edges pixel. The
+    /// composite resolves it for colour anyway; passing it here avoids a second 48-tap stencil.
+    #[inline]
+    fn coverage_at_wet(&self, primary: Option<(f32, f32, ResolvedWet)>, x: i32, y: i32) -> f32 {
+        let mut ps = TileSampler::new(&self.cov);
+        let mut ds = self.dual.as_ref().map(TileSampler::new);
+        self.coverage_at_wet_sampled(primary, x, y, &mut ps, ds.as_mut())
+    }
+
+    #[inline]
+    fn coverage_at_wet_sampled(
+        &self,
+        primary: Option<(f32, f32, ResolvedWet)>,
+        x: i32,
+        y: i32,
+        ps: &mut TileSampler,
+        mut ds: Option<&mut TileSampler>,
+    ) -> f32 {
+        let c = ps.get(x, y);
         if c <= 0.0 && self.ctx.secondary.is_none() {
             return 0.0;
         }
         let b = &self.ctx.brush;
         if b.wet_edge.is_none() && b.dual_brush.wet_edge.is_none() && self.ctx.secondary.as_ref().is_none_or(|c| c.brush.wet_edge.is_none()) {
-            return self.ctx.stroke_mask_wet(c, self.cov.depth(x, y), self.dual.as_ref().map(|d| d.get(x, y)), x, y);
+            return self.ctx.stroke_mask_wet(c, ps.depth(x, y), ds.as_mut().map(|d| d.get(x, y)), x, y);
         }
-        let c = self.wet_pixel(false, x, y).0;
-        let dual = self.dual.as_ref().map(|_| self.wet_pixel(true, x, y).0);
-        self.ctx.stroke_mask_wet(c, self.cov.depth(x, y), dual, x, y)
+        let c = primary.map_or_else(|| self.wet_pixel_sampled(false, x, y, ps).0, |p| p.0);
+        let dual = ds.map(|d| self.wet_pixel_sampled(true, x, y, d).0);
+        self.ctx.stroke_mask_wet(c, ps.depth(x, y), dual, x, y)
     }
 
     /// Dense final coverage over the stroke bounds.
@@ -1884,6 +2614,22 @@ impl StrokeRenderer {
         let mut candidates = std::mem::take(&mut self.material_candidates);
         let mut material_regions = Vec::new();
         let mut region = Vec::new();
+        // A plain mix stroke outputs the transported layer as-is where the dab covers; no colour,
+        // wet-edge, material or dither work is needed per pixel.
+        let plain_mix = (self.dual.is_none()
+            && !b.color_attributes.enabled
+            && b.wet_edge.is_none()
+            && !b.texture.enabled
+            && self.ctx.texture.is_none()
+            && b.canvas_material.is_none()
+            && b.dual_brush.primary_strength >= 1.0
+            && b.opacity >= 0.999
+            && !b.erase
+            && b.mode == BlendMode::Normal
+            && !lock_transparency
+            && selection.is_none()
+            && !pigment_active)
+            && self.transports[0].is_some();
         for (tx, ty) in keys {
             let primary_tile = self.cov.tiles.get(&(tx, ty));
             let Some(tile) = primary_tile.or_else(|| self.dual.as_ref().and_then(|d| d.tiles.get(&(tx, ty)))) else { continue };
@@ -1892,17 +2638,37 @@ impl StrokeRenderer {
                 continue;
             }
             pre.read_region_into(tr, &mut region);
+            // One bulk read of the transported layer per tile, instead of a per-pixel sample.
+            let mix_region = if plain_mix { self.transports[0].as_mut().map(|t| t.work.read_region(tr)) } else { None };
             let sel = selection.map(|s| (s.channels(), s.read_region(tr)));
             let w = tr.width() as usize;
-            for y in tr.y0..tr.y1 {
+            let row_len = w * n;
+            // The per-pixel body is independent for every pixel except `src`, which per-dab colour
+            // carries from one pixel to the next. Keep that case sequential; every other stroke can
+            // split the tile into rows.
+            let process_row = |row: usize, px_row: &mut [f32]| {
+                let y = tr.y0 + row as i32;
+                let mut ps = TileSampler::new(&self.cov);
+                let mut ds = self.dual.as_ref().map(TileSampler::new);
                 for x in tr.x0..tr.x1 {
+                    let xx = (x - tr.x0) as usize;
                     let ti = ((y - ty * COV_TILE) * COV_TILE + (x - tx * COV_TILE)) as usize;
                     let c = primary_tile.map_or(0.0, |t| t.cov[ti]);
                     if c <= 0.0 && self.ctx.secondary.is_none() {
                         continue;
                     }
-                    let i = (y - tr.y0) as usize * w + (x - tr.x0) as usize;
-                    let m = self.coverage_at(x, y);
+                    if let Some(mr) = mix_region.as_ref() {
+                        let start = (row * w + xx) * n;
+                        px_row[xx * n..(xx + 1) * n].copy_from_slice(&mr[start..start + n]);
+                        continue;
+                    }
+                    let i = row * w + xx;
+                    let primary_wet = if b.wet_edges && b.wet_edge.as_ref().is_some_and(|w| w.outline != WetOutline::Single) {
+                        Some(self.wet_pixel_sampled(false, x, y, &mut ps))
+                    } else {
+                        None
+                    };
+                    let m = self.coverage_at_wet_sampled(primary_wet, x, y, &mut ps, ds.as_mut());
                     let s = sel.as_ref().map_or(1.0, |(sc, v)| v[i * sc]);
                     let mut k = (m * opacity * s).min(1.0);
                     if k <= 0.0 {
@@ -1914,7 +2680,7 @@ impl StrokeRenderer {
                             continue;
                         }
                     }
-                    let px = &mut region[i * n..(i + 1) * n];
+                    let px = &mut px_row[xx * n..(xx + 1) * n];
                     if b.erase {
                         if let (Some(a), false) = (a_idx, lock_transparency) {
                             px[a] *= 1.0 - k;
@@ -1927,20 +2693,26 @@ impl StrokeRenderer {
                     if lock_transparency && a_idx.is_some_and(|a| px[a] <= 0.0) {
                         continue;
                     }
+                    let mut pixel_src = src;
                     if self.per_dab_color && c > 0.0 && !tile.col.is_empty() {
                         let p = &tile.col[ti * nc..(ti + 1) * nc];
                         for ch in 0..nc {
-                            src[ch] = p[ch] / c;
+                            pixel_src[ch] = p[ch] / c;
                         }
                     }
-                    let mut pixel_src = src;
                     let primary_color = b.wet_edges
-                        && b.wet_edge.as_ref().is_some_and(|w| w.outline == WetOutline::Stroke && w.color_mode != crate::material::WetColorMode::Normal);
+                        && b.wet_edge.as_ref().is_some_and(|w| {
+                            w.outline == WetOutline::Stroke
+                                && w.color_mode != crate::material::WetColorMode::Normal
+                                && w.strength.max(w.minimum_strength) > 0.0
+                        });
                     let dual_color = b.dual_brush.enabled
                         && b.dual_brush.wet_edges
-                        && b.dual_brush.wet_edge.as_ref().is_some_and(|w| w.color_mode != crate::material::WetColorMode::Normal);
+                        && b.dual_brush.wet_edge.as_ref().is_some_and(|w| {
+                            w.color_mode != crate::material::WetColorMode::Normal && w.strength.max(w.minimum_strength) > 0.0
+                        });
                     if primary_color || dual_color {
-                        let rgba = self.material_color(to_rgba(&fmt, &src[..n]), to_rgba(&fmt, px), x, y);
+                        let rgba = self.material_color_wet(to_rgba(&fmt, &pixel_src[..n]), to_rgba(&fmt, px), x, y, primary_wet);
                         from_rgba_into(&fmt, rgba, &mut pixel_src);
                     }
                     let destination = to_rgba(&fmt, px);
@@ -1994,6 +2766,13 @@ impl StrokeRenderer {
                     if dither && !pigment_active {
                         dither8(px, x, y);
                     }
+                }
+            };
+            if !pigment_active && !self.per_dab_color && tr.height() as usize > 1 {
+                region.par_chunks_mut(row_len).enumerate().for_each(|(row, px_row)| process_row(row, px_row));
+            } else {
+                for (row, px_row) in region.chunks_mut(row_len).enumerate() {
+                    process_row(row, px_row);
                 }
             }
             if pigment_active {

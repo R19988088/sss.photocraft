@@ -1,6 +1,8 @@
 //! Spatial grain and wet-edge curves. Parameters use the reference brush's storage units.
 use crate::brush::Control;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -161,7 +163,7 @@ impl WetEdgeSettings {
         if self.edge_control == WetEdgeControl::Expansion { a.max(filtered) } else { filtered }
     }
     /// Spatial Watercolor 2 stencil; sampling uses global coordinates, including adjacent tiles.
-    pub fn spatial_edge(&self, a: f32, w: f32, x: i32, y: i32, sample: impl Fn(i32, i32) -> f32) -> f32 {
+    pub fn spatial_edge(&self, a: f32, w: f32, x: i32, y: i32, mut sample: impl FnMut(i32, i32) -> f32) -> f32 {
         let step = (1.0 + w.clamp(0.0, 5.0) * 1.5).max(1.0) / 3.0;
         let mut gradient = 0.0;
         let mut spread = 0.0;
@@ -243,15 +245,13 @@ fn fbm(x: f32, y: f32) -> f32 {
     (value_noise(x, y) * 0.56 + value_noise(x * 2.07, y * 2.07) * 0.28 + value_noise(x * 4.2849, y * 4.2849) * 0.14) / 0.98
 }
 impl GrainSettings {
-    pub fn sample(&self, x: f32, y: f32) -> f32 {
+    fn sampler(&self) -> GrainSampler {
         let scale = 0.7 + unit((self.size - 1.0) / 199.0).powf(1.35) * 20.0;
         let warp = scale * 0.55 * unit(self.size_jitter).powf(1.35);
-        let (wx, wy) = if warp > 0.0001 {
-            ((fbm(x * 0.013 + 3.1, y * 0.013 + 7.2) - 0.5) * warp, (fbm(x * 0.013 + 11.3, y * 0.013 + 17.5) - 0.5) * warp)
-        } else {
-            (0.0, 0.0)
-        };
-        fbm((x + wx) / scale, (y + wy) / scale)
+        GrainSampler { scale, warp }
+    }
+    pub fn sample(&self, x: f32, y: f32) -> f32 {
+        self.sampler().sample(x, y)
     }
     pub fn alpha(&self, a: f32, density: f32, x: i32, y: i32) -> f32 {
         if density <= 0.0001 || a <= 0.0 {
@@ -263,6 +263,161 @@ impl GrainSettings {
         let amount = unit(self.density_jitter).powf(1.15);
         let mask = if amount <= 0.0001 { 1.0 } else { 1.0 - amount + self.sample(x + 157.0, y + 89.0) * amount };
         unit(mix(a, overlay, unit(density)) * mask)
+    }
+}
+
+/// `scale`/`warp` are constant for a brush; computing them once saves two `powf` per sample.
+#[derive(Clone, Copy, Debug)]
+struct GrainSampler {
+    scale: f32,
+    warp: f32,
+}
+impl GrainSampler {
+    #[inline]
+    fn sample(&self, x: f32, y: f32) -> f32 {
+        let (wx, wy) = if self.warp > 0.0001 {
+            ((fbm(x * 0.013 + 3.1, y * 0.013 + 7.2) - 0.5) * self.warp, (fbm(x * 0.013 + 11.3, y * 0.013 + 17.5) - 0.5) * self.warp)
+        } else {
+            (0.0, 0.0)
+        };
+        fbm((x + wx) / self.scale, (y + wy) / self.scale)
+    }
+}
+
+/// Edge of a cached noise tile. 32² keeps an 80 px dab at ~1.4× the samples it actually needs,
+/// while every later dab reuses the same field.
+const GRAIN_TILE: i32 = 32;
+/// ~32 MB of cached f32 tiles; a long 900 px stroke touches a few thousand.
+const GRAIN_TILE_LIMIT: usize = 8192;
+
+/// Per-stroke memo of [`GrainSettings::sample`] over the canvas.
+///
+/// Grain is canvas-locked: the value at a pixel depends only on the brush settings and its document
+/// position. A dab's field is built from these tiles, so overlapping dabs no longer recompute the
+/// same fbm (and two `powf`) per pixel.
+#[derive(Debug)]
+pub struct GrainCache {
+    size: u32,
+    size_jitter: u32,
+    ready: bool,
+    tiles: HashMap<(i32, i32), Arc<[f32]>>,
+}
+impl Default for GrainCache {
+    fn default() -> Self {
+        Self { size: 0, size_jitter: 0, ready: false, tiles: HashMap::new() }
+    }
+}
+impl Clone for GrainCache {
+    /// A clone is a fresh memo, not a copy of the tiles.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl GrainCache {
+    fn fill(&mut self, g: &GrainSettings, x0: i32, y0: i32, w: usize, h: usize, out: &mut Vec<f32>) {
+        out.clear();
+        out.resize(w * h, 0.0);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let (size, size_jitter) = (g.size.to_bits(), g.size_jitter.to_bits());
+        if !self.ready || self.size != size || self.size_jitter != size_jitter {
+            self.tiles.clear();
+            self.size = size;
+            self.size_jitter = size_jitter;
+            self.ready = true;
+        } else if self.tiles.len() > GRAIN_TILE_LIMIT {
+            self.tiles.clear();
+        }
+        let sampler = g.sampler();
+        let x1 = x0.saturating_add(w as i32);
+        let y1 = y0.saturating_add(h as i32);
+        let tx0 = x0.div_euclid(GRAIN_TILE);
+        let ty0 = y0.div_euclid(GRAIN_TILE);
+        let tx1 = (x1 - 1).div_euclid(GRAIN_TILE);
+        let ty1 = (y1 - 1).div_euclid(GRAIN_TILE);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let arr = if let Some(tile) = self.tiles.get(&(tx, ty)) {
+                    tile.clone()
+                } else {
+                    let mut tile = vec![0.0f32; (GRAIN_TILE * GRAIN_TILE) as usize];
+                    let bx = tx * GRAIN_TILE;
+                    let by = ty * GRAIN_TILE;
+                    for yy in 0..GRAIN_TILE {
+                        for xx in 0..GRAIN_TILE {
+                            tile[(yy * GRAIN_TILE + xx) as usize] = sampler.sample((bx + xx) as f32, (by + yy) as f32);
+                        }
+                    }
+                    let tile: Arc<[f32]> = Arc::from(tile);
+                    self.tiles.insert((tx, ty), tile.clone());
+                    tile
+                };
+                let ix0 = x0.max(tx * GRAIN_TILE);
+                let ix1 = x1.min((tx + 1) * GRAIN_TILE);
+                let iy0 = y0.max(ty * GRAIN_TILE);
+                let iy1 = y1.min((ty + 1) * GRAIN_TILE);
+                let len = (ix1 - ix0) as usize;
+                if len == 0 {
+                    continue;
+                }
+                for y in iy0..iy1 {
+                    let src = ((y - ty * GRAIN_TILE) * GRAIN_TILE + (ix0 - tx * GRAIN_TILE)) as usize;
+                    let dst = (y - y0) as usize * w + (ix0 - x0) as usize;
+                    out[dst..dst + len].copy_from_slice(&arr[src..src + len]);
+                }
+            }
+        }
+    }
+}
+
+/// One dab's grain values, laid out row-major over its rectangle.
+#[derive(Debug, Default)]
+pub struct GrainField {
+    x0: i32,
+    y0: i32,
+    w: usize,
+    h: usize,
+    noise: Vec<f32>,
+    mask: Vec<f32>,
+    amount: f32,
+}
+impl Clone for GrainField {
+    /// A clone is an empty field; the renderer refills it for the next dab.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl GrainField {
+    pub fn fill(&mut self, cache: &mut GrainCache, g: &GrainSettings, x0: i32, y0: i32, w: usize, h: usize) {
+        self.x0 = x0;
+        self.y0 = y0;
+        self.w = w;
+        self.h = h;
+        cache.fill(g, x0, y0, w, h, &mut self.noise);
+        self.amount = unit(g.density_jitter).powf(1.15);
+        if self.amount <= 0.0001 {
+            self.mask.clear();
+        } else {
+            cache.fill(g, x0.saturating_add(157), y0.saturating_add(89), w, h, &mut self.mask);
+        }
+    }
+    #[inline]
+    pub fn alpha_at(&self, a: f32, density: f32, index: usize) -> f32 {
+        if density <= 0.0001 || a <= 0.0 {
+            return a;
+        }
+        let noise = self.noise[index];
+        let overlay = if a < 0.5 { 2.0 * a * noise } else { 1.0 - 2.0 * (1.0 - a) * (1.0 - noise) };
+        let mask = if self.amount <= 0.0001 { 1.0 } else { 1.0 - self.amount + self.mask[index] * self.amount };
+        unit(mix(a, overlay, unit(density)) * mask)
+    }
+    /// Debug helper for tests: the field's top-left document pixel.
+    pub fn origin(&self) -> (i32, i32) {
+        (self.x0, self.y0)
+    }
+    pub fn size(&self) -> (usize, usize) {
+        (self.w, self.h)
     }
 }
 
@@ -303,4 +458,31 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
         [c, 0.0, x]
     };
     rgb.map(|v| v + m)
+}
+
+#[cfg(test)]
+mod grain_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cached_field_matches_direct_alpha() {
+        let g = GrainSettings { density: 0.8, size: 48.0, size_jitter: 0.3, density_jitter: 0.4, ..Default::default() };
+        let mut cache = GrainCache::default();
+        let mut field = GrainField::default();
+        let (x0, y0, w, h) = (-3, 5, 47, 39);
+        field.fill(&mut cache, &g, x0, y0, w, h);
+        assert_eq!(field.origin(), (x0, y0));
+        assert_eq!(field.size(), (w, h));
+        for y in y0..y0 + h as i32 {
+            for x in x0..x0 + w as i32 {
+                let a = ((x * 37 + y * 11).rem_euclid(1000)) as f32 / 999.0;
+                let expect = g.alpha(a, 0.73, x, y);
+                let got = field.alpha_at(a, 0.73, (y - y0) as usize * w + (x - x0) as usize);
+                assert!((got - expect).abs() < 1e-6, "({x},{y}): {got} vs {expect}");
+            }
+        }
+        // A second fill over the same rect reuses the tiles and stays exact.
+        field.fill(&mut cache, &g, x0, y0, w, h);
+        assert!((field.alpha_at(0.4, 0.73, 20 * w + 20) - g.alpha(0.4, 0.73, x0 + 20, y0 + 20)).abs() < 1e-6);
+    }
 }

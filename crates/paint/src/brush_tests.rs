@@ -751,6 +751,28 @@ fn wet_edges_shape_the_stroke_not_each_dab() {
     }
 }
 
+/// The fused round path must paint the same coverage as rasterise-then-accumulate.
+#[test]
+fn fused_round_accumulation_matches_raster_path() {
+    use std::sync::atomic::Ordering;
+    let b = BrushSettings { size: 40.0, hardness: 0.35, wet_edges: true, ..brush() };
+    let pts = line(20.0, 220.0, 50.0);
+    let fast = paint(&b, &pts, 240, 100);
+    crate::render::ROUND_BATCH_DISABLED.store(true, Ordering::Relaxed);
+    let slow = paint(&b, &pts, 240, 100);
+    crate::render::ROUND_BATCH_DISABLED.store(false, Ordering::Relaxed);
+    let mut worst = 0.0f32;
+    for y in 0..100 {
+        for x in 0..240 {
+            let (a, c) = (fast.rgba(x, y), slow.rgba(x, y));
+            for i in 0..4 {
+                worst = worst.max((a[i] - c[i]).abs());
+            }
+        }
+    }
+    assert!(worst < 0.004, "fused round path differs from raster path by {worst}");
+}
+
 #[test]
 fn wet_edges_and_noise() {
     let b = BrushSettings { size: 40.0, hardness: 0.0, wet_edges: true, ..brush() };

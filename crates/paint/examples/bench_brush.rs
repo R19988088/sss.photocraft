@@ -53,6 +53,52 @@ fn run(fmt: PixelFormat, label: &str, brush: &BrushSettings) {
 }
 
 fn main() {
+    if std::env::args().any(|v| v == "--mixmicro") {
+        use photocraft_paint::retouch::{footprint, Region};
+        use photocraft_paint::transport::{BrushMixSettings, MixAlgorithm, Transport};
+        for algorithm in [MixAlgorithm::V1, MixAlgorithm::V2, MixAlgorithm::V3] {
+            let brush = BrushSettings {
+                size: 320.0,
+                hardness: 0.5,
+                flow: 0.35,
+                pressure_size: false,
+                mix_settings: BrushMixSettings { enabled: true, strength: 0.9, length: 0.8, algorithm, ..Default::default() },
+                ..Default::default()
+            };
+            let mut dab = Dab::round(photocraft_geom::Point::new(160.0, 160.0), 160.0, 0.35);
+            dab.mix_strength = 0.9;
+            dab.mix_length = 0.8;
+            let fp = footprint(&dab, 0, 0.5);
+            let mut work = Region::new(Rect::new(-16, -16, 336, 336), 4);
+            for (i, v) in work.data.iter_mut().enumerate() {
+                *v = ((i * 37 % 251) as f32) / 251.0;
+            }
+            let mut transport = Transport::new(&brush, Some(3));
+            let n = 20;
+            let start = Instant::now();
+            for _ in 0..n {
+                transport.dab(&mut work, &fp);
+            }
+            println!("{algorithm:?} 320px {:.2} ms/dab", start.elapsed().as_secs_f64() * 1000.0 / n as f64);
+        }
+        return;
+    }
+    if std::env::args().any(|v| v == "--mix") {
+        use photocraft_paint::transport::{BrushMixSettings, MixAlgorithm};
+        let base = BrushSettings { size: 320.0, hardness: 0.5, flow: 0.35, spacing: 0.25, pressure_size: false, ..Default::default() };
+        run(PixelFormat::RGBA8, "RGBA8 mix none 320px", &base);
+        for algorithm in [MixAlgorithm::V1, MixAlgorithm::V2, MixAlgorithm::V3] {
+            run(
+                PixelFormat::RGBA8,
+                &format!("RGBA8 mix {algorithm:?} 320px"),
+                &BrushSettings {
+                    mix_settings: BrushMixSettings { enabled: true, strength: 0.9, length: 0.8, algorithm, ..Default::default() },
+                    ..base.clone()
+                },
+            );
+        }
+        return;
+    }
     if std::env::args().any(|v| v == "--materials") {
         use photocraft_paint::material::*;
         let base = BrushSettings { size: 80.0, hardness: 0.5, flow: 0.35, pressure_size: false, ..Default::default() };

@@ -1,5 +1,6 @@
 //! Sequential C3 transport, with independent state for each brush lane.
-use photocraft_geom::Point;
+use photocraft_geom::{Point, Rect};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::brush::{BrushSettings, Dynamic};
@@ -80,7 +81,12 @@ pub struct Transport {
     carrier_radius: f32,
     spacing: f32,
     pigment: f32,
+    /// A previous carrier region, reused as the next dab's scratch instead of allocating.
+    scratch: Option<Region>,
 }
+
+/// Native channels in a paint surface are at most 4; the stack buffers cover 8 for safety.
+const MAX_CHANNELS: usize = 8;
 
 impl Transport {
     pub fn new(brush: &BrushSettings, alpha: Option<usize>) -> Self {
@@ -93,6 +99,7 @@ impl Transport {
             carrier_radius: 0.0,
             spacing: brush.spacing,
             pigment: brush.pigment_mix_strength,
+            scratch: None,
         }
     }
 
@@ -103,6 +110,12 @@ impl Transport {
 
     /// Smudge precedes colour deposition; blur follows it.
     pub(crate) fn smudge_dab(&mut self, work: &mut Region, fp: &Footprint) {
+        let dest = work.rect;
+        self.smudge_dab_in(work, fp, dest);
+    }
+
+    /// [`Transport::smudge_dab`] over `dest` while `work` may cover a larger window.
+    pub(crate) fn smudge_dab_in(&mut self, work: &mut Region, fp: &Footprint, dest: Rect) {
         if work.rect.is_empty() || work.ch == 0 {
             return;
         }
@@ -111,7 +124,7 @@ impl Transport {
             match settings.algorithm {
                 MixAlgorithm::V1 => {
                     self.legacy.strength = fp.dab.mix_strength;
-                    self.legacy.dab(work, fp);
+                    self.legacy.dab_in(work, fp, dest);
                 }
                 MixAlgorithm::V2 => self.sai_dab(work, fp),
                 MixAlgorithm::V3 => self.pickup_dab(work, fp),
@@ -133,94 +146,140 @@ impl Transport {
         let distance = dx.hypot(dy);
         let push = distance.min(f64::from(2.0 * fp.dab.radius * self.spacing.max(0.01))) * f64::from((0.18 + fp.dab.mix_length * 1.45).min(1.0));
         let (ox, oy) = if distance > 0.0001 { (-dx / distance * push, -dy / distance * push) } else { (0.0, 0.0) };
-        let snapshot = work.clone();
         let rect = fp.rect.intersect(&work.rect);
         let alpha = self.alpha.filter(|a| *a < work.ch);
-        for y in rect.y0..rect.y1 {
-            for x in rect.x0..rect.x1 {
-                let source = sample(&snapshot, f64::from(x) + ox, f64::from(y) + oy);
-                let coverage = (fp.at(x, y) * fp.dab.mix_strength).clamp(0.0, 1.0);
-                let destination = work.px_mut(x, y);
-                let source_alpha = alpha.map_or(1.0, |a| source[a]);
-                let old_alpha = alpha.map_or(1.0, |a| destination[a]);
-                let carried_alpha = coverage.min(source_alpha);
-                let result_alpha = old_alpha.max(carried_alpha + old_alpha * (1.0 - carried_alpha));
-                let weight = (coverage * source_alpha).clamp(0.0, 1.0);
-                let old = destination.to_vec();
-                for c in 0..destination.len() {
-                    if Some(c) != alpha {
-                        destination[c] += (source[c] - destination[c]) * weight;
+        // Only the dab rectangle, shifted by the carry, is sampled. Clamping against the same
+        // `work.rect` at the borders keeps this identical to a full snapshot.
+        let pad = push.abs().ceil() as i32 + 2;
+        let snapshot = work.crop(fp.rect.inflate(pad).intersect(&work.rect));
+        let ch = work.ch;
+        let w = work.width();
+        let pigment = self.pigment;
+        let row0 = (rect.y0 - work.rect.y0) as usize;
+        let row1 = (rect.y1 - work.rect.y0) as usize;
+        work.data
+            .par_chunks_mut(w * ch)
+            .enumerate()
+            .skip(row0)
+            .take(row1 - row0)
+            .for_each(|(row, row_data)| {
+                let y = work.rect.y0 + row as i32;
+                let mut source = [0.0f32; MAX_CHANNELS];
+                let mut old = [0.0f32; MAX_CHANNELS];
+                for x in rect.x0..rect.x1 {
+                    let xx = (x - work.rect.x0) as usize;
+                    let destination = &mut row_data[xx * ch..(xx + 1) * ch];
+                    sample_into(&snapshot, f64::from(x) + ox, f64::from(y) + oy, &mut source[..ch]);
+                    let coverage = (fp.at(x, y) * fp.dab.mix_strength).clamp(0.0, 1.0);
+                    let source_alpha = alpha.map_or(1.0, |a| source[a]);
+                    let old_alpha = alpha.map_or(1.0, |a| destination[a]);
+                    let carried_alpha = coverage.min(source_alpha);
+                    let result_alpha = old_alpha.max(carried_alpha + old_alpha * (1.0 - carried_alpha));
+                    let weight = (coverage * source_alpha).clamp(0.0, 1.0);
+                    old[..ch].copy_from_slice(destination);
+                    for c in 0..ch {
+                        if Some(c) != alpha {
+                            destination[c] += (source[c] - destination[c]) * weight;
+                        }
+                    }
+                    if alpha == Some(3) && ch == 4 && pigment > 0.0 {
+                        let normal = [destination[0], destination[1], destination[2], result_alpha];
+                        let result = crate::pigment::paint(
+                            normal,
+                            [old[0], old[1], old[2], old_alpha],
+                            [source[0], source[1], source[2], source_alpha],
+                            weight,
+                            pigment,
+                        );
+                        destination.copy_from_slice(&result);
+                    }
+                    if let Some(a) = alpha {
+                        destination[a] = result_alpha;
                     }
                 }
-                if alpha == Some(3) && destination.len() == 4 && self.pigment > 0.0 {
-                    let normal = [destination[0], destination[1], destination[2], result_alpha];
-                    let result = crate::pigment::paint(
-                        normal,
-                        [old[0], old[1], old[2], old_alpha],
-                        [source[0], source[1], source[2], source_alpha],
-                        weight,
-                        self.pigment,
-                    );
-                    destination.copy_from_slice(&result);
-                }
-                if let Some(a) = alpha {
-                    destination[a] = result_alpha;
-                }
-            }
-        }
+            });
     }
 
     fn sai_dab(&mut self, work: &mut Region, fp: &Footprint) {
         let radius = fp.dab.radius.max(0.5);
         let side = ((radius * 2.0).ceil() as i32).max(1);
         let local = photocraft_geom::Rect::new(0, 0, side, side);
-        let mut next = Region::new(local, work.ch);
-        let alpha = self.alpha.filter(|a| *a < work.ch);
+        let ch = work.ch;
+        let mut next = self.scratch.take().unwrap_or_else(|| Region::new(local, ch));
+        next.rect = local;
+        next.ch = ch;
+        next.data.clear();
+        next.data.resize((side * side) as usize * ch, 0.0);
+        let alpha = self.alpha.filter(|a| *a < ch);
         let center = fp.dab.center;
         let spatial_step = self.previous.map_or(0.0, |p| (center.x - p.x).hypot(center.y - p.y) as f32 / (radius * 2.0).max(1.0));
         let stretch = fp.dab.mix_length.clamp(0.0, 1.0);
         let retention = sai_stretch_retention(stretch, self.settings.quality, spatial_step);
         let dynamic = if self.settings.strength > 0.0001 { fp.dab.mix_strength / self.settings.strength } else { 0.0 };
-        for y in 0..side {
+        let carrier = self.carrier.as_ref();
+        let carrier_radius = self.carrier_radius;
+        let strength = self.settings.strength;
+        let water = self.settings.water;
+        // The carrier is read-only here, so rows can be built in parallel.
+        next.data.par_chunks_mut(side as usize * ch).enumerate().for_each(|(row, next_row)| {
+            let y = row as i32;
+            let mut raw = [0.0f32; MAX_CHANNELS];
+            let mut prem = [0.0f32; MAX_CHANNELS];
+            let mut retained = [0.0f32; MAX_CHANNELS];
             for x in 0..side {
                 let (dx, dy) = (f64::from(x) + 0.5 - f64::from(side) * 0.5, f64::from(y) + 0.5 - f64::from(side) * 0.5);
-                let sampled = sample(work, center.x + dx - 0.5, center.y + dy - 0.5);
-                let mut sampled = premultiplied(&sampled, alpha);
-                let retained = self.carrier.as_ref().map_or_else(
-                    || sampled.clone(),
-                    |c| {
-                        let scale = self.carrier_radius / radius;
-                        sample(c, dx * f64::from(scale) + f64::from(c.rect.width()) * 0.5 - 0.5, dy * f64::from(scale) + f64::from(c.rect.height()) * 0.5 - 0.5)
-                    },
-                );
-                let a = alpha.map_or(1.0, |a| sampled[a]);
+                sample_into(work, center.x + dx - 0.5, center.y + dy - 0.5, &mut raw[..ch]);
+                premultiplied_into(&raw[..ch], alpha, &mut prem[..ch]);
+                if let Some(c) = carrier {
+                    let scale = carrier_radius / radius;
+                    sample_into(c, dx * f64::from(scale) + f64::from(c.rect.width()) * 0.5 - 0.5, dy * f64::from(scale) + f64::from(c.rect.height()) * 0.5 - 0.5, &mut retained[..ch]);
+                } else {
+                    retained[..ch].copy_from_slice(&raw[..ch]);
+                }
+                let a = alpha.map_or(1.0, |a| prem[a]);
                 let sample_alpha16 = (a.clamp(0.0, 1.0) * 65535.0).floor();
                 if sample_alpha16 == 0.0 {
                     let old_a = alpha.map_or(1.0, |a| retained[a]);
-                    for c in 0..sampled.len() {
+                    for c in 0..ch {
                         if Some(c) != alpha {
-                            sampled[c] = if old_a > 0.0 { retained[c] / old_a * a } else { 0.0 };
+                            prem[c] = if old_a > 0.0 { retained[c] / old_a * a } else { 0.0 };
                         }
                     }
                 }
-                let base = if sample_alpha16 > 0.0 { (1.0 - self.settings.strength).powi(2) } else { (1.0 - self.settings.water).powi(2) };
+                let base = if sample_alpha16 > 0.0 { (1.0 - strength).powi(2) } else { (1.0 - water).powi(2) };
                 let effective = (base * dynamic).clamp(0.0, 1.0) * (1.0 - retention);
-                let pixel = next.px_mut(x, y);
-                for c in 0..pixel.len() {
-                    pixel[c] = (retained[c] + (sampled[c] - retained[c]) * effective).clamp(0.0, 1.0);
+                let pixel = &mut next_row[x as usize * ch..(x as usize + 1) * ch];
+                for c in 0..ch {
+                    pixel[c] = (retained[c] + (prem[c] - retained[c]) * effective).clamp(0.0, 1.0);
                 }
             }
-        }
+        });
         let rect = fp.rect.intersect(&work.rect);
-        for y in rect.y0..rect.y1 {
-            for x in rect.x0..rect.x1 {
-                let local_x = f64::from(x) + 0.5 - center.x + f64::from(side) * 0.5 - 0.5;
-                let local_y = f64::from(y) + 0.5 - center.y + f64::from(side) * 0.5 - 0.5;
-                let carried = sample(&next, local_x, local_y);
-                let coverage = (fp.at(x, y) * fp.dab.mix_strength * self.settings.concentration * self.settings.output_strength).clamp(0.0, 1.0);
-                over_carried(work.px_mut(x, y), &carried, alpha, coverage, self.pigment);
-            }
-        }
+        let w = work.width();
+        let pigment = self.pigment;
+        let concentration = self.settings.concentration;
+        let output_strength = self.settings.output_strength;
+        let row0 = (rect.y0 - work.rect.y0) as usize;
+        let row1 = (rect.y1 - work.rect.y0) as usize;
+        work.data
+            .par_chunks_mut(w * ch)
+            .enumerate()
+            .skip(row0)
+            .take(row1 - row0)
+            .for_each(|(row, row_data)| {
+                let y = work.rect.y0 + row as i32;
+                let mut carried = [0.0f32; MAX_CHANNELS];
+                for x in rect.x0..rect.x1 {
+                    let xx = (x - work.rect.x0) as usize;
+                    let local_x = f64::from(x) + 0.5 - center.x + f64::from(side) * 0.5 - 0.5;
+                    let local_y = f64::from(y) + 0.5 - center.y + f64::from(side) * 0.5 - 0.5;
+                    sample_into(&next, local_x, local_y, &mut carried[..ch]);
+                    let coverage = (fp.at(x, y) * fp.dab.mix_strength * concentration * output_strength).clamp(0.0, 1.0);
+                    let pixel = &mut row_data[xx * ch..(xx + 1) * ch];
+                    over_carried(pixel, &carried[..ch], alpha, coverage, pigment);
+                }
+            });
+        self.scratch = self.carrier.take();
         self.carrier = Some(next);
         self.carrier_radius = radius;
     }
@@ -294,14 +353,22 @@ pub fn sai_stretch_retention(stretch: f32, quality: f32, spatial_step: f32) -> f
     (1.0 - (1.0 - stretch.clamp(0.0, 1.0)).powi(2)).powf(32.0 * spatial_step / quality.max(1.0))
 }
 
-fn sample(region: &Region, x: f64, y: f64) -> Vec<f32> {
+fn sample_into(region: &Region, x: f64, y: f64, out: &mut [f32]) {
     let x = x.clamp(f64::from(region.rect.x0), f64::from(region.rect.x1 - 1));
     let y = y.clamp(f64::from(region.rect.y0), f64::from(region.rect.y1 - 1));
     let (ix, iy) = (x.floor() as i32, y.floor() as i32);
     let (jx, jy) = ((ix + 1).min(region.rect.x1 - 1), (iy + 1).min(region.rect.y1 - 1));
     let (fx, fy) = ((x - x.floor()) as f32, (y - y.floor()) as f32);
     let (a, b, c, d) = (region.px(ix, iy), region.px(jx, iy), region.px(ix, jy), region.px(jx, jy));
-    (0..region.ch).map(|n| (a[n] + (b[n] - a[n]) * fx) * (1.0 - fy) + (c[n] + (d[n] - c[n]) * fx) * fy).collect()
+    for (n, value) in out.iter_mut().enumerate() {
+        *value = (a[n] + (b[n] - a[n]) * fx) * (1.0 - fy) + (c[n] + (d[n] - c[n]) * fx) * fy;
+    }
+}
+
+fn sample(region: &Region, x: f64, y: f64) -> Vec<f32> {
+    let mut out = vec![0.0; region.ch];
+    sample_into(region, x, y, &mut out);
+    out
 }
 
 fn premultiplied(pixel: &[f32], alpha: Option<usize>) -> Vec<f32> {
@@ -316,6 +383,18 @@ fn premultiplied(pixel: &[f32], alpha: Option<usize>) -> Vec<f32> {
     out
 }
 
+fn premultiplied_into(pixel: &[f32], alpha: Option<usize>, out: &mut [f32]) {
+    out.copy_from_slice(pixel);
+    if let Some(a) = alpha {
+        let av = pixel[a];
+        for (c, v) in out.iter_mut().enumerate() {
+            if c != a {
+                *v *= av;
+            }
+        }
+    }
+}
+
 fn over_carried(destination: &mut [f32], carried: &[f32], alpha: Option<usize>, coverage: f32, pigment: f32) {
     let da = alpha.map_or(1.0, |a| destination[a]);
     let sa = alpha.map_or(1.0, |a| carried[a]) * coverage;
@@ -323,13 +402,15 @@ fn over_carried(destination: &mut [f32], carried: &[f32], alpha: Option<usize>, 
         return;
     }
     let result_a = sa + da * (1.0 - sa);
-    let old = destination.to_vec();
-    for c in 0..destination.len() {
+    let n = destination.len();
+    let mut old = [0.0f32; MAX_CHANNELS];
+    old[..n].copy_from_slice(destination);
+    for c in 0..n {
         if Some(c) != alpha {
             destination[c] = (carried[c] * coverage + destination[c] * da * (1.0 - sa)) / result_a.max(1e-6);
         }
     }
-    if alpha == Some(3) && destination.len() == 4 && pigment > 0.0 {
+    if alpha == Some(3) && n == 4 && pigment > 0.0 {
         let source_a = carried[3];
         let source = [carried[0] / source_a, carried[1] / source_a, carried[2] / source_a, source_a];
         let result = crate::pigment::paint(

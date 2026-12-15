@@ -17,6 +17,7 @@
 use photocraft_color::{BlendMode, PixelFormat};
 use photocraft_geom::Rect;
 use photocraft_raster::{Surface, from_rgba_into, to_rgba};
+use rayon::prelude::*;
 
 use crate::{Dab, Stroke, dab_coverage, dabs};
 
@@ -36,6 +37,12 @@ impl Region {
     /// Read `rect` from a surface.
     pub fn read(s: &Surface, rect: Rect) -> Self {
         Self { rect, ch: s.channels(), data: s.read_region(rect) }
+    }
+    /// Read `rect` from a surface, reusing this region's buffer.
+    pub fn read_into(&mut self, s: &Surface, rect: Rect) {
+        self.rect = rect;
+        self.ch = s.channels();
+        s.read_region_into(rect, &mut self.data);
     }
     pub fn width(&self) -> usize {
         self.rect.width() as usize
@@ -74,6 +81,30 @@ impl Region {
     /// Write this region into a surface.
     pub fn write(&self, s: &mut Surface) {
         s.write_region(self.rect, &self.data);
+    }
+    /// Write the sub-rectangle `r` of this region back into a surface, row by row.
+    pub fn write_sub(&self, s: &mut Surface, r: Rect) {
+        let r = r.intersect(&self.rect);
+        if r.is_empty() {
+            return;
+        }
+        if r == self.rect {
+            if r.width() as i64 * r.height() as i64 >= 16384 {
+                s.write_region_par(r, &self.data);
+            } else {
+                s.write_region(r, &self.data);
+            }
+            return;
+        }
+        let n = self.ch;
+        let row = r.width() as usize * n;
+        let mut buf = Vec::with_capacity(row);
+        for y in r.y0..r.y1 {
+            let start = self.index(r.x0, y) * n;
+            buf.clear();
+            buf.extend_from_slice(&self.data[start..start + row]);
+            s.write_region(Rect::new(r.x0, y, r.x1, y + 1), &buf);
+        }
     }
 }
 
@@ -345,86 +376,102 @@ impl Smudge {
 
     /// Apply one dab to the working copy.
     pub fn dab(&mut self, work: &mut Region, fp: &Footprint) {
+        let dest = work.rect;
+        self.dab_in(work, fp, dest);
+    }
+
+    /// [`Smudge::dab`] over `dest` while `work` may cover a larger window around it.
+    pub fn dab_in(&mut self, work: &mut Region, fp: &Footprint, dest: Rect) {
         let (r, n) = (self.radius, work.ch);
         let side = (2 * r + 1) as usize;
         let (cx, cy) = (fp.dab.center.x.floor() as i32, fp.dab.center.y.floor() as i32);
         let wr = work.rect;
+        let dest = dest.intersect(&wr);
         let alpha = self.alpha.filter(|a| *a < n);
-        let clamp_px = |work: &Region, x: i32, y: i32| -> Vec<f32> {
-            let mut v = work.px(x.clamp(wr.x0, wr.x1 - 1), y.clamp(wr.y0, wr.y1 - 1)).to_vec();
-            premultiply(&mut v, alpha);
-            v
-        };
-        let carry = self.carry.get_or_insert_with(|| {
+        if self.carry.is_none() {
             let mut c = vec![0.0f32; side * side * n];
+            let mut buf = [0.0f32; 16];
             for qy in 0..side {
                 for qx in 0..side {
-                    let v = match &self.finger {
-                        Some(f) => {
-                            let mut f = f.clone();
-                            f.resize(n, 1.0);
-                            premultiply(&mut f, alpha);
-                            f
+                    let (x, y) = (cx + qx as i32 - r, cy + qy as i32 - r);
+                    let q = (qy * side + qx) * n;
+                    if let Some(f) = &self.finger {
+                        let m = n.min(buf.len());
+                        buf[..m].copy_from_slice(&f[..m.min(f.len())]);
+                        if f.len() < n {
+                            buf[f.len()..n].fill(1.0);
                         }
-                        None => clamp_px(work, cx + qx as i32 - r, cy + qy as i32 - r),
-                    };
-                    c[(qy * side + qx) * n..(qy * side + qx + 1) * n].copy_from_slice(&v[..n]);
+                        premultiply(&mut buf[..n], alpha);
+                        c[q..q + n].copy_from_slice(&buf[..n]);
+                    } else {
+                        let px = work.px(x.clamp(wr.x0, wr.x1 - 1), y.clamp(wr.y0, wr.y1 - 1));
+                        let m = n.min(buf.len());
+                        buf[..m].copy_from_slice(&px[..m]);
+                        premultiply(&mut buf[..m], alpha);
+                        c[q..q + n].copy_from_slice(&buf[..m]);
+                    }
                 }
             }
-            c
-        });
-        // Lay down the carried colour.
-        for y in fp.rect.y0.max(wr.y0)..fp.rect.y1.min(wr.y1) {
-            for x in fp.rect.x0.max(wr.x0)..fp.rect.x1.min(wr.x1) {
-                let k = fp.at(x, y) * self.strength;
-                let (qx, qy) = (x - cx + r, y - cy + r);
-                if k <= 0.0 || qx < 0 || qy < 0 || qx >= side as i32 || qy >= side as i32 {
+            self.carry = Some(c);
+        }
+        let carry = self.carry.as_mut().unwrap();
+        let strength = self.strength;
+        let y0 = cy - r;
+        let qy0 = (dest.y0 - y0).clamp(0, side as i32) as usize;
+        let qy1 = (dest.y1 - y0).clamp(0, side as i32) as usize;
+        if qy0 >= qy1 {
+            return;
+        }
+        let w = work.width();
+        let row_len = w * n;
+        let work_row0 = (y0 + qy0 as i32 - wr.y0) as usize;
+        let carry_slice = &mut carry[qy0 * side * n..qy1 * side * n];
+        let work_slice = &mut work.data[work_row0 * row_len..work_row0 * row_len + (qy1 - qy0) * row_len];
+        carry_slice.par_chunks_mut(side * n).zip(work_slice.par_chunks_mut(row_len)).enumerate().for_each(|(row, (cr, wr_row))| {
+            let y = y0 + (qy0 + row) as i32;
+            let mut buf = [0.0f32; 16];
+            let cov_row = (y >= fp.rect.y0 && y < fp.rect.y1).then(|| &fp.cov[(y - fp.rect.y0) as usize * fp.rect.width() as usize..]);
+            let lo = dest.x0.max(fp.rect.x0);
+            let hi = dest.x1.min(fp.rect.x1);
+            for qx in 0..side {
+                let x = cx + qx as i32 - r;
+                if x < dest.x0 || x >= dest.x1 {
                     continue;
                 }
-                let q = (qy as usize * side + qx as usize) * n;
-                let px = work.px_mut(x, y);
-                match alpha {
-                    Some(a) => {
-                        // Back to straight for the mix (premultiplied lerp towards the carried colour).
-                        let ca = carry[q + a];
-                        let mut buf = [0.0f32; 16];
-                        let m = n.min(buf.len());
-                        buf[..m].copy_from_slice(&carry[q..q + m]);
-                        let src = &mut buf[..m];
-                        if ca > 1e-6 {
-                            for (c, v) in src.iter_mut().enumerate() {
-                                if c != a {
-                                    *v /= ca;
+                let q = qx * n;
+                let xx = (x - wr.x0) as usize * n;
+                let px = &mut wr_row[xx..xx + n];
+                let k = if x >= lo && x < hi { cov_row.map_or(0.0, |cov| cov[(x - fp.rect.x0) as usize] * strength) } else { 0.0 };
+                if k > 0.0 {
+                    match alpha {
+                        Some(a) => {
+                            let ca = cr[q + a];
+                            let m = n.min(buf.len());
+                            buf[..m].copy_from_slice(&cr[q..q + m]);
+                            let src = &mut buf[..m];
+                            if ca > 1e-6 {
+                                for (c, v) in src.iter_mut().enumerate() {
+                                    if c != a {
+                                        *v /= ca;
+                                    }
                                 }
                             }
+                            mix_premultiplied(px, src, a, k);
                         }
-                        mix_premultiplied(px, src, a, k);
-                    }
-                    None => {
-                        for c in 0..n {
-                            px[c] += (carry[q + c] - px[c]) * k;
+                        None => {
+                            for c in 0..n {
+                                px[c] += (cr[q + c] - px[c]) * k;
+                            }
                         }
                     }
                 }
-            }
-        }
-        // Pick up: the carried colour keeps `strength` of itself.
-        let keep = self.strength;
-        for qy in 0..side {
-            for qx in 0..side {
-                let (x, y) = (cx + qx as i32 - r, cy + qy as i32 - r);
-                if !wr.contains(x, y) {
-                    continue;
-                }
-                let q = (qy * side + qx) * n;
-                let px = work.px(x, y);
                 let pa = alpha.map_or(1.0, |a| px[a]);
                 for c in 0..n {
                     let v = if alpha.is_some_and(|a| a != c) { px[c] * pa } else { px[c] };
-                    carry[q + c] = carry[q + c] * keep + v * (1.0 - keep);
+                    cr[q + c] = cr[q + c] * strength + v * (1.0 - strength);
                 }
             }
-        }
+        });
     }
 }
 
