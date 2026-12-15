@@ -399,7 +399,10 @@ impl BrushContext {
             b.wet_edges.then_some(b.wet_edge.as_ref()).flatten()
         };
         let single_wet = wet_settings.filter(|w| !b.erase && w.outline == WetOutline::Single);
-        let wet = b.wet_edges && b.wet_edge.is_none() && !dual && depth.is_none();
+        // A Wet Edge only shapes dabs directly when no composite depth mask is in play; stroke
+        // rendering records depth and applies the factor once over the whole stroke, so overlapping
+        // dabs cannot saturate the interior back to full opacity.
+        let wet = b.wet_edges && !dual && depth.is_none() && single_wet.is_none();
         let grain = if dual { b.dual_brush.grain.as_ref() } else { b.noise.then_some(b.grain.as_ref()).flatten() };
         let grain_field = match (grain, grain_cache) {
             (Some(g), Some((cache, field))) if d.grain_density > 0.0001 => {
@@ -768,10 +771,7 @@ fn accumulate_round_tile(tile: &mut CovTile, tr: Rect, d: &RoundDab) {
                 continue;
             }
             let dist = dist2.sqrt();
-            let rn = (dist / d.rm).min(1.0);
-            let mut v = crate::dab_coverage(dist, d.rm, d.hardness) * d.alpha;
-            // The raster path shapes every wet-edge dab the same way.
-            v *= wet_factor(rn);
+            let v = crate::dab_coverage(dist, d.rm, d.hardness) * d.alpha;
             if v <= 0.0 {
                 continue;
             }
@@ -2538,7 +2538,23 @@ impl StrokeRenderer {
         if b.wet_edge.is_none() && b.dual_brush.wet_edge.is_none() && self.ctx.secondary.as_ref().is_none_or(|c| c.brush.wet_edge.is_none()) {
             return self.ctx.stroke_mask_wet(c, ps.depth(x, y), ds.as_mut().map(|d| d.get(x, y)), x, y);
         }
-        let c = primary.map_or_else(|| self.wet_pixel_sampled(false, x, y, ps).0, |p| p.0);
+        let (mut c, primary_wet) = match primary {
+            Some((c, _, w)) => (c, w),
+            None => {
+                let (c, _, w) = self.wet_pixel_sampled(false, x, y, ps);
+                (c, w)
+            }
+        };
+        // A configured Wet Edge keeps the stroke-wide depth shaping the legacy (settings-less)
+        // wet edge had: the interior thins out, the rim stays solid. Doing it here, once over the
+        // stroke, is what makes enabling the section and then moving any control look the same —
+        // per-dab shaping saturated back to full opacity wherever dabs overlapped.
+        if b.wet_edges && b.wet_edge.as_ref().is_some_and(|w| w.outline != WetOutline::Single)
+            && primary_wet.strength > 0.0001
+            && let Some(dp) = ps.depth(x, y)
+        {
+            c *= wet_factor(1.0 - dp);
+        }
         let dual = ds.map(|d| self.wet_pixel_sampled(true, x, y, d).0);
         self.ctx.stroke_mask_wet(c, ps.depth(x, y), dual, x, y)
     }

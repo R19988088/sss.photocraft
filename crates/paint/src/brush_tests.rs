@@ -774,6 +774,34 @@ fn fused_round_accumulation_matches_raster_path() {
 }
 
 #[test]
+fn configured_wet_edge_keeps_the_stroke_shaping_after_parameter_edits() {
+    use crate::material::WetEdgeSettings;
+    // A brush with Wet Edges on and no settings uses the legacy depth shaping. Editing any Wet
+    // Edge control materialises `Some(settings)`, which used to switch to a curve that a hard tip
+    // could not show at all.
+    let base = BrushSettings { size: 80.0, hardness: 1.0, flow: 1.0, opacity: 1.0, wet_edges: true, ..brush() };
+    let pts = line(40.0, 160.0, 60.0);
+    let legacy = paint(&BrushSettings { wet_edge: None, ..base.clone() }, &pts, 200, 120);
+    let plain = paint(&BrushSettings { wet_edges: false, ..base.clone() }, &pts, 200, 120);
+    let shaped = |w: WetEdgeSettings| paint(&BrushSettings { wet_edge: Some(w), ..base.clone() }, &pts, 200, 120);
+    let interior = |s: &Surface| s.rgba(100, 60)[3];
+    let reference = interior(&legacy);
+    assert!(reference < 0.6, "legacy wet interior is lighter: {reference}");
+    for (label, s) in [
+        ("default", shaped(WetEdgeSettings::default())),
+        ("width", shaped(WetEdgeSettings { width: 2.0, ..Default::default() })),
+        ("strength", shaped(WetEdgeSettings { strength: 0.2, ..Default::default() })),
+        ("softness", shaped(WetEdgeSettings { softness: 2.0, ..Default::default() })),
+    ] {
+        let got = interior(&s);
+        assert!((got - reference).abs() < 0.02, "{label} lost the wet shaping: {got} vs {reference}");
+        assert!(got < 0.6, "{label} interior is lighter: {got}");
+    }
+    let off = interior(&shaped(WetEdgeSettings { strength: 0.0, ..Default::default() }));
+    assert!((off - interior(&plain)).abs() < 1e-4, "zero strength must be a no-op: {off} vs {}", interior(&plain));
+}
+
+#[test]
 fn wet_edges_and_noise() {
     let b = BrushSettings { size: 40.0, hardness: 0.0, wet_edges: true, ..brush() };
     let s = paint(&b, &line(20.0, 120.0, 50.0), 140, 100);
