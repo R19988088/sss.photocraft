@@ -83,6 +83,8 @@ pub struct Transport {
     pigment: f32,
     /// A previous carrier region, reused as the next dab's scratch instead of allocating.
     scratch: Option<Region>,
+    /// Pre-blur copy of the dab's footprint (plus the kernel's support), reused across dabs.
+    blur_snapshot: Option<Region>,
 }
 
 /// Native channels in a paint surface are at most 4; the stack buffers cover 8 for safety.
@@ -100,6 +102,7 @@ impl Transport {
             spacing: brush.spacing,
             pigment: brush.pigment_mix_strength,
             scratch: None,
+            blur_snapshot: None,
         }
     }
 
@@ -133,7 +136,7 @@ impl Transport {
         self.previous = Some(fp.dab.center);
     }
 
-    pub(crate) fn blur_dab(&self, work: &mut Region, fp: &Footprint) {
+    pub(crate) fn blur_dab(&mut self, work: &mut Region, fp: &Footprint) {
         if !work.rect.is_empty() && work.ch > 0 && self.settings.enabled && self.settings.blur_enabled && fp.dab.blur_strength > 0.0001 {
             self.blur(work, fp);
         }
@@ -284,65 +287,87 @@ impl Transport {
         self.carrier_radius = radius;
     }
 
-    fn blur(&self, work: &mut Region, fp: &Footprint) {
-        let snapshot = work.clone();
+    fn blur(&mut self, work: &mut Region, fp: &Footprint) {
+        let alpha = self.alpha.filter(|a| *a < work.ch);
+        let radius = f64::from((fp.dab.radius * (0.18 + fp.dab.blur_strength * 0.82)).clamp(1.5, 127.0));
         let rect = fp.rect.intersect(&work.rect);
-        for y in rect.y0..rect.y1 {
+        if rect.is_empty() {
+            return;
+        }
+        let work_ch = work.ch;
+        let n = work_ch.min(MAX_CHANNELS);
+        if n == 0 {
+            return;
+        }
+        // Only the footprint plus the kernel's reach is needed as the pre-blur source; sampling
+        // clamps to `work` bounds, and the support is wide enough that every tap a footprint pixel
+        // can read stays inside this crop.
+        let bounds = rect.inflate(radius.ceil() as i32 + 2).intersect(&work.rect);
+        let mut snap = self.blur_snapshot.take().unwrap_or_else(|| Region::new(bounds, work_ch));
+        copy_region(&mut snap, work, bounds);
+        const OFFSETS: [(f64, f64, f32); 9] = [
+            (0., 0., 0.18),
+            (0., -1., 0.14),
+            (0., 1., 0.14),
+            (-1., 0., 0.14),
+            (1., 0., 0.14),
+            (-0.7, -0.7, 0.10),
+            (0.7, -0.7, 0.10),
+            (-0.7, 0.7, 0.10),
+            (0.7, 0.7, 0.10),
+        ];
+        let target = self.settings.blur_color_target;
+        let total = OFFSETS.iter().fold(0.0f32, |t, (_, _, w)| t + w);
+        let (wx0, wy0, ww) = (work.rect.x0, work.rect.y0, work.width());
+        let row0 = (rect.y0 - wy0) as usize;
+        let rows = rect.height() as usize;
+        let stride = ww * work_ch;
+        let data = &mut work.data;
+        data.par_chunks_mut(stride).enumerate().skip(row0).take(rows).for_each(|(row, row_data)| {
+            let y = wy0 + row as i32;
+            let mut sum = [0.0f32; MAX_CHANNELS];
+            let mut tap = [0.0f32; MAX_CHANNELS];
             for x in rect.x0..rect.x1 {
-                let alpha = self.alpha.filter(|a| *a < work.ch);
-                if let Some(target) = self.settings.blur_color_target
-                    && work.ch >= 3
+                if let Some(target) = target
+                    && work_ch >= 3
                     && target[3] >= 0.0
                 {
-                    let p = snapshot.px(x, y);
+                    let p = snap.px(x, y);
                     let distance = ((p[0] - target[0]).powi(2) + (p[1] - target[1]).powi(2) + (p[2] - target[2]).powi(2)).sqrt();
                     if alpha.is_some_and(|a| p[a] <= 0.0001) || distance > target[3] {
                         continue;
                     }
                 }
-                let radius = f64::from((fp.dab.radius * (0.18 + fp.dab.blur_strength * 0.82)).clamp(1.5, 127.0));
-                let offsets = [
-                    (0., 0., 0.18),
-                    (0., -1., 0.14),
-                    (0., 1., 0.14),
-                    (-1., 0., 0.14),
-                    (1., 0., 0.14),
-                    (-0.7, -0.7, 0.10),
-                    (0.7, -0.7, 0.10),
-                    (-0.7, 0.7, 0.10),
-                    (0.7, 0.7, 0.10),
-                ];
-                let mut sum = vec![0.0; work.ch];
-                let mut total = 0.0;
-                for (ox, oy, weight) in offsets {
-                    let pixel = premultiplied(&sample(&snapshot, f64::from(x) + ox * radius, f64::from(y) + oy * radius), alpha);
-                    for (s, v) in sum.iter_mut().zip(pixel) {
-                        *s += v * weight;
+                sum[..n].fill(0.0);
+                for (ox, oy, weight) in OFFSETS {
+                    sample_premultiplied_into(&snap, x as f64 + ox * radius, y as f64 + oy * radius, alpha, n, &mut tap);
+                    for c in 0..n {
+                        sum[c] += tap[c] * weight;
                     }
-                    total += weight;
                 }
-                for v in &mut sum {
+                for v in &mut sum[..n] {
                     *v /= total;
                 }
-                let sampled_alpha = alpha.map_or(1.0, |a| sum[a]);
+                let sampled_alpha = alpha.filter(|a| *a < n).map_or(1.0, |a| sum[a]);
                 if sampled_alpha <= 0.0 {
                     continue;
                 }
                 let weight = (fp.at(x, y) * fp.dab.blur_strength).clamp(0.0, 1.0);
-                let old = snapshot.px(x, y);
-                let old_alpha = alpha.map_or(1.0, |a| old[a]);
+                let old = snap.px(x, y);
+                let old_alpha = alpha.filter(|a| *a < n).map_or(1.0, |a| old[a]);
                 let result_alpha = old_alpha + (old_alpha.max(sampled_alpha) - old_alpha) * weight;
-                for c in 0..sum.len() {
-                    sum[c] = if Some(c) == alpha {
+                let xx = (x - wx0) as usize;
+                let out = &mut row_data[xx * work_ch..(xx + 1) * work_ch];
+                for c in 0..n {
+                    out[c] = if Some(c) == alpha {
                         result_alpha
                     } else {
                         (old[c] * old_alpha * (1.0 - weight) + sum[c] / sampled_alpha * old_alpha.max(sampled_alpha) * weight) / result_alpha.max(1e-6)
                     };
                 }
-                let out = work.px_mut(x, y);
-                out.copy_from_slice(&sum);
             }
-        }
+        });
+        self.blur_snapshot = Some(snap);
     }
 }
 
@@ -365,30 +390,54 @@ fn sample_into(region: &Region, x: f64, y: f64, out: &mut [f32]) {
     }
 }
 
-fn sample(region: &Region, x: f64, y: f64) -> Vec<f32> {
-    let mut out = vec![0.0; region.ch];
-    sample_into(region, x, y, &mut out);
-    out
-}
-
-fn premultiplied(pixel: &[f32], alpha: Option<usize>) -> Vec<f32> {
-    let mut out = pixel.to_vec();
-    if let Some(a) = alpha {
-        for (c, v) in out.iter_mut().enumerate() {
-            if c != a {
-                *v *= pixel[a];
-            }
-        }
-    }
-    out
-}
-
 fn premultiplied_into(pixel: &[f32], alpha: Option<usize>, out: &mut [f32]) {
     out.copy_from_slice(pixel);
     if let Some(a) = alpha {
         let av = pixel[a];
         for (c, v) in out.iter_mut().enumerate() {
             if c != a {
+                *v *= av;
+            }
+        }
+    }
+}
+
+/// Copy `bounds` from `src` into `dst`, reusing `dst`'s allocation.
+fn copy_region(dst: &mut Region, src: &Region, bounds: Rect) {
+    let n = src.ch;
+    let w = bounds.width() as usize;
+    let len = w * bounds.height() as usize * n;
+    dst.rect = bounds;
+    dst.ch = n;
+    if dst.data.len() != len {
+        dst.data.resize(len, 0.0);
+    }
+    for y in bounds.y0..bounds.y1 {
+        let d = (y - bounds.y0) as usize * w * n;
+        let s = ((y - src.rect.y0) as usize * src.width() + (bounds.x0 - src.rect.x0) as usize) * n;
+        dst.data[d..d + w * n].copy_from_slice(&src.data[s..s + w * n]);
+    }
+}
+
+/// Bilinear sample premultiplied by the sampled alpha, into a stack buffer (no per-tap allocation).
+#[inline]
+fn sample_premultiplied_into(region: &Region, x: f64, y: f64, alpha: Option<usize>, n: usize, out: &mut [f32; MAX_CHANNELS]) {
+    let x = x.clamp(f64::from(region.rect.x0), f64::from(region.rect.x1 - 1));
+    let y = y.clamp(f64::from(region.rect.y0), f64::from(region.rect.y1 - 1));
+    let (ix, iy) = (x.floor() as i32, y.floor() as i32);
+    let (jx, jy) = ((ix + 1).min(region.rect.x1 - 1), (iy + 1).min(region.rect.y1 - 1));
+    let (fx, fy) = ((x - x.floor()) as f32, (y - y.floor()) as f32);
+    let a = region.px(ix, iy);
+    let b = region.px(jx, iy);
+    let c = region.px(ix, jy);
+    let d = region.px(jx, jy);
+    for i in 0..n {
+        out[i] = (a[i] + (b[i] - a[i]) * fx) * (1.0 - fy) + (c[i] + (d[i] - c[i]) * fx) * fy;
+    }
+    if let Some(al) = alpha.filter(|a| *a < n) {
+        let av = out[al];
+        for (i, v) in out[..n].iter_mut().enumerate() {
+            if i != al {
                 *v *= av;
             }
         }
