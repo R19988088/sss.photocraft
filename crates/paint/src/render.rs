@@ -2549,7 +2549,7 @@ impl StrokeRenderer {
         // wet edge had: the interior thins out, the rim stays solid. Doing it here, once over the
         // stroke, is what makes enabling the section and then moving any control look the same —
         // per-dab shaping saturated back to full opacity wherever dabs overlapped.
-        if b.wet_edges && b.wet_edge.as_ref().is_some_and(|w| w.outline != WetOutline::Single)
+        if b.wet_edges && !b.erase && b.wet_edge.as_ref().is_some_and(|w| w.outline != WetOutline::Single)
             && primary_wet.strength > 0.0001
             && let Some(dp) = ps.depth(x, y)
         {
