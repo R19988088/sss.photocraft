@@ -107,12 +107,11 @@ impl Transport {
     }
 
     pub fn dab(&mut self, work: &mut Region, fp: &Footprint) {
-        // C3 order: blur the existing canvas content first, then smudge/pickup.
-        self.blur_dab(work, fp);
         self.smudge_dab(work, fp);
+        self.blur_dab(work, fp);
     }
 
-    /// Smudge runs over the blurred canvas; colour deposition follows it.
+    /// Smudge precedes colour deposition; blur follows it.
     pub(crate) fn smudge_dab(&mut self, work: &mut Region, fp: &Footprint) {
         let dest = work.rect;
         self.smudge_dab_in(work, fp, dest);
@@ -323,9 +322,6 @@ impl Transport {
             (4, 4, 0.10),
         ];
         let target = self.settings.blur_color_target;
-        // The dab mask carries the per-dab flow (`d.alpha`); blur strength has its own curve, so
-        // the blur weight is the tip coverage alone times `blur_strength`, not flow-scaled.
-        let inv_alpha = if fp.dab.alpha > 1e-4 { 1.0 / fp.dab.alpha } else { 0.0 };
         let total = OFFSETS.iter().fold(0.0f32, |t, (_, _, w)| t + w);
         let inv_total = 1.0f32 / total;
         let (sx0, sy0, sw) = (snap.rect.x0, snap.rect.y0, snap.width());
@@ -414,7 +410,6 @@ impl Transport {
                     fy: pl.fy,
                     alpha,
                     inv_total,
-                    inv_alpha,
                     blur_strength: fp.dab.blur_strength,
                     cov_row,
                     cov_x0: fp.rect.x0,
@@ -513,7 +508,6 @@ struct BlurFast<'a> {
     fy: [f32; 5],
     alpha: Option<usize>,
     inv_total: f32,
-    inv_alpha: f32,
     blur_strength: f32,
     cov_row: &'a [f32],
     cov_x0: i32,
@@ -530,14 +524,13 @@ fn blur_finish_n<const N: usize>(
     sum: &[f32; N],
     alpha: Option<usize>,
     cov: f32,
-    inv_alpha: f32,
     blur_strength: f32,
 ) {
     let sampled_alpha = alpha.filter(|a| *a < N).map_or(1.0, |a| sum[a]);
     if sampled_alpha <= 0.0 {
         return;
     }
-    let weight = (cov * inv_alpha * blur_strength).clamp(0.0, 1.0);
+    let weight = (cov * blur_strength).clamp(0.0, 1.0);
     let old_alpha = alpha.filter(|a| *a < N).map_or(1.0, |a| old[a]);
     let result_alpha = old_alpha + (old_alpha.max(sampled_alpha) - old_alpha) * weight;
     let inv_sa = 1.0 / sampled_alpha;
@@ -685,7 +678,7 @@ fn blur_row_fast_rgba<const AXIS_ZERO: bool>(
         if sa <= 0.0 {
             continue;
         }
-        let weight = (cov * f.inv_alpha * f.blur_strength).clamp(0.0, 1.0);
+        let weight = (cov * f.blur_strength).clamp(0.0, 1.0);
         let ra = oa + (oa.max(sa) - oa) * weight;
         let inv_sa = 1.0 / sa;
         let inv_ra = 1.0 / ra.max(1e-6);
@@ -758,7 +751,7 @@ fn blur_row_fast<const N: usize, const AXIS_ZERO: bool>(
             *v *= f.inv_total;
         }
         let out: &mut [f32; N] = out_ch.try_into().unwrap();
-        blur_finish_n(out, &old, &sum, alpha, cov, f.inv_alpha, f.blur_strength);
+        blur_finish_n(out, &old, &sum, alpha, cov, f.blur_strength);
     }
 }
 
@@ -900,8 +893,7 @@ fn blur_pixel_fast<const N: usize>(
     if sampled_alpha <= 0.0 {
         return;
     }
-    let inv_alpha = if fp.dab.alpha > 1e-4 { 1.0 / fp.dab.alpha } else { 0.0 };
-    let weight = (cov * inv_alpha * fp.dab.blur_strength).clamp(0.0, 1.0);
+    let weight = (cov * fp.dab.blur_strength).clamp(0.0, 1.0);
     let old_alpha = alpha.filter(|a| *a < N).map_or(1.0, |a| old[a]);
     let result_alpha = old_alpha + (old_alpha.max(sampled_alpha) - old_alpha) * weight;
     let inv_sa = 1.0 / sampled_alpha;
@@ -924,8 +916,7 @@ fn blur_finish(out: &mut [f32], old: &[f32], sum: &[f32], alpha: Option<usize>, 
     if sampled_alpha <= 0.0 {
         return;
     }
-    let inv_alpha = if fp.dab.alpha > 1e-4 { 1.0 / fp.dab.alpha } else { 0.0 };
-    let weight = (fp.at(x, y) * inv_alpha * fp.dab.blur_strength).clamp(0.0, 1.0);
+    let weight = (fp.at(x, y) * fp.dab.blur_strength).clamp(0.0, 1.0);
     let old_alpha = alpha.filter(|a| *a < n).map_or(1.0, |a| old[a]);
     let result_alpha = old_alpha + (old_alpha.max(sampled_alpha) - old_alpha) * weight;
     let inv_sa = 1.0 / sampled_alpha;

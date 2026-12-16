@@ -1315,8 +1315,9 @@ struct LaneTransport {
     work: MixTiles,
     state: crate::transport::Transport,
     region: crate::retouch::Region,
-        base_region: crate::retouch::Region,
-        blur_region: crate::retouch::Region,
+    /// Pre-dab canvas blurred on its own lane so blur still sees the existing picture even when
+    /// the brush deposits an opaque colour over it.
+    blur_region: crate::retouch::Region,
     blur_cov: Vec<f32>,
     /// V1 batches the chunk's dabs onto one dense window: overlapping dabs then share a single
     /// read/write of the working layer instead of copying each dab rectangle in and out.
@@ -1448,7 +1449,6 @@ impl LaneTransport {
             work: MixTiles::new(pre),
             state: crate::transport::Transport::new(brush, alpha_index(&pre.format())),
             region: crate::retouch::Region::new(Rect::EMPTY, 0),
-            base_region: crate::retouch::Region::new(Rect::EMPTY, 0),
             blur_region: crate::retouch::Region::new(Rect::EMPTY, 0),
             blur_cov: Vec::new(),
             pending: Vec::new(),
@@ -1472,59 +1472,11 @@ impl LaneTransport {
         let bbox = self.pending.iter().fold(Rect::EMPTY, |r, (_, rect, _)| r.union(rect));
         let mut win = crate::retouch::Region::new(bbox, self.work.ch);
         self.work.read_into(bbox, &mut win.data);
-        let fmt = self.work.pre.format();
-        let n = fmt.channels();
-        let alpha = alpha_index(&fmt).filter(|a| *a < n);
-        let deposit = self.deposit_color;
         for (d, rect, cov) in std::mem::take(&mut self.pending) {
             let fp = Footprint { dab: d, index: 0, rect, cov };
-            if deposit {
-                // Save the pre-dab working pixels in this rect for colour deposition; smudge
-                // runs on `win` and the two lanes are composited below (deposit + picked colour).
-                let ch = win.ch;
-                let ww = win.rect.width() as usize;
-                let w = rect.width() as usize;
-                let h = rect.height() as usize;
-                let base = &mut self.base_region;
-                base.rect = rect;
-                base.ch = ch;
-                base.data.clear();
-                base.data.resize(w * h * ch, 0.0);
-                for y in rect.y0..rect.y1 {
-                    let s = (((y - win.rect.y0) as usize) * ww + (rect.x0 - win.rect.x0) as usize) * ch;
-                    let o = ((y - rect.y0) as usize * w) * ch;
-                    base.data[o..o + w * ch].copy_from_slice(&win.data[s..s + w * ch]);
-                }
-            }
             self.state.smudge_dab_in(&mut win, &fp, rect);
-            if deposit {
-                let ww = win.rect.width() as usize;
-                let w = rect.width() as usize;
-                let ch = win.ch;
-                let inv_alpha = if d.alpha > 1e-4 { 1.0 / d.alpha } else { 0.0 };
-                let mut native = [0.0; 8];
-                from_rgba_into(&fmt, d.color, &mut native);
-                let mut out = [0.0; 8];
-                for y in rect.y0..rect.y1 {
-                    for x in rect.x0..rect.x1 {
-                        let i = (y - rect.y0) as usize * w + (x - rect.x0) as usize;
-                        let c = fp.cov[i];
-                        if c <= 0.0 {
-                            continue;
-                        }
-                        let off = (((y - win.rect.y0) as usize) * ww + (x - win.rect.x0) as usize) * ch;
-                        out[..n].copy_from_slice(&self.base_region.data[i * ch..i * ch + n]);
-                        let k = c * d.opacity;
-                        if k > 0.0 {
-                            over_native(&fmt, &mut out[..n], &native[..n], k, false);
-                        }
-                        let share = ((c * inv_alpha).clamp(0.0, 1.0) * d.mix_strength).clamp(0.0, 1.0);
-                        if share > 0.0 {
-                            blend_rgb_overlay(&mut out[..n], &win.data[off..off + n], share, alpha);
-                        }
-                        win.data[off..off + n].copy_from_slice(&out[..n]);
-                    }
-                }
+            if self.deposit_color {
+                deposit_mask(&mut win, rect, &fp.cov, &d, self.work.pre.format());
             }
         }
         self.work.write_from(bbox, bbox, &win.data);
@@ -1532,36 +1484,26 @@ impl LaneTransport {
     fn dab(&mut self, ctx: &BrushContext, d: &Dab, rect: Rect, mask: &[f32], color: Option<(&[f32], bool)>) {
         let m = &ctx.brush.mix_settings;
         let blur_active = m.blur_enabled && d.blur_strength > 0.0001;
-        let smudge_active = m.enabled && m.smudge_enabled && d.mix_strength > 0.0001;
-        let color_output = m.color_output;
-        // Blur samples a halo around the dab rectangle; the other lanes only need the rect.
+        // V1's carry and V2/V3 only need the dab rectangle; blur samples a halo around it.
         let halo = if blur_active {
             ((d.radius * (0.18 + d.blur_strength * 0.82)).clamp(1.5, 127.0) + d.radius * 2.0 * ctx.brush.spacing).ceil() as i32
         } else {
             0
         };
         let read_rect = rect.inflate(halo);
-        let fmt = self.work.pre.format();
         self.work.read_into(read_rect, &mut self.region.data);
         self.region.rect = read_rect;
         self.region.ch = self.work.ch;
-        // Keep the pre-dab working pixels: colour output deposits over this base, while smudge
-        // and blur are independent pipelines composited over it (as in C3 / the old lane model).
-        if color_output {
-            self.base_region.data.clear();
-            self.base_region.data.extend_from_slice(&self.region.data);
-            self.base_region.rect = read_rect;
-            self.base_region.ch = self.work.ch;
-        }
+        let fmt = self.work.pre.format();
         // Blur the canvas that exists before this dab (pre-stroke picture + earlier dabs of this
-        // stroke). Force full blur weight for every rect pixel; the compositing step below
-        // applies the tip coverage and blur strength.
-        if blur_active && d.alpha > 1e-4 {
+        // stroke), keeping it as a separate lane. The uniform fake coverage forces full blur
+        // weight inside the dab rect; the real coverage is applied when compositing below.
+        if blur_active {
             self.blur_region.data.clear();
             self.blur_region.data.extend_from_slice(&self.region.data);
             self.blur_region.rect = read_rect;
             self.blur_region.ch = self.work.ch;
-            let scale = d.alpha / d.blur_strength;
+            let scale = 1.0 / d.blur_strength.clamp(1e-4, 1.0);
             self.blur_cov.clear();
             self.blur_cov.resize((rect.width() as usize) * (rect.height() as usize), scale);
             let cov = std::mem::take(&mut self.blur_cov);
@@ -1569,21 +1511,45 @@ impl LaneTransport {
             self.state.blur_dab(&mut self.blur_region, &blur_fp);
             self.blur_cov = blur_fp.cov;
         }
-        let footprint = Footprint { dab: *d, index: 0, rect, cov: mask.to_vec() };
-        self.state.smudge_dab(&mut self.region, &footprint);
-        if color_output || blur_active {
-            let width = rect.width() as usize;
-            let rw = self.region.rect.width() as usize;
-            let nc = fmt.mode.color_channels();
-            let n = fmt.channels();
-            let inv_alpha = if d.alpha > 1e-4 { 1.0 / d.alpha } else { 0.0 };
-            let alpha = alpha_index(&fmt).filter(|a| *a < n);
+        let region = &mut self.region;
+        let footprint = Footprint {
+            dab: *d,
+            index: 0,
+            rect,
+            // V3 pickup reads the coverage mask too; keep it for every algorithm.
+            cov: mask.to_vec(),
+        };
+        self.state.smudge_dab(region, &footprint);
+        let nc = fmt.mode.color_channels();
+        let n = fmt.channels();
+        if ctx.brush.mix_settings.color_output {
             let mut native = [0.0; 8];
-            if color_output {
-                from_rgba_into(&fmt, d.color, &mut native);
+            from_rgba_into(&fmt, d.color, &mut native);
+            let width = rect.width() as usize;
+            for y in rect.y0..rect.y1 {
+                for x in rect.x0..rect.x1 {
+                    let i = (y - rect.y0) as usize * width + (x - rect.x0) as usize;
+                    let k = mask[i] * d.opacity;
+                    if k <= 0.0 {
+                        continue;
+                    }
+                    if let Some((colors, per_pixel)) = color {
+                        let offset = if per_pixel { i * nc } else { 0 };
+                        if let Some(c) = colors.get(offset..offset + nc) {
+                            native[..nc].copy_from_slice(c);
+                        }
+                    }
+                    over_native(&fmt, region.px_mut(x, y), &native[..n], k, false);
+                }
             }
-            let mut out = [0.0f32; 8];
-            let mut smudged = [0.0f32; 8];
+        }
+        if blur_active {
+            // Blur is its own lane: blend the blurred pre-dab picture into the mixed/painted
+            // result without disturbing colour deposition or smudge.
+            let width = rect.width() as usize;
+            let rw = region.rect.width() as usize;
+            let alpha = alpha_index(&fmt).filter(|a| *a < n);
+            let inv_alpha = if d.alpha > 1e-4 { 1.0 / d.alpha } else { 0.0 };
             for y in rect.y0..rect.y1 {
                 for x in rect.x0..rect.x1 {
                     let i = (y - rect.y0) as usize * width + (x - rect.x0) as usize;
@@ -1591,42 +1557,13 @@ impl LaneTransport {
                     if cov <= 0.0 {
                         continue;
                     }
-                    let off = (((y - self.region.rect.y0) as usize) * rw + (x - self.region.rect.x0) as usize) * n;
-                    smudged[..n].copy_from_slice(&self.region.data[off..off + n]);
                     let cov_norm = (cov * inv_alpha).clamp(0.0, 1.0);
-                    if color_output {
-                        // Primary paint: brush colour over the pre-dab canvas.
-                        out[..n].copy_from_slice(&self.base_region.data[off..off + n]);
-                        let k = cov * d.opacity;
-                        if k > 0.0 {
-                            if let Some((colors, per_pixel)) = color {
-                                let offset = if per_pixel { i * nc } else { 0 };
-                                if let Some(c) = colors.get(offset..offset + nc) {
-                                    native[..nc].copy_from_slice(c);
-                                }
-                            }
-                            over_native(&fmt, &mut out[..n], &native[..n], k, false);
-                        }
-                        // The nib's picked-up colour is the mixing lane: at full mixing strength
-                        // the stroke shows what it picked up instead of a flat brush-colour coat.
-                        if smudge_active {
-                            let share = (cov_norm * d.mix_strength).clamp(0.0, 1.0);
-                            if share > 0.0 {
-                                blend_rgb_overlay(&mut out[..n], &smudged[..n], share, alpha);
-                            }
-                        }
-                    } else {
-                        out[..n].copy_from_slice(&smudged[..n]);
+                    let share = (cov_norm * d.blur_strength * (1.0 - 0.75 * cov_norm)).clamp(0.0, 1.0);
+                    if share <= 0.0 {
+                        continue;
                     }
-                    if blur_active && d.alpha > 1e-4 {
-                        // Blur is its own lane and shares the pixel with a cap of 25% at full
-                        // coverage, keeping more of the blurred picture toward the soft edge.
-                        let share = (cov_norm * d.blur_strength * (1.0 - 0.75 * cov_norm)).clamp(0.0, 1.0);
-                        if share > 0.0 {
-                            blend_rgb_overlay(&mut out[..n], &self.blur_region.data[off..off + n], share, alpha);
-                        }
-                    }
-                    self.region.data[off..off + n].copy_from_slice(&out[..n]);
+                    let off = (((y - region.rect.y0) as usize) * rw + (x - region.rect.x0) as usize) * n;
+                    blend_rgb_overlay(&mut region.data[off..off + n], &self.blur_region.data[off..off + n], share, alpha);
                 }
             }
         }
