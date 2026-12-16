@@ -2196,7 +2196,7 @@ fn tool_colors_survive_restart_before_the_first_frame() {
     // written with the next save or on exit.
     assert_eq!(app.session.prefs.rev(), rev, "a colour pick alone does not save preferences");
     crate::tool_memory::save_on_exit(&mut app).unwrap();
-    let (restored, _) = app_with_saved(store.lock().unwrap().clone());
+    let (mut restored, _) = app_with_saved(store.lock().unwrap().clone());
     assert_eq!(restored.session.tools.foreground, fg);
     assert_eq!(restored.session.tools.background, bg);
     let rev = restored.session.prefs.rev();
@@ -2232,7 +2232,7 @@ fn tool_colors_preserve_finite_hdr_components() {
     let fg = [1.5, -0.1, 0.6, 1.0];
     app.run("tools.setColors", json!({"foreground": fg})).unwrap();
     crate::tool_memory::save_on_exit(&mut app).unwrap();
-    let (restored, _) = app_with_saved(store.lock().unwrap().clone());
+    let (mut restored, _) = app_with_saved(store.lock().unwrap().clone());
     assert_eq!(restored.session.tools.foreground, fg);
 }
 
