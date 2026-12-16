@@ -1315,6 +1315,8 @@ struct LaneTransport {
     work: MixTiles,
     state: crate::transport::Transport,
     region: crate::retouch::Region,
+    blur_region: crate::retouch::Region,
+    blur_cov: Vec<f32>,
     /// V1 batches the chunk's dabs onto one dense window: overlapping dabs then share a single
     /// read/write of the working layer instead of copying each dab rectangle in and out.
     pending: Vec<(Dab, Rect, Vec<f32>)>,
@@ -1445,6 +1447,8 @@ impl LaneTransport {
             work: MixTiles::new(pre),
             state: crate::transport::Transport::new(brush, alpha_index(&pre.format())),
             region: crate::retouch::Region::new(Rect::EMPTY, 0),
+            blur_region: crate::retouch::Region::new(Rect::EMPTY, 0),
+            blur_cov: Vec::new(),
             pending: Vec::new(),
             batch_v1: matches!(m.algorithm, crate::transport::MixAlgorithm::V1)
                 && std::env::var_os("PC_NO_V1_BATCH").is_none(),
@@ -1484,6 +1488,23 @@ impl LaneTransport {
             0
         };
         let read_rect = rect.inflate(halo);
+        let fmt = self.work.pre.format();
+        let blur_active = m.blur_enabled && d.blur_strength > 0.0001;
+        // C3 mixes the blurred base layer back under the stroke, not just the paint deposited by
+        // this stroke. Blur the pre-stroke canvas around the dab so existing picture content is
+        // actually picked up even when an opaque dab covers the working layer completely.
+        if blur_active {
+            self.work.pre.read_region_into(read_rect, &mut self.blur_region.data);
+            self.blur_region.rect = read_rect;
+            self.blur_region.ch = self.work.ch;
+            let scale = d.alpha / d.blur_strength;
+            self.blur_cov.clear();
+            self.blur_cov.extend(mask.iter().map(|&v| if v > 0.0 { scale } else { 0.0 }));
+            let cov = std::mem::take(&mut self.blur_cov);
+            let blur_fp = Footprint { dab: *d, index: 0, rect, cov };
+            self.state.blur_dab(&mut self.blur_region, &blur_fp);
+            self.blur_cov = blur_fp.cov;
+        }
         self.work.read_into(read_rect, &mut self.region.data);
         self.region.rect = read_rect;
         self.region.ch = self.work.ch;
@@ -1492,11 +1513,10 @@ impl LaneTransport {
             dab: *d,
             index: 0,
             rect,
-            // V3 only reads the dab and its rectangle; V1/V2 and blur need the coverage mask.
+            // V3 only reads the dab and its rectangle; V1/V2 need the coverage mask.
             cov: if matches!(m.algorithm, crate::transport::MixAlgorithm::V3) && !m.blur_enabled { Vec::new() } else { mask.to_vec() },
         };
         self.state.smudge_dab(region, &footprint);
-        let fmt = self.work.pre.format();
         let nc = fmt.mode.color_channels();
         let n = fmt.channels();
         if ctx.brush.mix_settings.color_output {
@@ -1520,8 +1540,49 @@ impl LaneTransport {
                 }
             }
         }
-        self.state.blur_dab(region, &footprint);
+        if blur_active {
+            let width = rect.width() as usize;
+            let inv_alpha = if d.alpha > 1e-4 { 1.0 / d.alpha } else { 0.0 };
+            let alpha = alpha_index(&fmt).filter(|a| *a < n);
+            let rw = region.rect.width() as usize;
+            for y in rect.y0..rect.y1 {
+                for x in rect.x0..rect.x1 {
+                    let i = (y - rect.y0) as usize * width + (x - rect.x0) as usize;
+                    // Spatial coverage alone: flow scales the pigment, not how much of the
+                    // blurred canvas gets mixed back.
+                    let cov_norm = (mask[i] * inv_alpha).clamp(0.0, 1.0);
+                    let share = (cov_norm * d.blur_strength * (1.0 - 0.75 * cov_norm)).clamp(0.0, 1.0);
+                    if share <= 0.0 {
+                        continue;
+                    }
+                    let dst = (((y - region.rect.y0) as usize) * rw + (x - region.rect.x0) as usize) * n;
+                    let src = (((y - self.blur_region.rect.y0) as usize) * rw + (x - self.blur_region.rect.x0) as usize) * n;
+                    lerp_premultiplied(&mut region.data[dst..dst + n], &self.blur_region.data[src..src + n], share, alpha);
+                }
+            }
+        }
         self.work.write_from(rect, self.region.rect, &self.region.data);
+    }
+}
+
+/// Blend `src` into `dst` by `k` in premultiplied alpha, then unpremultiply.
+fn lerp_premultiplied(dst: &mut [f32], src: &[f32], k: f32, alpha: Option<usize>) {
+    if let Some(a) = alpha {
+        let (da, sa) = (dst[a], src[a]);
+        let ra = da + (sa - da) * k;
+        let inv_ra = if ra > 1e-6 { 1.0 / ra } else { 0.0 };
+        for c in 0..dst.len() {
+            if c == a {
+                continue;
+            }
+            let mixed = dst[c] * da * (1.0 - k) + src[c] * sa * k;
+            dst[c] = if ra > 1e-6 { mixed * inv_ra } else { dst[c] };
+        }
+        dst[a] = ra;
+    } else {
+        for c in 0..dst.len() {
+            dst[c] += (src[c] - dst[c]) * k;
+        }
     }
 }
 
