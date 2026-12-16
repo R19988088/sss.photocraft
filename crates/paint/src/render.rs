@@ -1312,18 +1312,35 @@ impl UnionLive {
 /// Each colour-transport lane owns its carrier and sparse working pixels.
 #[derive(Clone, Debug)]
 struct LaneTransport {
+    /// Final visible result of this lane's dabs (mixing/painting plus blurred picture), read by
+    /// [`StrokeRenderer::transported_output`].
     work: MixTiles,
+    /// Mixing + colour-output pipeline: its own persistent working surface, never receives the
+    /// blur lane's pixels.
+    mix: MixTiles,
+    /// Blur pipeline: its own persistent working surface, never receives smudge or brush colour.
+    blur: MixTiles,
     state: crate::transport::Transport,
+    blur_state: crate::transport::Transport,
+    /// Mix lane working pixels for the current dab.
     region: crate::retouch::Region,
-    /// Pre-dab canvas blurred on its own lane so blur still sees the existing picture even when
-    /// the brush deposits an opaque colour over it.
+    /// Blur lane working pixels for the current dab.
     blur_region: crate::retouch::Region,
-    blur_cov: Vec<f32>,
+    /// Strongest blur share applied to each pixel by this stroke, so overlapping dabs keep the
+    /// blur that earlier dabs contributed instead of replacing it with bare mix pixels.
+    blur_weights: BlurWeights,
+    has_blur: bool,
     /// V1 batches the chunk's dabs onto one dense window: overlapping dabs then share a single
     /// read/write of the working layer instead of copying each dab rectangle in and out.
     pending: Vec<(Dab, Rect, Vec<f32>)>,
     batch_v1: bool,
     deposit_color: bool,
+}
+
+/// Per-pixel maximum blur share of a stroke.
+#[derive(Clone, Debug, Default)]
+struct BlurWeights {
+    tiles: HashMap<(i32, i32), Vec<f32>>,
 }
 
 /// Sparse float tiles holding a mix stroke's working layer: only the tiles a dab touches are
@@ -1334,11 +1351,11 @@ const MIX_TILE: i32 = COV_TILE;
 struct MixTiles {
     ch: usize,
     tiles: HashMap<(i32, i32), Vec<f32>>,
-    pre: Surface,
+    pre: Arc<Surface>,
 }
 impl MixTiles {
-    fn new(pre: &Surface) -> Self {
-        Self { ch: pre.channels(), tiles: HashMap::new(), pre: pre.clone() }
+    fn new(pre: Arc<Surface>) -> Self {
+        Self { ch: pre.channels(), tiles: HashMap::new(), pre }
     }
     fn ensure(&mut self, tx: i32, ty: i32) -> &mut Vec<f32> {
         if !self.tiles.contains_key(&(tx, ty)) {
@@ -1445,21 +1462,30 @@ impl MixTiles {
 impl LaneTransport {
     fn new(brush: &BrushSettings, pre: &Surface) -> Option<Self> {
         let m = &brush.mix_settings;
-        (!brush.erase && m.enabled).then(|| Self {
-            work: MixTiles::new(pre),
-            state: crate::transport::Transport::new(brush, alpha_index(&pre.format())),
-            region: crate::retouch::Region::new(Rect::EMPTY, 0),
-            blur_region: crate::retouch::Region::new(Rect::EMPTY, 0),
-            blur_cov: Vec::new(),
-            pending: Vec::new(),
-            batch_v1: matches!(m.algorithm, crate::transport::MixAlgorithm::V1)
-                && std::env::var_os("PC_NO_V1_BATCH").is_none(),
-            deposit_color: m.color_output,
+        (!brush.erase && m.enabled).then(|| {
+            // One shared pre-stroke surface behind all three sparse working layers.
+            let pre = Arc::new(pre.clone());
+            let alpha = alpha_index(&pre.format());
+            Self {
+                work: MixTiles::new(pre.clone()),
+                mix: MixTiles::new(pre.clone()),
+                blur: MixTiles::new(pre),
+                state: crate::transport::Transport::new(brush, alpha),
+                blur_state: crate::transport::Transport::new(brush, alpha),
+                region: crate::retouch::Region::new(Rect::EMPTY, 0),
+                blur_region: crate::retouch::Region::new(Rect::EMPTY, 0),
+                blur_weights: BlurWeights::default(),
+                has_blur: false,
+                pending: Vec::new(),
+                batch_v1: matches!(m.algorithm, crate::transport::MixAlgorithm::V1)
+                    && std::env::var_os("PC_NO_V1_BATCH").is_none(),
+                deposit_color: m.color_output,
+            }
         })
     }
     /// Blur has to see the whole dab rect, so such a dab flushes the queue and runs directly.
     fn queueable(&self, d: &Dab) -> bool {
-        self.batch_v1 && d.blur_strength <= 0.0001
+        self.batch_v1 && !self.has_blur && d.blur_strength <= 0.0001
     }
     fn queue(&mut self, d: &Dab, rect: Rect, mask: &[f32]) {
         self.pending.push((*d, rect, mask.to_vec()));
@@ -1471,7 +1497,7 @@ impl LaneTransport {
         }
         let bbox = self.pending.iter().fold(Rect::EMPTY, |r, (_, rect, _)| r.union(rect));
         let mut win = crate::retouch::Region::new(bbox, self.work.ch);
-        self.work.read_into(bbox, &mut win.data);
+        self.mix.read_into(bbox, &mut win.data);
         for (d, rect, cov) in std::mem::take(&mut self.pending) {
             let fp = Footprint { dab: d, index: 0, rect, cov };
             self.state.smudge_dab_in(&mut win, &fp, rect);
@@ -1479,6 +1505,9 @@ impl LaneTransport {
                 deposit_mask(&mut win, rect, &fp.cov, &d, self.work.pre.format());
             }
         }
+        // Blur is never active here (queueable refuses blurring dabs), so the visible output of
+        // these dabs is exactly the mixing/painting lane.
+        self.mix.write_from(bbox, bbox, &win.data);
         self.work.write_from(bbox, bbox, &win.data);
     }
     fn dab(&mut self, ctx: &BrushContext, d: &Dab, rect: Rect, mask: &[f32], color: Option<(&[f32], bool)>) {
@@ -1491,27 +1520,12 @@ impl LaneTransport {
             0
         };
         let read_rect = rect.inflate(halo);
-        self.work.read_into(read_rect, &mut self.region.data);
-        self.region.rect = read_rect;
-        self.region.ch = self.work.ch;
         let fmt = self.work.pre.format();
-        // Blur the canvas that exists before this dab (pre-stroke picture + earlier dabs of this
-        // stroke), keeping it as a separate lane. The uniform fake coverage forces full blur
-        // weight inside the dab rect; the real coverage is applied when compositing below.
-        if blur_active {
-            self.blur_region.data.clear();
-            self.blur_region.data.extend_from_slice(&self.region.data);
-            self.blur_region.rect = read_rect;
-            self.blur_region.ch = self.work.ch;
-            let scale = 1.0 / d.blur_strength.clamp(1e-4, 1.0);
-            self.blur_cov.clear();
-            self.blur_cov.resize((rect.width() as usize) * (rect.height() as usize), scale);
-            let cov = std::mem::take(&mut self.blur_cov);
-            let blur_fp = Footprint { dab: *d, index: 0, rect, cov };
-            self.state.blur_dab(&mut self.blur_region, &blur_fp);
-            self.blur_cov = blur_fp.cov;
-        }
-        let region = &mut self.region;
+        let ch = self.work.ch;
+        // --- Mixing + colour-output lane: own persistent surface, never sees blur pixels. ---
+        self.mix.read_into(read_rect, &mut self.region.data);
+        self.region.rect = read_rect;
+        self.region.ch = ch;
         let footprint = Footprint {
             dab: *d,
             index: 0,
@@ -1519,10 +1533,10 @@ impl LaneTransport {
             // V3 pickup reads the coverage mask too; keep it for every algorithm.
             cov: mask.to_vec(),
         };
-        self.state.smudge_dab(region, &footprint);
+        self.state.smudge_dab(&mut self.region, &footprint);
         let nc = fmt.mode.color_channels();
         let n = fmt.channels();
-        if ctx.brush.mix_settings.color_output {
+        if self.deposit_color {
             let mut native = [0.0; 8];
             from_rgba_into(&fmt, d.color, &mut native);
             let width = rect.width() as usize;
@@ -1539,35 +1553,86 @@ impl LaneTransport {
                             native[..nc].copy_from_slice(c);
                         }
                     }
-                    over_native(&fmt, region.px_mut(x, y), &native[..n], k, false);
+                    over_native(&fmt, self.region.px_mut(x, y), &native[..n], k, false);
                 }
             }
         }
-        if blur_active {
-            // Blur is its own lane: blend the blurred pre-dab picture into the mixed/painted
-            // result without disturbing colour deposition or smudge.
+        self.mix.write_from(rect, read_rect, &self.region.data);
+
+        // --- Blur lane: own persistent surface, never sees smudge or brush colour. ---
+        let need_blur_lane = blur_active || self.has_blur;
+        if need_blur_lane {
+            self.blur.read_into(read_rect, &mut self.blur_region.data);
+            self.blur_region.rect = read_rect;
+            self.blur_region.ch = ch;
+            if blur_active {
+                self.blur_state.blur_dab(&mut self.blur_region, &footprint);
+                self.blur.write_from(rect, read_rect, &self.blur_region.data);
+                self.has_blur = true;
+            }
+        }
+        if self.has_blur {
+            // Composite the independently updated lanes into the visible result. The mix lane's
+            // clean pixel is the base; the blur lane overlays it with the stroke's saved maximum
+            // blur share, so mixing is never erased by overlapping blur dabs and blur never
+            // feeds back into the next dab's mixing/smudge sample.
             let width = rect.width() as usize;
-            let rw = region.rect.width() as usize;
             let alpha = alpha_index(&fmt).filter(|a| *a < n);
             let inv_alpha = if d.alpha > 1e-4 { 1.0 / d.alpha } else { 0.0 };
-            for y in rect.y0..rect.y1 {
-                for x in rect.x0..rect.x1 {
-                    let i = (y - rect.y0) as usize * width + (x - rect.x0) as usize;
-                    let cov = mask[i];
-                    if cov <= 0.0 {
+            let Self { region, blur_region, blur_weights, .. } = self;
+            let rw = region.rect.width() as usize;
+            let rx0 = region.rect.x0;
+            let ry0 = region.rect.y0;
+            for ty in rect.y0.div_euclid(MIX_TILE)..=(rect.y1 - 1).div_euclid(MIX_TILE) {
+                for tx in rect.x0.div_euclid(MIX_TILE)..=(rect.x1 - 1).div_euclid(MIX_TILE) {
+                    let tr = Rect::new(tx * MIX_TILE, ty * MIX_TILE, (tx + 1) * MIX_TILE, (ty + 1) * MIX_TILE).intersect(&rect);
+                    if tr.is_empty() {
                         continue;
                     }
-                    let cov_norm = (cov * inv_alpha).clamp(0.0, 1.0);
-                    let share = (cov_norm * d.blur_strength * (1.0 - 0.75 * cov_norm)).clamp(0.0, 1.0);
-                    if share <= 0.0 {
-                        continue;
+                    let key = (tx, ty);
+                    if blur_active {
+                        let tile = blur_weights.tiles.entry(key).or_insert_with(|| vec![0.0; (MIX_TILE * MIX_TILE) as usize]);
+                        for y in tr.y0..tr.y1 {
+                            let trow = ((y - ty * MIX_TILE) as usize) * MIX_TILE as usize;
+                            let rrow = ((y - ry0) as usize) * rw;
+                            for x in tr.x0..tr.x1 {
+                                let i = (y - rect.y0) as usize * width + (x - rect.x0) as usize;
+                                let cov_norm = (mask[i] * inv_alpha).clamp(0.0, 1.0);
+                                let now = if cov_norm > 0.0 {
+                                    (cov_norm * d.blur_strength * (1.0 - 0.75 * cov_norm)).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let wi = trow + (x - tx * MIX_TILE) as usize;
+                                if now > tile[wi] {
+                                    tile[wi] = now;
+                                }
+                                let share = tile[wi];
+                                if share <= 0.0 {
+                                    continue;
+                                }
+                                let off = (rrow + (x - rx0) as usize) * n;
+                                blend_rgb_overlay(&mut region.data[off..off + n], &blur_region.data[off..off + n], share, alpha);
+                            }
+                        }
+                    } else if let Some(tile) = blur_weights.tiles.get(&key) {
+                        for y in tr.y0..tr.y1 {
+                            let trow = ((y - ty * MIX_TILE) as usize) * MIX_TILE as usize;
+                            let rrow = ((y - ry0) as usize) * rw;
+                            for x in tr.x0..tr.x1 {
+                                let share = tile[trow + (x - tx * MIX_TILE) as usize];
+                                if share <= 0.0 {
+                                    continue;
+                                }
+                                let off = (rrow + (x - rx0) as usize) * n;
+                                blend_rgb_overlay(&mut region.data[off..off + n], &blur_region.data[off..off + n], share, alpha);
+                            }
+                        }
                     }
-                    let off = (((y - region.rect.y0) as usize) * rw + (x - region.rect.x0) as usize) * n;
-                    blend_rgb_overlay(&mut region.data[off..off + n], &self.blur_region.data[off..off + n], share, alpha);
                 }
             }
         }
-        self.work.write_from(rect, self.region.rect, &self.region.data);
+        self.work.write_from(rect, read_rect, &self.region.data);
     }
 }
 
@@ -3508,6 +3573,68 @@ mod material_regression {
 
     /// The tabulated per-dab pattern sampler and the tiled fill must reproduce
     /// `ColorPattern::sample_pigment` and the original per-pixel colour loop bit for bit.
+    #[test]
+    fn mix_and_blur_lanes_are_independent() {
+        use crate::transport::{BrushMixSettings, MixAlgorithm};
+        let fmt = PixelFormat::new(ColorMode::Rgb, SampleType::F32, true);
+        let mut base = Surface::new(fmt);
+        for y in 0..64 {
+            for x in 0..80 {
+                let px = if x < 40 { [0.85, 0.15, 0.1, 1.0] } else { [0.1, 0.15, 0.85, 1.0] };
+                base.write_pixel(x, y, &px);
+            }
+        }
+        let run = |strength: f32, blur: f32| {
+            let brush = BrushSettings {
+                size: 16.0,
+                hardness: 0.7,
+                spacing: 0.25,
+                color: [1.0, 1.0, 1.0, 1.0],
+                mix_settings: BrushMixSettings {
+                    enabled: true,
+                    smudge_enabled: strength > 0.0,
+                    blur_enabled: blur > 0.0,
+                    color_output: true,
+                    strength,
+                    blur_strength: blur,
+                    algorithm: MixAlgorithm::V1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut dabs = Vec::new();
+            for i in 0..10 {
+                let mut d = Dab::round(Point::new(24.0 + i as f64 * 3.0, 32.0), 8.0, 0.7);
+                d.color = [1.0, 1.0, 1.0, 1.0];
+                d.alpha = 0.5;
+                d.opacity = 0.9;
+                d.mix_strength = strength;
+                d.blur_strength = blur;
+                d.hardness = 0.7;
+                dabs.push(d);
+            }
+            let mut renderer = StrokeRenderer::on_surface(&brush, &base, 1.0);
+            renderer.dab_buf = dabs;
+            renderer.raster_pending();
+            let mut target = base.clone();
+            renderer.composite(&base, &mut target, None, false, true);
+            target
+        };
+        let plain = run(0.0, 0.0);
+        let mixed = run(1.0, 0.0);
+        let blurred = run(0.0, 1.0);
+        let both = run(1.0, 1.0);
+        let diff = |a: [f32; 4], b: [f32; 4]| (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0f32, f32::max);
+        let mix_signal = diff(mixed.rgba(44, 32), plain.rgba(44, 32));
+        let blur_signal = diff(blurred.rgba(36, 32), plain.rgba(36, 32));
+        let both_mix = diff(both.rgba(44, 32), blurred.rgba(44, 32));
+        let both_blur = diff(both.rgba(36, 32), mixed.rgba(36, 32));
+        assert!(mix_signal > 0.05, "smudge dragged no colour across the boundary");
+        assert!(blur_signal > 0.02, "blur lane did not blend the existing picture into the stroke");
+        assert!(both_mix > mix_signal * 0.35, "blur erased the independent mixing lane");
+        assert!(both_blur > blur_signal * 0.35, "mixing erased the independent blur lane");
+    }
+
     #[test]
     fn pattern_dab_fast_sampler_matches_sample_pigment_bit_for_bit() {
         let (pw, ph) = (13u32, 9u32);
