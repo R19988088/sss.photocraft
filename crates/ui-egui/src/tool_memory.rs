@@ -119,17 +119,35 @@ fn colors(app: &PhotocraftApp) -> [[[f32; 4]; 2]; 2] {
     if t.mask_targeted { [t.other_colors, current] } else { [current, t.other_colors] }
 }
 
-fn persist_colors(app: &mut PhotocraftApp, ctx: &egui::Context) {
+fn persist_colors(app: &mut PhotocraftApp, _ctx: &egui::Context) {
     let now = colors(app);
     if app.prefs_rt.tool_colors == Some(now) && app.prefs_rt.tool_cmyk_picks == app.session.tools.cmyk_picks {
         return;
     }
     app.prefs_rt.tool_colors = Some(now);
     app.prefs_rt.tool_cmyk_picks = app.session.tools.cmyk_picks.clone();
+    // Colours change on every eyedropper pick and colour-field drag; writing the whole
+    // preferences file for each one stalled the click for up to half a second with a large
+    // preset library. Keep the latest pick here and write it with the next preferences save
+    // (or on exit), not on its own.
+    app.prefs_rt.tool_colors_dirty = true;
+}
+
+/// Write colours picked since the last save into the session preferences. Called just before a
+/// preferences write (and on exit), so a colour pick alone never triggers one.
+pub(crate) fn flush_colors(app: &mut PhotocraftApp) {
+    let now = colors(app);
+    let changed = app.prefs_rt.tool_colors != Some(now) || app.prefs_rt.tool_cmyk_picks != app.session.tools.cmyk_picks;
+    if !changed && !app.prefs_rt.tool_colors_dirty {
+        return;
+    }
+    app.prefs_rt.tool_colors = Some(now);
+    app.prefs_rt.tool_cmyk_picks = app.session.tools.cmyk_picks.clone();
+    app.prefs_rt.tool_colors_dirty = false;
     let saved = color_value(now, &app.prefs_rt.tool_cmyk_picks);
-    app.session.prefs.edit(|p| p.tool_colors = saved);
-    // Panels and shortcuts can change colours after prefs_ui::tick already ran this frame.
-    ctx.request_repaint();
+    if app.session.prefs().tool_colors != saved {
+        app.session.prefs.edit(|p| p.tool_colors = saved);
+    }
 }
 
 fn color_value(pairs: [[[f32; 4]; 2]; 2], cmyk_picks: &CmykPicks) -> Value {
@@ -287,6 +305,7 @@ pub(crate) fn save_on_exit(app: &mut PhotocraftApp) -> Result<(), String> {
     let ctx = egui::Context::default();
     crate::last_brush::persist(app, &ctx);
     persist(app, &ctx);
+    flush_colors(app);
     crate::prefs_ui::save_preferences(app)
 }
 

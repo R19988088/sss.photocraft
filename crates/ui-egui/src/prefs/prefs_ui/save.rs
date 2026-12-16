@@ -63,6 +63,9 @@ pub(super) fn persist(app: &mut PhotocraftApp, now: f64) -> Option<f64> {
     if rev == app.prefs_rt.saved_rev {
         return None;
     }
+    // Fold deferred tool colours into a save that is happening anyway.
+    crate::tool_memory::flush_colors(app);
+    let rev = app.session.prefs.rev();
     let r = &app.prefs_rt.save_retry;
     if r.failures > 0 {
         let due = if rev == r.tried_rev { r.at } else { r.at.min(r.tried_at + SAVE_RETRY_S) };
@@ -182,6 +185,7 @@ pub(super) fn merge_changes(base: &Value, ours: &Value, theirs: &mut Value) {
 /// Write the preferences now, through the same merge as [`persist`], for recovery choices that
 /// need the result immediately. The pending revision stays unsaved when the write fails.
 pub(crate) fn save_preferences(app: &mut PhotocraftApp) -> Result<(), String> {
+    crate::tool_memory::flush_colors(app);
     let rev = app.session.prefs.rev();
     let ours = app.session.prefs_value();
     write_prefs(app, &ours)?;

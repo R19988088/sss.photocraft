@@ -123,6 +123,15 @@ pub fn hsb_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
 }
 
 impl SwatchColor {
+    /// Colours that need no colour management to become working-space RGB (RGB and HSB).
+    pub fn direct_rgb(&self) -> Option<[f32; 3]> {
+        match *self {
+            SwatchColor::Rgb(v) => Some(v.map(unit)),
+            SwatchColor::Hsb(v) => Some(hsb_to_rgb(v)),
+            _ => None,
+        }
+    }
+
     /// Model id (`rgb`, `hsb`, `cmyk`, `lab`, `gray`, `book`).
     pub fn model(&self) -> &'static str {
         match self {

@@ -321,7 +321,9 @@ fn use_swatch(s: &mut Session, p: &Value) -> Result<Value> {
     let (gi, ii) = locate(s, p, CMD)?;
     let target = str_param(p, "target").unwrap_or("foreground");
     let sw = s.presets.swatches[gi].items[ii].clone();
-    let rgb = SwatchConv::new(s).rgb(&sw.color);
+    // RGB and HSB swatches need no transform; building the colour-management links per click
+    // cost several milliseconds before the colour even changed.
+    let rgb = sw.color.direct_rgb().unwrap_or_else(|| SwatchConv::new(s).rgb(&sw.color));
     let c = [rgb[0], rgb[1], rgb[2], 1.0];
     match target {
         "foreground" => s.tools.foreground = c,

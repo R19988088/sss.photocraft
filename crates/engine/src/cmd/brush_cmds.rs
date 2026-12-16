@@ -785,6 +785,46 @@ fn pct(p: &Value, k: &str, d: f32) -> f32 {
     num(p, k).unwrap_or(d).clamp(0.0, 100.0) / 100.0
 }
 
+/// Load the Mixer Brush's reservoir with the current foreground (or an explicit colour).
+fn mixer_load(s: &mut Session, p: &Value) -> Result<Value> {
+    let c = color(p.get("color"), s.tools.foreground);
+    let c = [c[0], c[1], c[2], 1.0];
+    s.tools.mixer.load(c);
+    Ok(json!({ "reservoir": c, "amount": s.tools.mixer.amount }))
+}
+
+/// Drop the paint the Mixer Brush picked up from the canvas.
+fn mixer_clean(s: &mut Session, _p: &Value) -> Result<Value> {
+    s.tools.mixer.clean();
+    Ok(json!({ "pickup": Value::Null }))
+}
+
+/// Alt-click with the Mixer Brush: sample the canvas colour at the click into the reservoir.
+fn mixer_sample(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "brush.mixer.sample";
+    let point = p
+        .get("points")
+        .and_then(Value::as_array)
+        .and_then(|points| points.first())
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad(CMD, "`points` must hold at least one [x, y] point"))?;
+    let x = point.first().and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(CMD, "point x must be a finite number"))?;
+    let y = point.get(1).and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(CMD, "point y must be a finite number"))?;
+    let all = s.tools.brush.mixer.sample_all_layers;
+    let c = {
+        let d = s.active().ok_or(EngineError::NoDocument)?;
+        let which = if all { super::sample_cmds::SampleLayers::All } else { super::sample_cmds::SampleLayers::Current };
+        let mut c = super::sample_cmds::sample_color(&d.doc, d.active_layer, x, y, 1, which);
+        if c[3] <= 0.01 {
+            // Transparent canvas: keep the current foreground rather than loading nothing.
+            c = s.tools.foreground;
+        }
+        [c[0], c[1], c[2], 1.0]
+    };
+    s.tools.mixer.load(c);
+    Ok(json!({ "reservoir": c, "amount": s.tools.mixer.amount }))
+}
+
 fn mixer_brush(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "paint.mixerBrush";
     let pts = parse_points(p, cmd)?;
@@ -1322,6 +1362,30 @@ macro_rules! spec {
 /// Brush command specs.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        spec!(
+            "brush.mixer.load",
+            "Load Mixer Brush",
+            r##"{"color":"#rrggbb"?=foreground} → {reservoir,amount}"##,
+            always,
+            mixer_load,
+            false
+        ),
+        spec!(
+            "brush.mixer.clean",
+            "Clean Mixer Brush",
+            r##"{} → {pickup:null}"##,
+            always,
+            mixer_clean,
+            false
+        ),
+        spec!(
+            "brush.mixer.sample",
+            "Sample into Mixer Brush",
+            r##"{"points":[[x,y],…]} → {reservoir,amount} (loads the canvas colour under the first point into the Mixer Brush reservoir)"##,
+            has_paintable,
+            mixer_sample,
+            false
+        ),
         spec!(
             "paint.pencil",
             "Pencil",

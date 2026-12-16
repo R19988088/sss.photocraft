@@ -2189,14 +2189,19 @@ fn tool_colors_survive_restart_before_the_first_frame() {
     let fg = [0.2, 0.4, 0.6, 0.8];
     let bg = [0.9, 0.7, 0.3, 1.0];
     app.run("tools.setColors", json!({"foreground": fg, "background": bg})).unwrap();
+    let rev = app.session.prefs.rev();
     crate::tool_memory::persist(&mut app, &ctx);
     tick(&mut app, &ctx);
+    // A colour pick alone does not rewrite the preferences file (it stalled the pick); it is
+    // written with the next save or on exit.
+    assert_eq!(app.session.prefs.rev(), rev, "a colour pick alone does not save preferences");
+    crate::tool_memory::save_on_exit(&mut app).unwrap();
     let (restored, _) = app_with_saved(store.lock().unwrap().clone());
     assert_eq!(restored.session.tools.foreground, fg);
     assert_eq!(restored.session.tools.background, bg);
-    let rev = app.session.prefs.rev();
-    crate::tool_memory::persist(&mut app, &ctx);
-    assert_eq!(app.session.prefs.rev(), rev, "unchanged colours do not rewrite preferences");
+    let rev = restored.session.prefs.rev();
+    crate::tool_memory::persist(&mut restored, &ctx);
+    assert_eq!(restored.session.prefs.rev(), rev, "unchanged colours do not rewrite preferences");
 }
 
 #[test]
@@ -2274,12 +2279,11 @@ fn tool_colors_save_changed_cmyk_inks_even_when_rgba_is_unchanged() {
     app.run("tools.setColors", json!({"foreground": rgb, "foregroundCmyk": [1, 0, 0, 0]})).unwrap();
     crate::tool_memory::persist(&mut app, &ctx);
     tick(&mut app, &ctx);
-    let rev = app.session.prefs.rev();
     let inks = [0.1, 0.2, 0.3, 0.4];
     app.run("tools.setColors", json!({"foreground": rgb, "foregroundCmyk": inks})).unwrap();
     crate::tool_memory::persist(&mut app, &ctx);
-    assert!(app.session.prefs.rev() > rev);
     tick(&mut app, &ctx);
+    crate::tool_memory::save_on_exit(&mut app).unwrap();
     let (restored, _) = app_with_saved(store.lock().unwrap().clone());
     assert_eq!(restored.session.tools.picked_cmyk(rgb), Some(inks));
 }
