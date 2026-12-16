@@ -15,7 +15,7 @@ use photocraft_color::{BlendMode, ColorMode, PixelFormat, SampleType};
 use photocraft_geom::{Point, Rect};
 use photocraft_raster::{Surface, from_rgba_into, to_rgba};
 
-use crate::brush::{BrushSettings, MaskMode, Pattern, TipShape};
+use crate::brush::{BrushSettings, ColorPattern, MaskMode, Pattern, TipShape};
 use crate::dynamics::DabGenerator;
 use crate::retouch::{Footprint, alpha_index, over_native};
 use crate::rng::hash2;
@@ -1525,6 +1525,214 @@ impl LaneTransport {
     }
 }
 
+/// One axis of a sampled-pattern lookup (`sample()`'s bilinear grid position), precomputed per
+/// column or row for a dab. Mirrors `ColorPattern::sample` exactly.
+#[derive(Clone, Copy, Default)]
+struct PatternAxis {
+    valid: bool,
+    i0: usize,
+    i1: usize,
+    f: f32,
+}
+
+#[inline]
+fn pattern_axis(value: f32, size: u32) -> PatternAxis {
+    let s = size as f32;
+    let p = value + s * 0.5 - 0.5;
+    if p < -0.5 || p >= s - 0.5 {
+        return PatternAxis::default();
+    }
+    let p = p.max(0.0);
+    let i = p.floor() as u32;
+    let last = size.saturating_sub(1);
+    PatternAxis { valid: true, i0: i.min(last) as usize, i1: (i + 1).min(last) as usize, f: p.fract() }
+}
+
+/// Per-dab sampling plan for [`ColorPattern::sample_pigment`]: every column's and row's bilinear
+/// grid state for the centre and the four ±1 taps (clamped like `sample_pigment` does), so the
+/// per-pixel loop is just table lookups instead of five full `sample()` calls.
+struct PatternDab {
+    cols_c: Vec<PatternAxis>,
+    cols_k: Vec<PatternAxis>,
+    cols_l: Vec<PatternAxis>,
+    cols_r: Vec<PatternAxis>,
+    rows_c: Vec<PatternAxis>,
+    rows_k: Vec<PatternAxis>,
+    rows_u: Vec<PatternAxis>,
+    rows_d: Vec<PatternAxis>,
+    pwidth: usize,
+}
+
+impl PatternDab {
+    fn new(pattern: &ColorPattern, rect: Rect, cx: f32, cy: f32, scale: f32) -> Self {
+        let (w, h) = (rect.width() as usize, rect.height() as usize);
+        let (pw, ph) = (pattern.width, pattern.height);
+        let (hx, hy) = (pw as f32 * 0.5, ph as f32 * 0.5);
+        let (lo_x, hi_x) = (-hx + 0.5, hx - 0.5);
+        let (lo_y, hi_y) = (-hy + 0.5, hy - 0.5);
+        let mut cols_c = Vec::with_capacity(w);
+        let mut cols_k = Vec::with_capacity(w);
+        let mut cols_l = Vec::with_capacity(w);
+        let mut cols_r = Vec::with_capacity(w);
+        for i in 0..w {
+            let x = scale * (rect.x0 as f32 + i as f32 + 0.5 - cx);
+            cols_c.push(pattern_axis(x, pw));
+            cols_k.push(pattern_axis(x.clamp(lo_x, hi_x), pw));
+            cols_l.push(pattern_axis((x - 1.0).clamp(lo_x, hi_x), pw));
+            cols_r.push(pattern_axis((x + 1.0).clamp(lo_x, hi_x), pw));
+        }
+        let mut rows_c = Vec::with_capacity(h);
+        let mut rows_k = Vec::with_capacity(h);
+        let mut rows_u = Vec::with_capacity(h);
+        let mut rows_d = Vec::with_capacity(h);
+        for j in 0..h {
+            let y = scale * (rect.y0 as f32 + j as f32 + 0.5 - cy);
+            rows_c.push(pattern_axis(y, ph));
+            rows_k.push(pattern_axis(y.clamp(lo_y, hi_y), ph));
+            rows_u.push(pattern_axis((y - 1.0).clamp(lo_y, hi_y), ph));
+            rows_d.push(pattern_axis((y + 1.0).clamp(lo_y, hi_y), ph));
+        }
+        Self { cols_c, cols_k, cols_l, cols_r, rows_c, rows_k, rows_u, rows_d, pwidth: pw as usize }
+    }
+
+    #[inline]
+    fn bilinear(pixels: &[[f32; 4]], col: PatternAxis, row: PatternAxis, pw: usize) -> [f32; 4] {
+        let r0 = row.i0 * pw;
+        let r1 = row.i1 * pw;
+        let a = &pixels[r0 + col.i0];
+        let b = &pixels[r0 + col.i1];
+        let c = &pixels[r1 + col.i0];
+        let d = &pixels[r1 + col.i1];
+        let (fx, fy) = (col.f, row.f);
+        let gy = 1.0 - fy;
+        let mut out = [0.0f32; 4];
+        for k in 0..4 {
+            out[k] = (a[k] + (b[k] - a[k]) * fx) * gy + (c[k] + (d[k] - c[k]) * fx) * fy;
+        }
+        out
+    }
+
+    #[inline]
+    fn sample(&self, pixels: &[[f32; 4]], col: usize, row: usize) -> [f32; 4] {
+        self.sample_row(pixels, col, self.row(row))
+    }
+
+    #[inline]
+    fn row(&self, row: usize) -> PatternRow {
+        PatternRow { c: self.rows_c[row], k: self.rows_k[row], u: self.rows_u[row], d: self.rows_d[row] }
+    }
+
+    #[inline]
+    fn sample_row(&self, pixels: &[[f32; 4]], col: usize, r: PatternRow) -> [f32; 4] {
+        let cc = self.cols_c[col];
+        if !cc.valid || !r.c.valid {
+            return [0.0; 4];
+        }
+        let pw = self.pwidth;
+        let center = Self::bilinear(pixels, cc, r.c, pw);
+        if center[3] <= 0.0001 {
+            return center;
+        }
+        let mut sum = [center[0] * center[3] * 4.0, center[1] * center[3] * 4.0, center[2] * center[3] * 4.0];
+        let mut weight = center[3] * 4.0;
+        let ck = self.cols_k[col];
+        let cl = self.cols_l[col];
+        if cl.valid && r.k.valid {
+            let p = Self::bilinear(pixels, cl, r.k, pw);
+            weight += p[3];
+            for i in 0..3 {
+                sum[i] += p[i] * p[3];
+            }
+        }
+        let cr = self.cols_r[col];
+        if cr.valid && r.k.valid {
+            let p = Self::bilinear(pixels, cr, r.k, pw);
+            weight += p[3];
+            for i in 0..3 {
+                sum[i] += p[i] * p[3];
+            }
+        }
+        if r.u.valid && ck.valid {
+            let p = Self::bilinear(pixels, ck, r.u, pw);
+            weight += p[3];
+            for i in 0..3 {
+                sum[i] += p[i] * p[3];
+            }
+        }
+        if r.d.valid && ck.valid {
+            let p = Self::bilinear(pixels, ck, r.d, pw);
+            weight += p[3];
+            for i in 0..3 {
+                sum[i] += p[i] * p[3];
+            }
+        }
+        let w = weight.max(0.0001);
+        [sum[0] / w, sum[1] / w, sum[2] / w, center[3]]
+    }
+}
+
+/// The four row-axis states of one dab row (centre, clamped, tap up, tap down).
+#[derive(Clone, Copy)]
+struct PatternRow {
+    c: PatternAxis,
+    k: PatternAxis,
+    u: PatternAxis,
+    d: PatternAxis,
+}
+
+/// Sample `pattern` for every pixel of a dab (`rect`, centre, scale as the renderer computes it),
+/// scaling coverage by the sampled alpha and filling `colors` with native per-pixel colours.
+/// Returns false when the patch is unusable and the caller should fall back to `sample_pigment`.
+fn fill_pattern_colors(
+    pattern: &ColorPattern,
+    rect: Rect,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    fmt: PixelFormat,
+    scratch: &mut [f32],
+    colors: &mut Vec<f32>,
+) -> bool {
+    let (w, h) = (rect.width() as usize, rect.height() as usize);
+    if pattern.width == 0 || pattern.height == 0 || pattern.pixels.len() != pattern.width as usize * pattern.height as usize {
+        return false;
+    }
+    let plan = PatternDab::new(pattern, rect, cx, cy, scale);
+    let pixels = &pattern.pixels[..];
+    let nc = fmt.mode.color_channels();
+    colors.resize(w * h * nc, 0.0);
+    if w * h >= 8192 {
+        scratch.par_chunks_mut(w).zip(colors.par_chunks_mut(w * nc)).enumerate().for_each(|(row, (cov_row, col_row))| {
+            let mut native = [0.0f32; 8];
+            let pr = plan.row(row);
+            for (col, coverage) in cov_row.iter_mut().enumerate() {
+                if *coverage <= 0.0 {
+                    continue;
+                }
+                let rgba = plan.sample_row(pixels, col, pr);
+                *coverage *= rgba[3];
+                from_rgba_into(&fmt, rgba, &mut native);
+                let o = col * nc;
+                col_row[o..o + nc].copy_from_slice(&native[..nc]);
+            }
+        });
+    } else {
+        let mut native = [0.0f32; 8];
+        for (i, coverage) in scratch.iter_mut().enumerate() {
+            if *coverage <= 0.0 {
+                continue;
+            }
+            let (col, row) = (i % w, i / w);
+            let rgba = plan.sample(pixels, col, row);
+            *coverage *= rgba[3];
+            from_rgba_into(&fmt, rgba, &mut native);
+            let o = i * nc;
+            colors[o..o + nc].copy_from_slice(&native[..nc]);
+        }
+    }
+    true
+}
+
 /// Deposit the dab's colour into `region` over its coverage mask, rows in parallel.
 fn deposit_mask(region: &mut crate::retouch::Region, rect: Rect, cov: &[f32], d: &Dab, fmt: PixelFormat) {
     let n = fmt.channels();
@@ -1946,7 +2154,6 @@ impl StrokeRenderer {
                 self.ctx.brush.wet_edge.as_ref().filter(|w| wet && w.outline == WetOutline::Single && w.color_mode != crate::material::WetColorMode::Normal);
             let pattern = self.ctx.brush.paints_pattern().then_some(self.ctx.brush.sampled_pattern.as_ref()).flatten();
             let col = if let (Some(pattern), Some(f)) = (pattern, self.fmt) {
-                colors.clear();
                 if single.is_some()
                     && let Some(base) = &self.material_base
                 {
@@ -1954,19 +2161,30 @@ impl StrokeRenderer {
                 }
                 let width = rect.width() as usize;
                 let scale = pattern.width.max(pattern.height) as f32 / (2.0 * d.radius).max(1.0);
-                for (i, coverage) in self.scratch.iter_mut().enumerate() {
-                    let mut rgba = pattern.sample_pigment(
-                        scale * (rect.x0 as f32 + (i % width) as f32 + 0.5 - d.center.x as f32),
-                        scale * (rect.y0 as f32 + (i / width) as f32 + 0.5 - d.center.y as f32),
-                    );
-                    *coverage *= rgba[3];
-                    if let Some(w) = single {
-                        let channels = f.channels();
-                        let base = base_pixels.get(i * channels..(i + 1) * channels).map_or([0.0; 4], |p| to_rgba(&f, p));
-                        rgba = w.color(rgba, base, self.depth_scratch[i], d.wet_edge);
+                let filled = single.is_none()
+                    && fill_pattern_colors(pattern, rect, d.center.x as f32, d.center.y as f32, scale, f, &mut self.scratch, &mut colors);
+                if !filled {
+                    colors.clear();
+                    let plan = (pattern.width > 0 && pattern.height > 0 && pattern.pixels.len() == pattern.width as usize * pattern.height as usize)
+                        .then(|| PatternDab::new(pattern, rect, d.center.x as f32, d.center.y as f32, scale));
+                    for (i, coverage) in self.scratch.iter_mut().enumerate() {
+                        let mut rgba = if let Some(plan) = &plan {
+                            plan.sample(&pattern.pixels, i % width, i / width)
+                        } else {
+                            pattern.sample_pigment(
+                                scale * (rect.x0 as f32 + (i % width) as f32 + 0.5 - d.center.x as f32),
+                                scale * (rect.y0 as f32 + (i / width) as f32 + 0.5 - d.center.y as f32),
+                            )
+                        };
+                        *coverage *= rgba[3];
+                        if let Some(w) = single {
+                            let channels = f.channels();
+                            let base = base_pixels.get(i * channels..(i + 1) * channels).map_or([0.0; 4], |p| to_rgba(&f, p));
+                            rgba = w.color(rgba, base, self.depth_scratch[i], d.wet_edge);
+                        }
+                        from_rgba_into(&f, rgba, &mut native);
+                        colors.extend_from_slice(&native[..f.mode.color_channels()]);
                     }
-                    from_rgba_into(&f, rgba, &mut native);
-                    colors.extend_from_slice(&native[..f.mode.color_channels()]);
                 }
                 Some((colors.as_slice(), true))
             } else {
@@ -2087,39 +2305,49 @@ impl StrokeRenderer {
                     base.read_region_into(rect, &mut base_pixels);
                 }
                 let col = if let (Some(ctx), Some(f)) = (secondary, self.fmt) {
-                    colors.clear();
-                    let width = rect.width() as usize;
-                    for (i, coverage) in self.scratch.iter_mut().enumerate() {
-                        let mut rgba = if ctx.brush.paints_pattern() {
-                            if let Some(p) = &ctx.brush.sampled_pattern {
-                                let rgba = p.sample_pigment(
-                                    rect.x0 as f32 + (i % width) as f32 + 0.5 - d.center.x as f32,
-                                    rect.y0 as f32 + (i / width) as f32 + 0.5 - d.center.y as f32,
-                                );
-                                *coverage *= rgba[3];
-                                rgba
+                    let mut filled = false;
+                    if single.is_none()
+                        && ctx.brush.canvas_material.is_none()
+                        && ctx.brush.paints_pattern()
+                        && let Some(p) = &ctx.brush.sampled_pattern
+                    {
+                        filled = fill_pattern_colors(p, rect, d.center.x as f32, d.center.y as f32, 1.0, f, &mut self.scratch, &mut colors);
+                    }
+                    if !filled {
+                        colors.clear();
+                        let width = rect.width() as usize;
+                        for (i, coverage) in self.scratch.iter_mut().enumerate() {
+                            let mut rgba = if ctx.brush.paints_pattern() {
+                                if let Some(p) = &ctx.brush.sampled_pattern {
+                                    let rgba = p.sample_pigment(
+                                        rect.x0 as f32 + (i % width) as f32 + 0.5 - d.center.x as f32,
+                                        rect.y0 as f32 + (i / width) as f32 + 0.5 - d.center.y as f32,
+                                    );
+                                    *coverage *= rgba[3];
+                                    rgba
+                                } else {
+                                    d.color
+                                }
                             } else {
                                 d.color
+                            };
+                            if let Some(material) = &ctx.brush.canvas_material {
+                                let rgb = material.pigment_response(
+                                    [rgba[0], rgba[1], rgba[2]],
+                                    [rect.x0 as f32 + (i % width) as f32 + 0.5, rect.y0 as f32 + (i / width) as f32 + 0.5],
+                                    ctx.brush.opacity,
+                                    d.alpha,
+                                );
+                                rgba[..3].copy_from_slice(&rgb);
                             }
-                        } else {
-                            d.color
-                        };
-                        if let Some(material) = &ctx.brush.canvas_material {
-                            let rgb = material.pigment_response(
-                                [rgba[0], rgba[1], rgba[2]],
-                                [rect.x0 as f32 + (i % width) as f32 + 0.5, rect.y0 as f32 + (i / width) as f32 + 0.5],
-                                ctx.brush.opacity,
-                                d.alpha,
-                            );
-                            rgba[..3].copy_from_slice(&rgb);
+                            if let Some(ws) = single {
+                                let n = f.channels();
+                                let base = base_pixels.get(i * n..(i + 1) * n).map_or([0.0; 4], |p| to_rgba(&f, p));
+                                rgba = ws.color(rgba, base, self.depth_scratch[i], d.wet_edge);
+                            }
+                            from_rgba_into(&f, rgba, &mut native);
+                            colors.extend_from_slice(&native[..f.mode.color_channels()]);
                         }
-                        if let Some(ws) = single {
-                            let n = f.channels();
-                            let base = base_pixels.get(i * n..(i + 1) * n).map_or([0.0; 4], |p| to_rgba(&f, p));
-                            rgba = ws.color(rgba, base, self.depth_scratch[i], d.wet_edge);
-                        }
-                        from_rgba_into(&f, rgba, &mut native);
-                        colors.extend_from_slice(&native[..f.mode.color_channels()]);
                     }
                     Some((colors.as_slice(), true))
                 } else {
@@ -2685,9 +2913,8 @@ impl StrokeRenderer {
             let sel = selection.map(|s| (s.channels(), s.read_region(tr)));
             let w = tr.width() as usize;
             let row_len = w * n;
-            // The per-pixel body is independent for every pixel except `src`, which per-dab colour
-            // carries from one pixel to the next. Keep that case sequential; every other stroke can
-            // split the tile into rows.
+            // The per-pixel body is independent for every pixel: per-dab colour goes into a
+            // local `pixel_src`, so every stroke can split the tile into rows.
             let process_row = |row: usize, px_row: &mut [f32]| {
                 let y = tr.y0 + row as i32;
                 let mut ps = TileSampler::new(&self.cov);
@@ -2810,7 +3037,9 @@ impl StrokeRenderer {
                     }
                 }
             };
-            if !pigment_active && !self.per_dab_color && tr.height() as usize > 1 {
+            // Per-dab colour is read per pixel (`pixel_src`), so every pixel is independent and
+            // the tile's rows can run in parallel like any other stroke.
+            if !pigment_active && tr.height() as usize > 1 {
                 region.par_chunks_mut(row_len).enumerate().for_each(|(row, px_row)| process_row(row, px_row));
             } else {
                 for (row, px_row) in region.chunks_mut(row_len).enumerate() {
@@ -3210,6 +3439,60 @@ mod material_regression {
                 let want = expected[ch] + [0.8, 0.7, 0.6][ch] * (1.0 - coverage);
                 assert!((actual[ch] - want).abs() < 1e-6, "{style:?} composite channel {ch}");
             }
+        }
+    }
+
+    /// The tabulated per-dab pattern sampler and the tiled fill must reproduce
+    /// `ColorPattern::sample_pigment` and the original per-pixel colour loop bit for bit.
+    #[test]
+    fn pattern_dab_fast_sampler_matches_sample_pigment_bit_for_bit() {
+        let (pw, ph) = (13u32, 9u32);
+        let mut pixels = Vec::new();
+        let mut seed = 7u32;
+        for i in 0..(pw * ph) as usize {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            let r = ((seed >> 8) & 255) as f32 / 255.0;
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            let a = if i % 7 == 0 { 0.0 } else { ((seed >> 8) & 255) as f32 / 255.0 };
+            pixels.push([r, 1.0 - r, (r * 0.5 + 0.25).clamp(0.0, 1.0), a]);
+        }
+        let pattern = ColorPattern { width: pw, height: ph, pixels: pixels.into() };
+        for &(radius, cx, cy, rect) in &[
+            (24.0f32, 60.37f32, 40.91f32, Rect::new(30, 10, 90, 70)),
+            (5.0f32, 50.0f32, 50.0f32, Rect::new(38, 38, 62, 62)),
+            (3.0f32, 61.5f32, 47.25f32, Rect::new(52, 38, 72, 58)),
+            (40.0f32, 60.93f32, 50.21f32, Rect::new(0, 0, 120, 100)),
+        ] {
+            let scale = pw.max(ph) as f32 / (2.0 * radius).max(1.0);
+            let plan = PatternDab::new(&pattern, rect, cx, cy, scale);
+            for j in 0..rect.height() as usize {
+                for i in 0..rect.width() as usize {
+                    let x = scale * (rect.x0 as f32 + i as f32 + 0.5 - cx);
+                    let y = scale * (rect.y0 as f32 + j as f32 + 0.5 - cy);
+                    assert_eq!(plan.sample(&pattern.pixels, i, j), pattern.sample_pigment(x, y), "radius {radius} pixel {i},{j}");
+                }
+            }
+            // The tiled fill (parallel for big rects) against the original per-pixel loop.
+            let fmt = PixelFormat::new(ColorMode::Rgb, SampleType::U8, true);
+            let (w, h) = (rect.width() as usize, rect.height() as usize);
+            let mut coverage: Vec<f32> = (0..w * h).map(|i| 0.05 + 0.95 * ((i * 37 % 101) as f32 / 100.0)).collect();
+            let base = coverage.clone();
+            let mut colors = Vec::new();
+            assert!(fill_pattern_colors(&pattern, rect, cx, cy, scale, fmt, &mut coverage, &mut colors));
+            let mut reference_coverage = base;
+            let mut reference_colors = Vec::new();
+            let mut native = [0.0f32; 8];
+            for (k, cov) in reference_coverage.iter_mut().enumerate() {
+                let rgba = pattern.sample_pigment(
+                    scale * (rect.x0 as f32 + (k % w) as f32 + 0.5 - cx),
+                    scale * (rect.y0 as f32 + (k / w) as f32 + 0.5 - cy),
+                );
+                *cov *= rgba[3];
+                from_rgba_into(&fmt, rgba, &mut native);
+                reference_colors.extend_from_slice(&native[..fmt.mode.color_channels()]);
+            }
+            assert_eq!(coverage, reference_coverage, "radius {radius} coverage");
+            assert_eq!(colors, reference_colors, "radius {radius} colours");
         }
     }
 }

@@ -53,9 +53,48 @@ fn run(fmt: PixelFormat, label: &str, brush: &BrushSettings) {
 }
 
 fn main() {
-    if std::env::args().any(|v| v == "--mixblur") {
+    if std::env::args().any(|v| v == "--pattern" || v == "--blurstroke") {
+        let n = 256u32;
+        let mut pixels = Vec::with_capacity((n * n) as usize);
+        for y in 0..n {
+            for x in 0..n {
+                let cell = ((x / 6) + (y / 6)) % 2;
+                let v = if cell == 0 { 0.18 } else { 0.72 };
+                let grain = ((x * 7 + y * 13) % 5) as f32 / 40.0;
+                pixels.push([v + grain, (v * 0.55 + 0.2) + grain, 1.0 - v, 1.0]);
+            }
+        }
+        let base = BrushSettings { size: 320.0, hardness: 0.5, flow: 0.35, spacing: 0.25, pressure_size: false, ..Default::default() };
+        if std::env::args().any(|v| v == "--pattern") {
+            run(PixelFormat::RGBA8, "RGBA8 solid 320px", &base);
+            run(
+                PixelFormat::RGBA8,
+                "RGBA8 pattern 320px",
+                &BrushSettings {
+                    pattern_enabled: true,
+                    sampled_pattern: Some(photocraft_paint::brush::ColorPattern { width: n, height: n, pixels: pixels.into() }),
+                    ..base.clone()
+                },
+            );
+        } else {
+            use photocraft_paint::transport::{BrushMixSettings, MixAlgorithm};
+            for algorithm in [MixAlgorithm::V1, MixAlgorithm::V2, MixAlgorithm::V3] {
+                run(
+                    PixelFormat::RGBA8,
+                    &format!("RGBA8 mixblur {algorithm:?} 320px"),
+                    &BrushSettings {
+                        mix_settings: BrushMixSettings { enabled: true, strength: 0.0, blur_strength: 1.0, algorithm, ..Default::default() },
+                        ..base.clone()
+                    },
+                );
+            }
+        }
+        return;
+    }
+    if std::env::args().any(|v| v == "--mixblur" || v == "--mixblur2") {
         use photocraft_paint::retouch::{footprint, Region};
         use photocraft_paint::transport::{BrushMixSettings, MixAlgorithm, Transport};
+        let big = std::env::args().any(|v| v == "--mixblur2");
         for algorithm in [MixAlgorithm::V1, MixAlgorithm::V2, MixAlgorithm::V3] {
             let brush = BrushSettings {
                 size: 320.0,
@@ -69,7 +108,7 @@ fn main() {
             dab.mix_strength = 0.0;
             dab.blur_strength = 1.0;
             let fp = footprint(&dab, 0, 0.5);
-            let mut work = Region::new(Rect::new(-16, -16, 336, 336), 4);
+            let mut work = Region::new(if big { fp.rect.inflate(160) } else { Rect::new(-16, -16, 336, 336) }, 4);
             for (i, v) in work.data.iter_mut().enumerate() {
                 *v = ((i * 37 % 251) as f32) / 251.0;
             }
@@ -79,7 +118,7 @@ fn main() {
             for _ in 0..n {
                 transport.dab(&mut work, &fp);
             }
-            println!("{algorithm:?} blur 320px {:.2} ms/dab", start.elapsed().as_secs_f64() * 1000.0 / n as f64);
+            println!("{algorithm:?} blur{} 320px {:.2} ms/dab", if big { "2" } else { "" }, start.elapsed().as_secs_f64() * 1000.0 / n as f64);
         }
         return;
     }
