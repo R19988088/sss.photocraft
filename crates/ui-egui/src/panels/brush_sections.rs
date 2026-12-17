@@ -81,65 +81,41 @@ fn centered_row(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) 
     add(&mut child);
 }
 
-/// Share of the controls column a row's field group takes: the reference screen's single bar
-/// spans from 54 % of the column to its right edge, and every row keeps that width so the fields
-/// look alike whether a row has one, two or three of them.
-const FIELD_GROUP: f32 = 0.46;
+/// Label share of the controls column and its three-field grid. The field cells share one width
+/// and the ui's normal gap; rows with fewer fields fill the right-hand cells, so every row ends
+/// on the panel's right margin and Min / Max / Jitter line up across all parameters.
+fn field_grid(ui: &egui::Ui, column: f32) -> (f32, f32) {
+    let gap = ui.spacing().item_spacing.x;
+    let label_width = column * 0.31;
+    let width = ((column - label_width - gap * 3.0) / 3.0).max(24.0);
+    (label_width, width)
+}
 
-/// Shared columns keep every parameter's minimum, maximum and jitter aligned, and every row's fields
-/// end on the panel's right margin whatever their number (a row with one field used to leave the
-/// last two columns empty, so its box floated away from the edge).
 fn numeric_fields(ui: &mut egui::Ui, label: &str, fields: [(Option<&mut f32>, std::ops::RangeInclusive<f32>, &str); 3]) -> bool {
     let mut changed = false;
     ui.push_id(label, |ui| {
         ui.horizontal(|ui| {
             let gap = ui.spacing().item_spacing.x;
             let column = ui.available_width();
-            let label_width = column * 0.31;
-            let width = ((column - label_width - gap * 3.0 - 12.0) / 3.0).max(36.0);
+            let (label_width, width) = field_grid(ui, column);
             let present = fields.iter().filter(|f| f.0.is_some()).count();
-            // The three-field rows already end flush; the others put their fields in a group that
-            // is laid out against the column's right edge with the reference bar's width.
-            let group = (column * FIELD_GROUP).max(width + gap * (present.saturating_sub(1)) as f32);
-            let cell = if present > 1 { ((group - gap * (present - 1) as f32) / present as f32).max(28.0) } else { group };
             parameter_label(ui, label, label_width);
-            if present >= 3 {
-                for (index, (field, range, suffix)) in fields.into_iter().enumerate() {
-                    if index == 2 {
-                        ui.add_space(12.0);
-                    }
-                    ui.push_id(index, |ui| {
-                        if let Some(field) = field {
-                            let hint = [tl!("Minimum"), tl!("Maximum"), tl!("Jitter")].get(index).copied().unwrap_or("");
-                            changed |= widgets::value_field_integer_named(ui, &format!("{label} {hint}"), field, range, suffix, width)
-                                .on_hover_text(hint)
-                                .changed();
-                        } else {
-                            ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
-                        }
-                    });
-                }
-            } else {
-                let rest = (column - label_width - gap).max(0.0);
-                let (slot, _) = ui.allocate_exact_size(vec2(rest, 24.0), Sense::hover());
-                let fields_rect = egui::Rect::from_min_size(
-                    egui::pos2(slot.right() - group, slot.top()),
-                    vec2(group, slot.height()),
-                );
-                let mut fields_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(fields_rect)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                );
-                for (index, (field, range, suffix)) in fields.into_iter().enumerate() {
-                    let Some(field) = field else { continue };
-                    fields_ui.push_id(index, |ui| {
-                        let hint = [tl!("Minimum"), tl!("Maximum"), tl!("Jitter")].get(index).copied().unwrap_or("");
-                        changed |= widgets::value_field_integer_named(ui, &format!("{label} {hint}"), field, range, suffix, cell)
-                            .on_hover_text(hint)
-                            .changed();
-                    });
-                }
+            if present == 0 {
+                return;
+            }
+            // One value spans the two right-hand cells; two values sit in the last two cells.
+            if present < 3 {
+                ui.add_space(width + gap);
+            }
+            let cell = if present == 1 { width * 2.0 + gap } else { width };
+            for (index, (field, range, suffix)) in fields.into_iter().enumerate() {
+                let Some(field) = field else { continue };
+                ui.push_id(index, |ui| {
+                    let hint = [tl!("Minimum"), tl!("Maximum"), tl!("Jitter")].get(index).copied().unwrap_or("");
+                    changed |= widgets::value_field_integer_named(ui, &format!("{label} {hint}"), field, range, suffix, cell)
+                        .on_hover_text(hint)
+                        .changed();
+                });
             }
         });
     });
@@ -283,9 +259,8 @@ fn parameter(
     // Size uses pixels for the maximum and percent for the dynamic floor.
     ui.push_id(id, |ui| {
         ui.horizontal(|ui| {
-            let gap = ui.spacing().item_spacing.x;
-            let label_width = ui.available_width() * 0.31;
-            let width = ((ui.available_width() - label_width - gap * 3.0 - 12.0) / 3.0).max(36.0);
+            let column = ui.available_width();
+            let (label_width, width) = field_grid(ui, column);
             parameter_label(ui, label, label_width);
             if ui
                 .add_enabled_ui(dynamics_enabled && (d.control != Control::Off || d.jitter > 0.0 || id == "brush-flow-ctl" || id == "brush-depth-ctl"), |ui| {
@@ -316,7 +291,6 @@ fn parameter(
             {
                 *value = maximum / scale;
             }
-            ui.add_space(12.0);
             if ui
                 .add_enabled_ui(dynamics_enabled, |ui| {
                     widgets::value_field_integer_named(
