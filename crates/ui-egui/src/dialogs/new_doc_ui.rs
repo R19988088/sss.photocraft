@@ -307,11 +307,83 @@ fn card_title(painter: &egui::Painter, title: &str, width: f32, color: egui::Col
     painter.layout_job(job)
 }
 
-/// Paint a page thumbnail with the preset's aspect ratio.
-fn page_icon(ui: &egui::Ui, r: Rect, w: u32, h: u32, t: &Tokens) {
+/// C3's `NewCanvasRatioPreview` spring: `.spring(response: 0.34, dampingFraction: 0.82)`.
+const FLIP_RESPONSE: f32 = 0.34;
+const FLIP_DAMPING: f32 = 0.82;
+
+/// A preset card's page shape turning between portrait and landscape.
+#[derive(Clone, Copy, Default)]
+struct FlipSpring {
+    /// Rotation in radians from the preset's listed orientation.
+    angle: f32,
+    vel: f32,
+    epoch: u64,
+}
+
+/// Per-dialog spring state for the cards that turn with the Orientation buttons.
+#[derive(Clone, Default)]
+struct FlipMemory {
+    orientation: String,
+    epoch: u64,
+    cards: std::collections::BTreeMap<&'static str, FlipSpring>,
+}
+
+/// Advance a built-in preset's page shape toward the orientation picked in `f` and return the
+/// angle (radians) it is drawn at. Picking Portrait/Landscape turns the shapes 90° with C3's
+/// spring (`NewCanvasRatioPreview`) instead of snapping them; the Clipboard and square presets
+/// look the same either way and stay still.
+fn page_flip_angle(ui: &egui::Ui, mem: &mut FlipMemory, flipped: bool, p: &Preset, f: &Map<String, Value>) -> f32 {
+    if p.0 == CLIPBOARD || p.1 == p.2 {
+        return 0.0;
+    }
+    let turned = oriented(p, f);
+    let target = if (turned.1, turned.2) != (p.1, p.2) { std::f32::consts::FRAC_PI_2 } else { 0.0 };
+    let epoch = mem.epoch;
+    let entry = mem.cards.entry(p.0).or_insert(FlipSpring { angle: target, vel: 0.0, epoch });
+    if entry.epoch != epoch {
+        if !flipped {
+            // The card wasn't on screen when the orientation changed: it just appears turned.
+            *entry = FlipSpring { angle: target, vel: 0.0, epoch };
+            return target;
+        }
+        entry.epoch = epoch;
+    }
+    let dt = ui.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.05);
+    let omega = std::f32::consts::TAU / FLIP_RESPONSE;
+    let (stiffness, damping) = (omega * omega, 2.0 * FLIP_DAMPING * omega);
+    let mut remaining = dt;
+    while remaining > 0.0 {
+        let step = remaining.min(1.0 / 240.0);
+        let accel = -stiffness * (entry.angle - target) - damping * entry.vel;
+        entry.vel += accel * step;
+        entry.angle += entry.vel * step;
+        remaining -= step;
+    }
+    if (entry.angle - target).abs() < 0.002 && entry.vel.abs() < 0.05 {
+        *entry = FlipSpring { angle: target, vel: 0.0, epoch };
+    } else {
+        ui.ctx().request_repaint();
+    }
+    entry.angle
+}
+
+/// Paint a page thumbnail with the preset's aspect ratio, turned `angle` radians about its centre.
+fn page_icon(ui: &egui::Ui, r: Rect, w: u32, h: u32, angle: f32, t: &Tokens) {
     let s = 30.0 / (w.max(h) as f32);
-    let page = Rect::from_center_size(r.center(), vec2(w as f32 * s, h as f32 * s));
-    ui.painter().rect_stroke(page, 1.0, Stroke::new(1.2, t.text_dim), StrokeKind::Inside);
+    let half = vec2(w as f32 * s * 0.5, h as f32 * s * 0.5);
+    let stroke = Stroke::new(1.2, t.text_dim);
+    if angle.abs() < 1e-4 {
+        let page = Rect::from_center_size(r.center(), half * 2.0);
+        ui.painter().rect_stroke(page, 1.0, stroke, StrokeKind::Inside);
+        return;
+    }
+    let (sin, cos) = angle.sin_cos();
+    let c = r.center();
+    let corner = |sx: f32, sy: f32| {
+        let (x, y) = (sx * half.x, sy * half.y);
+        pos2(c.x + x * cos - y * sin, c.y + x * sin + y * cos)
+    };
+    ui.painter().add(egui::Shape::closed_line(vec![corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)], stroke));
 }
 
 /// The Background Contents menu's entry for a colour of the user's own ([`body`]).
@@ -463,14 +535,14 @@ fn recent_cards(
     cards
 }
 
-fn saved_presets(app: &mut crate::PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Value>) -> bool {
+fn saved_presets(app: &mut crate::PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Value>, max_height: f32) -> bool {
     let presets = app.session.presets.documents.clone();
     if presets.is_empty() {
         ui.label(tl!("No saved presets yet."));
         return false;
     }
     let mut create = false;
-    egui::ScrollArea::vertical().id_salt("saved-document-presets").max_height(320.0).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("saved-document-presets").max_height(max_height).auto_shrink([false, false]).show(ui, |ui| {
         for preset in &presets {
             ui.push_id(&preset.name, |ui| {
                 ui.horizontal(|ui| {
@@ -573,91 +645,28 @@ pub fn body(app: &mut crate::PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<Strin
         Some(c) if c.0 != CATEGORIES[0].0 => c.1.iter().copied().map(Card::Builtin).collect(),
         _ => recent_cards(f, &app.session.presets.recent_documents, &app.session.presets.documents, &units),
     };
-    let presets: Vec<Card> = presets
-        .into_iter()
-        .map(|c| match c {
-            Card::Builtin(p) => Card::Builtin(oriented(&p, f)),
-            recent => recent,
-        })
-        .collect();
     let chosen = get_s(f, "__preset", "");
-    ui.horizontal_top(|ui| {
-        // Left: preset grid.
-        ui.vertical(|ui| {
-            ui.set_width(520.0);
-            if cat == "Saved" {
-                create |= saved_presets(app, ui, f);
-                return;
-            }
-            let card = vec2(164.0, 112.0);
-            // Up to 20 recent documents: scroll past three rows rather than grow the dialog.
-            egui::ScrollArea::vertical().id_salt("new-document-presets").max_height(3.0 * (card.y + 8.0)).show(ui, |ui| {
-                for row in presets.chunks(3) {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        for c in row {
-                            let (r, resp) = ui.allocate_exact_size(card, Sense::click());
-                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            let (w, h, _) = c.size(&units);
-                            let on = match c {
-                                Card::Builtin(p) => chosen == p.0,
-                                Card::Recent(settings) => holds(f, settings),
-                                Card::Saved(preset) => get_s(f, "__savedPreset", "") == preset.name,
-                            };
-                            ui.painter().rect_filled(
-                                r,
-                                t.radius,
-                                if on {
-                                    t.row_selected
-                                } else if resp.hovered() {
-                                    t.hover
-                                } else {
-                                    t.field
-                                },
-                            );
-                            if on {
-                                ui.painter().rect_stroke(r, t.radius, Stroke::new(1.5, t.accent), StrokeKind::Inside);
-                            }
-                            page_icon(ui, Rect::from_center_size(pos2(r.center().x, r.top() + 34.0), vec2(40.0, 40.0)), w, h, &t);
-                            let title = card_title(ui.painter(), tl!(c.title()), card.x - 12.0, t.text);
-                            let elided = title.elided;
-                            ui.painter().galley(pos2(r.center().x, r.top() + 70.0 - title.size().y / 2.0), title, t.text);
-                            let size = c.size_line(&units, f);
-                            ui.painter().text(pos2(r.center().x, r.top() + 97.0), Align2::CENTER_CENTER, &size, egui::FontId::proportional(10.5), t.text_faint);
-                            let resp = match c {
-                                // A recent or saved document's tooltip names everything it restores.
-                                Card::Recent(s) => {
-                                    let background = background_name(&s.background);
-                                    resp.on_hover_text(format!("{} · {size} · {}/{} · {background}", tl!(c.title()), s.mode.to_uppercase(), s.depth))
-                                }
-                                Card::Saved(preset) => {
-                                    let s = &preset.settings;
-                                    let background = background_name(&s.background);
-                                    resp.on_hover_text(format!("{} · {size} · {}/{} · {background}", preset.name, s.mode.to_uppercase(), s.depth))
-                                }
-                                Card::Builtin(_) if elided => resp.on_hover_text(tl!(c.title())),
-                                Card::Builtin(_) => resp,
-                            };
-                            if resp.clicked() {
-                                match c {
-                                    Card::Builtin(p) => apply_preset(f, p, &units),
-                                    Card::Recent(settings) => apply_settings(f, settings),
-                                    Card::Saved(preset) => apply_saved_preset(f, preset),
-                                }
-                                // Touch-tolerant double-tap (finger jitter > egui's 6 px); see `widgets::second_click`.
-                                create |= widgets::second_click(ui, &resp);
-                            }
-                        }
-                    });
-                    ui.add_space(8.0);
-                }
-            });
-        });
-        ui.add_space(10.0);
-        // Right: Preset Details.
-        ui.vertical(|ui| {
-            ui.set_width(260.0);
-            ui.label(RichText::new(tl!("PRESET DETAILS")).size(11.0).color(t.text_faint));
+    // Orientation flips: the page shapes swing 90° with C3's spring (see `page_flip_angle`).
+    let flip_id = ui.make_persistent_id("nd-page-flip");
+    let fresh = !f.contains_key("__focused");
+    let mut flip = if fresh { FlipMemory::default() } else { ui.data_mut(|d| d.get_temp::<FlipMemory>(flip_id)).unwrap_or_default() };
+    let origin = ui.cursor().min;
+    let card = vec2(164.0, 112.0);
+    const LEFT_W: f32 = 520.0;
+    const GAP: f32 = 18.0;
+    const RIGHT_W: f32 = 260.0;
+    // Right: Preset Details. Laid out first so its height gives the preset grid beside it its
+    // full height: the scroll area reaches the bottom of the dialog, with no dead strip below it.
+    let mut right = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("nd-details")
+            .max_rect(Rect::from_min_size(pos2(origin.x + LEFT_W + GAP, origin.y), vec2(RIGHT_W, 10_000.0)))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    right.set_width(RIGHT_W);
+    let panel_h = {
+        let ui = &mut right;
+        ui.label(RichText::new(tl!("PRESET DETAILS")).size(11.0).color(t.text_faint));
             ui.add_space(4.0);
             // Keep the canonical English default in state; only the TextEdit shows a translation.
             let raw = get_s(f, "name", "Untitled-1");
@@ -852,8 +861,107 @@ pub fn body(app: &mut crate::PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<Strin
                 crate::color_picker_ui::request_field(f, "background", &crate::color_picker_ui::title_for(tl!("Background Contents")));
             }
             save_preset(app, ui, f);
-        });
-    });
+        ui.min_rect().height()
+    };
+    let orientation = get_s(f, "__orientation", "");
+    let flipped = flip.orientation != orientation;
+    if flipped {
+        flip.orientation = orientation;
+        flip.epoch += 1;
+    }
+    // Left: preset grid, as tall as Preset Details.
+    let mut left = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("nd-presets")
+            .max_rect(Rect::from_min_size(origin, vec2(LEFT_W, panel_h)))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    left.set_width(LEFT_W);
+    {
+        let ui = &mut left;
+        if cat == "Saved" {
+            create |= saved_presets(app, ui, f, panel_h);
+        } else {
+            // The grid's viewport fills the height of Preset Details: up to 20 recent documents
+            // scroll within the whole column, and every part of it takes the wheel.
+            egui::ScrollArea::vertical()
+                .id_salt("new-document-presets")
+                .max_height(panel_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for row in presets.chunks(3) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            for c in row {
+                                let shown = match c {
+                                    Card::Builtin(p) => Card::Builtin(oriented(p, f)),
+                                    Card::Recent(s) => Card::Recent(s.clone()),
+                                    Card::Saved(p) => Card::Saved(p.clone()),
+                                };
+                                let (r, resp) = ui.allocate_exact_size(card, Sense::click());
+                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let (w, h, _) = shown.size(&units);
+                                let (icon_w, icon_h, angle) = match c {
+                                    Card::Builtin(p) => (p.1, p.2, page_flip_angle(ui, &mut flip, flipped, p, f)),
+                                    _ => (w, h, 0.0),
+                                };
+                                let on = match c {
+                                    Card::Builtin(p) => chosen == p.0,
+                                    Card::Recent(settings) => holds(f, settings),
+                                    Card::Saved(preset) => get_s(f, "__savedPreset", "") == preset.name,
+                                };
+                                ui.painter().rect_filled(
+                                    r,
+                                    t.radius,
+                                    if on {
+                                        t.row_selected
+                                    } else if resp.hovered() {
+                                        t.hover
+                                    } else {
+                                        t.field
+                                    },
+                                );
+                                if on {
+                                    ui.painter().rect_stroke(r, t.radius, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+                                }
+                                page_icon(ui, Rect::from_center_size(pos2(r.center().x, r.top() + 34.0), vec2(40.0, 40.0)), icon_w, icon_h, angle, &t);
+                                let title = card_title(ui.painter(), tl!(c.title()), card.x - 12.0, t.text);
+                                let elided = title.elided;
+                                ui.painter().galley(pos2(r.center().x, r.top() + 70.0 - title.size().y / 2.0), title, t.text);
+                                let size = shown.size_line(&units, f);
+                                ui.painter().text(pos2(r.center().x, r.top() + 97.0), Align2::CENTER_CENTER, &size, egui::FontId::proportional(10.5), t.text_faint);
+                                let resp = match c {
+                                    // A recent or saved document's tooltip names everything it restores.
+                                    Card::Recent(s) => {
+                                        let background = background_name(&s.background);
+                                        resp.on_hover_text(format!("{} · {size} · {}/{} · {background}", tl!(c.title()), s.mode.to_uppercase(), s.depth))
+                                    }
+                                    Card::Saved(preset) => {
+                                        let s = &preset.settings;
+                                        let background = background_name(&s.background);
+                                        resp.on_hover_text(format!("{} · {size} · {}/{} · {background}", preset.name, s.mode.to_uppercase(), s.depth))
+                                    }
+                                    Card::Builtin(_) if elided => resp.on_hover_text(tl!(c.title())),
+                                    Card::Builtin(_) => resp,
+                                };
+                                if resp.clicked() {
+                                    match &shown {
+                                        Card::Builtin(p) => apply_preset(f, p, &units),
+                                        Card::Recent(settings) => apply_settings(f, settings),
+                                        Card::Saved(preset) => apply_saved_preset(f, preset),
+                                    }
+                                    // Touch-tolerant double-tap (finger jitter > egui's 6 px); see `widgets::second_click`.
+                                    create |= widgets::second_click(ui, &resp);
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                });
+        }
+    }
+    ui.advance_cursor_after_rect(Rect::from_min_size(origin, vec2(LEFT_W + GAP + RIGHT_W, panel_h)));
+    ui.data_mut(|d| d.insert_temp(flip_id, flip));
     create
 }
 
