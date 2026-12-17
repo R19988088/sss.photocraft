@@ -6,6 +6,12 @@ use serde::{Deserialize, Serialize};
 use crate::brush::{BrushSettings, Dynamic};
 use crate::retouch::{Footprint, Region, Smudge};
 
+/// Scale from the panel's 0..1 mixing strength (shown as 0..100 %) to [`crate::Dab::mix_strength`].
+/// The slider stays 0..100 % but its top is 10× the old reference unit, so a semi-transparent dab
+/// (low flow, soft edge) can still reach full mixing strength: the per-dab coverage products are
+/// clamped to 1 where they lay colour down.
+pub const MIX_STRENGTH_SCALE: f32 = 10.0;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MixAlgorithm {
@@ -97,7 +103,7 @@ impl Transport {
         Self {
             settings: brush.mix_settings.clone(),
             alpha,
-            legacy: Smudge::new(brush.mix_settings.strength, None, brush.size).with_alpha(alpha),
+            legacy: Smudge::new(1.0, None, brush.size).with_alpha(alpha),
             previous: None,
             carrier: None,
             carrier_radius: 0.0,
@@ -313,12 +319,13 @@ impl Transport {
         let spatial_step = self.previous.map_or(0.0, |p| (center.x - p.x).hypot(center.y - p.y) as f32 / (radius * 2.0).max(1.0));
         let stretch = fp.dab.mix_length.clamp(0.0, 1.0);
         let retention = sai_stretch_retention(stretch, self.settings.quality, spatial_step);
-        let dynamic = if self.settings.strength > 0.0001 { fp.dab.mix_strength / self.settings.strength } else { 0.0 };
-        let strength = self.settings.strength;
+        // The pressure curve is the strength itself: its fraction of the full scale drives both
+        // how much carrier colour is laid down (pass 2) and how much fresh canvas it picks up.
+        let strength = (fp.dab.mix_strength / MIX_STRENGTH_SCALE).clamp(0.0, 1.0);
         let water = self.settings.water;
         // These depend only on the stroke settings, not on the pixel.
-        let effective_strength = (((1.0 - strength).powi(2) * dynamic).clamp(0.0, 1.0)) * (1.0 - retention);
-        let effective_water = (((1.0 - water).powi(2) * dynamic).clamp(0.0, 1.0)) * (1.0 - retention);
+        let effective_strength = ((1.0 - strength).powi(2) * (1.0 - retention)).clamp(0.0, 1.0);
+        let effective_water = (((1.0 - water).powi(2) * strength).clamp(0.0, 1.0)) * (1.0 - retention);
         let side_f = f64::from(side);
         let half = side_f * 0.5;
         // ---- Pass 1: rebuild the carrier from the surface under the dab. ----
@@ -1377,29 +1384,32 @@ fn over_carried(destination: &mut [f32], carried: &[f32], alpha: Option<usize>, 
     }
 }
 
-/// The normalized reference bell a mixing section starts from; mouse strokes use the flat strength.
-pub fn pressure_value(curve: Option<&crate::pigment_material::SignedCurve>, strength: f32, pressure: f32, is_pen: bool) -> f32 {
-    let strength = strength.clamp(0.0, 1.0);
-    // A mouse has no pressure: it always reads as the section's own percentage, whether a
-    // pressure curve is stored or not (a bell curve at pressure 1 would switch mixing off).
+/// Strength fraction (0..1) of the mixing lane from the pressure curve. The curve's own Y value
+/// is the strength, directly: there is no numeric strength field any more.
+/// - Pen with the curve ticked: the curve value at the pen pressure.
+/// - Unticked curve (or none): flat full strength, so switching pressure control off does not
+///   switch mixing off.
+/// - Mouse (no pressure): flat full strength.
+/// - No curve stored yet: the reference bell.
+pub fn mix_pressure_value(curve: Option<&crate::pigment_material::SignedCurve>, pressure: f32, is_pen: bool) -> f32 {
     if !is_pen {
-        return strength;
+        return 1.0;
     }
-    // The tick on the curve panel means "let pressure drive this". Unticked, the section keeps its
-    // flat strength: a disabled curve must not switch the whole effect off.
-    if let Some(c) = curve {
-        if !c.enabled {
-            return strength;
-        }
-        let shape = c.value(pressure).clamp(0.0, 1.0);
-        // Curves saved before the normalized model carry their strength in their height; keep
-        // their old absolute reading until the panel converts them.
-        return if c.absolute { shape } else { (strength * shape).clamp(0.0, 1.0) };
+    match curve {
+        Some(c) if c.enabled => c.value(pressure).clamp(0.0, 1.0),
+        Some(_) => 1.0,
+        None => crate::pigment_material::SignedCurve::bell().value(pressure).clamp(0.0, 1.0),
     }
-    // The reference bell at 100 % height, scaled by the section's own strength: its middle reaches
-    // the configured maximum and the top of the graph always means 100 % of that maximum.
-    let bell = crate::pigment_material::SignedCurve::bell();
-    (strength * bell.value(pressure).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+}
+
+/// Strength fraction (0..1) of the blur in the mixing section, directly from its pressure curve.
+/// The curve's tick is also the blur switch: unticked (or no curve yet) means no blur, ticked
+/// uses the curve value for pens and flat full strength for a mouse.
+pub fn blur_pressure_value(curve: Option<&crate::pigment_material::SignedCurve>, pressure: f32, is_pen: bool) -> f32 {
+    match curve {
+        Some(c) if c.enabled => if is_pen { c.value(pressure).clamp(0.0, 1.0) } else { 1.0 },
+        _ => 0.0,
+    }
 }
 
 #[cfg(test)]
@@ -1466,36 +1476,75 @@ mod tests {
     }
 
     #[test]
-    fn pressure_curves_are_normalized_multipliers_of_strength() {
-        assert!((pressure_value(None, 0.7, 1., false) - 0.7).abs() < 1e-6);
+    fn high_mix_strength_lets_semi_transparent_dabs_mix_further_without_overshooting() {
+        // The panel's 100 % drives `Dab::mix_strength` to 10× the legacy unit, so a low-flow dab
+        // (small coverage) can still reach full mixing.
+        for algorithm in [MixAlgorithm::V1, MixAlgorithm::V2, MixAlgorithm::V3] {
+            let settings = BrushMixSettings { enabled: true, strength: 1.0, algorithm, ..Default::default() };
+            let b = BrushSettings { mix_settings: settings, ..Default::default() };
+            let run = |strength: f32| {
+                let mut work = Region::new(Rect::new(2, 0, 14, 5), 4);
+                for y in 0..5 {
+                    for x in 2..14 {
+                        let px = if x < 7 { [0.0, 0.0, 1.0, 1.0] } else { [1.0, 0.0, 0.0, 1.0] };
+                        work.px_mut(x, y).copy_from_slice(&px);
+                    }
+                }
+                let mut transport = Transport::new(&b, Some(3));
+                for (i, x) in [2.0, 6.0].into_iter().enumerate() {
+                    let mut dab = Dab::round(Point::new(x, 2.0), 2.5, 1.0);
+                    dab.alpha = 0.1;
+                    dab.mix_strength = strength;
+                    let fp = crate::retouch::footprint(&dab, i, 1.0);
+                    transport.dab(&mut work, &fp);
+                }
+                let mut dragged = 0.0f32;
+                for x in 7..11 {
+                    let px = work.px(x, 2);
+                    assert!(px.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)), "{algorithm:?} strength {strength}: {px:?}");
+                    // Blue dragged onto the red half shows up as blue in the red pixel.
+                    dragged = dragged.max(px[2]);
+                }
+                dragged
+            };
+            let low = run(1.0);
+            let high = run(MIX_STRENGTH_SCALE);
+            assert!(high > low + 0.05, "{algorithm:?}: 10× strength mixed only {low} -> {high}");
+        }
+    }
+
+    #[test]
+    fn pressure_curves_are_the_strength_directly() {
+        // A mouse has no pressure: the mix lane keeps flat full strength, curve or not.
+        assert_eq!(mix_pressure_value(None, 0.3, false), 1.0);
         let bell = crate::pigment_material::SignedCurve::bell();
-        assert!((pressure_value(Some(&bell), 0.7, 1., false) - 0.7).abs() < 1e-6, "a mouse keeps the flat strength under a stored curve");
-        // The top of the graph is 100 % of the configured strength, never the raw value 1.0.
-        assert!((pressure_value(Some(&bell), 0.7, 0.5, true) - 0.7).abs() < 1e-5, "{}", pressure_value(Some(&bell), 0.7, 0.5, true));
-        assert!((pressure_value(Some(&bell), 0.3, 0.5, true) - 0.3).abs() < 1e-5);
-        assert_eq!(pressure_value(Some(&bell), 0.7, 0.5, true) * 0.0, 0.0);
-        assert_eq!(pressure_value(Some(&bell), 0.0, 0.5, true), 0.0);
+        assert_eq!(mix_pressure_value(Some(&bell), 0.3, false), 1.0, "a mouse keeps the flat strength under a stored curve");
+        // A ticked curve's own Y value is the strength fraction.
+        assert!((mix_pressure_value(Some(&bell), 0.5, true) - 1.0).abs() < 1e-5, "{}", mix_pressure_value(Some(&bell), 0.5, true));
+        assert_eq!(mix_pressure_value(Some(&bell), 1.0, true), 0.0);
+        let line = crate::pigment_material::SignedCurve::line();
+        assert!((mix_pressure_value(Some(&line), 0.3, true) - 0.3).abs() < 1e-5);
+        assert!((mix_pressure_value(Some(&line), 0.8, true) - 0.8).abs() < 1e-5);
+        // Unticking the mixing curve turns pressure control off, never mixing itself.
         let mut disabled = bell.clone();
         disabled.enabled = false;
-        assert!((pressure_value(Some(&disabled), 0.4, 0.5, true) - 0.4).abs() < 1e-6, "a disabled curve keeps flat strength");
-        // The normalized reference bell reaches full height at its middle and touches zero at the ends.
-        assert!(pressure_value(None, 0.7, 0.3, true) > 0.5, "{}", pressure_value(None, 0.7, 0.3, true));
-        assert!((pressure_value(None, 0.7, 0.5, true) - 0.7).abs() < 1e-5, "{}", pressure_value(None, 0.7, 0.5, true));
-        assert_eq!(pressure_value(None, 0.7, 1., true), 0.);
-        assert_eq!(pressure_value(None, 1.0, 0.5, true), 1.0, "100 % strength reaches 100 % at the peak");
+        assert_eq!(mix_pressure_value(Some(&disabled), 0.3, true), 1.0);
+        // No curve stored yet: the reference bell reaches full height at its middle and zero at the ends.
+        assert!(mix_pressure_value(None, 0.3, true) > 0.5, "{}", mix_pressure_value(None, 0.3, true));
+        assert_eq!(mix_pressure_value(None, 1.0, true), 0.0);
+        // Blur: its curve tick is the blur switch; ticked uses the curve for pens, full for a mouse.
+        assert_eq!(blur_pressure_value(None, 0.5, true), 0.0);
+        assert_eq!(blur_pressure_value(Some(&disabled), 0.5, true), 0.0);
+        assert!((blur_pressure_value(Some(&bell), 0.5, true) - 1.0).abs() < 1e-5);
+        assert_eq!(blur_pressure_value(Some(&bell), 0.5, false), 1.0);
+        assert!((blur_pressure_value(Some(&line), 0.4, true) - 0.4).abs() < 1e-5);
         // Old absolute presets keep their own reading until the panel converts them.
         let mut old = bell.clone();
         old.absolute = true;
-        assert!((pressure_value(Some(&old), 0.3, 0.5, true) - 1.0).abs() < 1e-5);
+        assert!((mix_pressure_value(Some(&old), 0.5, true) - 1.0).abs() < 1e-5);
         old.normalize_absolute(0.3, 0.0);
-        assert!((pressure_value(Some(&old), 0.3, 0.5, true) - 0.3).abs() < 1e-5, "converted old curve preserves its output");
         assert_eq!(sai_stretch_retention(0., 4., 1.), 0.);
         assert_eq!(sai_stretch_retention(1., 4., 1.), 1.);
-        let b = BrushSettings {
-            mix_settings: BrushMixSettings { strength: 0.7, strength_dynamic: Dynamic::controlled(Control::PenPressure), ..Default::default() },
-            ..Default::default()
-        };
-        assert_eq!(b.mix_settings.strength, 0.7);
     }
     #[test]
     fn blur_fast_path_matches_the_scalar_reference_bit_for_bit() {

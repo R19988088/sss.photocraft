@@ -96,6 +96,7 @@ pub struct Stroke {
 pub struct Dab {
     pub hardness: f32,
     pub pigment: crate::pigment_material::ResolvedPigment,
+    /// Mixing strength: `0..=MIX_STRENGTH_SCALE` (the panel's 0..100 % scaled ×10).
     pub mix_strength: f32,
     pub mix_length: f32,
     pub blur_strength: f32,

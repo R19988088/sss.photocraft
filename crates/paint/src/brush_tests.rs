@@ -1960,6 +1960,42 @@ fn c3_distance_fade_uses_travel_and_symmetric_jitter_follows_control() {
 }
 
 #[test]
+fn mix_strength_follows_the_pressure_curve_directly() {
+    use crate::transport::{BrushMixSettings, MIX_STRENGTH_SCALE};
+    // Mouse: full strength (10× the legacy unit) with or without a curve.
+    let b = BrushSettings {
+        mix_settings: BrushMixSettings { enabled: true, ..Default::default() },
+        ..brush()
+    };
+    let full = dabs_of(&b, &line(0.0, 20.0, 0.0));
+    assert!(full.iter().all(|d| (d.mix_strength - MIX_STRENGTH_SCALE).abs() < 1e-4), "{:?}", full.first().map(|d| d.mix_strength));
+    // Pen: the curve's own value is the strength, without any numeric strength field.
+    let mut p0 = StrokePoint::new(0.0, 0.0, 0.5);
+    let mut p1 = StrokePoint::new(20.0, 0.0, 0.5);
+    p0.is_pen = true;
+    p1.is_pen = true;
+    let b = BrushSettings {
+        mix_settings: BrushMixSettings { enabled: true, mix_pressure_curve: Some(crate::pigment_material::SignedCurve::line()), ..Default::default() },
+        ..brush()
+    };
+    let pen = dabs_of(&b, &[p0, p1]);
+    assert!(pen.iter().all(|d| (d.mix_strength - MIX_STRENGTH_SCALE * 0.5).abs() < 1e-3), "{:?}", pen.first().map(|d| d.mix_strength));
+    // Blur only runs when its pressure curve is ticked.
+    let b = BrushSettings {
+        mix_settings: BrushMixSettings { enabled: true, ..Default::default() },
+        ..brush()
+    };
+    assert!(dabs_of(&b, &[p0, p1]).iter().all(|d| d.blur_strength == 0.0));
+    let mut on = crate::pigment_material::SignedCurve::line();
+    on.enabled = true;
+    let b = BrushSettings {
+        mix_settings: BrushMixSettings { enabled: true, blur_pressure_curve: Some(on), ..Default::default() },
+        ..brush()
+    };
+    assert!(dabs_of(&b, &[p0, p1]).iter().all(|d| (d.blur_strength - 0.5).abs() < 1e-3));
+}
+
+#[test]
 fn symmetry_transport_keeps_each_pass_and_its_smoothing_tail() {
     use crate::transport::{BrushMixSettings, MixAlgorithm};
     for algorithm in [MixAlgorithm::V1, MixAlgorithm::V2, MixAlgorithm::V3] {

@@ -569,6 +569,15 @@ fn motion_panel_rope_stays_editable_when_anchor_motion_is_disabled() {
     assert_eq!(last_journal(h.state()).unwrap().0, "tools.setBrush");
 }
 
+#[test]
+fn tip_section_carries_the_spacing_parameter() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(0, 0);
+    for label in ["Spacing Minimum", "Spacing Maximum", "Spacing Jitter"] {
+        assert!(h.get_by_label(label).rect().is_positive(), "{label} is drawn in the Tip section");
+    }
+}
+
 /// #4282: every name in the section list starts in the same column, Brush Tip Shape included,
 /// whether or not its row has an enable box (Photoshop indents the rows without one).
 #[test]
@@ -1330,7 +1339,8 @@ fn primary_and_secondary_panels_edit_only_their_own_lane() {
     h.get_by_label("Secondary Brush").click();
     h.run_steps(3);
     assert_eq!(h.state().ui.brush_secondary_section, 6);
-    assert!(h.get_by_label("Mixing Strength").rect().is_positive());
+    assert!(h.query_by_label("Mixing Strength").is_none());
+    assert!(h.query_by_label("Blur Strength").is_none());
     assert!(h.query_by_label("Color Output").is_none());
 }
 

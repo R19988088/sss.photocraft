@@ -610,6 +610,18 @@ fn tip_shape(ui: &mut egui::Ui, b: &mut BrushSettings, presets: &[BrushPreset], 
     if widget_changed {
         b.angle = if b.c3_tip_math { -widget_angle } else { widget_angle };
     }
+    // The spacing parameter (minimum / maximum / jitter / control) lives with the tip's own
+    // controls, below the ellipse.
+    let old_jitter = b.scattering.spacing_jitter;
+    let mut spacing = b.spacing;
+    parameter(ui, "scatter-spacing-control", tl!("Spacing"), &mut spacing, &mut b.scattering.spacing_jitter, 0.01..=10.0, true, false, true);
+    if spacing != b.spacing {
+        b.spacing = spacing;
+        b.spacing_enabled = true;
+    }
+    if b.scattering.spacing_jitter != old_jitter {
+        b.scattering.enabled = true;
+    }
     None
 }
 
@@ -1231,23 +1243,20 @@ pub(crate) fn pigment_settings(ui: &mut egui::Ui, settings: &mut Option<paint::p
 
 fn mix_settings(ui: &mut egui::Ui, m: &mut paint::transport::BrushMixSettings) {
     use paint::transport::MixAlgorithm as A;
-    // A brush saved with Mixing already on and `strength` still at zero (the old default) shows a
-    // ticked section that cannot move a pixel, because the transport stays gated behind
-    // `mix_strength > 0.0001`. Heal it to a usable strength the first time the section is drawn.
-    if m.enabled && m.strength <= 0.0 {
-        m.strength = 0.5;
-    }
     widgets::dropdown(ui, "mix-algorithm", "", &mut m.algorithm, &[(A::V1, "v1"), (A::V2, "v2"), (A::V3, "v3")], 130.0);
-    pct(ui, tl!("Mixing Strength"), &mut m.strength, 1.0);
-    reference_effect_curve(ui, "mix-pressure-curve", tl!("Pressure curve"), &mut m.mix_pressure_curve, m.strength);
-    pct(ui, tl!("Blur Strength"), &mut m.blur_strength, 1.0);
-    reference_effect_curve(ui, "blur-pressure-curve", tl!("Pressure curve"), &mut m.blur_pressure_curve, m.blur_strength);
+    // The pressure curves are the strengths themselves: no numeric strength fields.
+    reference_effect_curve(ui, "mix-pressure-curve", tl!("Pressure curve"), &mut m.mix_pressure_curve, true);
+    reference_effect_curve(ui, "blur-pressure-curve", tl!("Pressure curve"), &mut m.blur_pressure_curve, false);
 }
 
-fn reference_effect_curve(ui: &mut egui::Ui, id: &str, label: &str, curve: &mut Option<paint::pigment_material::SignedCurve>, strength: f32) {
-    let mut value = curve.clone().unwrap_or_else(paint::pigment_material::SignedCurve::bell);
+fn reference_effect_curve(ui: &mut egui::Ui, id: &str, label: &str, curve: &mut Option<paint::pigment_material::SignedCurve>, default_enabled: bool) {
+    let mut value = curve.clone().unwrap_or_else(|| {
+        let mut c = paint::pigment_material::SignedCurve::bell();
+        c.enabled = default_enabled;
+        c
+    });
     let was_absolute = value.absolute;
-    value.normalize_absolute(strength, 0.0);
+    value.normalize_absolute(1.0, 0.0);
     let before = value.clone();
     let mut ticked = false;
     ui.push_id(id, |ui| {

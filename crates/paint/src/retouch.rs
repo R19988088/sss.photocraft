@@ -350,7 +350,9 @@ pub fn mix_premultiplied(dst: &mut [f32], src: &[f32], a: usize, k: f32) {
 /// `strength` and then re-picks-up the pixels under the dab. Use with [`apply_dab_stroke`].
 #[derive(Clone, Debug)]
 pub struct Smudge {
-    /// 0..1: how much carried colour each dab lays down (and keeps).
+    /// How much carried colour each dab lays down and keeps: 0..1 is the legacy range, values
+    /// above 1 (up to `transport::MIX_STRENGTH_SCALE`) lay down with coverage clamped to 1 and
+    /// keep the carry fully (the re-pickup weight is clamped to 0..1).
     pub strength: f32,
     /// Finger painting: start the stroke with this native-channel colour instead of the pixels under
     /// the first dab.
@@ -416,6 +418,9 @@ impl Smudge {
         }
         let carry = self.carry.as_mut().unwrap();
         let strength = self.strength;
+        // `Dab::mix_strength` reaches 10× the legacy 0..1 unit: the laid-down coverage saturates
+        // at 1, while the carry feedback keeps its 0..1 weight so it never extrapolates.
+        let keep = strength.clamp(0.0, 1.0);
         let y0 = cy - r;
         let qy0 = (dest.y0 - y0).clamp(0, side as i32) as usize;
         let qy1 = (dest.y1 - y0).clamp(0, side as i32) as usize;
@@ -441,7 +446,7 @@ impl Smudge {
                 let q = qx * n;
                 let xx = (x - wr.x0) as usize * n;
                 let px = &mut wr_row[xx..xx + n];
-                let k = if x >= lo && x < hi { cov_row.map_or(0.0, |cov| cov[(x - fp.rect.x0) as usize] * strength) } else { 0.0 };
+                let k = if x >= lo && x < hi { cov_row.map_or(0.0, |cov| (cov[(x - fp.rect.x0) as usize] * strength).clamp(0.0, 1.0)) } else { 0.0 };
                 if k > 0.0 {
                     match alpha {
                         Some(a) => {
@@ -468,7 +473,7 @@ impl Smudge {
                 let pa = alpha.map_or(1.0, |a| px[a]);
                 for c in 0..n {
                     let v = if alpha.is_some_and(|a| a != c) { px[c] * pa } else { px[c] };
-                    cr[q + c] = cr[q + c] * strength + v * (1.0 - strength);
+                    cr[q + c] = cr[q + c] * keep + v * (1.0 - keep);
                 }
             }
         });
