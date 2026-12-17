@@ -26,6 +26,37 @@ use serde_json::{Map, Value, json};
 use crate::commands::CommandSpec;
 use crate::{EngineError, Result, Session};
 
+/// Drop sampled colour-pattern bitmaps from remembered brush JSON. These full-resolution RGBA
+/// patches are session data, never preferences data; older files embedded them (once per tool),
+/// ballooning `preferences.json` to tens of megabytes and stalling every save. Any brush carrying
+/// one falls back to the Solid colour source until the pattern is sampled again.
+pub fn strip_sampled_patterns(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            if o.get("sampledPattern").is_some_and(|p| !p.is_null()) {
+                o.insert("sampledPattern".into(), Value::Null);
+                if o.contains_key("patternEnabled") {
+                    o.insert("patternEnabled".into(), Value::Bool(false));
+                }
+                if o.contains_key("patternSolid") {
+                    o.insert("patternSolid".into(), Value::Bool(false));
+                }
+            }
+            for (k, child) in o.iter_mut() {
+                if k != "sampledPattern" {
+                    strip_sampled_patterns(child);
+                }
+            }
+        }
+        Value::Array(a) => {
+            for child in a {
+                strip_sampled_patterns(child);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A string-valued choice enum with its JSON names (used to validate `prefs.set` and to fill
 /// dropdowns in the Preferences dialog).
 macro_rules! choice {
@@ -1785,11 +1816,16 @@ impl Session {
             interface.entry(slot).or_insert_with(|| json!(theme.name()));
         }
         let color = v.as_object_mut().and_then(|m| m.remove("colorSettings"));
-        let presets = v.as_object_mut().and_then(|m| m.remove("presets"));
+        let mut presets = v.as_object_mut().and_then(|m| m.remove("presets"));
         let pigment = self.prefs().painting.pigment_mix_strength;
         let version = v.get("version").and_then(Value::as_u64).unwrap_or(0);
         let mut invalid = Vec::new();
         let mut prefs: Preferences = read_lenient(v, &[], &mut invalid);
+        strip_sampled_patterns(&mut prefs.last_brush);
+        strip_sampled_patterns(&mut prefs.tool_brushes);
+        if let Some(p) = presets.as_mut() {
+            strip_sampled_patterns(p);
+        }
         // Before version 3 every tool was on the toolbar; this build starts without the
         // navigation/sampler extras (DEFAULT_HIDDEN_TOOLS). A file from an older version that
         // never customised the toolbar takes the new default, and a choice made since is kept.

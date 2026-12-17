@@ -938,7 +938,14 @@ pub fn live_color_replacement(s: &Session, p: &Value) -> Result<crate::retouch_c
 }
 
 fn brush_json(b: &BrushSettings) -> Value {
-    serde_json::to_value(b).unwrap_or(Value::Null)
+    let mut light = b.clone();
+    // A sampled colour pattern is a full-resolution RGBA bitmap (megabytes of JSON); it stays
+    // in the session and is never serialised back to command callers.
+    light.sampled_pattern = None;
+    if let Some(second) = light.dual_brush.full_parameters.as_deref_mut() {
+        second.sampled_pattern = None;
+    }
+    serde_json::to_value(&light).unwrap_or(Value::Null)
 }
 
 fn presets_list(s: &mut Session, p: &Value) -> Result<Value> {
@@ -991,6 +998,8 @@ fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     if captures.color {
         brush.color = s.tools.foreground;
     }
+    // The sampled colour pattern is a session bitmap, not a preset field: never embed it.
+    drop_sampled_pattern(&mut brush);
     upsert(s, BrushPreset { name: name.clone(), brush, builtin: false, group: String::new(), folder: Vec::new(), captures });
     // The saved brush is the current brush now (Photoshop selects the brush it just saved).
     s.tools.current_preset = Some(name.clone());
@@ -1031,10 +1040,11 @@ fn presets_update(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => name_param(p, cmd)?,
         None => s.tools.current_preset.clone().ok_or_else(|| bad(cmd, "the current brush was not picked from a preset"))?,
     };
-    let brush = match p.get("brush").filter(|v| v.is_object()) {
+    let mut brush = match p.get("brush").filter(|v| v.is_object()) {
         Some(patch) => merge_brush(&s.tools.brush, patch, cmd)?,
         None => s.tools.brush.clone(),
     };
+    drop_sampled_pattern(&mut brush);
     let pr = s.tools.presets.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(cmd, format!("no brush preset named `{name}`")))?;
     pr.brush = brush;
     pr.builtin = false;
@@ -1211,7 +1221,9 @@ pub fn remember_brush(s: &mut Session) {
     }
     let Some(now) = remembered_brush(s) else { return };
     if s.prefs().last_brush != now {
-        s.prefs.edit(|p| p.last_brush = now);
+        // Brush edits and pattern samples are frequent; write the remembered brush with the next
+        // ordinary preferences save (or on exit) instead of rewriting the whole file after each.
+        s.prefs.edit_deferred(|p| p.last_brush = now);
     }
     s.tools.brush_saved_rev = s.tools.brush_rev;
 }
@@ -1220,22 +1232,37 @@ pub fn remember_brush(s: &mut Session) {
 /// bitmap. `None` while a sampled bitmap too big to embed is current (only before the store
 /// externalizes it; see [`ref_tip`]), so the previous remembered brush stands.
 fn remembered_brush(s: &Session) -> Option<Value> {
-    let b = &s.tools.brush;
-    fn without_bitmaps(b: &BrushSettings) -> Option<BrushSettings> {
-        let mut c = b.clone();
-        c.tip = ref_tip(&b.tip)?;
-        c.dual_brush.tip = ref_tip(&b.dual_brush.tip)?;
-        c.texture.pattern = ref_pattern(&b.texture.pattern)?;
-        if let Some(m) = c.canvas_material.as_mut() {
-            m.pattern = ref_pattern(&m.pattern)?;
-        }
-        if let Some(second) = b.dual_brush.full_parameters.as_deref() {
-            c.dual_brush.full_parameters = Some(Box::new(without_bitmaps(second)?));
-        }
-        Some(c)
-    }
-    let c = without_bitmaps(b)?;
+    let c = brush_without_bitmaps(&s.tools.brush)?;
     Some(json!({ "preset": s.tools.current_preset.clone(), "brush": serde_json::to_value(&c).ok()? }))
+}
+
+/// The brush without its large bitmaps, for preferences and other JSON that must stay small:
+/// loaded stored tips become references, tiles/sampled tips too large to embed make it `None`,
+/// and a sampled colour pattern is dropped together with its colour-source flags (patterns are
+/// session bitmaps, not remembered settings).
+pub fn brush_without_bitmaps(b: &BrushSettings) -> Option<BrushSettings> {
+    let mut c = b.clone();
+    c.tip = ref_tip(&b.tip)?;
+    c.dual_brush.tip = ref_tip(&b.dual_brush.tip)?;
+    c.texture.pattern = ref_pattern(&b.texture.pattern)?;
+    if let Some(m) = c.canvas_material.as_mut() {
+        m.pattern = ref_pattern(&m.pattern)?;
+    }
+    drop_sampled_pattern(&mut c);
+    if let Some(second) = b.dual_brush.full_parameters.as_deref() {
+        c.dual_brush.full_parameters = Some(Box::new(brush_without_bitmaps(second)?));
+    }
+    Some(c)
+}
+
+fn drop_sampled_pattern(b: &mut BrushSettings) {
+    if b.sampled_pattern.take().is_some() {
+        b.pattern_enabled = false;
+        b.pattern_solid = false;
+    }
+    if let Some(second) = b.dual_brush.full_parameters.as_deref_mut() {
+        drop_sampled_pattern(second);
+    }
 }
 
 /// Restore `Preferences::last_brush` into the session at launch (a missing or malformed value

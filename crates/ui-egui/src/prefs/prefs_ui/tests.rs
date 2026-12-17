@@ -1380,6 +1380,8 @@ fn the_saved_brush_owner_follows_the_saved_last_brush() {
     crate::last_brush::persist(&mut app, &ctx);
     crate::tool_memory::persist(&mut app, &ctx);
     tick(&mut app, &ctx);
+    // A brush-only change is deferred until the next preferences save (or exit).
+    crate::prefs_ui::save_preferences(&mut app).unwrap();
     let saved = stored(&store);
     assert_eq!(saved["lastBrush"]["brush"]["size"], json!(77.0), "the big tip is not remembered yet");
     assert_ne!(saved["toolBrushes"]["owner"], json!("Eraser"), "{saved}");
@@ -2235,6 +2237,32 @@ fn colour_picks_do_not_rewrite_preferences_but_survive_exit() {
     assert_eq!(restored.ui.color_panel.recent[0], picked, "the pick survives the exit save");
     let recent = crate::paint_picker::recent_colors(&restored.session);
     assert_eq!(crate::color_picker_ui::hex(recent[0]), crate::color_picker_ui::hex([0.9, 0.1, 0.2]));
+}
+
+#[test]
+fn sampling_a_pattern_does_not_rewrite_preferences_but_is_saved_on_exit() {
+    let (mut app, store) = app_with_store();
+    let ctx = egui::Context::default();
+    tick(&mut app, &ctx);
+    app.run("file.new", json!({"width": 120, "height": 120})).unwrap();
+    app.run("tools.setBrush", json!({"size": 64})).unwrap();
+    let rev = app.session.prefs.rev();
+    assert!(store.lock().unwrap().is_none(), "setup has not saved anything");
+
+    app.run("document.samplePattern", json!({"x": 60, "y": 60})).unwrap();
+    assert!(app.session.tools.brush.sampled_pattern.is_some(), "the session keeps the sampled patch");
+    // What the frame loop does once the pointer is up after the sample.
+    crate::last_brush::persist(&mut app, &ctx);
+    tick(&mut app, &ctx);
+    assert_eq!(app.session.prefs.rev(), rev, "sampling a pattern never schedules a preferences write");
+    assert!(store.lock().unwrap().is_none(), "sampling a pattern does not rewrite the preferences file");
+
+    crate::tool_memory::save_on_exit(&mut app).unwrap();
+    let text = store.lock().unwrap().clone().unwrap();
+    assert!(!text.contains("\"pixels\""), "the exit save carries no sampled pattern bitmap");
+    let v = stored(&store);
+    assert_eq!(v["lastBrush"]["brush"]["size"], 64.0);
+    assert_eq!(v["lastBrush"]["brush"]["patternEnabled"], false, "a dropped pattern restores as the Solid source");
 }
 
 #[test]

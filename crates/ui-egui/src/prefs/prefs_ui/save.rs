@@ -129,6 +129,8 @@ fn write_prefs(app: &mut PhotocraftApp, ours: &Value) -> Result<(), String> {
                 fields.insert("toolColors".into(), crate::tool_memory::default_colors());
             }
             merge_changes(&base, ours, &mut theirs);
+            // Legacy files embedded sampled colour patterns (up to ~40 MB); a write drops them.
+            photocraft_engine::prefs::strip_sampled_patterns(&mut theirs);
             serde_json::to_string_pretty(&theirs)
         }
         _ => serde_json::to_string_pretty(ours),

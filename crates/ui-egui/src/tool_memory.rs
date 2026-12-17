@@ -241,7 +241,8 @@ fn persist_brushes(app: &mut PhotocraftApp) {
             continue;
         }
         let Ok(Value::String(key)) = serde_json::to_value(tool) else { continue };
-        if let Some(v) = serde_json::to_value(brush).ok().or_else(|| old.get(&key).cloned()) {
+        let clean = photocraft_engine::brush_cmds::brush_without_bitmaps(brush);
+        if let Some(v) = clean.and_then(|b| serde_json::to_value(b).ok()).or_else(|| old.get(&key).cloned()) {
             saved.insert(key, v);
         }
     }

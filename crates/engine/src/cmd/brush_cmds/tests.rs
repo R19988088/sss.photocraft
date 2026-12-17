@@ -1545,6 +1545,61 @@ fn remembered_brushes_never_embed_large_bitmaps() {
     let t = ref_tip(&TipShape::Stored(stored)).expect("stored tips are remembered as references");
     assert!(matches!(t, TipShape::Stored(r) if r.full.is_none()), "a loaded full bitmap is dropped");
     assert!(ref_pattern(&Pattern::Tile(GrayTile::from_fn(PREVIEW_SIDE + 1, 4, |_, _| 1.0))).is_none());
+    let mut patterned = BrushSettings::default();
+    patterned.sampled_pattern = Some(photocraft_paint::brush::ColorPattern { width: 1, height: 1, pixels: Arc::from([[1.0, 0.0, 0.0, 1.0]]) });
+    patterned.pattern_enabled = true;
+    let clean = brush_without_bitmaps(&patterned).expect("a sampled pattern is dropped, not fatal");
+    assert!(clean.sampled_pattern.is_none(), "the pattern bitmap stays out of preferences");
+    assert!(!clean.pattern_enabled && !clean.pattern_solid, "a dropped pattern leaves the Solid source");
+}
+
+#[test]
+fn sampling_a_pattern_keeps_brush_json_and_remembrance_small_and_deferred() {
+    let mut s = session(160, 160);
+    s.execute("tools.setBrush", json!({"size": 80})).unwrap();
+    let plain_len = s.execute("brush.get", json!({})).unwrap().to_string().len();
+    s.execute("document.samplePattern", json!({"x": 80, "y": 80})).unwrap();
+    let patch = s.tools.brush.sampled_pattern.clone().expect("the session keeps the full patch");
+    assert_eq!((patch.width, patch.height), (80, 80));
+    let shown = s.execute("brush.get", json!({})).unwrap();
+    assert!(shown.get("sampledPattern").is_none_or(Value::is_null), "brush JSON never carries the pixel bitmap");
+    assert!(shown.to_string().len() < plain_len + 1024, "brush.get stays as small as without a pattern: {plain_len} -> {}", shown.to_string().len());
+    let set = s.execute("tools.setBrush", json!({"size": 81})).unwrap();
+    assert!(set.to_string().len() < plain_len + 1024, "tools.setBrush responses stay small");
+    assert_eq!(s.tools.brush.sampled_pattern.as_ref(), Some(&patch), "changing another field keeps the sampled patch");
+
+    s.prefs.edit(|p| p.last_brush = Value::Null);
+    let rev = s.prefs.rev();
+    remember_brush(&mut s);
+    assert_eq!(s.prefs.rev(), rev, "remembering a brush never forces a preferences write");
+    let saved = s.prefs().last_brush.clone();
+    assert!(saved.to_string().len() < plain_len + 1024, "the remembered brush has no pattern pixels");
+    assert_eq!(saved.pointer("/brush/patternEnabled"), Some(&json!(false)));
+    assert!(saved.pointer("/brush/sampledPattern").is_none_or(Value::is_null));
+}
+
+#[test]
+fn loading_preferences_drops_legacy_sampled_pattern_bitmaps() {
+    let pattern = json!({"width": 2, "height": 2, "pixels": [
+        [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]
+    ]});
+    let mut s = Session::new();
+    s.load_prefs_json(
+        &json!({
+            "lastBrush": {"brush": {"size": 40.0, "patternEnabled": true, "patternSolid": false, "sampledPattern": pattern.clone()}},
+            "toolBrushes": {"owner": "Brush", "brushes": {"Pencil": {"patternEnabled": true, "patternSolid": false, "sampledPattern": pattern}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let v = s.prefs_value();
+    assert!(!v.to_string().contains("\"pixels\""), "no embedded pattern bitmaps remain in preferences");
+    assert_eq!(v.pointer("/lastBrush/brush/patternEnabled"), Some(&json!(false)));
+    assert_eq!(v.pointer("/lastBrush/brush/sampledPattern"), Some(&Value::Null));
+    assert_eq!(v.pointer("/toolBrushes/brushes/Pencil/patternEnabled"), Some(&json!(false)));
+    restore_brush(&mut s);
+    assert_eq!(s.tools.brush.size, 40.0);
+    assert!(!s.tools.brush.pattern_enabled);
 }
 
 /// Photoshop's Clear painting mode (#3439): a Brush or Pencil stroke in `"mode": "clear"` erases
