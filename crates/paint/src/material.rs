@@ -582,6 +582,30 @@ impl WetEdgeSettings {
         }
         out
     }
+    /// Target colour of the non-Photoshop styles for one base pixel. It does not depend on the
+    /// dab colour or the edge strength, so a batch can compute it once per base pixel and then
+    /// only blend towards it per dab (`mix(paint, target, effect * unit(base alpha)).min(paint)`).
+    pub(crate) fn watercolor_target(&self, base: [f32; 4]) -> Option<[f32; 3]> {
+        if self.style == WetStyle::Photoshop || self.color_mode == WetColorMode::Normal || base[3] <= 0.0001 {
+            return None;
+        }
+        let c = base;
+        let (h, s, l) = rgb_to_hsl([c[0], c[1], c[2]]);
+        let (sat, drop) = match self.style {
+            WetStyle::Watercolor => (0.27, 0.45),
+            _ => (0.33, 0.54),
+        };
+        let tone = hsl_to_rgb(h, unit(s + sat + self.saturation * 2.0), unit(l - drop - self.brightness * 2.0));
+        let mut target = [0.0f32; 3];
+        for i in 0..3 {
+            target[i] = match self.color_mode {
+                WetColorMode::Multiply => c[i] * tone[i],
+                WetColorMode::ColorBurn => unit(1.0 - (1.0 - c[i]) / tone[i].max(0.01)),
+                _ => tone[i],
+            };
+        }
+        Some(target)
+    }
     pub(crate) fn color_with_effect(&self, paint: [f32; 4], base: [f32; 4], effect: f32) -> [f32; 4] {
         if self.color_mode == WetColorMode::Normal || effect <= 0.0 {
             return paint;

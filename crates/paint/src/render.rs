@@ -104,6 +104,20 @@ fn wet_band(settings: Option<&WetEdgeSettings>, wet: ResolvedWet) -> f32 {
     band.clamp(0.0, 1.0)
 }
 
+fn prof_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PC_PROF").is_some())
+}
+
+pub(crate) static PROF_EXTRA: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+#[inline]
+pub(crate) fn prof_extra(slot: usize, t: std::time::Instant) {
+    if prof_on() {
+        PROF_EXTRA[slot].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Combine brush coverage `v` with a mask value `t` (texture/dual tip) at `depth`.
 /// Every mode maps `v = 0` to 0 (a mask never adds paint where the brush has none).
 pub fn mask_combine(mode: MaskMode, v: f32, t: f32, d: f32) -> f32 {
@@ -1426,15 +1440,46 @@ impl CoverageMap {
             .collect();
         let n = fmt.channels();
         let rgba8 = fmt.mode == ColorMode::Rgb && fmt.alpha && n == 4 && nc == 3;
-        tiles.par_iter_mut().for_each_init(Vec::<f32>::new, |base_px, ((tx, ty), tile)| {
+        let normal_color = ws.color_mode == crate::material::WetColorMode::Normal;
+        let watercolor_pre = !normal_color && ws.style != WetStyle::Photoshop && base.is_some();
+        struct SingleScratch {
+            base_px: Vec<f32>,
+            pre: Vec<[f32; 4]>,
+        }
+        tiles.par_iter_mut().for_each_init(
+            || SingleScratch { base_px: Vec::new(), pre: Vec::new() },
+            |scratch, ((tx, ty), tile)| {
             let (tx, ty) = (*tx, *ty);
             let tile_rect = Rect::new(tx * COV_TILE, ty * COV_TILE, (tx + 1) * COV_TILE, (ty + 1) * COV_TILE);
             let xoff = tile_rect.x0;
             let yoff = tile_rect.y0;
+            let base_px = &mut scratch.base_px;
             if let Some(base) = base {
                 base.read_region_into(tile_rect, base_px);
             } else {
                 base_px.clear();
+            }
+            // Non-Photoshop styles: the target colour only depends on the base pixel, so it is
+            // computed once per base pixel instead of running the HSL round trip for every dab.
+            if watercolor_pre {
+                scratch.pre.clear();
+                scratch.pre.resize(len, [0.0; 4]);
+                for i in 0..len {
+                    let base_rgba = if rgba8 {
+                        base_px.get(i * 4..i * 4 + 4).map_or([0.0; 4], |p| [p[0], p[1], p[2], p[3]])
+                    } else {
+                        base_px.get(i * n..(i + 1) * n).map_or([0.0; 4], |p| to_rgba(&fmt, p))
+                    };
+                    scratch.pre[i] = match ws.watercolor_target(base_rgba) {
+                        Some(t) => [t[0], t[1], t[2], base_rgba[3].clamp(0.0, 1.0)],
+                        None => [0.0, 0.0, 0.0, 0.0],
+                    };
+                }
+            }
+            enum ColKind {
+                Paint,
+                Ps([f32; 3]),
+                Water,
             }
             let tcov = &mut tile.cov;
             let tdepth = &mut tile.depth;
@@ -1449,6 +1494,14 @@ impl CoverageMap {
                 let jxoff = j.rect.x0;
                 let jyoff = j.rect.y0;
                 let single = j.cs;
+                let paint = j.d_color;
+                let kind = if let Some(target) = j.ps_target {
+                    ColKind::Ps([target[0] - paint[0], target[1] - paint[1], target[2] - paint[2]])
+                } else if watercolor_pre {
+                    ColKind::Water
+                } else {
+                    ColKind::Paint
+                };
                 for y in tr.y0..tr.y1 {
                     let trow = ((y - ty * COV_TILE) * COV_TILE) as usize;
                     let vrow = (y - jyoff) as usize * jw;
@@ -1473,15 +1526,34 @@ impl CoverageMap {
                         let edge = single * dv;
                         m[3] += (edge - m[3]) * weight;
                         let bi = brow + (x - xoff) as usize;
-                        let rgba = if let Some(target) = j.ps_target {
-                            WetEdgeSettings::color_with_target(j.d_color, target, edge)
-                        } else {
-                            let base_rgba = if rgba8 {
-                                base_px.get(bi * 4..bi * 4 + 4).map_or([0.0; 4], |p| [p[0], p[1], p[2], p[3]])
-                            } else {
-                                base_px.get(bi * n..(bi + 1) * n).map_or([0.0; 4], |p| to_rgba(&fmt, p))
-                            };
-                            ws.color_with_effect(j.d_color, base_rgba, edge)
+                        let rgba = match kind {
+                            ColKind::Paint => paint,
+                            ColKind::Ps(d) => {
+                                if edge <= 0.0 {
+                                    paint
+                                } else {
+                                    [
+                                        (paint[0] + d[0] * edge).min(paint[0]),
+                                        (paint[1] + d[1] * edge).min(paint[1]),
+                                        (paint[2] + d[2] * edge).min(paint[2]),
+                                        paint[3],
+                                    ]
+                                }
+                            }
+                            ColKind::Water => {
+                                if edge <= 0.0 {
+                                    paint
+                                } else {
+                                    let t = scratch.pre[bi];
+                                    let e2 = edge * t[3];
+                                    [
+                                        (paint[0] + (t[0] - paint[0]) * e2).min(paint[0]),
+                                        (paint[1] + (t[1] - paint[1]) * e2).min(paint[1]),
+                                        (paint[2] + (t[2] - paint[2]) * e2).min(paint[2]),
+                                        paint[3],
+                                    ]
+                                }
+                            }
                         };
                         let incoming = nv.min(j.ceil * v);
                         let retained = (nv - incoming).max(0.0);
@@ -1635,10 +1707,48 @@ struct LaneTransport {
     mask_buf: Vec<f32>,
 }
 
+/// Fast non-cryptographic hasher for integer tile keys (the mixing layers do several tile map
+/// lookups per dab, where the default SipHash shows up in profiles).
+#[derive(Default, Clone, Copy)]
+struct TileKeyHasher(u64);
+impl TileKeyHasher {
+    #[inline]
+    fn add(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+impl std::hash::Hasher for TileKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut b = [0u8; 8];
+            b[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(b));
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.add(v as u64);
+    }
+    #[inline]
+    fn write_i32(&mut self, v: i32) {
+        self.add(v as u32 as u64);
+    }
+    #[inline]
+    fn write_usize(&mut self, v: usize) {
+        self.add(v as u64);
+    }
+}
+type TileMap<V> = HashMap<(i32, i32), V, std::hash::BuildHasherDefault<TileKeyHasher>>;
+
 /// Per-pixel maximum blur share of a stroke.
 #[derive(Clone, Debug, Default)]
 struct BlurWeights {
-    tiles: HashMap<(i32, i32), Vec<f32>>,
+    tiles: TileMap<Vec<f32>>,
 }
 
 /// Sparse float tiles holding a mix stroke's working layer: only the tiles a dab touches are
@@ -1648,21 +1758,26 @@ const MIX_TILE: i32 = COV_TILE;
 #[derive(Clone, Debug)]
 struct MixTiles {
     ch: usize,
-    tiles: HashMap<(i32, i32), Vec<f32>>,
+    /// Shared, copy-on-write tiles: cloning a layer (renderer snapshot, blur overlay) shares the
+    /// untouched tiles instead of duplicating 64 KB per tile.
+    tiles: TileMap<Arc<Vec<f32>>>,
     pre: Arc<Surface>,
 }
 impl MixTiles {
     fn new(pre: Arc<Surface>) -> Self {
-        Self { ch: pre.channels(), tiles: HashMap::new(), pre }
+        Self { ch: pre.channels(), tiles: TileMap::default(), pre }
     }
-    fn ensure(&mut self, tx: i32, ty: i32) -> &mut Vec<f32> {
-        if !self.tiles.contains_key(&(tx, ty)) {
+    fn materialize(&mut self, tx: i32, ty: i32) -> &mut Arc<Vec<f32>> {
+        let Self { tiles, pre, .. } = self;
+        tiles.entry((tx, ty)).or_insert_with(|| {
             let r = Rect::new(tx * MIX_TILE, ty * MIX_TILE, (tx + 1) * MIX_TILE, (ty + 1) * MIX_TILE);
             let mut v = Vec::new();
-            self.pre.read_region_into(r, &mut v);
-            self.tiles.insert((tx, ty), v);
-        }
-        self.tiles.get_mut(&(tx, ty)).unwrap()
+            pre.read_region_into(r, &mut v);
+            Arc::new(v)
+        })
+    }
+    fn ensure(&mut self, tx: i32, ty: i32) -> &mut Vec<f32> {
+        Arc::make_mut(self.materialize(tx, ty))
     }
     fn read_into(&mut self, rect: Rect, out: &mut Vec<f32>) {
         let ch = self.ch;
@@ -1681,7 +1796,8 @@ impl MixTiles {
                 if tr.is_empty() {
                     continue;
                 }
-                let tile = self.ensure(tx, ty);
+                let tile = self.materialize(tx, ty);
+                let tile: &[f32] = tile.as_slice();
                 let span = tr.width() as usize * ch;
                 for y in tr.y0..tr.y1 {
                     let src = (((y - ty * MIX_TILE) as usize) * MIX_TILE as usize + (tr.x0 - tx * MIX_TILE) as usize) * ch;
@@ -1824,20 +1940,28 @@ impl LaneTransport {
         if win.data.len() != len {
             win.data.resize(len, 0.0);
         }
+        let t0 = std::time::Instant::now();
         mix.read_into(bbox, &mut win.data);
+        prof_extra(4, t0);
         for (d, rect, cov) in std::mem::take(pending) {
             let fp = Footprint { dab: d, index: 0, rect, cov };
+            let t1 = std::time::Instant::now();
             state.smudge_dab_in(&mut win, &fp, rect);
+            prof_extra(5, t1);
             if *deposit_color {
+                let t2 = std::time::Instant::now();
                 deposit_mask(&mut win, rect, &fp.cov, &d, fmt);
+                prof_extra(6, t2);
             }
         }
         // Blur is never active here (queueable refuses blurring dabs), so the visible output of
         // these dabs is exactly the mixing/painting lane.
+        let t3 = std::time::Instant::now();
         mix.write_from(bbox, bbox, &win.data);
         if let Some(w) = work.as_mut() {
             w.write_from(bbox, bbox, &win.data);
         }
+        prof_extra(7, t3);
         *window = win;
     }
     fn dab(&mut self, ctx: &BrushContext, d: &Dab, rect: Rect, mask: &[f32], color: Option<(&[f32], bool)>) {
@@ -1853,7 +1977,9 @@ impl LaneTransport {
         let fmt = self.mix.pre.format();
         let ch = self.mix.ch;
         // --- Mixing + colour-output lane: own persistent surface, never sees blur pixels. ---
+        let t0 = std::time::Instant::now();
         self.mix.read_into(read_rect, &mut self.region.data);
+        prof_extra(0, t0);
         self.region.rect = read_rect;
         self.region.ch = ch;
         self.mask_buf.clear();
@@ -1865,12 +1991,18 @@ impl LaneTransport {
             // V3 pickup reads the coverage mask too; keep it for every algorithm.
             cov: std::mem::take(&mut self.mask_buf),
         };
+        let t1 = std::time::Instant::now();
         self.state.smudge_dab(&mut self.region, &footprint);
+        prof_extra(1, t1);
         let n = fmt.channels();
         if self.deposit_color {
+            let t2 = std::time::Instant::now();
             deposit_color_region(&mut self.region, rect, mask, d, fmt, color);
+            prof_extra(2, t2);
         }
+        let t3 = std::time::Instant::now();
         self.mix.write_from(rect, read_rect, &self.region.data);
+        prof_extra(3, t3);
 
         // --- Blur lane: own persistent surface, never sees smudge or brush colour. ---
         let need_blur_lane = blur_active || self.has_blur;
@@ -2284,6 +2416,8 @@ pub struct StrokeRenderer {
     dab_buf: Vec<Dab>,
     dual_buf: Vec<Dab>,
     all_dabs: Option<Vec<Dab>>,
+    prof: [u64; 24],
+    prof_count: [u64; 8],
 }
 
 impl StrokeRenderer {
@@ -2427,6 +2561,8 @@ impl StrokeRenderer {
                         dab_buf: Vec::new(),
                         dual_buf: Vec::new(),
                         all_dabs: None,
+                        prof: [0; 24],
+                        prof_count: [0; 8],
                     })
                 }
                 Some(m) => {
@@ -2508,11 +2644,35 @@ impl StrokeRenderer {
             dab_buf: Vec::new(),
             dual_buf: Vec::new(),
             all_dabs: None,
+            prof: [0; 24],
+            prof_count: [0; 8],
         }
+    }
+
+    #[inline]
+    fn prof_mark(&mut self, slot: usize, t: std::time::Instant) {
+        if prof_on() {
+            self.prof[slot] += t.elapsed().as_nanos() as u64;
+        }
+    }
+
+    /// Return accumulated profile timings in ms (slots) and counts, then reset.
+    pub fn prof_take(&mut self) -> ([f64; 24], [u64; 8]) {
+        let ns = std::mem::take(&mut self.prof);
+        let n = std::mem::take(&mut self.prof_count);
+        let mut ms = [0.0; 24];
+        for i in 0..24 {
+            ms[i] = ns[i] as f64 / 1e6;
+        }
+        for i in 0..8 {
+            ms[16 + i] = PROF_EXTRA[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+        }
+        (ms, n)
     }
 
     /// Prepare colour filtering against the immutable pre-stroke pixels.
     pub fn on_surface(brush: &BrushSettings, pre: &Surface, zoom: f32) -> Self {
+        let t_prof = std::time::Instant::now();
         let mut renderer = Self::new(brush, Some(pre.format()), zoom);
         renderer.transports[0] = LaneTransport::new(&renderer.ctx.brush, pre);
         renderer.transports[1] = renderer.ctx.secondary.as_ref().and_then(|c| LaneTransport::new(&c.brush, pre));
@@ -2522,6 +2682,7 @@ impl StrokeRenderer {
         if needs_base(brush) || renderer.ctx.secondary.as_ref().is_some_and(|c| needs_base(&c.brush)) {
             renderer.material_base = Some(Arc::new(pre.clone()));
         }
+        renderer.prof_mark(0, t_prof);
         renderer
     }
 
@@ -2583,7 +2744,11 @@ impl StrokeRenderer {
             let rounds: Option<Vec<RoundDab>> = dabs.iter().map(|d| self.ctx.round_batch_dab(d)).collect();
             if let Some(rounds) = rounds {
                 let bounds = rounds.iter().fold(Rect::EMPTY, |r, d| r.union(&d.rect));
+                let t_rb = std::time::Instant::now();
                 accumulate_round_batch(&mut self.cov, &rounds, bounds);
+                if prof_on() {
+                    self.prof[4] += t_rb.elapsed().as_nanos() as u64;
+                }
                 self.dabs_done += dabs.len();
                 if let Some(all) = self.all_dabs.as_mut() {
                     all.extend_from_slice(&dabs);
@@ -2595,6 +2760,7 @@ impl StrokeRenderer {
                 return;
             }
         }
+        let t_batch = std::time::Instant::now();
         let mut batch = (dabs.len() > 1 && !self.ctx.brush.noise && self.ctx.brush.grain.is_none() && !self.ctx.brush.texture.enabled).then(|| {
             dabs.par_iter()
                 .map(|d| {
@@ -2606,6 +2772,9 @@ impl StrokeRenderer {
                 })
                 .collect::<Vec<_>>()
         });
+        if prof_on() {
+            self.prof[2] += t_batch.elapsed().as_nanos() as u64;
+        }
         let single_batch_ok = single_settings.is_some()
             && self.per_dab_color
             && self.fmt.is_some()
@@ -2636,7 +2805,11 @@ impl StrokeRenderer {
                 .collect();
             let bounds = dabs.iter().fold(Rect::EMPTY, |r, d| r.union(&self.ctx.dab_rect(d, false)));
             let base = self.material_base.as_deref();
+            let t_sb = std::time::Instant::now();
             self.cov.accumulate_single_batch(&jobs, bounds, ws, f, base);
+            if prof_on() {
+                self.prof[3] += t_sb.elapsed().as_nanos() as u64;
+            }
             self.dabs_done += dabs.len();
             if let Some(all) = self.all_dabs.as_mut() {
                 all.extend_from_slice(&dabs);
@@ -2665,7 +2838,11 @@ impl StrokeRenderer {
                 })
                 .collect();
             let bounds = dabs.iter().fold(Rect::EMPTY, |r, d| r.union(&self.ctx.dab_rect(d, false)));
+            let t_sa = std::time::Instant::now();
             accumulate_batch(&mut self.cov, &jobs, bounds);
+            if prof_on() {
+                self.prof[4] += t_sa.elapsed().as_nanos() as u64;
+            }
             self.dabs_done += dabs.len();
             if let Some(all) = self.all_dabs.as_mut() {
                 all.extend_from_slice(&dabs);
@@ -2676,6 +2853,8 @@ impl StrokeRenderer {
             self.dual_buf = duals;
             return;
         }
+        let t_loop = std::time::Instant::now();
+        let mut t_transport = 0u64;
         for (dab_index, d) in dabs.iter().enumerate() {
             let rect = if let Some(b) = batch.as_mut() {
                 let (rect, out, dep) = std::mem::replace(&mut b[dab_index], (Rect::EMPTY, Vec::new(), Vec::new()));
@@ -2831,11 +3010,15 @@ impl StrokeRenderer {
                 None
             };
             if let Some(transport) = self.transports[0].as_mut() {
+                let tt = std::time::Instant::now();
                 if transport.queueable(d) && col.is_none() {
                     transport.queue(d, rect, &self.scratch);
                 } else {
                     transport.process_pending();
                     transport.dab(&self.ctx, d, rect, &self.scratch, col);
+                }
+                if prof_on() {
+                    t_transport += tt.elapsed().as_nanos() as u64;
                 }
             } else {
             }
@@ -2854,6 +3037,10 @@ impl StrokeRenderer {
             self.cov.accumulate_pigment(&self.ctx, d, rect, &self.scratch, motion);
             // Bounds track the full dab rectangle (even fully transparent parts), like the damage.
             self.cov.bounds = self.cov.bounds.union(&rect);
+        }
+        if prof_on() {
+            self.prof[5] += t_loop.elapsed().as_nanos() as u64;
+            self.prof[14] += t_transport;
         }
         if let Some(dm) = self.dual.as_mut() {
             for d in &duals {
@@ -2964,7 +3151,11 @@ impl StrokeRenderer {
             all.extend_from_slice(&dabs);
         }
         for t in self.transports.iter_mut().flatten() {
+            let tt = std::time::Instant::now();
             t.process_pending();
+            if prof_on() {
+                self.prof[6] += tt.elapsed().as_nanos() as u64;
+            }
         }
         dabs.clear();
         duals.clear();
@@ -2986,7 +3177,9 @@ impl StrokeRenderer {
     /// Feed input points (any chunking gives the same result).
     pub fn push(&mut self, pts: &[StrokePoint]) {
         self.generator.push(pts, &mut self.dab_buf, &mut self.dual_buf);
+        let t_prof = std::time::Instant::now();
         self.raster_pending();
+        self.prof_mark(1, t_prof);
     }
 
     /// End of stroke (smoothing catch-up, a lone first point).
@@ -3053,6 +3246,8 @@ impl StrokeRenderer {
             dab_buf: dabs,
             dual_buf: duals,
             all_dabs: None,
+            prof: [0; 24],
+            prof_count: [0; 8],
         };
         t.raster_pending();
         // Tiles whose coverage the tail doesn't change still composite the same: redraw them all.
@@ -3424,6 +3619,7 @@ impl StrokeRenderer {
         r
     }
     fn composite_tiles_inner(&mut self, pre: &Surface, target: &mut Surface, selection: Option<&Surface>, lock_transparency: bool, all: bool, halo: bool) -> Rect {
+        let t_comp = std::time::Instant::now();
         let pigment_active = !self.ctx.brush.erase
             && (self.ctx.brush.pigment.as_ref().is_some_and(|p| p.enabled)
                 || self.ctx.secondary.as_ref().is_some_and(|c| c.brush.pigment.as_ref().is_some_and(|p| p.enabled)));
@@ -3497,7 +3693,6 @@ impl StrokeRenderer {
             && b.wet_edges
             && !b.erase
             && b.wet_edge.as_ref().is_some_and(|w| w.style == WetStyle::Watercolor2 && w.outline == WetOutline::Stroke);
-        let mut spatial_patch = CovPatch::default_empty();
         // Photoshop-style wet colour of a constant stroke colour is a single fixed tint: resolve
         // it once instead of running the HSL round trip for every pixel.
         let ps_color = (!self.per_dab_color
@@ -3517,23 +3712,56 @@ impl StrokeRenderer {
                 ws.constant_target(paint).map(|target| (ws, target))
             })
             .flatten();
-        for (tx, ty) in keys {
+        let prof_on_now = prof_on();
+        let mut prof_pre = 0u64;
+        let mut prof_mixread = 0u64;
+        let mut prof_proc = 0u64;
+        let mut prof_write = 0u64;
+        let mut prof_px = 0u64;
+        let n_keys = keys.len() as u64;
+        struct CompTask {
+            tx: i32,
+            ty: i32,
+            tr: Rect,
+            region: Vec<f32>,
+            mix_region: Option<Vec<f32>>,
+            sel: Option<(usize, Vec<f32>)>,
+            patch: CovPatch,
+            wc2_uniform: Option<ResolvedWet>,
+        }
+        // Bounded batches: a tile only holds its region buffers while its batch is in flight, so a
+        // whole-canvas composite keeps a few MB of scratch instead of one copy per tile.
+        const COMP_TILE_BATCH: usize = 48;
+        for batch_start in (0..keys.len()).step_by(COMP_TILE_BATCH) {
+        let mut tasks: Vec<CompTask> = Vec::with_capacity(COMP_TILE_BATCH);
+        for &(tx, ty) in &keys[batch_start..(batch_start + COMP_TILE_BATCH).min(keys.len())] {
             let primary_tile = self.cov.tiles.get(&(tx, ty));
-            let Some(tile) = primary_tile.or_else(|| self.dual.as_ref().and_then(|d| d.tiles.get(&(tx, ty)))) else { continue };
+            if primary_tile.is_none() && self.dual.as_ref().is_none_or(|d| !d.tiles.contains_key(&(tx, ty))) {
+                continue;
+            }
             let tr = Rect::new(tx * COV_TILE, ty * COV_TILE, (tx + 1) * COV_TILE, (ty + 1) * COV_TILE).intersect(&bounds);
             if tr.is_empty() {
                 continue;
             }
-            pre.read_region_into(tr, &mut region);
-            // One bulk read of the transported layer per tile, instead of a per-pixel sample.
-            let mix_region = if plain_mix { self.transports[0].as_mut().map(|t| t.visible_mut().read_region(tr)) } else { None };
-            let sel = selection.map(|s| (s.channels(), s.read_region(tr)));
-            let w = tr.width() as usize;
-            let row_len = w * n;
-            if spatial_wet2 && !plain_mix {
-                spatial_patch.build(&self.cov, tr);
+            if prof_on_now {
+                prof_px += tr.width() as u64 * tr.height() as u64;
             }
+            let tp0 = std::time::Instant::now();
+            let mut region = Vec::new();
+            pre.read_region_into(tr, &mut region);
+            if prof_on_now {
+                prof_pre += tp0.elapsed().as_nanos() as u64;
+            }
+            // One bulk read of the transported layer per tile, instead of a per-pixel sample.
+            let tp1 = std::time::Instant::now();
+            let mix_region = if plain_mix { self.transports[0].as_mut().map(|t| t.visible_mut().read_region(tr)) } else { None };
+            if prof_on_now {
+                prof_mixread += tp1.elapsed().as_nanos() as u64;
+            }
+            let sel = selection.map(|s| (s.channels(), s.read_region(tr)));
+            let mut patch = CovPatch::default_empty();
             let wc2_uniform: Option<ResolvedWet> = if spatial_wet2 && !plain_mix {
+                patch.build(&self.cov, tr);
                 primary_tile.and_then(|t| {
                     let mut found: Option<[f32; 4]> = None;
                     for i in 0..t.cov.len() {
@@ -3551,7 +3779,21 @@ impl StrokeRenderer {
             } else {
                 None
             };
-            let wet_patch = (spatial_wet2 && !plain_mix).then_some(&spatial_patch);
+            tasks.push(CompTask { tx, ty, tr, region, mix_region, sel, patch, wc2_uniform });
+        }
+        // Everything except the final `target.write_region` is per-tile independent, so the
+        // tiles are spread over the pool once per composite instead of once per tile.
+        let process_task = |task: &mut CompTask| {
+            let CompTask { tx, ty, tr, region, mix_region, sel, patch, wc2_uniform } = task;
+            let (tx, ty, tr) = (*tx, *ty, *tr);
+            let primary_tile = self.cov.tiles.get(&(tx, ty));
+            let Some(tile) = primary_tile.or_else(|| self.dual.as_ref().and_then(|d| d.tiles.get(&(tx, ty)))) else { return };
+            let mix_region: Option<&[f32]> = mix_region.as_deref();
+            let sel = sel.as_ref().map(|(sc, v)| (*sc, v.as_slice()));
+            let w = tr.width() as usize;
+            let row_len = w * n;
+            let wet_patch = (spatial_wet2 && !plain_mix).then_some(&*patch);
+            let wc2_uniform = *wc2_uniform;
             // The per-pixel body is independent for every pixel: per-dab colour goes into a
             // local `pixel_src`, so every stroke can split the tile into rows.
             let process_row = |row: usize, px_row: &mut [f32]| {
@@ -3568,16 +3810,17 @@ impl StrokeRenderer {
                     let row_w = w;
                     let ti0 = ((y - ty * COV_TILE) * COV_TILE + (tr.x0 - tx * COV_TILE)) as usize;
                     row_a[..row_w].copy_from_slice(&tile.cov[ti0..ti0 + row_w]);
+                    let sp = wet_patch.expect("spatial patch present for row_ws");
                     ws.spatial_edge_row(
                         &row_a[..row_w],
                         &mut row_e[..row_w],
                         tr.x0,
                         y,
                         wet0.width,
-                        &spatial_patch.data,
-                        spatial_patch.x0,
-                        spatial_patch.y0,
-                        spatial_patch.w,
+                        &sp.data,
+                        sp.x0,
+                        sp.y0,
+                        sp.w,
                     );
                     Some((ws, wet0))
                 } else {
@@ -3592,7 +3835,7 @@ impl StrokeRenderer {
                     if c <= 0.0 && self.ctx.secondary.is_none() {
                         continue;
                     }
-                    if let Some(mr) = mix_region.as_ref() {
+                    if let Some(mr) = mix_region {
                         let start = (row * w + xx) * n;
                         px_row[xx * n..(xx + 1) * n].copy_from_slice(&mr[start..start + n]);
                         continue;
@@ -3718,16 +3961,25 @@ impl StrokeRenderer {
                     }
                 }
             };
-            // Per-dab colour is read per pixel (`pixel_src`), so every pixel is independent and
-            // the tile's rows can run in parallel like any other stroke.
-            if !pigment_active && tr.height() as usize > 1 {
-                region.par_chunks_mut(row_len).enumerate().for_each(|(row, px_row)| process_row(row, px_row));
-            } else {
-                for (row, px_row) in region.chunks_mut(row_len).enumerate() {
-                    process_row(row, px_row);
-                }
+            for (row, px_row) in region.chunks_mut(row_len).enumerate() {
+                process_row(row, px_row);
             }
+        };
+        let tp2 = std::time::Instant::now();
+        if pigment_active {
+            for task in &mut tasks {
+                process_task(task);
+            }
+        } else {
+            tasks.par_iter_mut().for_each(|task| process_task(task));
+        }
+        if prof_on_now {
+            prof_proc += tp2.elapsed().as_nanos() as u64;
+        }
+        for task in &tasks {
             if pigment_active {
+                let (tx, ty, tr) = (task.tx, task.ty, task.tr);
+                let w = tr.width() as usize;
                 let pixels = candidates.entry((tx, ty)).or_insert_with(|| {
                     (0..COV_TILE).flat_map(|yy| (0..COV_TILE).map(move |xx| pre.rgba(tx * COV_TILE + xx, ty * COV_TILE + yy))).collect::<Vec<_>>().into()
                 });
@@ -3736,14 +3988,28 @@ impl StrokeRenderer {
                     for x in tr.x0..tr.x1 {
                         let i = (y - tr.y0) as usize * w + (x - tr.x0) as usize;
                         let ti = ((y - ty * COV_TILE) * COV_TILE + x - tx * COV_TILE) as usize;
-                        pixels[ti] = to_rgba(&fmt, &region[i * n..(i + 1) * n]);
+                        pixels[ti] = to_rgba(&fmt, &task.region[i * n..(i + 1) * n]);
                     }
                 }
                 material_regions.push(tr);
             } else {
-                target.write_region(tr, &region);
+                let tp3 = std::time::Instant::now();
+                target.write_region(task.tr, &task.region);
+                if prof_on_now {
+                    prof_write += tp3.elapsed().as_nanos() as u64;
+                }
+                dmg = dmg.union(&task.tr);
             }
-            dmg = dmg.union(&tr);
+        }
+        }
+        if prof_on_now {
+            self.prof[9] += t_comp.elapsed().as_nanos() as u64;
+            self.prof[10] += prof_pre;
+            self.prof[11] += prof_proc;
+            self.prof[12] += prof_write;
+            self.prof[13] += prof_mixread;
+            self.prof_count[0] += n_keys;
+            self.prof_count[1] += prof_px;
         }
         for tr in material_regions {
             region.clear();
@@ -3769,7 +4035,9 @@ impl StrokeRenderer {
             target.write_region(tr, &region);
         }
         self.material_candidates = candidates;
-        if all { bounds } else { dmg }
+        let out = if all { bounds } else { dmg };
+        self.prof_mark(7, t_comp);
+        out
     }
 }
 
@@ -3921,6 +4189,8 @@ struct RoundWetDab {
 fn rasterize_round_single_wet(d: RoundWetDab, rect: Rect, out: &mut [f32], depth: &mut [f32], eval: &WetRasterEval) {
     let w = rect.width() as usize;
     let h = rect.height() as usize;
+    // Branchless per pixel: out-of-reach and zero-coverage pixels are selected away instead of
+    // skipping, so the dense rows stay one straight-line computation for the vectoriser.
     for yy in 0..h {
         let y = rect.y0 + yy as i32;
         let dy = y as f32 + 0.5 - d.cy;
@@ -3930,19 +4200,14 @@ fn rasterize_round_single_wet(d: RoundWetDab, rect: Rect, out: &mut [f32], depth
             let x = rect.x0 + xx as i32;
             let dx = x as f32 + 0.5 - d.cx;
             let d2 = (dx * d.ro).powi(2) + dy * dy;
-            if d2 >= d.reach2 {
-                continue;
-            }
             let dd = d2.sqrt();
             let val = dab_coverage(dd, d.rm, d.hardness);
-            if val <= 0.0 {
-                continue;
-            }
             let rn = dd / d.rm;
             let edge = eval.edge(val, rn);
-            let val = eval.alpha(val, edge);
-            drow[xx] = edge;
-            row[xx] = val * d.alpha;
+            let alpha = eval.alpha(val, edge);
+            let ok = d2 < d.reach2 && val > 0.0;
+            drow[xx] = if ok { edge } else { 0.0 };
+            row[xx] = if ok { alpha * d.alpha } else { 0.0 };
         }
     }
 }

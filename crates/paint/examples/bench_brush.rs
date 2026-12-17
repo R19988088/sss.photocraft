@@ -45,6 +45,17 @@ fn run(fmt: PixelFormat, label: &str, brush: &BrushSettings) {
     r.finish();
     r.composite(&pre, &mut s, None, false, false);
     let total = start.elapsed().as_secs_f64() * 1000.0;
+    if std::env::var_os("PC_PROF").is_some() {
+        let (ms, cnt) = r.prof_take();
+        println!(
+            "   prof: on_surf {:.1} push {:.1} | batch {:.1} single_acc {:.1} simple_acc {:.1} loop {:.1} (transport {:.1}) tail_tr {:.1} | comp {:.1} tiles_loop {:.1} pre {:.1} proc {:.1} write {:.1} mixread {:.1} keys {} px {}",
+            ms[0], ms[1], ms[2], ms[3], ms[4], ms[5], ms[14], ms[6], ms[7], ms[9], ms[10], ms[11], ms[12], ms[13], cnt[0], cnt[1]
+        );
+        println!(
+            "   ext: dab[read {:.1} smudge {:.1} deposit {:.1} write {:.1}] pending[read {:.1} smudge {:.1} deposit {:.1} write {:.1}]",
+            ms[16], ms[17], ms[18], ms[19], ms[20], ms[21], ms[22], ms[23]
+        );
+    }
     println!(
         "{label:<34} dabs {:>5}  total {total:>7.1} ms (dabs {t_push:>6.1}, composite {t_comp:>6.1})  mean/chunk {:>6.2} ms  worst/chunk {worst:>6.2} ms",
         r.dab_count(),
