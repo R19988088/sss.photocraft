@@ -55,8 +55,9 @@ fn always(_: &Session) -> std::result::Result<(), String> {
 /// Largest stroke coordinate accepted (a few times the largest document side, 300 000 px).
 pub(crate) const MAX_COORD: f64 = 1_000_000.0;
 
-/// Parse `points`: arrays `[x, y, pressure?, tiltX?, tiltY?, rotation?, timeMs?, wheel?]` or
-/// objects `{"x":…, "y":…, "pressure":…, "tiltX":…, …, "time":…}`.
+/// Parse `points`: arrays `[x, y, pressure?, tiltX?, tiltY?, rotation?, timeMs?, wheel?, isPen?]`
+/// or objects `{"x":…, "y":…, "pressure":…, "tiltX":…, …, "time":…}`. Without `isPen`, a point
+/// is a pen when its pressure is not full or it carries tilt.
 pub fn parse_points(p: &Value, cmd: &str) -> Result<Vec<StrokePoint>> {
     let arr = p.get("points").and_then(Value::as_array).ok_or_else(|| bad(cmd, "missing `points`"))?;
     let mut pts = Vec::with_capacity(arr.len());
@@ -825,11 +826,11 @@ fn mixer_sample(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "reservoir": c, "amount": s.tools.mixer.amount }))
 }
 
-fn mixer_brush(s: &mut Session, p: &Value) -> Result<Value> {
+/// The Mixer Brush's stroke settings and starting paint load for `p`, shared by the live
+/// preview and `paint.mixerBrush`: the brush's Mixer options overridden by the scalar params.
+pub(crate) fn mixer_start(s: &Session, p: &Value) -> Result<(BrushSettings, MixerSettings, photocraft_paint::mixer::MixerState)> {
     let cmd = "paint.mixerBrush";
-    let pts = parse_points(p, cmd)?;
     let brush = resolve_brush(s, p, cmd)?;
-    // The brush's Mixer Brush options, overridden by the scalar params.
     let bm = &brush.mixer;
     let m = MixerSettings {
         wet: pct(p, "wet", bm.wet * 100.0),
@@ -838,12 +839,19 @@ fn mixer_brush(s: &mut Session, p: &Value) -> Result<Value> {
         flow: pct(p, "flow", bm.flow * 100.0),
         sample_all_layers: flag(p, "sampleAllLayers", bm.sample_all_layers),
     };
-    let sample_all = m.sample_all_layers;
-    let (clean, load_after) = (flag(p, "cleanAfterStroke", true), flag(p, "loadAfterStroke", true));
     let mut state = s.tools.mixer.clone();
-    if load_after || state.reservoir.is_none() {
+    if flag(p, "loadAfterStroke", true) || state.reservoir.is_none() {
         state.load(color(p.get("color"), s.tools.foreground));
     }
+    Ok((brush, m, state))
+}
+
+fn mixer_brush(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "paint.mixerBrush";
+    let pts = parse_points(p, cmd)?;
+    let (brush, m, mut state) = mixer_start(s, p)?;
+    let sample_all = m.sample_all_layers;
+    let clean = flag(p, "cleanAfterStroke", true);
     let id = if crate::channel_cmds::is_channel_target(p) { None } else { Some(layer_id(s, p)?) };
     // The live stroke the canvas already mixed for exactly these params: take its pixels and the
     // paint load they left, instead of mixing the whole stroke again (the hitch at pen-up, and a

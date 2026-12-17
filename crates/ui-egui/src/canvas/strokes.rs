@@ -480,22 +480,20 @@ pub(super) fn feed_live_stroke(app: &mut PhotocraftApp) {
     if l.preview_failed {
         return;
     }
-    let pose = &app.stylus.stroke;
-    // The same times `stroke_points` gives the commit (from the drag's first point). The Mixer
-    // Brush's commit takes the drag points alone (`paint.mixerBrush` parses no tilt or time), so
-    // its preview feeds the same plain points and cannot drift from it.
-    let t0 = app.stylus.point_ms(0);
+    // The Mixer Brush's commit takes the drag points alone (`paint.mixerBrush` parses no tilt or
+    // time), so its preview feeds the same plain points and cannot drift from it. Every other
+    // brush feeds the shared `Stylus::stroke_point`, which `stroke_points` serializes for the
+    // commit.
     let plain = d.tool == Tool::MixerBrush;
+    let stylus = &app.stylus;
     let pts: Vec<_> = (l.fed..d.points.len())
         .filter_map(|i| {
             let p = d.points.get(i)?;
-            let mut sp = photocraft_engine::paint::StrokePoint::new(p[0], p[1], p[2] as f32);
-            if !plain {
-                let t = pose.get(i).or(pose.last()).copied().unwrap_or_default();
-                (sp.tilt_x, sp.tilt_y, sp.rotation) = (t[0], t[1], t[2]);
-                sp.time = app.stylus.point_ms(i) - t0;
-            }
-            Some(sp)
+            Some(if plain {
+                photocraft_engine::paint::StrokePoint::new(p[0], p[1], p[2] as f32)
+            } else {
+                stylus.stroke_point(i, p)
+            })
         })
         .collect();
     if pts.is_empty() {
@@ -703,16 +701,8 @@ pub(super) fn commit_brush_stroke(app: &mut PhotocraftApp, d: &Drag) {
         return;
     };
     // Points the live stroke hasn't rendered yet (the release frame's last moves).
-    let t0 = app.stylus.point_ms(0);
     let rest: Vec<_> = (l.fed..d.points.len())
-        .filter_map(|i| {
-            let q = d.points.get(i)?;
-            let t = app.stylus.stroke.get(i).or(app.stylus.stroke.last()).copied().unwrap_or_default();
-            let mut sp = photocraft_engine::paint::StrokePoint::new(q[0], q[1], q[2] as f32);
-            (sp.tilt_x, sp.tilt_y, sp.rotation) = (t[0], t[1], t[2]);
-            sp.time = app.stylus.point_ms(i) - t0;
-            Some(sp)
-        })
+        .filter_map(|i| Some(app.stylus.stroke_point(i, d.points.get(i)?)))
         .collect();
     match l.stroke.push(&rest) {
         Ok(r) => l.damage.push(r),

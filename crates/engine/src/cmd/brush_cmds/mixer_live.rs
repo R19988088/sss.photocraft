@@ -5,8 +5,7 @@
 //! commit's `apply_mixer_stroke`; the dabs come from the same `DabGenerator` `paint.mixerBrush`
 //! renders, so the stroke ends on the pixels the release commits.
 use super::{
-    EngineError, LiveCommit, MixerSettings, Result, Session, StrokePoint, Surface, Value, bad, check_coords, color, flag, has_paintable, layer_id, parse_points,
-    pct, resolve_brush,
+    EngineError, LiveCommit, MixerSettings, Result, Session, StrokePoint, Surface, Value, bad, check_coords, has_paintable, layer_id, mixer_start, parse_points,
 };
 use photocraft_doc::{Document, LayerId};
 use photocraft_geom::Rect;
@@ -51,23 +50,9 @@ impl LiveMixer {
     pub fn begin(s: &Session, p: &Value) -> Result<Self> {
         has_paintable(s).map_err(EngineError::Other)?;
         let pts = parse_points(p, CMD)?;
-        let brush = resolve_brush(s, p, CMD)?;
+        let (brush, settings, state) = mixer_start(s, p)?;
         if brush.size > PREVIEW_SIZE {
             return Err(bad(CMD, "the tip is too large to preview while it is drawn"));
-        }
-        // The options `mixer_brush` reads: the brush's own Mixer Brush settings, overridden by the
-        // scalar params.
-        let bm = &brush.mixer;
-        let settings = MixerSettings {
-            wet: pct(p, "wet", bm.wet * 100.0),
-            load: pct(p, "load", bm.load * 100.0),
-            mix: pct(p, "mix", bm.mix * 100.0),
-            flow: pct(p, "flow", bm.flow * 100.0),
-            sample_all_layers: flag(p, "sampleAllLayers", bm.sample_all_layers),
-        };
-        let mut state = s.tools.mixer.clone();
-        if flag(p, "loadAfterStroke", true) || state.reservoir.is_none() {
-            state.load(color(p.get("color"), s.tools.foreground));
         }
         let layer = if crate::channel_cmds::is_channel_target(p) { None } else { Some(layer_id(s, p)?) };
         let st = s.active().ok_or(EngineError::NoDocument)?;

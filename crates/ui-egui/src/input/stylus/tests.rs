@@ -408,8 +408,8 @@ fn pen_samples_reach_the_brush_stroke() {
     tool_event(&mut app, ToolEvent::Up { x: 100.0, y: 40.0 }, m);
     let (id, p) = app.session.journal.iter().rev().find(|(id, _)| id == "paint.stroke").cloned().unwrap();
     assert_eq!(id, "paint.stroke");
-    assert_eq!(p["points"][0], json!([10.0, 40.0, 0.2f32 as f64, 40.0, 0.0, 30.0]));
-    assert_eq!(p["points"][1], json!([100.0, 40.0, 0.9f32 as f64, 10.0, -5.0, 60.0]));
+    assert_eq!(p["points"][0], json!([10.0, 40.0, 0.2f32 as f64, 40.0, 0.0, 30.0, 0.0, 1.0, 1.0]));
+    assert_eq!(p["points"][1], json!([100.0, 40.0, 0.9f32 as f64, 10.0, -5.0, 60.0, 0.0, 1.0, 1.0]));
     // A mouse stroke stays at full pressure with plain [x, y, p] points.
     app.stylus.feed.set(None);
     let pr = app.stylus.pressure();
@@ -429,8 +429,8 @@ fn stroke_points_carry_tilt_only_when_present() {
     s.feed.set(Some(PenSample { pressure: 0.7, tilt_x: 30.0, tilt_y: 10.0, rotation: 45.0, eraser: false, pos: None }));
     s.record_point();
     let out = s.stroke_points(&pts);
-    assert_eq!(out[0], vec![0.0, 0.0, 0.5, 0.0, 0.0, 0.0]);
-    assert_eq!(out[2], vec![20.0, 0.0, 0.7, 30.0, 10.0, 45.0]);
+    assert_eq!(out[0], vec![0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(out[2], vec![20.0, 0.0, 0.7, 30.0, 10.0, 45.0, 0.0, 1.0, 1.0]);
 }
 
 #[test]

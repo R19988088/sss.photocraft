@@ -2440,6 +2440,37 @@ fn live_stroke_uses_pen_tilt_and_updates_a_reduced_texture_partially() {
     assert!((0..90).all(|y| (0..700).all(|x| a.rgba(x, y) == b.rgba(x, y))), "commit matches the preview");
 }
 
+#[test]
+fn release_keeps_the_mixing_strength_a_tilted_full_pressure_pen_previewed() {
+    // A tilted pen at full pressure is a non-pen point for `StrokePoint::new` (pressure 1.0 is
+    // the mouse default): the live preview mixes at the flat strength. The commit's `parse_points`
+    // used to infer a pen from the tilt instead, reject the live pixels and render the stroke a
+    // second time with the pressure curve's bell at pressure 1.0 — switching the mixing off.
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    let ctx = egui::Context::default();
+    app.run("file.new", json!({"width": 240, "height": 80, "background": "white"})).unwrap();
+    let brush = json!({
+        "size": 24, "hardness": 1.0, "spacing": 0.1, "color": [0.82, 0.12, 0.12, 1.0],
+        "smoothing": {"amount": 0.0}, "mixSettings": {"enabled": true, "strength": 0.8, "outputsSmudge": true}
+    });
+    app.run("tools.setBrush", json!({ "brush": brush })).unwrap();
+    app.ui.tool = Tool::Brush;
+    ensure_texture(&mut app, &ctx, 0, None);
+    let m = egui::Modifiers::NONE;
+    app.stylus.feed.set(Some(crate::stylus::PenSample { pressure: 1.0, tilt_x: 45.0, tilt_y: 0.0, rotation: 0.0, eraser: false, pos: None }));
+    tool_event(&mut app, ToolEvent::Down { x: 30.0, y: 40.0, pressure: 1.0 }, m);
+    for x in [70.0, 110.0, 150.0, 190.0] {
+        tool_event(&mut app, ToolEvent::Move { x, y: 40.0, pressure: 1.0 }, m);
+        ensure_texture(&mut app, &ctx, 0, None);
+    }
+    let shown = display_doc(&mut app, 0).0;
+    tool_event(&mut app, ToolEvent::Up { x: 190.0, y: 40.0 }, m);
+    ensure_texture(&mut app, &ctx, 0, None);
+    let doc = app.session.documents()[0].doc.clone();
+    let (a, b) = (doc.layers[0].surface().unwrap(), shown.layers[0].surface().unwrap());
+    assert!((0..80).all(|y| (0..240).all(|x| a.rgba(x, y) == b.rgba(x, y))), "the release keeps the live (mixing) pixels");
+}
+
 /// Brush drag along y = 40 with one canvas frame per pointer move; returns the document the
 /// canvas showed at the last move, the committed one, and whether the release refreshed only
 /// the stroke's rectangle.

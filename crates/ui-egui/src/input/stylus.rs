@@ -861,7 +861,10 @@ impl Stylus {
 
     /// Stroke points for `paint.stroke`: `[x, y, pressure]`, extended with
     /// `tiltX, tiltY, rotation` when the drag carried any tilt or rotation, and with `timeMs`
-    /// (from the drag's first point) when its points carry times.
+    /// (from the drag's first point) when its points carry times. With tilt/rotation the array
+    /// also carries the preview's `isPen` flag (after the wheel slot), because `parse_points`
+    /// otherwise infers a pen from tilt and would turn a full-pressure tilted point into one the
+    /// pressure curve drives — not the point the live preview drew.
     pub fn stroke_points(&self, points: &[[f64; 3]]) -> Vec<Vec<f64>> {
         let has_pose = self.stroke.iter().any(|t| t.iter().any(|v| *v != 0.0));
         let t0 = self.point_ms(0);
@@ -878,9 +881,27 @@ impl Stylus {
                 if has_time {
                     v.push(self.point_ms(i) - t0);
                 }
+                if has_pose {
+                    if !has_time {
+                        v.push(0.0);
+                    }
+                    v.push(1.0);
+                    v.push(if photocraft_paint::StrokePoint::new(p[0], p[1], p[2] as f32).is_pen { 1.0 } else { 0.0 });
+                }
                 v
             })
             .collect()
+    }
+
+    /// The engine point for drag point `i`, with the tilt/rotation and time the live preview
+    /// feeds. `stroke_points` serializes the same point for the commit, so the live pixels are
+    /// accepted at release instead of the stroke being rendered a second time.
+    pub(crate) fn stroke_point(&self, i: usize, p: &[f64; 3]) -> photocraft_paint::StrokePoint {
+        let mut sp = photocraft_paint::StrokePoint::new(p[0], p[1], p[2] as f32);
+        let t = self.stroke.get(i).or(self.stroke.last()).copied().unwrap_or_default();
+        (sp.tilt_x, sp.tilt_y, sp.rotation) = (t[0], t[1], t[2]);
+        sp.time = self.point_ms(i) - self.point_ms(0);
+        sp
     }
 }
 

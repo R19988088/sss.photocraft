@@ -1708,3 +1708,13 @@ fn every_stroke_takes_the_live_pixels_and_the_lift_lays_no_taper() {
         assert!(same_pixels(&surface(&s), &surface(&session(200, 100)), Rect::new(0, 0, 200, 100)), "{p}: undo");
     }
 }
+
+#[test]
+fn parse_points_keeps_an_explicit_is_pen_flag() {
+    // The UI writes the preview's own isPen after the wheel slot when a stroke carries tilt.
+    let p = json!({"points": [[10, 20, 1.0, 45.0, 0.0, 0.0, 0.0, 1.0, 0.0], [10, 30, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0]]});
+    let pts = parse_points(&p, "paint.stroke").unwrap();
+    assert!(!pts[0].is_pen, "an explicit 0 wins over the tilt fallback");
+    assert_eq!((pts[0].tilt_x, pts[0].time, pts[0].wheel), (45.0, 0.0, 1.0));
+    assert!(pts[1].is_pen);
+}
