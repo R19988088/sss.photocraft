@@ -1631,6 +1631,8 @@ struct LaneTransport {
     pending: Vec<(Dab, Rect, Vec<f32>)>,
     batch_v1: bool,
     deposit_color: bool,
+    /// Reused footprint coverage buffer so a dab does not allocate its mask copy every time.
+    mask_buf: Vec<f32>,
 }
 
 /// Per-pixel maximum blur share of a stroke.
@@ -1777,9 +1779,9 @@ impl LaneTransport {
                 blur_weights: BlurWeights::default(),
                 has_blur: false,
                 pending: Vec::new(),
-                batch_v1: matches!(m.algorithm, crate::transport::MixAlgorithm::V1)
-                    && std::env::var_os("PC_NO_V1_BATCH").is_none(),
+                batch_v1: matches!(m.algorithm, crate::transport::MixAlgorithm::V1),
                 deposit_color: m.color_output,
+                mask_buf: Vec::new(),
             }
         })
     }
@@ -1854,12 +1856,14 @@ impl LaneTransport {
         self.mix.read_into(read_rect, &mut self.region.data);
         self.region.rect = read_rect;
         self.region.ch = ch;
-        let footprint = Footprint {
+        self.mask_buf.clear();
+        self.mask_buf.extend_from_slice(mask);
+        let mut footprint = Footprint {
             dab: *d,
             index: 0,
             rect,
             // V3 pickup reads the coverage mask too; keep it for every algorithm.
-            cov: mask.to_vec(),
+            cov: std::mem::take(&mut self.mask_buf),
         };
         self.state.smudge_dab(&mut self.region, &footprint);
         let n = fmt.channels();
@@ -1945,6 +1949,7 @@ impl LaneTransport {
         if let Some(w) = self.work.as_mut() {
             w.write_from(rect, read_rect, &self.region.data);
         }
+        self.mask_buf = footprint.cov;
     }
 }
 

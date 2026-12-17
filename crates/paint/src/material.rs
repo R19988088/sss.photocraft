@@ -869,3 +869,47 @@ mod grain_cache_tests {
         assert!((field.alpha_at(0.4, 0.73, 20 * w + 20) - g.alpha(0.4, 0.73, x0 + 20, y0 + 20)).abs() < 1e-6);
     }
 }
+
+#[cfg(test)]
+mod wet_edge_fast_tests {
+    use super::*;
+
+    #[test]
+    fn fast_pow_unit_tracks_powf() {
+        let mut worst = 0.0f32;
+        for i in 1..1000 {
+            let base = i as f32 / 1000.0;
+            for j in 0..=16 {
+                let p = 1.0 + j as f32 * 0.25;
+                let got = fast_pow_unit(base, p);
+                let expect = base.powf(p);
+                worst = worst.max((got - expect).abs());
+            }
+        }
+        assert!(worst < 1e-4, "worst fast_pow_unit error {worst}");
+        assert_eq!(fast_pow_unit(0.0, 1.5), 0.0);
+        assert_eq!(fast_pow_unit(1.0, 1.5), 1.0);
+    }
+
+    #[test]
+    fn spatial_edge_row_matches_slice() {
+        let stride = 60usize;
+        let h = 50usize;
+        let data: Vec<f32> = (0..stride * h).map(|i| ((i * 37 + 11) % 97) as f32 / 97.0).collect();
+        let (x0, y0) = (-11, -11);
+        let ws = WetEdgeSettings { style: WetStyle::Watercolor2, outline: WetOutline::Stroke, width: 2.0, ..Default::default() };
+        let x_start = 0;
+        let y = 0;
+        let n = 20usize;
+        let a_row: Vec<f32> = (0..n).map(|i| 0.05 + ((i * 53) % 80) as f32 / 100.0).collect();
+        for w in [0.0f32, 1.0, 2.0] {
+            let mut out = vec![0.0f32; n];
+            ws.spatial_edge_row(&a_row, &mut out, x_start, y, w, &data, x0, y0, stride);
+            for i in 0..n {
+                let x = x_start + i as i32;
+                let expect = ws.spatial_edge_slice(a_row[i], w, x, y, &data, x0, y0, stride);
+                assert!((out[i] - expect).abs() < 1e-5, "w={w} x={x}: row {} vs slice {}", out[i], expect);
+            }
+        }
+    }
+}
