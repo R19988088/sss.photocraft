@@ -2205,6 +2205,39 @@ fn tool_colors_survive_restart_before_the_first_frame() {
 }
 
 #[test]
+fn colour_picks_do_not_rewrite_preferences_but_survive_exit() {
+    let (mut app, store) = app_with_store();
+    let ctx = egui::Context::default();
+    crate::color_panel_ui::restore(&mut app);
+    app.session.prefs.edit(|p| p.color_panel = serde_json::to_value(app.ui.color_panel).unwrap());
+    tick(&mut app, &ctx);
+    crate::color_panel_ui::persist(&mut app);
+    let rev = app.session.prefs.rev();
+
+    // Picking a colour adds it to the Color panel's recent swatches (C2 column). That lives in
+    // the preferences but must not rewrite the file on the pick itself.
+    let picked = [0.3, 0.6, 0.9, 1.0];
+    app.ui.color_panel.recent[0] = picked;
+    crate::color_panel_ui::persist(&mut app);
+    tick(&mut app, &ctx);
+    assert_eq!(app.session.prefs.rev(), rev, "a picked colour does not save preferences");
+    let live: crate::state::ColorPanelState = serde_json::from_value(app.session.prefs().color_panel.clone()).unwrap();
+    assert_eq!(live.recent[0], picked, "the pick stays in memory for the next save");
+
+    // The Color Picker dialog's Recently Used Colors follow the same rule.
+    crate::paint_picker::remember(&mut app, [0.9, 0.1, 0.2]);
+    tick(&mut app, &ctx);
+    assert_eq!(app.session.prefs.rev(), rev, "a recently used colour does not save preferences");
+
+    crate::tool_memory::save_on_exit(&mut app).unwrap();
+    let (mut restored, _) = app_with_saved(store.lock().unwrap().clone());
+    crate::color_panel_ui::restore(&mut restored);
+    assert_eq!(restored.ui.color_panel.recent[0], picked, "the pick survives the exit save");
+    let recent = crate::paint_picker::recent_colors(&restored.session);
+    assert_eq!(crate::color_picker_ui::hex(recent[0]), crate::color_picker_ui::hex([0.9, 0.1, 0.2]));
+}
+
+#[test]
 fn tool_colors_survive_restart_after_rejecting_an_invalid_preset() {
     for bad_channel in [json!(1e100), json!(null), json!("red"), json!(true), json!({}), json!([])] {
         let (mut app, store) = app_with_store();

@@ -656,7 +656,20 @@ pub fn persist(app: &mut PhotocraftApp) {
     }
     let Ok(now) = serde_json::to_value(app.ui.color_panel) else { return };
     if stored != now {
-        app.session.prefs.edit(|p| p.color_panel = now.clone());
+        // A picked colour changes only the recent swatches column. Keep that in memory and let
+        // the next ordinary save or the exit write it: bumping the preferences revision here
+        // rewrote the whole file (hundreds of ms with a large preset library) on every pick.
+        let mut options_now = now.clone();
+        let mut options_stored = stored;
+        if let (Some(n), Some(s)) = (options_now.as_object_mut(), options_stored.as_object_mut()) {
+            n.remove("recent");
+            s.remove("recent");
+        }
+        if options_now == options_stored {
+            app.session.prefs.edit_deferred(|p| p.color_panel = now.clone());
+        } else {
+            app.session.prefs.edit(|p| p.color_panel = now.clone());
+        }
     }
     app.ui.color_panel_synced = Some(now);
 }

@@ -69,7 +69,9 @@ pub(crate) fn remember(app: &mut PhotocraftApp, rgb: [f32; 3]) {
     next.extend(recent_colors(&app.session).into_iter().map(crate::color_picker_ui::hex).filter(|h| *h != hex));
     next.truncate(MAX_RECENT);
     if app.session.prefs().recent_colors != next {
-        app.session.prefs.edit(|p| p.recent_colors = next);
+        // Recent colours are kept in memory and written with the next ordinary save or on exit;
+        // a colour pick alone must not rewrite a large preferences file.
+        app.session.prefs.edit_deferred(|p| p.recent_colors = next);
     }
 }
 

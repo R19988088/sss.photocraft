@@ -19,6 +19,12 @@ impl PrefsStore {
         self.rev += 1;
         f(&mut self.values)
     }
+    /// Change preferences without bumping the revision: the new values stay in memory and are
+    /// written with the next ordinary preference save or on exit. For values changed by frequent
+    /// UI actions (picked colours, recent swatches) whose own save would rewrite a large file.
+    pub fn edit_deferred<R>(&mut self, f: impl FnOnce(&mut Preferences) -> R) -> R {
+        f(&mut self.values)
+    }
     pub fn rev(&self) -> u64 {
         self.rev
     }
