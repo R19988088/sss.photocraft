@@ -135,8 +135,8 @@ impl Group {
             Group::Navigator => &["Navigator", "Histogram", "Info"],
             Group::History => &["History", "Actions", "Layer Comps"],
             Group::Layers => &["Layers", "Channels", "Paths"],
-            Group::Brushes => &["Brushes", "Tool Presets"],
-            // Merged into the Brushes strip above: this group has no strip of its own any more.
+            Group::Brushes => &["Brushes"],
+            // Removed as a UI group: its presets are imported into the Brushes library instead.
             Group::ToolPresets => &[],
         }
     }

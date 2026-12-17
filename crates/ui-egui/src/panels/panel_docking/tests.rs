@@ -84,7 +84,7 @@ fn the_default_workspace_refuses_to_close_its_fixed_panels() {
     // The first docking operation turns the native dock into a customized workspace.
     app.run("window.panel.move", json!({"panel": "swatches", "anchor": "layers", "zone": "top"})).unwrap();
     let before = lay(&app).clone();
-    for panel in ["brushes", "channels", "color", "layers", "paths", "properties", "swatches", "toolPresets"] {
+    for panel in ["brushes", "channels", "color", "layers", "paths", "properties", "swatches"] {
         let error = app.run("window.panel.close", json!({"panel": panel})).expect_err("D keeps the panel open");
         assert!(error.contains("D workspace"), "{panel}: {error}");
         assert_eq!(lay(&app), &before, "{panel}: the layout is untouched");
@@ -118,6 +118,23 @@ fn docking_a_floating_group_docks_all_of_its_panels() {
 }
 
 #[test]
+fn second_rail_click_puts_the_panel_card_away_without_docking_it() {
+    let mut app = app();
+    app.ui.workspace = crate::menus::workspace_ui::DEFAULT.into();
+    crate::menus::apply_workspace(&mut app);
+    let workspace = workspace_of(&app).expect("template D has a docking layout");
+    let returns = app.ui.docking_returns.clone();
+    commit(&mut app, workspace, returns);
+    assert!(!lay(&app).contains(&"history".to_string()), "History starts off the dock in template D");
+    rail_click(&mut app, Group::History);
+    assert!(app.ui.panels.panel_float.as_ref().is_some_and(|(_, id)| id == "history"), "first click opens the card");
+    assert!(!lay(&app).contains(&"history".to_string()), "the card's panel leaves the dock column");
+    rail_click(&mut app, Group::History);
+    assert!(app.ui.panels.panel_float.is_none(), "second click puts the card away");
+    assert!(!lay(&app).contains(&"history".to_string()), "the panel stays hidden instead of jumping into the dock");
+}
+
+#[test]
 fn floating_panel_rail_toggle_closes_the_float_window() {
     let mut app = app();
     app.run("window.panel.float", json!({"panel":"properties","x":50,"y":70,"width":330,"height":410})).unwrap();
@@ -147,22 +164,17 @@ fn brushes_menu_action_uses_the_shared_docking_layout() {
 }
 
 #[test]
-fn tool_presets_menu_action_uses_the_shared_docking_layout() {
+fn tool_presets_is_gone_from_the_docking_layout() {
     let mut app = app();
-    // Template D docks Tool Presets below Brushes; the test starts from it.
     app.ui.workspace = crate::workspace_ui::DEFAULT.into();
     crate::menus::apply_workspace(&mut app);
-    let before = app.ui.docking.clone();
-    assert!(crate::menus::invoke(&mut app, &egui::Context::default(), "window.panel.toolPresets", json!({})).is_ok());
-    let layout = app.ui.docking.as_ref().map(|w| &w.layout).expect("tool presets must be registered in docking");
-    assert!(layout.contains(&"toolPresets".to_string()));
-    assert!(app.ui.panels.tool_presets);
-    assert_ne!(app.ui.docking, before);
-
-    app.run("window.panel.float", json!({"panel":"toolPresets"})).unwrap();
-    assert!(lay(&app).floating.iter().any(|group| group.contains("toolPresets")));
-    app.run("window.panel.dock", json!({"panel":"toolPresets"})).unwrap();
-    assert!(!lay(&app).floating.iter().any(|group| group.contains("toolPresets")));
+    assert!(!crate::menus::is_live("window.panel.toolPresets"));
+    assert!(crate::menus::invoke(&mut app, &egui::Context::default(), "window.panel.toolPresets", json!({})).is_err());
+    let workspace = workspace_of(&app).expect("template D has a docking layout");
+    let returns = app.ui.docking_returns.clone();
+    commit(&mut app, workspace, returns);
+    assert!(!lay(&app).contains(&"toolPresets".to_string()));
+    assert!(!app.ui.panels.tool_presets);
 }
 
 #[test]

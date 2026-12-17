@@ -43,10 +43,6 @@ const PANELS: &[(&str, &str, Group)] = &[
     ("channels", "Channels", Group::Layers),
     ("paths", "Paths", Group::Layers),
     ("brushes", "Brushes", Group::Brushes),
-    // Tool Presets is the second tab of the Brushes strip (one small panel, two tabs). It keeps
-    // its own panel id but belongs to the Brushes group, so the layout never holds the same
-    // panel twice and the "Tool Presets" label still resolves to this one panel.
-    ("toolPresets", "Tool Presets", Group::Brushes),
 ];
 
 /// PhotoCraft's wording of craft-ui's docking labels, translated through `tl!`. The others keep
@@ -414,6 +410,20 @@ pub(crate) fn load(saved: &Value) -> Option<(Workspace, Returns)> {
     let mut returns: Returns = saved.get("dockingReturns").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     dock_pinned_floats(&mut workspace, &returns);
     clear_native_windows(&mut workspace);
+    // Tool Presets is no longer a panel group: a workspace saved when it was one drops the tab.
+    if workspace.layout.contains(&"toolPresets".to_string()) {
+        let _ = workspace.apply(Action::Close { panel: "toolPresets".to_string() }, permissions);
+    }
+    workspace.hidden.retain(|(id, _)| id != "toolPresets");
+    if workspace.saved.as_ref().is_some_and(|s| s.contains(&"toolPresets".to_string())) {
+        let mut temp = workspace.clone();
+        if let Some(saved) = temp.saved.take() {
+            temp.layout = saved;
+            if temp.apply(Action::Close { panel: "toolPresets".to_string() }, permissions).is_ok() {
+                workspace.saved = Some(temp.layout);
+            }
+        }
+    }
     returns.retain(|panel, at| registered(panel) && at.floating.is_none() && floats(&workspace.layout, panel));
     valid_workspace(&workspace).then_some((workspace, returns))
 }
@@ -1806,9 +1816,11 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
     fn resize_handle_style(&self, default: craft_ui::layout::ResizeHandleStyle) -> craft_ui::layout::ResizeHandleStyle {
         craft_ui::layout::ResizeHandleStyle { hovered: egui::Color32::TRANSPARENT, dragged: egui::Color32::TRANSPARENT, focused: default.focused }
     }
-    fn group_header_width(&self, _panels: &[String], _active: &String, _floating: bool, strip_width: f32) -> f32 {
-        // The drag grip beside the ⋯ button.
-        GROUP_HEADER_WIDTH.min(strip_width)
+    fn group_header_width(&self, panels: &[String], _active: &String, _floating: bool, strip_width: f32) -> f32 {
+        // The drag grip beside the ⋯ button; the Brushes strip also has its ☰ presets button.
+        let button = tab_strip_height(self.app.ui.theme.is_pro());
+        let buttons = 1.0 + if panels.iter().any(|p| p == "brushes") { 1.0 } else { 0.0 };
+        ((GROUP_HEADER_WIDTH - 28.0) + button * buttons).min(strip_width)
     }
     fn group_header(&mut self, ui: &mut egui::Ui, panels: &[String], active: &String, floating: bool) {
         let t = crate::theme::Tokens::get(ui.ctx());
@@ -1829,6 +1841,29 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
         let grip = grip.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text(tl!("Drag panels"));
         if !locked && (grip.drag_started() || grip.dragged()) {
             craft_ui::docking::begin_drag(ui.ctx(), area_id(), active.clone(), grip_rect);
+        }
+        // The Brushes panel's ☰ button: Share / Import brush presets through a checklist dialog.
+        if panels.iter().any(|p| p == "brushes") {
+            let menu = crate::icons::button(ui, "align-justify", height, false, tl!("Brush presets menu"));
+            let mut share = false;
+            let mut import = false;
+            egui::Popup::menu(&menu).show(|ui| {
+                ui.set_min_width(120.0);
+                if ui.button(tl!("Share")).clicked() {
+                    share = true;
+                    ui.close();
+                }
+                if ui.button(tl!("Import")).clicked() {
+                    import = true;
+                    ui.close();
+                }
+            });
+            if share {
+                crate::brush_share_dialog::open_export(self.app);
+            }
+            if import {
+                crate::brush_share_dialog::open_import(self.app);
+            }
         }
         let resp = crate::icons::button(ui, "ellipsis", height, false, tl!("Panel menu"));
         egui::Popup::menu(&resp).show(|ui| {

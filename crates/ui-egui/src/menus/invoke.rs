@@ -900,10 +900,11 @@ pub fn apply_workspace(app: &mut PhotocraftApp) {
     p.history = history;
     p.properties = props;
     p.character = app.ui.workspace == "Graphic and Web";
-    // Brushes and Tool Presets belong to the default template; every other preset closes them,
-    // as before, so switching away and back reads the same as picking the preset fresh.
+    // Brushes belongs to the default template; every other preset closes it, as before, so
+    // switching away and back reads the same as picking the preset fresh. Tool Presets is no
+    // longer a panel group: brush files always import into the Brushes library.
     p.brushes = d;
-    p.tool_presets = d;
+    p.tool_presets = false;
     // Gradients | Patterns have their own card: closed by every preset, reopened from
     // Window › Gradients / Patterns.
     p.presets = false;

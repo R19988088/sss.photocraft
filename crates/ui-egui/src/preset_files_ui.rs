@@ -20,7 +20,7 @@ pub const PRESET_EXTS: &[&str] = &[
     "abr", "grd", "asl", "pat", "aco", "act", "ase", "kys", "psp", "brush", "brushset", "kpp", "bundle", "gbr", "gih", "myb", "tpl", "sai2", "gobrush", "gobrushes", "mdp", "ini", "sut", "brushlibrary", "brushcategory",
 ];
 
-fn ext(name: &str) -> String {
+pub(crate) fn ext(name: &str) -> String {
     std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
 
@@ -86,7 +86,7 @@ pub(crate) fn import_gradients_dialog(app: &mut PhotocraftApp) {
 }
 
 /// Command params for the file: a real path keeps the journal small; browser files arrive as bytes.
-fn source(name: &str, bytes: &[u8]) -> Value {
+pub(crate) fn source(name: &str, bytes: &[u8]) -> Value {
     #[cfg(not(target_arch = "wasm32"))]
     if std::path::Path::new(name).is_absolute() && std::path::Path::new(name).is_file() {
         return json!({"path": name});

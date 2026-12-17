@@ -132,6 +132,7 @@ pub use dialogs::adjust_preview;
 pub(crate) use dialogs::bitmap_dialog;
 pub use dialogs::blur_pins;
 pub use dialogs::brush_preset_dialog;
+pub use dialogs::brush_share_dialog;
 pub use dialogs::caf_ui;
 use dialogs::camera_raw_detail_ui;
 use dialogs::camera_raw_gpu;

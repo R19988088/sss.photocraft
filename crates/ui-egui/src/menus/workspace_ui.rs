@@ -573,10 +573,11 @@ mod tests {
         assert_eq!(DEFAULT, "D", "the built-in default template is the author's D");
         crate::menus::invoke(&mut app, &ctx, "window.workspace.d", json!({})).unwrap();
         let p = &app.ui.panels;
-        assert!(p.color && p.layers && p.brushes && p.tool_presets);
+        assert!(p.color && p.layers && p.brushes);
+        assert!(!p.tool_presets, "Tool Presets is no longer a panel group");
         assert!(!p.properties && !p.navigator && !p.history && !p.character);
         let shown: Vec<crate::dock::Group> = app.ui.dock.order().into_iter().filter(|g| g.shown(&app.ui.panels)).collect();
-        assert_eq!(shown, vec![crate::dock::Group::Color, crate::dock::Group::Layers, crate::dock::Group::Brushes, crate::dock::Group::ToolPresets]);
+        assert_eq!(shown, vec![crate::dock::Group::Color, crate::dock::Group::Layers, crate::dock::Group::Brushes]);
         assert_eq!(crate::menus::checked(&app, "window.workspace.d"), Some(true));
         assert_eq!(crate::menus::checked(&app, "window.workspace.essentials"), Some(false));
         // The menu lists it ahead of Essentials, and the switcher offers it.

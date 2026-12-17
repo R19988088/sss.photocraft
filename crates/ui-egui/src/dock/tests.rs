@@ -280,32 +280,24 @@ fn the_rail_and_window_menu_never_lose_a_panel() {
     assert_eq!(app.ui.dock_tabs.layers, 0);
 }
 
-/// Window › Tool Presets is a dock panel beside Brushes (it used to be a floating window), so it
-/// drags, floats and closes like the Brushes panel; template D shows it under Brushes.
+/// The Brushes strip has only the Brushes tab: Tool Presets was removed as a panel group, and
+/// brush files import into the Brushes library instead.
 #[test]
-fn tool_presets_is_the_second_tab_of_the_brushes_strip() {
+fn brushes_is_the_only_tab_of_its_strip() {
     let (mut app, _, _) = app_with_layers();
     app.ui.workspace = crate::workspace_ui::DEFAULT.into();
     crate::menus::apply_workspace(&mut app);
     let mut h = harness(app, vec2(1200.0, 1000.0), ThemeKind::ProMedium);
     h.run_steps(3);
-    // One strip, two tabs: the reference's Brushes panel with Tool Presets beside it.
-    assert_eq!(Group::Brushes.tabs(true), &["Brushes", "Tool Presets"]);
+    assert_eq!(Group::Brushes.tabs(true), &["Brushes"]);
     assert!(Group::ToolPresets.tabs(true).is_empty(), "Tool Presets has no strip of its own");
     let _ = rect_of(&h, Group::Brushes);
-    // The canvas keeps its place in the middle: the strip merge must not drop it (#layout).
+    // The canvas keeps its place in the middle.
     let canvas = probe::panel_rect(&h.ctx, "canvas").expect("canvas drawn beside the dock");
     assert!(canvas.width() > 400.0 && canvas.height() > 400.0, "canvas keeps its size: {canvas:?}");
-    assert!(probe::native_group_rect(h.state(), &h.ctx, Group::ToolPresets).is_none(), "no second strip");
-    assert!(probe::panel_rect(&h.ctx, "brushes").is_some(), "the brush options draw first");
-    // Selecting the second tab swaps the body in the same strip.
-    h.state_mut().ui.dock_tabs.brushes = 1;
-    h.run_steps(3);
-    assert!(
-        crate::panel_docking::last_bodies(&h.ctx).iter().any(|(id, _)| id == "toolPresets"),
-        "the tool preset list draws as the second tab"
-    );
-    assert!(probe::panel_rect(&h.ctx, "brushes").is_none(), "the brush options gave way to the presets");
+    assert!(probe::native_group_rect(h.state(), &h.ctx, Group::ToolPresets).is_none(), "no Tool Presets strip");
+    assert!(probe::panel_rect(&h.ctx, "brushes").is_some(), "the brush options draw");
+    assert!(!crate::panel_docking::last_bodies(&h.ctx).iter().any(|(id, _)| id == "toolPresets"), "no Tool Presets body draws");
 }
 
 /// #129: clicking around the whole UI (layers, canvas, tools, options bar) never switches,
@@ -735,9 +727,9 @@ fn navigator_preview_fills_its_group_and_keeps_aspect() {
     assert!(Group::Navigator.scrolls_itself(0), "the Navigator tab lays itself out");
     assert!(!Group::Navigator.scrolls_itself(1) && !Group::Navigator.scrolls_itself(2), "Histogram and Info still scroll");
     // The Brushes tab too: its search row stays put and only the rows under the group header
-    // scroll. Tool Presets in the same group keeps the shared column scroll.
+    // scroll.
     assert!(Group::Brushes.scrolls_itself(0), "the Brushes tab lays itself out");
-    assert!(!Group::Brushes.scrolls_itself(1), "Tool Presets still scrolls in the column");
+    assert!(!Group::Brushes.scrolls_itself(1), "there is no second Brushes tab any more");
     for theme in [ThemeKind::ProMedium, ThemeKind::Studio] {
         let mut sizes = Vec::new();
         for tall in [150.0, 260.0, 420.0] {
@@ -985,15 +977,16 @@ fn a_launch_without_a_remembered_layout_applies_the_launch_template() {
 }
 
 #[test]
-fn the_default_template_d_shows_color_layers_brushes_and_tool_presets() {
+fn the_default_template_d_shows_color_layers_and_brushes() {
     let (mut app, _, _) = app_with_layers();
     app.ui.workspace = crate::workspace_ui::DEFAULT.to_string();
     crate::menus::apply_workspace(&mut app);
     assert_eq!(app.ui.workspace, crate::workspace_ui::DEFAULT);    let p = &app.ui.panels;
-    assert!(p.color && p.layers && p.brushes && p.tool_presets, "template D shows these");
+    assert!(p.color && p.layers && p.brushes, "template D shows these");
+    assert!(!p.tool_presets, "Tool Presets is no longer a panel group");
     assert!(!p.properties && !p.navigator && !p.history && !p.character);
     let shown: Vec<Group> = app.ui.dock.order().into_iter().filter(|g| g.shown(&app.ui.panels)).collect();
-    assert_eq!(shown, vec![Group::Color, Group::Layers, Group::Brushes, Group::ToolPresets]);
+    assert_eq!(shown, vec![Group::Color, Group::Layers, Group::Brushes]);
 }
 
 #[test]

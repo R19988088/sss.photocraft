@@ -342,9 +342,131 @@ fn import_image(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "name": name, "width": tw, "height": th }))
 }
 
+/// A brush file read into memory but not yet added to the library: what the Brushes panel's
+/// Import dialog lists, and what the confirmed selection is drawn from.
+struct BrushPack {
+    file_name: String,
+    group: String,
+    presets: Vec<photocraft_paint::BrushPreset>,
+    warnings: Vec<String>,
+    format: &'static str,
+}
+
+fn is_pc_presets(file_name: &str, bytes: &[u8]) -> bool {
+    file_name.to_ascii_lowercase().ends_with(".pcpresets")
+        || bytes.windows(b"photocraft-presets".len()).any(|w| w == b"photocraft-presets")
+}
+
+/// Parse any brush file PhotoCraft imports (`.abr`, the other brush applications' formats, an
+/// image-less `.pcpresets` preset pack) without changing the session.
+fn read_brush_pack(p: &Value, cmd: &str) -> Result<BrushPack> {
+    let (bytes, stem) = file_bytes_limited(p, cmd, "brush file", MAX_ABR_FILE_BYTES)?;
+    let file_name = p.get("fileName").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| stem.clone());
+    let file_stem = std::path::Path::new(&file_name).file_stem().map(|s| s.to_string_lossy().trim().to_string()).unwrap_or_default();
+    let group = match p.get("group") {
+        Some(v) => v.as_str().map(str::trim).filter(|g| !g.is_empty()).ok_or_else(|| bad(cmd, "`group` must be a non-empty string"))?.to_string(),
+        None if !stem.is_empty() => stem,
+        None if !file_stem.is_empty() => file_stem,
+        None => "Imported Brushes".to_string(),
+    };
+    if is_pc_presets(&file_name, &bytes) {
+        let file: crate::edit_menu_cmds::PresetFile =
+            serde_json::from_slice(&bytes).map_err(|e| bad(cmd, format!("not a preset file: {e}")))?;
+        if file.format != crate::edit_menu_cmds::PRESET_FORMAT {
+            return Err(bad(cmd, format!("not a preset file (format `{}`)", file.format)));
+        }
+        let mut presets = file.brushes;
+        // A shared preset becomes the receiver's own, even when the sender exported a built-in.
+        for preset in &mut presets {
+            preset.builtin = false;
+        }
+        if presets.is_empty() {
+            return Err(bad(cmd, "the preset file holds no brushes"));
+        }
+        return Ok(BrushPack { file_name, group, presets, warnings: Vec::new(), format: "PhotoCraft presets" });
+    }
+    let imp = photocraft_io::brush_import::read_any_with(&bytes, &file_name, &group, &photocraft_raster::Interrupt::NONE)
+        .map_err(|e| bad(cmd, e))?;
+    Ok(BrushPack { file_name, group, presets: imp.presets, warnings: imp.warnings, format: imp.format })
+}
+
+/// Read a brush file's presets for the Import dialog, without importing anything.
+fn inspect_brush_file(_s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "brush.presets.inspectFile";
+    let pack = read_brush_pack(p, cmd)?;
+    let presets: Vec<Value> = pack.presets.iter().map(|pr| json!({"name": pr.name, "folder": pr.folder})).collect();
+    Ok(json!({
+        "format": pack.format,
+        "group": pack.group,
+        "file": pack.file_name,
+        "count": presets.len(),
+        "presets": presets,
+        "warnings": pack.warnings,
+    }))
+}
+
+/// Import the selected presets of a brush file (all but `selected`, a list of preset indices) into
+/// the brush library as one group named after the file.
+fn import_brush_selection(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "brush.presets.importSelection";
+    let pack = read_brush_pack(p, cmd)?;
+    let total = pack.presets.len();
+    let selected: Vec<usize> = match p.get("selected") {
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| bad(cmd, "`selected` must be an array of preset indices"))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let i = item.as_u64().ok_or_else(|| bad(cmd, "`selected` must be an array of preset indices"))? as usize;
+                if i >= total {
+                    return Err(bad(cmd, format!("preset index {i} is out of range ({total} presets)")));
+                }
+                out.push(i);
+            }
+            out
+        }
+        None => (0..total).collect(),
+    };
+    if selected.is_empty() {
+        return Err(bad(cmd, "select at least one preset to import"));
+    }
+    let mut keep = vec![false; total];
+    for i in selected {
+        keep[i] = true;
+    }
+    let presets: Vec<_> = pack.presets.into_iter().enumerate().filter(|(i, _)| keep[*i]).map(|(_, p)| p).collect();
+    let format = pack.format;
+    let imp = photocraft_io::brush_import::BrushImport { presets, warnings: pack.warnings, format };
+    let params = json!({"replace": p.get("replace"), "select": p.get("select")});
+    let mut out = add_brush_import(s, &params, pack.group, imp)?;
+    if let Some(o) = out.as_object_mut() {
+        o.insert("format".into(), json!(format));
+    }
+    Ok(out)
+}
+
 /// Brush-file import command specs.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        CommandSpec {
+            id: "brush.presets.inspectFile",
+            label: "Inspect Brush File",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"path":brush file?,"data":base64 bytes?,"fileName":string? (with data: the file's name, for its format),"group":string?=file name} → {format, group, file, count, presets:[{name, folder}], warnings}"##,
+            enabled: always,
+            run: inspect_brush_file,
+            journal: false,
+        },
+        CommandSpec {
+            id: "brush.presets.importSelection",
+            label: "Import Brushes…",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"path":brush file (.abr/.pcpresets/.brush/.brushset/.kpp/.bundle/.gbr/.gih/.myb/.tpl/.sai2/.gobrush/.gobrushes/.mdp/.ini/.sut/Corel Painter library)?,"data":base64 bytes?,"fileName":string?,"group":string?=file name,"selected":[preset indices]?=all,"replace":bool=false,"select":bool=false} → {group, imported, count, folders, format, warnings}"##,
+            enabled: always,
+            run: import_brush_selection,
+            journal: true,
+        },
         CommandSpec {
             id: "brush.presets.importAbr",
             label: "Import Brushes…",
@@ -936,6 +1058,50 @@ mod tests {
         // Names that differ only in letter case count as the same name. The file's "Speckle 2" comes
         // after "SPECKLE" took that name, and "hard round" clashes with the built-in Hard Round.
         assert_eq!(r["imported"], json!(["Speckle", "SPECKLE 2", "speckle 4", "Speckle 2 2", "Speckle 5", "hard round 2"]));
+    }
+
+    #[test]
+    fn inspect_lists_a_brush_file_and_import_takes_only_the_selected_presets() {
+        let mut s = Session::new();
+        let before = s.tools.presets.len();
+        let data = photocraft_paint::tile::b64_encode(&abr_v2());
+        let r = s.execute("brush.presets.inspectFile", json!({"data": data, "fileName": "Kit.abr", "group": "Kit"})).unwrap();
+        assert_eq!(r["count"], 2);
+        assert_eq!(r["format"], "Photoshop");
+        assert_eq!(r["presets"][0]["name"], "Hard Round");
+        assert_eq!(r["presets"][1]["name"], "9 px Round");
+        assert_eq!(s.tools.presets.len(), before, "inspection changes nothing");
+        let r = s.execute("brush.presets.importSelection", json!({"data": data, "fileName": "Kit.abr", "group": "Kit", "selected": [1], "select": true})).unwrap();
+        assert_eq!(r["count"], 1);
+        assert_eq!(r["imported"], json!(["9 px Round"]));
+        assert_eq!(s.tools.presets.len(), before + 1);
+        assert!(s.tools.presets.iter().any(|p| p.name == "9 px Round" && p.group == "Kit" && !p.builtin));
+    }
+
+    #[test]
+    fn shared_pcpresets_round_trip_into_a_brush_group() {
+        let mut s = Session::new();
+        let base = s.tools.presets[0].clone();
+        for name in ["Pack A", "Pack B"] {
+            let mut p = base.clone();
+            p.name = name.into();
+            p.group = "Kit".into();
+            p.builtin = false;
+            s.tools.presets.push(p);
+        }
+        let out = s
+            .execute("edit.presets.exportImportPresets", json!({"action": "export", "kinds": ["brushes"], "includeBuiltins": true, "names": ["Pack A", "Pack B"]}))
+            .unwrap();
+        assert_eq!(out["data"]["brushes"].as_array().map(Vec::len), Some(2));
+        let data = photocraft_paint::tile::b64_encode(&serde_json::to_vec(&out["data"]).unwrap());
+        let r = s.execute("brush.presets.inspectFile", json!({"data": data, "fileName": "Shared.pcpresets"})).unwrap();
+        assert_eq!(r["count"], 2);
+        assert_eq!(r["presets"][0]["name"], "Pack A");
+        let r = s.execute("brush.presets.importSelection", json!({"data": data, "fileName": "Shared.pcpresets", "selected": [0]})).unwrap();
+        assert_eq!(r["count"], 1);
+        assert_eq!(r["group"], "Shared");
+        let p = s.tools.presets.iter().find(|p| p.group == "Shared" && p.name.starts_with("Pack A")).expect("imported into a brush group");
+        assert!(!p.builtin);
     }
 
     #[test]

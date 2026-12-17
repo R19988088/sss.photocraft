@@ -206,8 +206,15 @@ fn export_import(s: &mut Session, p: &Value) -> Result<Value> {
                 format: PRESET_FORMAT.into(),
                 version: 1,
                 brushes: if want("brushes") {
-                    let mut out: Vec<photocraft_paint::BrushPreset> =
-                        s.tools.presets.iter().filter(|b| !b.builtin || bool_or(p, "includeBuiltins", false)).cloned().collect();
+                    let only_names: Option<std::collections::HashSet<&str>> =
+                        p.get("names").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect());
+                    let mut out: Vec<photocraft_paint::BrushPreset> = s
+                        .tools
+                        .presets
+                        .iter()
+                        .filter(|b| (!b.builtin || bool_or(p, "includeBuiltins", false)) && only_names.as_ref().is_none_or(|n| n.contains(b.name.as_str())))
+                        .cloned()
+                        .collect();
                     // The file embeds every bitmap: load the tips the preset store keeps (#1843).
                     for b in &mut out {
                         s.load_brush_tips(&mut b.brush).map_err(|e| bad(cmd, format!("brush preset `{}`: {e}", b.name)))?;

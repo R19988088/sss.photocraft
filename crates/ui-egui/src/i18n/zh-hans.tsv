@@ -3691,3 +3691,20 @@ mixerBrush	Very Wet, Heavy Mix	非常潮湿，深混合
 	Wet Pressure	湿润压力
 	Flow Pressure	流量压力
 	Load Pressure	载入压力
+
+	Share	分享
+	Share Brushes	分享画笔
+	Brush presets menu	画笔预设菜单
+	Group: {group} · {n} presets	分组：{group} · {n} 个预设
+	Format: {format} · {n} presets	格式：{format} · {n} 个预设
+	Group: {group}	分组：{group}
+	Export All	全部导出
+	Import All	全部导入
+	Export ({n})	导出 ({n})
+	Import ({n})	导入 ({n})
+	No brush presets to share	没有可分享的画笔预设
+	No brush presets were found in this file	此文件中没有找到画笔预设
+	Select at least one preset to export	请至少选择一个要导出的预设
+	Select at least one preset to import	请至少选择一个要导入的预设
+	Image tip as a new brush preset	图像作为新的画笔预设笔尖
+@plural	Exported {n} brush to {file}|Exported {n} brushes to {file}	已将 {n} 个画笔导出到 {file}

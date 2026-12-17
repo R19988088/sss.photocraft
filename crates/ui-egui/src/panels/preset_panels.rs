@@ -737,14 +737,9 @@ mod tests {
             invoke(&mut app, &ctx, id, json!({"show": false})).unwrap();
             assert_eq!(checked(&app, id), Some(false));
         }
-        // Tool Presets is a dock panel beside Brushes: the Window item toggles its group.
-        assert!(crate::menus::is_live("window.panel.toolPresets"));
-        invoke(&mut app, &ctx, "window.panel.toolPresets", Value::Null).unwrap();
-        assert!(app.ui.panels.tool_presets);
-        assert_eq!(crate::menus::checked(&app, "window.panel.toolPresets"), Some(true));
-        invoke(&mut app, &ctx, "window.panel.toolPresets", json!({"show": false})).unwrap();
+        // Tool Presets is no longer a panel group: no Window item for it.
+        assert!(!crate::menus::is_live("window.panel.toolPresets"));
         assert!(!app.ui.panels.tool_presets);
-        assert_eq!(crate::menus::checked(&app, "window.panel.toolPresets"), Some(false));
     }
 
     #[test]
