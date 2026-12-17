@@ -16,66 +16,82 @@ fn smooth(a: f32, b: f32, v: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
-/// One cubic Bézier: the two ends and the two handles that shape it — no point in between. Y is
-/// signed and need not be monotone; X is the input (0..1) and the handles keep X monotone, so the
-/// curve stays a function of the input. Presets written before 2026-11-24 carry the old seven-point
-/// two-segment `points`; they are read and fitted to the nearest cubic of this shape.
+/// Four control points lying on the curve, joined by a natural cubic spline. X is the input
+/// (0..1) and the points keep X strictly increasing, so the curve stays a function of the input.
+/// Y is signed and need not be monotone. Presets written before 2026-11-24 carry the old
+/// seven-point two-segment `points`; the previous four-anchor Bézier form used `anchors`. Both are
+/// read and fitted to four points of this shape.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedCurve {
-    /// The start, the start's handle, the end's handle, the end.
-    pub anchors: [[f32; 2]; 4],
+    /// The start, the two middle points, the end — all on the curve.
+    pub points: [[f32; 2]; 4],
     pub enabled: bool,
+    /// Old presets stored an absolute value (strength baked into the curve height) instead of a
+    /// 0..1 multiplier of the section's own maximum. Kept until the curve is edited or first read
+    /// with its section's strength, so old brushes keep painting the same way.
+    #[serde(rename = "absolute", skip_serializing_if = "is_false")]
+    pub absolute: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Default for SignedCurve {
     fn default() -> Self {
-        Self { anchors: [[0.0, 0.0], [1.0 / 3.0, 0.0], [2.0 / 3.0, 0.0], [1.0, 0.0]], enabled: true }
+        Self { points: [[0.0, 0.0], [1.0 / 3.0, 0.0], [2.0 / 3.0, 0.0], [1.0, 0.0]], enabled: true, absolute: false }
     }
 }
 
 /// The straight rising line, which is what an unset curve starts as.
 impl SignedCurve {
     pub fn line() -> Self {
-        Self { anchors: [[0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0], [2.0 / 3.0, 2.0 / 3.0], [1.0, 1.0]], enabled: true }
+        Self { points: [[0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0], [2.0 / 3.0, 2.0 / 3.0], [1.0, 1.0]], enabled: true, absolute: false }
+    }
+
+    /// The reference bell at full height: a 0..1 shape whose middle reaches 100 %; the section's
+    /// strength multiplies it, so the top of the graph always means 100 % of that strength.
+    pub fn bell() -> Self {
+        Self { points: [[0.0, 0.0], [1.0 / 3.0, 1.0], [2.0 / 3.0, 1.0], [1.0, 0.0]], enabled: true, absolute: false }
     }
 
     /// A curve from any list of points: seven-legacy two-segment curves keep their shape (fitted),
-    /// four values are a cubic's anchors already (the Canvas Material stores them that way), and
-    /// anything else is fitted to its own polyline.
+    /// four values are four points on this curve already (the Canvas Material stores them that
+    /// way), and anything else is fitted to its own polyline.
     pub fn from_points(points: &[[f32; 2]]) -> Self {
         if let Ok(points) = <[[f32; 2]; 7]>::try_from(points) {
             return Self::from_legacy(points);
         }
-        if let Ok(anchors) = <[[f32; 2]; 4]>::try_from(points) {
+        if let Ok(knots) = <[[f32; 2]; 4]>::try_from(points) {
             let mut curve = Self {
-                anchors: std::array::from_fn(|i| [unit(anchors[i][0]), bounded(anchors[i][1], -1.0, 1.0)]),
+                points: std::array::from_fn(|i| [unit(knots[i][0]), bounded(knots[i][1], -1.0, 1.0)]),
                 enabled: true,
+                absolute: false,
             };
             curve.normalize_handles();
             if curve.is_valid() {
                 return curve;
             }
         }
-        let finite: Vec<[f32; 2]> = points.iter().map(|p| [unit(p[0]), bounded(p[1], -1.0, 1.0)]).collect();
+        let mut finite: Vec<[f32; 2]> = points.iter().map(|p| [unit(p[0]), bounded(p[1], -1.0, 1.0)]).collect();
+        finite.sort_by(|a, b| a[0].total_cmp(&b[0]));
         if finite.len() < 2 {
             return Self::line();
         }
         Self::fit(|x| {
-            let at = |x: f32| {
-                finite
-                    .windows(2)
-                    .find(|p| x <= p[1][0])
-                    .map_or(finite[finite.len() - 1][1], |p| {
-                        let t = ((x - p[0][0]) / (p[1][0] - p[0][0]).max(f32::EPSILON)).clamp(0.0, 1.0);
-                        p[0][1] + (p[1][1] - p[0][1]) * t
-                    })
-            };
-            at(unit(x))
+            let x = unit(x);
+            finite
+                .windows(2)
+                .find(|p| x <= p[1][0])
+                .map_or(finite[finite.len() - 1][1], |p| {
+                    let t = ((x - p[0][0]) / (p[1][0] - p[0][0]).max(f32::EPSILON)).clamp(0.0, 1.0);
+                    p[0][1] + (p[1][1] - p[0][1]) * t
+                })
         }, finite[0][1], finite[finite.len() - 1][1])
     }
 
-    /// The old seven-point two-segment curve, fitted to the nearest cubic.
+    /// The old seven-point two-segment curve, fitted to four on-curve points.
     pub fn from_legacy(points: [[f32; 2]; 7]) -> Self {
         let mut p = points;
         for point in p.iter_mut() {
@@ -87,92 +103,94 @@ impl SignedCurve {
         Self::fit(|x| legacy_value(&p, x), p[0][1], p[6][1])
     }
 
-    /// Least squares for a cubic through `at`'s shape: its ends take the curve's own first and
-    /// last values; its two handles may sit anywhere inside the box (the handles of a single
-    /// cubic can be dragged there in the editor anyway). A flat-topped legacy bell needs handles
-    /// near the ends to keep its height; fixed handles at a third and two thirds cut its peak in
-    /// half.
+    /// Convert an old absolute curve in place to the normalized multiplier form, so its actual
+    /// output at `maximum` stays the same: old output = shape, new output = maximum × shape.
+    pub fn normalize_absolute(&mut self, maximum: f32, minimum: f32) {
+        if !self.absolute {
+            return;
+        }
+        let scale = if maximum.is_finite() && maximum.abs() > 1e-4 { maximum } else { 1.0 };
+        for point in self.points.iter_mut() {
+            point[1] = bounded(point[1] / scale, minimum, 1.0);
+        }
+        self.absolute = false;
+        self.normalize_handles_with_minimum(minimum);
+    }
+
+    /// Least squares for four on-curve points at 0, 1/3, 2/3 and 1: the ends take the curve's own
+    /// first and last values, the two middle points are fitted to samples of `at`.
     fn fit(at: impl Fn(f32) -> f32, y0: f32, y1: f32) -> Self {
         const SAMPLES: usize = 48;
-        let ys: Vec<f64> = (0..=SAMPLES).map(|i| f64::from(at(i as f32 / SAMPLES as f32))).collect();
-        let solve = |x1: f64, x2: f64| -> (f64, f64, f64) {
-            let (mut s11, mut s12, mut s22, mut r1, mut r2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
-            let mut basis = [(0.0f64, 0.0f64); SAMPLES + 1];
-            for i in 0..=SAMPLES {
-                let x = i as f64 / SAMPLES as f64;
-                let (mut lo, mut hi) = (0.0f64, 1.0f64);
-                for _ in 0..40 {
-                    let t = 0.5 * (lo + hi);
-                    let bx = 3.0 * (1.0 - t) * (1.0 - t) * t * x1 + 3.0 * (1.0 - t) * t * t * x2 + t * t * t;
-                    if bx < x { lo = t } else { hi = t }
-                }
-                let t = 0.5 * (lo + hi);
-                let b1 = 3.0 * (1.0 - t) * (1.0 - t) * t;
-                let b2 = 3.0 * (1.0 - t) * t * t;
-                basis[i] = (b1, b2);
-                let known = (1.0 - x).powi(3) * f64::from(y0) + x.powi(3) * f64::from(y1);
-                s11 += b1 * b1;
-                s12 += b1 * b2;
-                s22 += b2 * b2;
-                r1 += b1 * (ys[i] - known);
-                r2 += b2 * (ys[i] - known);
-            }
-            let det = s11 * s22 - s12 * s12;
-            let (mut a, mut b) = if det.abs() < 1e-9 {
-                (f64::from(y0) + (f64::from(y1) - f64::from(y0)) / 3.0, f64::from(y0) + 2.0 * (f64::from(y1) - f64::from(y0)) / 3.0)
-            } else {
-                ((r1 * s22 - r2 * s12) / det, (r2 * s11 - r1 * s12) / det)
-            };
-            a = a.clamp(-1.0, 1.0);
-            b = b.clamp(-1.0, 1.0);
-            let mut sse = 0.0;
-            for i in 0..=SAMPLES {
-                let x = i as f64 / SAMPLES as f64;
-                let known = (1.0 - x).powi(3) * f64::from(y0) + x.powi(3) * f64::from(y1);
-                let got = known + basis[i].0 * a + basis[i].1 * b;
-                sse += (ys[i] - got).powi(2);
-            }
-            // Keep handles at a third and two thirds when shapes fit equally well (a straight line).
-            let bias = 1e-6 * ((x1 - 1.0 / 3.0).powi(2) + (x2 - 2.0 / 3.0).powi(2));
-            (a, b, sse + bias)
+        let basis = |knot: usize| -> Vec<f32> {
+            let mut ys = [0.0f32; 4];
+            ys[knot] = 1.0;
+            let p = [[0.0, ys[0]], [1.0 / 3.0, ys[1]], [2.0 / 3.0, ys[2]], [1.0, ys[3]]];
+            (0..=SAMPLES).map(|i| spline_value(&p, i as f32 / SAMPLES as f32)).collect()
         };
-        let mut best = (1.0 / 3.0, 2.0 / 3.0, f64::INFINITY, 0.0, 0.0);
-        for &x1 in &[0.08, 0.12, 0.16, 0.2, 0.25, 1.0 / 3.0, 0.4] {
-            for &x2 in &[0.6, 2.0 / 3.0, 0.72, 0.78, 0.84, 0.9] {
-                if x2 - x1 < 0.05 {
-                    continue;
-                }
-                let (a, b, sse) = solve(x1, x2);
-                if sse < best.2 {
-                    best = (x1, x2, sse, a, b);
-                }
-            }
+        let b1 = basis(1);
+        let b2 = basis(2);
+        let a0 = basis(0);
+        let a3 = basis(3);
+        let (mut s11, mut s12, mut s22, mut r1, mut r2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for i in 0..=SAMPLES {
+            let x = i as f32 / SAMPLES as f32;
+            let target = f64::from(at(x));
+            let known = f64::from(a0[i] * y0 + a3[i] * y1);
+            let c1 = f64::from(b1[i]);
+            let c2 = f64::from(b2[i]);
+            s11 += c1 * c1;
+            s12 += c1 * c2;
+            s22 += c2 * c2;
+            r1 += c1 * (target - known);
+            r2 += c2 * (target - known);
         }
-        let (mut x1, mut x2, _, mut a, mut b) = best;
-        let mut step = 0.04;
-        for _ in 0..6 {
-            for dx in [-step, step] {
-                let nx1 = (x1 + dx).clamp(0.02, x2 - 0.02);
-                let (na, nb, sse) = solve(nx1, x2);
-                if sse < best.2 {
-                    best = (nx1, x2, sse, na, nb);
-                }
-                let nx2 = (x2 + dx).clamp(x1 + 0.02, 0.98);
-                let (na, nb, sse) = solve(x1, nx2);
-                if sse < best.2 {
-                    best = (x1, nx2, sse, na, nb);
-                }
-            }
-            (x1, x2, _, a, b) = best;
-            step *= 0.5;
-        }
+        let det = s11 * s22 - s12 * s12;
+        let (a, b) = if det.abs() < 1e-9 {
+            (0.0, 0.0)
+        } else {
+            (((r1 * s22 - r2 * s12) / det).clamp(-1.0, 1.0), ((r2 * s11 - r1 * s12) / det).clamp(-1.0, 1.0))
+        };
         let mut curve = Self {
-            anchors: [[0.0, y0], [x1 as f32, bounded(a as f32, -1.0, 1.0)], [x2 as f32, bounded(b as f32, -1.0, 1.0)], [1.0, y1]],
+            points: [[0.0, y0], [1.0 / 3.0, a as f32], [2.0 / 3.0, b as f32], [1.0, y1]],
             enabled: true,
+            absolute: false,
         };
         curve.normalize_handles();
         curve
     }
+}
+
+/// Natural cubic spline through the four strictly-increasing-x points.
+fn spline_value(p: &[[f32; 2]; 4], x: f32) -> f32 {
+    if x <= p[0][0] {
+        return p[0][1];
+    }
+    if x >= p[3][0] {
+        return p[3][1];
+    }
+    let h = [p[1][0] - p[0][0], p[2][0] - p[1][0], p[3][0] - p[2][0]];
+    if h.iter().any(|&v| v <= 1e-6) {
+        return p[0][1];
+    }
+    let d = |i: usize| (p[i + 1][1] - p[i][1]) / h[i];
+    // Natural boundary conditions: second derivative 0 at both ends (M0 = M3 = 0).
+    let a11 = 2.0 * (h[0] + h[1]);
+    let a12 = h[1];
+    let a22 = 2.0 * (h[1] + h[2]);
+    let rhs1 = 6.0 * (d(1) - d(0));
+    let rhs2 = 6.0 * (d(2) - d(1));
+    let det = a11 * a22 - a12 * a12;
+    let (m1, m2) = if det.abs() < 1e-9 {
+        (0.0, 0.0)
+    } else {
+        ((rhs1 * a22 - rhs2 * a12) / det, (rhs2 * a11 - rhs1 * a12) / det)
+    };
+    let m = [0.0, m1, m2, 0.0];
+    let seg = if x <= p[1][0] { 0 } else if x <= p[2][0] { 1 } else { 2 };
+    let hi = h[seg];
+    let a = (p[seg + 1][0] - x) / hi;
+    let b = (x - p[seg][0]) / hi;
+    a * p[seg][1] + b * p[seg + 1][1] + ((a * a * a - a) * m[seg] + (b * b * b - b) * m[seg + 1]) * hi * hi / 6.0
 }
 
 /// The old two-segment curve's own value, for reading pre-2026-11-24 presets exactly as they were.
@@ -208,29 +226,44 @@ fn legacy_value(points: &[[f32; 2]; 7], input: f32) -> f32 {
     sample(index) * (1. - f) + sample(index + 1.) * f
 }
 
+/// The old single cubic's own value, for migrating presets saved with `anchors`.
+fn cubic_value(anchors: &[[f32; 2]; 4], input: f32) -> f32 {
+    let x = unit(input);
+    let cubic = |axis: usize, t: f32| {
+        let u = 1. - t;
+        u * u * u * anchors[0][axis] + 3. * u * u * t * anchors[1][axis] + 3. * u * t * t * anchors[2][axis] + t * t * t * anchors[3][axis]
+    };
+    let (mut low, mut high) = (0.0f32, 1.0f32);
+    for _ in 0..24 {
+        let t = 0.5 * (low + high);
+        if cubic(0, t) < x { low = t } else { high = t }
+    }
+    cubic(1, 0.5 * (low + high))
+}
+
 impl SignedCurve {
-    /// Clamp the two ends and the two handles: X monotone, Y inside the section's own range.
+    /// Clamp the two ends and the two middle points: X strictly monotone, Y inside the section's own range.
     pub fn normalize_handles(&mut self) {
         self.normalize_handles_with_minimum(-1.0);
     }
 
     pub fn normalize_handles_with_minimum(&mut self, minimum: f32) {
-        let gap = 1.0 / 255.0;
-        let p = &mut self.anchors;
+        let gap = 0.01;
+        let p = &mut self.points;
         for point in p.iter_mut() {
             point[0] = unit(point[0]);
             point[1] = bounded(point[1], minimum, 1.0);
         }
         p[0][0] = 0.0;
         p[3][0] = 1.0;
-        // The handles keep their side of each other, so x never turns back.
-        p[2][0] = p[2][0].clamp(gap, 1.0 - gap);
-        p[1][0] = p[1][0].clamp(gap, p[2][0] - gap);
+        // The two middle points keep their order and stay inside the box, so X never turns back.
+        p[1][0] = p[1][0].clamp(gap, 1.0 - 2.0 * gap);
         p[2][0] = p[2][0].clamp(p[1][0] + gap, 1.0 - gap);
+        p[1][0] = p[1][0].clamp(gap, p[2][0] - gap);
     }
 
     pub fn is_valid(&self) -> bool {
-        let p = self.anchors;
+        let p = self.points;
         p.iter().all(|p| p[0].is_finite() && p[1].is_finite() && (0.0..=1.0).contains(&p[0]) && (-1.0..=1.0).contains(&p[1]))
             && p[0][0] == 0.
             && p[3][0] == 1.
@@ -239,64 +272,56 @@ impl SignedCurve {
             && p[2][0] < 1.
     }
 
-    /// The curve's value at `input`: one cubic, sampled 257 times the way C3's table is.
+    /// The curve's value at `input`: natural cubic spline through its four points.
     pub fn value(&self, input: f32) -> f32 {
         if !self.enabled || !self.is_valid() {
             return 0.;
         }
-        let p = self.anchors;
-        let cubic = |axis: usize, t: f32| {
-            let u = 1. - t;
-            u * u * u * p[0][axis] + 3. * u * u * t * p[1][axis] + 3. * u * t * t * p[2][axis] + t * t * t * p[3][axis]
-        };
-        // Match C3's 257-sample table and linear interpolation between samples.
-        let position = unit(input) * 256.;
-        let index = position.floor().clamp(0., 255.);
-        let f = unit(position - index);
-        let sample = |index: f32| {
-            if index == 0. {
-                return p[0][1];
-            }
-            if index == 256. {
-                return p[3][1];
-            }
-            let target = index / 256.;
-            let (mut low, mut high) = (0., 1.);
-            for _ in 0..24 {
-                let t = (low + high) * 0.5;
-                if cubic(0, t) < target { low = t } else { high = t }
-            }
-            cubic(1, (low + high) * 0.5)
-        };
-        sample(index) * (1. - f) + sample(index + 1.) * f
+        spline_value(&self.points, unit(input)).clamp(-1.0, 1.0)
     }
 }
 
-/// Reading a curve: the new `anchors`, or a pre-2026-11-24 preset's seven `points`.
+/// Reading a curve: the new four on-curve `points`, a pre-2026-11-24 preset's seven `points`, or
+/// the intermediate four-anchor Bézier stored in `anchors`.
 impl<'de> Deserialize<'de> for SignedCurve {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::Error as _;
         #[derive(Deserialize, Default)]
         #[serde(default, rename_all = "camelCase")]
         struct Repr {
             anchors: Option<Vec<[f32; 2]>>,
             points: Option<Vec<[f32; 2]>>,
             enabled: Option<bool>,
+            absolute: Option<bool>,
         }
         let repr = Repr::deserialize(deserializer)?;
         let enabled = repr.enabled.unwrap_or(true);
-        if let Some(anchors) = repr.anchors {
-            let anchors = <[[f32; 2]; 4]>::try_from(anchors.as_slice()).map_err(|_| D::Error::custom("a curve needs its two ends and two handles"))?;
-            let mut curve = Self { anchors, enabled };
-            curve.normalize_handles();
-            return Ok(curve);
-        }
+        let absolute = repr.absolute.unwrap_or(false);
         if let Some(points) = repr.points {
+            if let Ok(knots) = <[[f32; 2]; 4]>::try_from(points.as_slice()) {
+                let mut curve = Self { points: knots, enabled, absolute };
+                curve.normalize_handles();
+                return Ok(curve);
+            }
             let mut curve = Self::from_points(&points);
             curve.enabled = enabled;
+            curve.absolute = repr.absolute.unwrap_or(true);
             return Ok(curve);
         }
-        Ok(Self { enabled, ..Self::default() })
+        if let Some(anchors) = repr.anchors {
+            let anchors = <[[f32; 2]; 4]>::try_from(anchors.as_slice()).map_err(|_| serde::de::Error::custom("a curve needs four anchors"))?;
+            let mut clean = anchors;
+            for anchor in clean.iter_mut() {
+                anchor[0] = unit(anchor[0]);
+                anchor[1] = bounded(anchor[1], -1.0, 1.0);
+            }
+            clean[0][0] = 0.0;
+            clean[3][0] = 1.0;
+            let mut curve = Self::fit(|x| cubic_value(&clean, x), clean[0][1], clean[3][1]);
+            curve.enabled = enabled;
+            curve.absolute = true;
+            return Ok(curve);
+        }
+        Ok(Self { enabled, absolute, ..Self::default() })
     }
 }
 
@@ -384,10 +409,13 @@ impl PigmentSettings {
         ResolvedPigment {
             enabled: self.enabled,
             pressure: unit(s.point.pressure),
-            thickness: self
-                .thickness_curve
-                .as_ref()
-                .map_or_else(|| parameter(self.thickness, self.thickness_minimum, self.thickness_jitter, w, jitter[0]), |c| c.value(w)),
+            thickness: self.thickness_curve.as_ref().map_or_else(
+                || parameter(self.thickness, self.thickness_minimum, self.thickness_jitter, w, jitter[0]),
+                |c| {
+                    let shape = c.value(w);
+                    if c.absolute { shape } else { unit(self.thickness / 100.0) * shape }
+                },
+            ),
             visual_thickness: parameter(
                 self.visual_thickness,
                 self.visual_thickness_minimum,
@@ -444,51 +472,102 @@ pub fn over_material(previous: [f32; 4], dab: [f32; 4]) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn handles_keep_their_order_and_never_make_x_turn_back() {
+    fn four_points_stay_ordered_and_reach_the_top() {
         let mut curve = super::SignedCurve {
-            anchors: [[0.0, 0.0], [1.2, 0.7], [0.4, 0.3], [0.8, 0.9]],
+            points: [[0.0, 0.0], [1.2, 0.7], [0.4, 0.3], [0.8, 0.9]],
             enabled: true,
+            absolute: false,
         };
         curve.normalize_handles();
         assert!(curve.is_valid());
-        let p = curve.anchors;
+        let p = curve.points;
         assert_eq!((p[0][0], p[3][0]), (0.0, 1.0));
         assert!(p[1][0] > p[0][0] && p[2][0] > p[1][0] && p[3][0] > p[2][0]);
 
-        // Dragging the first handle to the right is clamped before the second, and back.
+        // Dragging the first middle point to the right is clamped before the second, and back.
         let mut a = super::SignedCurve::line();
-        a.anchors[1][0] = 0.99;
+        a.points[1][0] = 0.99;
         a.normalize_handles();
-        assert!(a.anchors[1][0] < a.anchors[2][0]);
-        a.anchors[2][0] = 0.01;
+        assert!(a.points[1][0] < a.points[2][0]);
+        a.points[2][0] = 0.01;
         a.normalize_handles();
-        assert!(a.anchors[2][0] > a.anchors[1][0]);
+        assert!(a.points[2][0] > a.points[1][0]);
+
+        // A middle point dragged to the very top really reaches 100 %; no handle ceiling.
+        let bell = super::SignedCurve::bell();
+        assert!((bell.value(0.5) - 1.0).abs() < 1e-5, "{}", bell.value(0.5));
+        let mut peak = super::SignedCurve::bell();
+        peak.points[1][1] = 1.0;
+        peak.points[2][1] = 1.0;
+        peak.normalize_handles();
+        assert!((peak.value(0.5) - 1.0).abs() < 1e-5, "{}", peak.value(0.5));
     }
 
     #[test]
-    fn a_seven_point_preset_is_read_as_the_nearest_cubic() {
+    fn thickness_curve_is_scaled_by_the_thickness_setting() {
+        use crate::StrokePoint;
+        let input = |pressure: f32| StepInput {
+            point: StrokePoint::new(0., 0., pressure),
+            direction: 0.,
+            initial_direction: 0.,
+            step: 0,
+            speed: 0.,
+            pressure_released: false,
+            distance: 0.,
+        };
+        let settings = PigmentSettings {
+            enabled: true,
+            thickness: 40.0,
+            thickness_control: Control::PenPressure,
+            thickness_curve: Some(SignedCurve::bell()),
+            ..Default::default()
+        };
+        // The curve's top is 100 % of the thickness setting, not an absolute 100 %.
+        assert!((settings.resolve(&input(0.5), [0.5, 0.5]).thickness - 0.4).abs() < 1e-5);
+        assert!(settings.resolve(&input(0.0), [0.5, 0.5]).thickness.abs() < 1e-5);
+
+        // An old absolute curve converts to the multiplier that preserves its current output.
+        let mut old = SignedCurve {
+            points: [[0.0, 0.0], [1.0 / 3.0, 0.25], [2.0 / 3.0, 0.5], [1.0, 0.0]],
+            enabled: true,
+            absolute: true,
+        };
+        let before = old.value(0.4).max(0.0);
+        old.normalize_absolute(0.5, -1.0);
+        assert!(!old.absolute);
+        assert!((0.5 * old.value(0.4).max(0.0) - before).abs() < 1e-5, "{} vs {before}", 0.5 * old.value(0.4));
+    }
+
+    #[test]
+    fn a_seven_point_preset_is_read_as_four_on_curve_points() {
         let legacy: [[f32; 2]; 7] = [[0.0, 0.0], [0.1, 0.0], [0.2, 0.7], [0.3, 0.7], [0.53, 0.7], [0.77, 0.0], [1.0, 0.0]];
         let c = SignedCurve::from_legacy(legacy);
         assert!(c.is_valid());
         let want = super::legacy_value(&legacy, 0.5);
-        assert!((c.value(0.5) - want).abs() < 0.1, "peak kept: {} against {want}", c.value(0.5));
+        assert!((c.value(0.5) - want).abs() < 0.15, "peak kept: {} against {want}", c.value(0.5));
         assert!(c.value(0.0).abs() < 1e-6 && c.value(1.0).abs() < 1e-6);
-        // Four values are a cubic's anchors already: the Canvas Material stores them that way and
-        // must read back unchanged instead of being fitted as a polyline.
-        let anchors = [[0.0, 0.0], [0.18, 0.85], [0.82, 0.85], [1.0, 0.0]];
-        let round = SignedCurve::from_points(&anchors);
-        assert_eq!(round.anchors, anchors);
-        // A straight line keeps the default handle positions.
+        // Four values are four points on the curve already: the Canvas Material stores them that way.
+        let points = [[0.0, 0.0], [0.18, 0.85], [0.82, 0.85], [1.0, 0.0]];
+        let round = SignedCurve::from_points(&points);
+        assert_eq!(round.points, points);
+        assert!((round.value(0.18) - 0.85).abs() < 1e-5);
+        assert!((round.value(0.82) - 0.85).abs() < 1e-5);
+        // A straight line keeps its middle points evenly spread.
         let line = SignedCurve::from_legacy([[0.0, 0.0], [1.0 / 6.0, 1.0 / 6.0], [1.0 / 3.0, 1.0 / 3.0], [0.5, 0.5], [2.0 / 3.0, 2.0 / 3.0], [5.0 / 6.0, 5.0 / 6.0], [1.0, 1.0]]);
-        assert!((line.anchors[1][0] - 1.0 / 3.0).abs() < 0.02 && (line.anchors[2][0] - 2.0 / 3.0).abs() < 0.02, "{:?}", line.anchors);
+        assert!((line.points[1][0] - 1.0 / 3.0).abs() < 0.02 && (line.points[2][0] - 2.0 / 3.0).abs() < 0.02, "{:?}", line.points);
         let json = serde_json::to_value(&c).unwrap();
-        assert!(json.get("anchors").is_some() && json.get("points").is_none());
+        assert!(json.get("points").is_some() && json.get("anchors").is_none());
         let back: SignedCurve = serde_json::from_value(json).unwrap();
         assert_eq!(back, c);
-        // Old files carrying `points` still load.
+        // Old files carrying seven `points` still load and keep their absolute meaning.
         let old = serde_json::json!({"points": [[0.0, 0.0], [0.1, 0.0], [0.2, 0.7], [0.3, 0.7], [0.53, 0.7], [0.77, 0.0], [1.0, 0.0]], "enabled": true});
         let loaded: SignedCurve = serde_json::from_value(old).unwrap();
-        assert!(loaded.is_valid());
+        assert!(loaded.is_valid() && loaded.absolute);
+        // The intermediate four-anchor Bézier (old `anchors`) also loads, converted and marked absolute.
+        let old_anchors = serde_json::json!({"anchors": [[0.0, 0.0], [0.333, 0.9], [0.667, 0.9], [1.0, 0.0]], "enabled": true});
+        let loaded: SignedCurve = serde_json::from_value(old_anchors).unwrap();
+        assert!(loaded.is_valid() && loaded.absolute);
+        assert!(loaded.value(0.5) > 0.6, "the old bell's middle survives conversion: {}", loaded.value(0.5));
     }
     use super::*;
     #[test]
@@ -501,8 +580,9 @@ mod tests {
     #[test]
     fn signed_curve_preserves_negative_and_nonmonotone_height() {
         let c = SignedCurve {
-            anchors: [[0.0, -1.0], [1.0 / 3.0, -1.0], [2.0 / 3.0, 1.0], [1.0, 1.0]],
+            points: [[0.0, -1.0], [1.0 / 3.0, -1.0], [2.0 / 3.0, 1.0], [1.0, 1.0]],
             enabled: true,
+            absolute: false,
         };
         assert!(c.value(0.25) < -0.5, "{}", c.value(0.25));
         assert!(c.value(0.75) > 0.5, "{}", c.value(0.75));

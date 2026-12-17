@@ -1079,26 +1079,29 @@ fn over_carried(destination: &mut [f32], carried: &[f32], alpha: Option<usize>, 
     }
 }
 
-/// The reference bell a mixing section starts from; mouse strokes use the flat strength.
+/// The normalized reference bell a mixing section starts from; mouse strokes use the flat strength.
 pub fn pressure_value(curve: Option<&crate::pigment_material::SignedCurve>, strength: f32, pressure: f32, is_pen: bool) -> f32 {
+    let strength = strength.clamp(0.0, 1.0);
     // A mouse has no pressure: it always reads as the section's own percentage, whether a
     // pressure curve is stored or not (a bell curve at pressure 1 would switch mixing off).
     if !is_pen {
-        return strength.clamp(0.0, 1.0);
+        return strength;
     }
     // The tick on the curve panel means "let pressure drive this". Unticked, the section keeps its
     // flat strength: a disabled curve must not switch the whole effect off.
     if let Some(c) = curve {
-        return if c.enabled { c.value(pressure).clamp(0.0, 1.0) } else { strength.clamp(0.0, 1.0) };
+        if !c.enabled {
+            return strength;
+        }
+        let shape = c.value(pressure).clamp(0.0, 1.0);
+        // Curves saved before the normalized model carry their strength in their height; keep
+        // their old absolute reading until the panel converts them.
+        return if c.absolute { shape } else { (strength * shape).clamp(0.0, 1.0) };
     }
-    // The reference bell as one cubic: rises, touches its peak at the middle, falls back to zero.
-    // Its handles are raised so the peak lands on the section's strength instead of 3/4 of it.
-    let handle = (strength / 0.75).clamp(0.0, 1.0);
-    let bell = crate::pigment_material::SignedCurve {
-        anchors: [[0.0, 0.0], [1.0 / 3.0, handle], [2.0 / 3.0, handle], [1.0, 0.0]],
-        enabled: true,
-    };
-    bell.value(pressure).clamp(0.0, 1.0)
+    // The reference bell at 100 % height, scaled by the section's own strength: its middle reaches
+    // the configured maximum and the top of the graph always means 100 % of that maximum.
+    let bell = crate::pigment_material::SignedCurve::bell();
+    (strength * bell.value(pressure).clamp(0.0, 1.0)).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -1165,14 +1168,29 @@ mod tests {
     }
 
     #[test]
-    fn c3_pressure_curves_are_absolute_and_nonmonotone() {
+    fn pressure_curves_are_normalized_multipliers_of_strength() {
         assert!((pressure_value(None, 0.7, 1., false) - 0.7).abs() < 1e-6);
-        let bell = crate::pigment_material::SignedCurve { anchors: [[0.0, 0.0], [1.0 / 3.0, 0.9], [2.0 / 3.0, 0.9], [1.0, 0.0]], enabled: true };
+        let bell = crate::pigment_material::SignedCurve::bell();
         assert!((pressure_value(Some(&bell), 0.7, 1., false) - 0.7).abs() < 1e-6, "a mouse keeps the flat strength under a stored curve");
-        // One cubic instead of two segments: no flat top any more, but a firm mid-pressure response.
+        // The top of the graph is 100 % of the configured strength, never the raw value 1.0.
+        assert!((pressure_value(Some(&bell), 0.7, 0.5, true) - 0.7).abs() < 1e-5, "{}", pressure_value(Some(&bell), 0.7, 0.5, true));
+        assert!((pressure_value(Some(&bell), 0.3, 0.5, true) - 0.3).abs() < 1e-5);
+        assert_eq!(pressure_value(Some(&bell), 0.7, 0.5, true) * 0.0, 0.0);
+        assert_eq!(pressure_value(Some(&bell), 0.0, 0.5, true), 0.0);
+        let mut disabled = bell.clone();
+        disabled.enabled = false;
+        assert!((pressure_value(Some(&disabled), 0.4, 0.5, true) - 0.4).abs() < 1e-6, "a disabled curve keeps flat strength");
+        // The normalized reference bell reaches full height at its middle and touches zero at the ends.
         assert!(pressure_value(None, 0.7, 0.3, true) > 0.5, "{}", pressure_value(None, 0.7, 0.3, true));
-        assert!(pressure_value(None, 0.7, 0.5, true) > 0.65, "{}", pressure_value(None, 0.7, 0.5, true));
+        assert!((pressure_value(None, 0.7, 0.5, true) - 0.7).abs() < 1e-5, "{}", pressure_value(None, 0.7, 0.5, true));
         assert_eq!(pressure_value(None, 0.7, 1., true), 0.);
+        assert_eq!(pressure_value(None, 1.0, 0.5, true), 1.0, "100 % strength reaches 100 % at the peak");
+        // Old absolute presets keep their own reading until the panel converts them.
+        let mut old = bell.clone();
+        old.absolute = true;
+        assert!((pressure_value(Some(&old), 0.3, 0.5, true) - 1.0).abs() < 1e-5);
+        old.normalize_absolute(0.3, 0.0);
+        assert!((pressure_value(Some(&old), 0.3, 0.5, true) - 0.3).abs() < 1e-5, "converted old curve preserves its output");
         assert_eq!(sai_stretch_retention(0., 4., 1.), 0.);
         assert_eq!(sai_stretch_retention(1., 4., 1.), 1.);
         let b = BrushSettings {

@@ -86,7 +86,7 @@ pub fn curve_lut(points: &[[f32; 2]]) -> Vec<f32> {
         }
     }
     if points.len() == 4 {
-        let mut c = SignedCurve { anchors: std::array::from_fn(|i| points[i]), enabled: true };
+        let mut c = SignedCurve { points: std::array::from_fn(|i| points[i]), enabled: true, absolute: false };
         c.normalize_handles_with_minimum(0.);
         if c.is_valid() {
             return (0..256).map(|i| c.value(i as f32 / 255.).clamp(0., 1.)).collect();

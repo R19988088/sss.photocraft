@@ -1100,9 +1100,11 @@ pub(crate) fn section_body_with_canvas(
     None
 }
 
-fn signed_curve(ui: &mut egui::Ui, id: &str, curve: &mut Option<paint::pigment_material::SignedCurve>) {
+fn signed_curve(ui: &mut egui::Ui, id: &str, curve: &mut Option<paint::pigment_material::SignedCurve>, maximum: f32) {
     let mut value = curve.clone().unwrap_or_else(paint::pigment_material::SignedCurve::line);
-    if effect_curve_graph(ui, id, &mut value, true) {
+    let was_absolute = value.absolute;
+    value.normalize_absolute(maximum, -1.0);
+    if effect_curve_graph(ui, id, &mut value, true) || was_absolute {
         *curve = Some(value);
     }
 }
@@ -1122,78 +1124,69 @@ fn effect_curve_graph(ui: &mut egui::Ui, id: &str, curve: &mut paint::pigment_ma
         let y_at = |v: f32| graph.bottom() - (v - minimum) / (1.0 - minimum) * graph.height();
         let zero_y = y_at(0.0).clamp(graph.top(), graph.bottom());
         ui.painter().line_segment([pos2(graph.left(), zero_y), pos2(graph.right(), zero_y)], Stroke::new(1.0, t.field_border));
-        let to_pos = |p: [f32; 2]| pos2(graph.left() + p[0] * graph.width(), y_at(p[1]));
-        let points: Vec<_> = (0..=128)
+        let to_pos = |p: [f32; 2]| pos2(graph.left() + p[0] * graph.width(), y_at(p[1].clamp(minimum, 1.0)));
+        // Draw the shape even when the tick is off (a disabled curve still shows what it would do).
+        let preview = paint::pigment_material::SignedCurve { enabled: true, ..curve.clone() };
+        let line: Vec<_> = (0..=128)
             .map(|i| {
                 let x = i as f32 / 128.0;
-                to_pos([x, curve.value(x)])
+                to_pos([x, preview.value(x).clamp(minimum, 1.0)])
             })
             .collect();
-        ui.painter().add(egui::Shape::line(points, Stroke::new(1.5, t.accent)));
-        // The curve is one cubic: only its two ends and the two handles that shape it are shown,
-        // each handle joined to the end it pulls on by a thin line.
-        let [start, handle_start, handle_end, end] = curve.anchors;
-        for (from, to) in [(start, handle_start), (end, handle_end)] {
-            ui.painter().line_segment([to_pos(from), to_pos(to)], Stroke::new(1.0, t.text_dim));
-        }
+        ui.painter().add(egui::Shape::line(line, Stroke::new(1.5, t.accent)));
+        // Four points lie on the curve: no handles and no separate control points to fight over.
         let key = ui.id().with("signed-curve-point");
-        // A generous grab radius makes the small handles easy to catch; handles win ties so they
-        // stay reachable even when dragged close to their end.
         let nearest = |pos: egui::Pos2| {
             curve
-                .anchors
+                .points
                 .iter()
                 .enumerate()
-                .map(|(i, p)| {
-                    let bonus = if i == 1 || i == 2 { 6.0 } else { 0.0 };
-                    (i, to_pos(*p).distance(pos) - bonus)
-                })
+                .map(|(i, p)| (i, to_pos(*p).distance(pos)))
                 .filter(|(_, d)| *d <= 24.0)
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(i, _)| i)
         };
-        if let Some(pos) = response.hover_pos().or_else(|| response.interact_pointer_pos())
-            && (response.hovered() || response.dragged())
-            && let Some(i) = nearest(pos)
-        {
+        let hovered = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(&nearest);
+        if (response.hovered() || response.dragged()) && hovered.is_some() {
             ui.ctx().set_cursor_icon(if response.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
-            let r = if i == 1 || i == 2 { 5.0 } else { 5.5 };
-            ui.painter().circle_stroke(to_pos(curve.anchors[i]), r + 2.5, Stroke::new(1.0, t.accent));
         }
-        if response.drag_started() || response.clicked() {
-            // A press off every anchor grabs nothing (sentinel): the drag must not jump the
-            // nearest end to the pointer.
-            let picked = response.interact_pointer_pos().and_then(&nearest).unwrap_or(usize::MAX);
+        // Grab the point under the press, not under the pointer after egui's drag threshold moved it.
+        if response.drag_started()
+            && let Some(at) = ui.input(|i| i.pointer.press_origin()).or_else(|| response.interact_pointer_pos())
+        {
+            let picked = nearest(at).unwrap_or(usize::MAX);
             ui.data_mut(|d| d.insert_temp(key, picked));
         }
         if response.dragged()
             && let Some(pos) = response.interact_pointer_pos()
-            && let selected @ 0..4 = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or(usize::MAX)
+            && let Some(selected @ 0..4) = ui.data(|d| d.get_temp::<usize>(key)).filter(|&i| i < 4)
         {
-            // Keep the grabbed anchor for the whole drag. The ends keep their x and move over
-            // the full height; handles move freely across the box, only stopping just short of
-            // the neighbouring anchor so the curve stays a function of x.
+            // Ends keep their x and move over the full height; the two middle points move freely in
+            // the box, stopping just short of their neighbours so the curve stays a function of x.
             let y = ((graph.bottom() - pos.y) / graph.height() * (1.0 - minimum) + minimum).clamp(minimum, 1.0);
             let gap = 0.01;
             let x = (pos.x - graph.left()) / graph.width();
             let x = match selected {
                 0 => 0.0,
                 3 => 1.0,
-                1 => x.clamp(gap, (curve.anchors[2][0] - gap).max(gap)),
-                _ => x.clamp((curve.anchors[1][0] + gap).min(1.0 - gap), 1.0 - gap),
+                1 => x.clamp(gap, (curve.points[2][0] - gap).max(gap)),
+                _ => x.clamp((curve.points[1][0] + gap).min(1.0 - gap), 1.0 - gap),
             };
-            curve.anchors[selected] = [x, y];
+            curve.points[selected] = [x, y];
+            curve.absolute = false;
             curve.normalize_handles_with_minimum(minimum);
         }
-        let active = ui.data(|d| d.get_temp::<usize>(key)).filter(|&i| i < 4);
-        for (i, p) in curve.anchors.into_iter().enumerate() {
+        if response.drag_stopped() {
+            ui.data_mut(|d| d.insert_temp(key, usize::MAX));
+        }
+        let active = ui.data(|d| d.get_temp::<usize>(key)).filter(|&i| i < 4 && response.dragged());
+        for (i, p) in curve.points.into_iter().enumerate() {
             let pos = to_pos(p);
-            let handle = i == 1 || i == 2;
-            let radius = if handle { 4.5 } else { 5.0 };
-            if active == Some(i) {
-                ui.painter().circle_stroke(pos, radius + 3.0, Stroke::new(1.5, t.accent));
+            if active == Some(i) || (hovered == Some(i) && response.hovered()) {
+                ui.painter().circle_stroke(pos, 8.0, Stroke::new(1.0, t.accent));
             }
-            ui.painter().circle_filled(pos, radius, if handle { t.accent } else { t.text });
+            ui.painter().circle_filled(pos, 5.0, t.card);
+            ui.painter().circle_stroke(pos, 5.0, Stroke::new(1.5, t.text));
         }
     });
     enabled_changed || *curve != before
@@ -1211,6 +1204,7 @@ pub(crate) fn pigment_settings(ui: &mut egui::Ui, settings: &mut Option<paint::p
     pct(ui, tl!("Highlight Strength"), &mut p.highlight_strength, 1.0);
     pct(ui, tl!("Highlight Brightness"), &mut p.highlight_brightness, 1.0);
     pct(ui, tl!("Highlight Ratio"), &mut p.highlight_ratio, 1.0);
+    let thickness_fraction = (p.thickness / 100.0).clamp(0.0, 1.0);
     for (id, label, value, minimum, jitter, control) in [
         ("thickness", "Thickness", &mut p.thickness, &mut p.thickness_minimum, &mut p.thickness_jitter, &mut p.thickness_control),
         (
@@ -1226,7 +1220,7 @@ pub(crate) fn pigment_settings(ui: &mut egui::Ui, settings: &mut Option<paint::p
             numeric_row(ui, tl!(label), Some(minimum), value, Some(jitter), 0.0..=100.0, "");
             material_control(ui, id, control, &mut 25);
             if id == "thickness" {
-                signed_curve(ui, "pigment-thickness-curve", &mut p.thickness_curve);
+                signed_curve(ui, "pigment-thickness-curve", &mut p.thickness_curve, thickness_fraction);
             }
         });
     }
@@ -1251,22 +1245,16 @@ fn mix_settings(ui: &mut egui::Ui, m: &mut paint::transport::BrushMixSettings) {
 }
 
 fn reference_effect_curve(ui: &mut egui::Ui, id: &str, label: &str, curve: &mut Option<paint::pigment_material::SignedCurve>, strength: f32) {
-    let mut value = curve.clone().unwrap_or_else(|| {
-        // The reference bell as one cubic: the handle height is raised so the peak reaches the
-        // section's own strength instead of 3/4 of it.
-        let handle = (strength / 0.75).clamp(0.0, 1.0);
-        paint::pigment_material::SignedCurve {
-            anchors: [[0.0, 0.0], [1.0 / 3.0, handle], [2.0 / 3.0, handle], [1.0, 0.0]],
-            enabled: true,
-        }
-    });
+    let mut value = curve.clone().unwrap_or_else(paint::pigment_material::SignedCurve::bell);
+    let was_absolute = value.absolute;
+    value.normalize_absolute(strength, 0.0);
     let before = value.clone();
     let mut ticked = false;
     ui.push_id(id, |ui| {
         ticked = widgets::checkbox(ui, &mut value.enabled, label).changed();
     });
     let dragged = effect_curve_graph(ui, id, &mut value, false);
-    if ticked || dragged || value != before {
+    if ticked || dragged || was_absolute || value != before {
         *curve = Some(value);
     }
 }
@@ -1415,7 +1403,7 @@ fn canvas_settings(ui: &mut egui::Ui, b: &mut BrushSettings, presets: &[BrushPre
     widgets::dropdown(ui, "canvas-material-mode", "", &mut m.blend_mode, &modes, 160.0);
     let mut curve = canvas_edit_curve(&m.curve);
     if effect_curve_graph(ui, "canvas-color-curve", &mut curve, false) {
-        m.set_curve(curve.anchors.to_vec());
+        m.set_curve(curve.points.to_vec());
     }
 }
 
