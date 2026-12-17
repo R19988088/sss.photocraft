@@ -23,57 +23,6 @@ use crate::tile::{Mips, PatternImage};
 use crate::{Dab, StrokePoint, dab_coverage, tip_falloff, tip_reach};
 use rayon::prelude::*;
 
-// PROF-BEGIN
-pub mod prof {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    pub static RASTER: AtomicU64 = AtomicU64::new(0);
-    pub static LOOP: AtomicU64 = AtomicU64::new(0);
-    pub static TRANSPORT: AtomicU64 = AtomicU64::new(0);
-    pub static ACCUM: AtomicU64 = AtomicU64::new(0);
-    pub static LANE_READ: AtomicU64 = AtomicU64::new(0);
-    pub static LANE_SMUDGE: AtomicU64 = AtomicU64::new(0);
-    pub static LANE_WRITE: AtomicU64 = AtomicU64::new(0);
-    pub static LANE_WORK: AtomicU64 = AtomicU64::new(0);
-    pub static DYE: AtomicU64 = AtomicU64::new(0);
-    pub static COMP: AtomicU64 = AtomicU64::new(0);
-    pub static COMP_WET: AtomicU64 = AtomicU64::new(0);
-    pub static COMP_BODY: AtomicU64 = AtomicU64::new(0);
-    pub static COMP_TILES: AtomicU64 = AtomicU64::new(0);
-    pub static COMP_PIXELS: AtomicU64 = AtomicU64::new(0);
-    pub static STENCIL: AtomicU64 = AtomicU64::new(0);
-    pub static STENCIL_FULL: AtomicU64 = AtomicU64::new(0);
-    #[inline]
-    pub fn count(a: &AtomicU64, n: u64) {
-        a.fetch_add(n, Ordering::Relaxed);
-    }
-    pub fn add(a: &AtomicU64, t: &std::time::Instant) {
-        a.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    }
-    pub fn reset() {
-        for a in [&RASTER, &LOOP, &TRANSPORT, &ACCUM, &LANE_READ, &LANE_SMUDGE, &LANE_WRITE, &LANE_WORK, &DYE, &COMP, &COMP_WET, &COMP_BODY, &COMP_TILES, &COMP_PIXELS, &STENCIL, &STENCIL_FULL] {
-            a.store(0, Ordering::Relaxed);
-        }
-    }
-    pub fn dump() {
-        eprintln!("PROF tiles {} pixels {} stencil {} full {}", COMP_TILES.load(Ordering::Relaxed), COMP_PIXELS.load(Ordering::Relaxed), STENCIL.load(Ordering::Relaxed), STENCIL_FULL.load(Ordering::Relaxed));
-        eprintln!(
-            "PROF raster {:.1} loop {:.1} transport {:.1} accum {:.1} | lane read {:.1} smudge {:.1} write {:.1} work {:.1} | dye {:.1} | comp {:.1} comp_wet {:.1} comp_body {:.1} (ms)",
-            RASTER.load(Ordering::Relaxed) as f64 / 1e6,
-            LOOP.load(Ordering::Relaxed) as f64 / 1e6,
-            TRANSPORT.load(Ordering::Relaxed) as f64 / 1e6,
-            ACCUM.load(Ordering::Relaxed) as f64 / 1e6,
-            LANE_READ.load(Ordering::Relaxed) as f64 / 1e6,
-            LANE_SMUDGE.load(Ordering::Relaxed) as f64 / 1e6,
-            LANE_WRITE.load(Ordering::Relaxed) as f64 / 1e6,
-            LANE_WORK.load(Ordering::Relaxed) as f64 / 1e6,
-            DYE.load(Ordering::Relaxed) as f64 / 1e6,
-            COMP.load(Ordering::Relaxed) as f64 / 1e6,
-            COMP_WET.load(Ordering::Relaxed) as f64 / 1e6,
-            COMP_BODY.load(Ordering::Relaxed) as f64 / 1e6,
-        );
-    }
-}
-// PROF-END
 
 /// Salt of the 8-bit dither's per-pixel noise.
 const DITHER_SALT: u64 = 0x0000_6469_7468_6572;
@@ -882,15 +831,6 @@ impl CovPatch {
             }
         }
     }
-    #[inline]
-    fn get(&self, x: i32, y: i32) -> f32 {
-        let ix = x - self.x0;
-        let iy = y - self.y0;
-        if ix < 0 || iy < 0 || ix >= self.w as i32 || iy >= self.h as i32 {
-            return 0.0;
-        }
-        self.data[iy as usize * self.w + ix as usize]
-    }
 }
 
 struct AccTileParams<'a> {
@@ -1248,13 +1188,6 @@ impl CoverageMap {
     pub fn depth(&self, x: i32, y: i32) -> Option<f32> {
         let (tx, ty) = (x.div_euclid(COV_TILE), y.div_euclid(COV_TILE));
         self.tiles.get(&(tx, ty)).and_then(|t| t.depth.get(((y - ty * COV_TILE) * COV_TILE + (x - tx * COV_TILE)) as usize).copied())
-    }
-
-    fn material_at(&self, x: i32, y: i32) -> (ResolvedWet, f32) {
-        let (tx, ty) = (x.div_euclid(COV_TILE), y.div_euclid(COV_TILE));
-        let i = ((y - ty * COV_TILE) * COV_TILE + (x - tx * COV_TILE)) as usize;
-        let m = self.tiles.get(&(tx, ty)).and_then(|t| t.material.get(i)).copied().unwrap_or([0.0; 4]);
-        (ResolvedWet { strength: m[0], width: m[1], stamp_width: m[2] }, m[3])
     }
 
     fn pigment_at(&self, x: i32, y: i32) -> [f32; 4] {
@@ -1918,9 +1851,7 @@ impl LaneTransport {
         let fmt = self.mix.pre.format();
         let ch = self.mix.ch;
         // --- Mixing + colour-output lane: own persistent surface, never sees blur pixels. ---
-        let t_lane = std::time::Instant::now();
         self.mix.read_into(read_rect, &mut self.region.data);
-        prof::add(&prof::LANE_READ, &t_lane);
         self.region.rect = read_rect;
         self.region.ch = ch;
         let footprint = Footprint {
@@ -1930,16 +1861,12 @@ impl LaneTransport {
             // V3 pickup reads the coverage mask too; keep it for every algorithm.
             cov: mask.to_vec(),
         };
-        let t_sm = std::time::Instant::now();
         self.state.smudge_dab(&mut self.region, &footprint);
-        prof::add(&prof::LANE_SMUDGE, &t_sm);
         let n = fmt.channels();
         if self.deposit_color {
             deposit_color_region(&mut self.region, rect, mask, d, fmt, color);
         }
-        let t_wr = std::time::Instant::now();
         self.mix.write_from(rect, read_rect, &self.region.data);
-        prof::add(&prof::LANE_WRITE, &t_wr);
 
         // --- Blur lane: own persistent surface, never sees smudge or brush colour. ---
         let need_blur_lane = blur_active || self.has_blur;
@@ -2016,9 +1943,7 @@ impl LaneTransport {
             }
         }
         if let Some(w) = self.work.as_mut() {
-            let t_wk = std::time::Instant::now();
             w.write_from(rect, read_rect, &self.region.data);
-            prof::add(&prof::LANE_WORK, &t_wk);
         }
     }
 }
@@ -2665,7 +2590,6 @@ impl StrokeRenderer {
                 return;
             }
         }
-        let t_batch = std::time::Instant::now();
         let mut batch = (dabs.len() > 1 && !self.ctx.brush.noise && self.ctx.brush.grain.is_none() && !self.ctx.brush.texture.enabled).then(|| {
             dabs.par_iter()
                 .map(|d| {
@@ -2677,7 +2601,6 @@ impl StrokeRenderer {
                 })
                 .collect::<Vec<_>>()
         });
-        prof::add(&prof::RASTER, &t_batch);
         let single_batch_ok = single_settings.is_some()
             && self.per_dab_color
             && self.fmt.is_some()
@@ -2707,11 +2630,8 @@ impl StrokeRenderer {
                 })
                 .collect();
             let bounds = dabs.iter().fold(Rect::EMPTY, |r, d| r.union(&self.ctx.dab_rect(d, false)));
-            let t_acc = std::time::Instant::now();
             let base = self.material_base.as_deref();
             self.cov.accumulate_single_batch(&jobs, bounds, ws, f, base);
-            prof::add(&prof::ACCUM, &t_acc);
-            prof::add(&prof::LOOP, &t_batch);
             self.dabs_done += dabs.len();
             if let Some(all) = self.all_dabs.as_mut() {
                 all.extend_from_slice(&dabs);
@@ -2752,7 +2672,6 @@ impl StrokeRenderer {
             return;
         }
         for (dab_index, d) in dabs.iter().enumerate() {
-            let t_loop = std::time::Instant::now();
             let rect = if let Some(b) = batch.as_mut() {
                 let (rect, out, dep) = std::mem::replace(&mut b[dab_index], (Rect::EMPTY, Vec::new(), Vec::new()));
                 self.scratch = out;
@@ -2906,21 +2825,15 @@ impl StrokeRenderer {
             } else {
                 None
             };
-            let t_dye = std::time::Instant::now();
             if let Some(transport) = self.transports[0].as_mut() {
                 if transport.queueable(d) && col.is_none() {
                     transport.queue(d, rect, &self.scratch);
                 } else {
                     transport.process_pending();
-                    prof::add(&prof::DYE, &t_dye);
-                    let t_tr = std::time::Instant::now();
                     transport.dab(&self.ctx, d, rect, &self.scratch, col);
-                    prof::add(&prof::TRANSPORT, &t_tr);
                 }
             } else {
-                prof::add(&prof::DYE, &t_dye);
             }
-            let t_acc = std::time::Instant::now();
             self.cov.accumulate_wet(
                 rect,
                 &self.scratch,
@@ -2934,8 +2847,6 @@ impl StrokeRenderer {
             );
             let motion = dab_motion(&mut self.previous_centers[0], d);
             self.cov.accumulate_pigment(&self.ctx, d, rect, &self.scratch, motion);
-            prof::add(&prof::ACCUM, &t_acc);
-            prof::add(&prof::LOOP, &t_loop);
             // Bounds track the full dab rectangle (even fully transparent parts), like the damage.
             self.cov.bounds = self.cov.bounds.union(&rect);
         }
@@ -3229,7 +3140,6 @@ impl StrokeRenderer {
             return (c, single_edge, wet);
         }
         let edge = if ws.style == WetStyle::Watercolor2 {
-            prof::count(&prof::STENCIL, 1);
             match patch {
                 Some(p) => ws.spatial_edge_slice(c, wet.width, x, y, &p.data, p.x0, p.y0, p.w),
                 None => ws.spatial_edge(c, wet.width, x, y, |px, py| sampler.get(px, py)),
@@ -3505,9 +3415,7 @@ impl StrokeRenderer {
     }
 
     fn composite_tiles(&mut self, pre: &Surface, target: &mut Surface, selection: Option<&Surface>, lock_transparency: bool, all: bool, halo: bool) -> Rect {
-        let t_comp = std::time::Instant::now();
         let r = self.composite_tiles_inner(pre, target, selection, lock_transparency, all, halo);
-        prof::add(&prof::COMP, &t_comp);
         r
     }
     fn composite_tiles_inner(&mut self, pre: &Surface, target: &mut Surface, selection: Option<&Surface>, lock_transparency: bool, all: bool, halo: bool) -> Rect {
@@ -3617,8 +3525,6 @@ impl StrokeRenderer {
             let sel = selection.map(|s| (s.channels(), s.read_region(tr)));
             let w = tr.width() as usize;
             let row_len = w * n;
-            prof::count(&prof::COMP_TILES, 1);
-            prof::count(&prof::COMP_PIXELS, (tr.width() * tr.height()) as u64);
             if spatial_wet2 && !plain_mix {
                 spatial_patch.build(&self.cov, tr);
             }

@@ -354,7 +354,6 @@ impl WetEdgeSettings {
         if a <= 0.02 || a >= mix(0.80, 0.98, t) {
             return 0.0;
         }
-        crate::render::prof::count(&crate::render::prof::STENCIL_FULL, 1);
         let step = (1.0 + w.clamp(0.0, 5.0) * 1.5).max(1.0) / 3.0;
         let xf = x as f32;
         let yf = y as f32;
