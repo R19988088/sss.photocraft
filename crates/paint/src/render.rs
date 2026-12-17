@@ -3622,11 +3622,56 @@ impl StrokeRenderer {
             if spatial_wet2 && !plain_mix {
                 spatial_patch.build(&self.cov, tr);
             }
+            let wc2_uniform: Option<ResolvedWet> = if spatial_wet2 && !plain_mix {
+                primary_tile.and_then(|t| {
+                    let mut found: Option<[f32; 4]> = None;
+                    for i in 0..t.cov.len() {
+                        if t.cov[i] > 0.0 {
+                            let m = t.material.get(i).copied().unwrap_or([0.0; 4]);
+                            match found {
+                                None => found = Some(m),
+                                Some(f) if f != m => return None,
+                                _ => {}
+                            }
+                        }
+                    }
+                    found.map(|m| ResolvedWet { strength: m[0], width: m[1], stamp_width: m[2] })
+                })
+            } else {
+                None
+            };
             let wet_patch = (spatial_wet2 && !plain_mix).then_some(&spatial_patch);
             // The per-pixel body is independent for every pixel: per-dab colour goes into a
             // local `pixel_src`, so every stroke can split the tile into rows.
             let process_row = |row: usize, px_row: &mut [f32]| {
                 let y = tr.y0 + row as i32;
+                // Watercolor 2 Stroke without a canvas material: the whole row shares the
+                // default wet state (width 0), so the 7×7 stencil can run over contiguous row
+                // slices instead of per-pixel lookups.
+                let mut row_a = [0.0f32; 64];
+                let mut row_e = [0.0f32; 64];
+                let row_ws = if let Some(wet0) = wc2_uniform
+                    && let Some(tile) = primary_tile
+                    && let Some(ws) = b.wet_edge.as_ref()
+                {
+                    let row_w = w;
+                    let ti0 = ((y - ty * COV_TILE) * COV_TILE + (tr.x0 - tx * COV_TILE)) as usize;
+                    row_a[..row_w].copy_from_slice(&tile.cov[ti0..ti0 + row_w]);
+                    ws.spatial_edge_row(
+                        &row_a[..row_w],
+                        &mut row_e[..row_w],
+                        tr.x0,
+                        y,
+                        wet0.width,
+                        &spatial_patch.data,
+                        spatial_patch.x0,
+                        spatial_patch.y0,
+                        spatial_patch.w,
+                    );
+                    Some((ws, wet0))
+                } else {
+                    None
+                };
                 let mut ps = TileSampler::new(&self.cov);
                 let mut ds = self.dual.as_ref().map(TileSampler::new);
                 for x in tr.x0..tr.x1 {
@@ -3642,7 +3687,10 @@ impl StrokeRenderer {
                         continue;
                     }
                     let i = row * w + xx;
-                    let primary_wet = if b.wet_edges && b.wet_edge.as_ref().is_some_and(|w| w.outline != WetOutline::Single) {
+                    let primary_wet = if let Some((ws, wet0)) = row_ws {
+                        let e = row_e[xx];
+                        Some((ws.alpha(c, e, wet0), e, wet0))
+                    } else if b.wet_edges && b.wet_edge.as_ref().is_some_and(|w| w.outline != WetOutline::Single) {
                         Some(self.wet_pixel_sampled_patch(false, x, y, &mut ps, wet_patch))
                     } else {
                         None

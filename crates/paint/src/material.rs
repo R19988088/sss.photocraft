@@ -422,16 +422,16 @@ impl WetEdgeSettings {
         let t = self.width01(w);
         let step = (1.0 + w.clamp(0.0, 5.0) * 1.5).max(1.0) / 3.0;
         let mut q = [0usize; 7];
+        let mut qy = [0usize; 7];
         let mut fr = [0.0f32; 7];
         for k in 0..7 {
             let d = k as i32 - 3;
             let v = d as f32 * step;
             let fl = v.floor();
-            q[k] = ((x_start - x0) as f32 + fl) as usize;
+            q[k] = (x_start - x0 + fl as i32) as usize;
+            qy[k] = (y - y0 + fl as i32) as usize;
             fr[k] = v - fl;
         }
-        let a_top = self.width01(w);
-        let _ = a_top;
         let lo = 0.02f32;
         let hi = mix(0.80, 0.98, t);
         let mut g = [0.0f32; 64];
@@ -462,11 +462,7 @@ impl WetEdgeSettings {
             for ky in 0..7 {
                 let wy = (4 - (ky as i32 - 3).abs()) as f32;
                 let fy = fr[ky];
-                let r0 = (y + ky as i32 - 3 + (q[ky] as i32 - (x_start - x0)) - y0) as usize * stride;
-                // `q` holds the column base; the row base uses the same tap displacement.
-                let row_off = (fy + 0.0) as i32;
-                let _ = row_off;
-                let r0 = ((y - y0) as f32 + (ky as i32 - 3) as f32 * step).floor() as usize * stride;
+                let r0 = qy[ky] * stride;
                 let r1 = r0 + stride;
                 let row0 = &data[r0..];
                 let row1 = &data[r1..];
@@ -487,8 +483,6 @@ impl WetEdgeSettings {
                     }
                 }
             }
-            let k_lo = smooth(0.02, mix(0.16, 0.34, t), 1.0);
-            let _ = k_lo;
             for j in 0..m {
                 let a = av[j];
                 if a == 0.0 {
