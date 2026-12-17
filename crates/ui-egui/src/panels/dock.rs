@@ -263,19 +263,20 @@ pub(crate) fn rail_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) 
     ui.painter().line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, t.separator));
     ui.spacing_mut().item_spacing.y = 4.0;
     use crate::dock::Group;
-    let all: [(&str, &str, Group); 6] = [
+    let all: [(&str, &str, Group); 7] = [
         ("sliders-horizontal", tl!("Properties"), Group::Properties),
         ("navigation", tl!("Navigator"), Group::Navigator),
         ("palette", tl!("Color & Swatches"), Group::Color),
         ("layers", tl!("Layers"), Group::Layers),
         ("clock", tl!("History"), Group::History),
         ("brush", tl!("Brushes"), Group::Brushes),
+        ("type", tl!("Character"), Group::Character),
     ];
     // The rail is the way to what is not in the dock column: a group already standing there has
     // no icon, and a group floating as a card keeps its icon (a click closes it again).
     let docked: Vec<bool> = all.iter().map(|(_, _, g)| crate::panel_docking::group_docked(app, *g)).collect();
     let entries: Vec<(&str, &str, Group)> = all.into_iter().zip(docked).filter(|(_, docked)| !*docked).map(|(entry, _)| entry).collect();
-    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("rail-count"), entries.len() as f32));
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("rail-count"), (entries.len() + 1) as f32));
     for (icon, name, g) in entries {
         // Studio floats Properties outside the dock.
         let docked = t.pro || g != Group::Properties;
@@ -287,6 +288,12 @@ pub(crate) fn rail_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) 
                 crate::dock::rail_click(app, g, docked);
             }
         }
+    }
+    // Character Styles is a floating window of its own (Character Styles | Paragraph Styles),
+    // toggled from the rail like the docked panels it opens beside.
+    let styles = app.ui.type_panels.styles;
+    if icons::rail_button(ui, "swatch-book", rb, styles, tl!("Character Styles")).clicked() {
+        let _ = crate::type_panels_ui::menu(app, "window.panel.characterStyles", &serde_json::json!({}));
     }
 }
 

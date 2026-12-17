@@ -43,6 +43,8 @@ pub(crate) fn section_visible(section: usize) -> bool {
 /// Panel width and the stroke strip's size.
 pub(crate) const WIDTH: f32 = 340.0;
 const PANEL_PAD: f32 = 10.0;
+/// egui's floating scroll bar width: added beside the controls so the bar sits clear of them.
+const SCROLLBAR_WIDTH: f32 = 10.0;
 const LIST_WIDTH: f32 = 120.0;
 const STRIP: (u32, u32) = (368, 60);
 
@@ -430,7 +432,9 @@ fn settings_lane(app: &mut PhotocraftApp, ui: &mut egui::Ui, width: f32) {
             // The controls run to the panel's right margin. The bars float over the content instead
             // of reserving a strip, so the pane's edges line up with the panel's on both sides.
             ui.style_mut().spacing.scroll = egui::style::ScrollStyle::floating();
-            let controls_width = lane_width;
+            // One scroll bar width is the bar's own gutter on the right: the controls keep their
+            // old width and the floating bar sits beside them instead of over their right edge.
+            let controls_width = (lane_width - SCROLLBAR_WIDTH).max(140.0);
             ui.set_width(lane_width);
             egui::ScrollArea::vertical().id_salt(("brush-section", section)).max_height(lane_height).auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_width(controls_width);
@@ -739,10 +743,11 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
     // on a slider, the curve graph or the preview strip stays inside the panel. Its position lives
     // in this context, clamped so the title row always stays reachable.
     let pos_id = egui::Id::new("brush-settings-pos");
-    let default_pos = egui::pos2((canvas.right() - WIDTH - 30.0).max(canvas.left() + 8.0), canvas.top() + 24.0);
+    let outer_w = WIDTH + 20.0 + SCROLLBAR_WIDTH;
+    let default_pos = egui::pos2((canvas.right() - outer_w - 10.0).max(canvas.left() + 8.0), canvas.top() + 24.0);
     let stored = ctx.data(|d| d.get_temp::<egui::Pos2>(pos_id)).unwrap_or(default_pos);
     let pos = egui::pos2(
-        stored.x.clamp(canvas.left() - (WIDTH + 20.0) + 90.0, canvas.right() - 90.0),
+        stored.x.clamp(canvas.left() - outer_w + 90.0, canvas.right() - 90.0),
         stored.y.clamp(canvas.top(), canvas.bottom() - 40.0),
     );
     ctx.data_mut(|d| d.insert_temp(pos_id, pos));
@@ -752,7 +757,7 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
         .movable(false)
         .resizable(false)
         .scroll(false)
-        .fixed_size([WIDTH + 20.0, panel_height])
+        .fixed_size([outer_w, panel_height])
         .frame(frame)
         .current_pos(pos)
         .show(ctx, |ui| {
@@ -764,10 +769,10 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
             ui.style_mut().spacing.scroll = egui::style::ScrollStyle::floating();
             // The body is the panel's own width: measuring it back from the layout picks up the
             // vertical bar's reserve (which comes and goes with the panel's height) and leaves the
-            // contents ending inside the right margin by that much.
-            let body = WIDTH;
+            // contents ending inside the right margin by that much. One scroll bar width is added
+            // to the right for the bar's gutter, so the bar no longer floats over the controls.
+            let body = WIDTH + SCROLLBAR_WIDTH;
             ui.set_width(body);
-            ui.set_max_width(body);
             ui.set_max_width(body);
             // No title and no brush-selection tab in the header: right-aligned, the colour
             // attribute's mode picker sits just left of the close button. The brush list itself
