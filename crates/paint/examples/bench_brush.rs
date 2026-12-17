@@ -12,6 +12,10 @@ use photocraft_paint::*;
 use photocraft_raster::Surface;
 
 fn run(fmt: PixelFormat, label: &str, brush: &BrushSettings) {
+    let prof = std::env::var_os("PC_PROF").is_some();
+    if prof {
+        photocraft_paint::render::prof::reset();
+    }
     let n = 6016;
     let mut s = Surface::with_default(fmt, &photocraft_raster::from_rgba(&fmt, [1.0; 4]));
     // Materialise the layer like a real photo layer.
@@ -50,6 +54,9 @@ fn run(fmt: PixelFormat, label: &str, brush: &BrushSettings) {
         r.dab_count(),
         total / chunks as f64
     );
+    if prof {
+        photocraft_paint::render::prof::dump();
+    }
 }
 
 fn main() {

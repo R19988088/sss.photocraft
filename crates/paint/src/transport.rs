@@ -85,6 +85,8 @@ pub struct Transport {
     scratch: Option<Region>,
     /// Pre-blur copy of the dab's footprint (plus the kernel's support), reused across dabs.
     blur_snapshot: Option<Region>,
+    /// V3 pickup: pre-dab copy of the dab footprint plus the carry reach, reused across dabs.
+    pickup_snapshot: Option<Region>,
 }
 
 /// Native channels in a paint surface are at most 4; the stack buffers cover 8 for safety.
@@ -103,6 +105,7 @@ impl Transport {
             pigment: brush.pigment_mix_strength,
             scratch: None,
             blur_snapshot: None,
+            pickup_snapshot: None,
         }
     }
 
@@ -142,7 +145,7 @@ impl Transport {
         }
     }
 
-    fn pickup_dab(&self, work: &mut Region, fp: &Footprint) {
+    fn pickup_dab(&mut self, work: &mut Region, fp: &Footprint) {
         let center = fp.dab.center;
         let previous = self.previous.unwrap_or(center);
         let (dx, dy) = (center.x - previous.x, center.y - previous.y);
@@ -150,14 +153,103 @@ impl Transport {
         let push = distance.min(f64::from(2.0 * fp.dab.radius * self.spacing.max(0.01))) * f64::from((0.18 + fp.dab.mix_length * 1.45).min(1.0));
         let (ox, oy) = if distance > 0.0001 { (-dx / distance * push, -dy / distance * push) } else { (0.0, 0.0) };
         let rect = fp.rect.intersect(&work.rect);
+        if rect.is_empty() {
+            return;
+        }
         let alpha = self.alpha.filter(|a| *a < work.ch);
         // Only the dab rectangle, shifted by the carry, is sampled. Clamping against the same
-        // `work.rect` at the borders keeps this identical to a full snapshot.
+        // `work.rect` at the borders keeps this identical to a full snapshot. The snapshot region is
+        // reused from dab to dab, so a stroke no longer allocates and copies a fresh crop per dab.
         let pad = push.abs().ceil() as i32 + 2;
-        let snapshot = work.crop(fp.rect.inflate(pad).intersect(&work.rect));
+        let bounds = fp.rect.inflate(pad).intersect(&work.rect);
+        let mut snapshot = self.pickup_snapshot.take().unwrap_or_else(|| Region::new(bounds, work.ch));
+        copy_region(&mut snapshot, work, bounds);
         let ch = work.ch;
         let w = work.width();
         let pigment = self.pigment;
+        let strength = fp.dab.mix_strength;
+        let sr = snapshot.rect;
+        let sw = snapshot.width();
+        let sw_ch = sw * ch;
+        let fast = ch == 4 && alpha == Some(3) && pigment <= 0.0;
+        if fast {
+            // Bilinear geometry only depends on the column / row: for the interior the fractions
+            // are constant and both indices advance by one pixel, so tabulate them once per dab.
+            let cols: Vec<(usize, usize, f32)> = (rect.x0..rect.x1)
+                .map(|x| {
+                    let c = (f64::from(x) + ox).clamp(f64::from(sr.x0), f64::from(sr.x1 - 1));
+                    let fl = c.floor();
+                    let ix = fl as i32;
+                    let jx = (ix + 1).min(sr.x1 - 1);
+                    (ix as usize, jx as usize, (c - fl) as f32)
+                })
+                .collect();
+            let rows: Vec<(usize, usize, f32)> = (rect.y0..rect.y1)
+                .map(|y| {
+                    let c = (f64::from(y) + oy).clamp(f64::from(sr.y0), f64::from(sr.y1 - 1));
+                    let fl = c.floor();
+                    let iy = fl as i32;
+                    let jy = (iy + 1).min(sr.y1 - 1);
+                    (iy as usize, jy as usize, (c - fl) as f32)
+                })
+                .collect();
+            let flip: Vec<(usize, usize, f32)> = cols.iter().map(|&(a, b, f)| ((a - sr.x0 as usize) * 4, (b - sr.x0 as usize) * 4, f)).collect();
+            let fw = fp.rect.width() as usize;
+            let cov_base = (rect.x0 - fp.rect.x0) as usize;
+            let row0 = (rect.y0 - work.rect.y0) as usize;
+            let row1 = (rect.y1 - work.rect.y0) as usize;
+            let snap = snapshot.data.as_slice();
+            let stride = w * 4;
+            let process = |xi_row: usize, row_data: &mut [f32]| {
+                let y = rect.y0 + xi_row as i32;
+                let (ya, yb, fy) = rows[xi_row];
+                let gy = 1.0 - fy;
+                let r0 = (ya - sr.y0 as usize) * sw_ch;
+                let r1 = (yb - sr.y0 as usize) * sw_ch;
+                let cov_row = &fp.cov[(y - fp.rect.y0) as usize * fw + cov_base..][..cols.len()];
+                let mut out = 0usize;
+                for (k, &(xa, xb, fx)) in flip.iter().enumerate() {
+                    let cov = cov_row[k];
+                    let off = out;
+                    out += 4;
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let coverage = (cov * strength).clamp(0.0, 1.0);
+                    if coverage <= 0.0 {
+                        continue;
+                    }
+                    let mut s = [0.0f32; 4];
+                    for i in 0..4 {
+                        let a = snap[r0 + xa + i];
+                        let b = snap[r0 + xb + i];
+                        let c = snap[r1 + xa + i];
+                        let d = snap[r1 + xb + i];
+                        s[i] = (a + (b - a) * fx) * gy + (c + (d - c) * fx) * fy;
+                    }
+                    let dest = &mut row_data[off..off + 4];
+                    let source_alpha = s[3];
+                    let old_alpha = dest[3];
+                    let carried_alpha = coverage.min(source_alpha);
+                    let result_alpha = old_alpha.max(carried_alpha + old_alpha * (1.0 - carried_alpha));
+                    let weight = (coverage * source_alpha).clamp(0.0, 1.0);
+                    for c in 0..3 {
+                        dest[c] += (s[c] - dest[c]) * weight;
+                    }
+                    dest[3] = result_alpha;
+                }
+            };
+            let data = &mut work.data[row0 * stride..row1 * stride];
+            if (row1 - row0) * cols.len() >= 16384 {
+                data.par_chunks_mut(stride).enumerate().for_each(|(i, row)| process(i, row));
+            } else {
+                for (i, row) in data.chunks_mut(stride).enumerate() {
+                    process(i, row);
+                }
+            }
+            self.pickup_snapshot = Some(snapshot);
+            return;
+        }
         let row0 = (rect.y0 - work.rect.y0) as usize;
         let row1 = (rect.y1 - work.rect.y0) as usize;
         work.data
@@ -201,6 +293,7 @@ impl Transport {
                     }
                 }
             });
+        self.pickup_snapshot = Some(snapshot);
     }
 
     fn sai_dab(&mut self, work: &mut Region, fp: &Footprint) {
@@ -211,77 +304,250 @@ impl Transport {
         let mut next = self.scratch.take().unwrap_or_else(|| Region::new(local, ch));
         next.rect = local;
         next.ch = ch;
-        next.data.clear();
-        next.data.resize((side * side) as usize * ch, 0.0);
+        let next_len = (side * side) as usize * ch;
+        if next.data.len() != next_len {
+            next.data.resize(next_len, 0.0);
+        }
         let alpha = self.alpha.filter(|a| *a < ch);
         let center = fp.dab.center;
         let spatial_step = self.previous.map_or(0.0, |p| (center.x - p.x).hypot(center.y - p.y) as f32 / (radius * 2.0).max(1.0));
         let stretch = fp.dab.mix_length.clamp(0.0, 1.0);
         let retention = sai_stretch_retention(stretch, self.settings.quality, spatial_step);
         let dynamic = if self.settings.strength > 0.0001 { fp.dab.mix_strength / self.settings.strength } else { 0.0 };
-        let carrier = self.carrier.as_ref();
-        let carrier_radius = self.carrier_radius;
         let strength = self.settings.strength;
         let water = self.settings.water;
-        // The carrier is read-only here, so rows can be built in parallel.
-        next.data.par_chunks_mut(side as usize * ch).enumerate().for_each(|(row, next_row)| {
-            let y = row as i32;
-            let mut raw = [0.0f32; MAX_CHANNELS];
-            let mut prem = [0.0f32; MAX_CHANNELS];
-            let mut retained = [0.0f32; MAX_CHANNELS];
-            for x in 0..side {
-                let (dx, dy) = (f64::from(x) + 0.5 - f64::from(side) * 0.5, f64::from(y) + 0.5 - f64::from(side) * 0.5);
-                sample_into(work, center.x + dx - 0.5, center.y + dy - 0.5, &mut raw[..ch]);
-                premultiplied_into(&raw[..ch], alpha, &mut prem[..ch]);
-                if let Some(c) = carrier {
-                    let scale = carrier_radius / radius;
-                    sample_into(c, dx * f64::from(scale) + f64::from(c.rect.width()) * 0.5 - 0.5, dy * f64::from(scale) + f64::from(c.rect.height()) * 0.5 - 0.5, &mut retained[..ch]);
-                } else {
-                    retained[..ch].copy_from_slice(&raw[..ch]);
-                }
-                let a = alpha.map_or(1.0, |a| prem[a]);
-                let sample_alpha16 = (a.clamp(0.0, 1.0) * 65535.0).floor();
-                if sample_alpha16 == 0.0 {
-                    let old_a = alpha.map_or(1.0, |a| retained[a]);
-                    for c in 0..ch {
-                        if Some(c) != alpha {
-                            prem[c] = if old_a > 0.0 { retained[c] / old_a * a } else { 0.0 };
+        // These depend only on the stroke settings, not on the pixel.
+        let effective_strength = (((1.0 - strength).powi(2) * dynamic).clamp(0.0, 1.0)) * (1.0 - retention);
+        let effective_water = (((1.0 - water).powi(2) * dynamic).clamp(0.0, 1.0)) * (1.0 - retention);
+        let side_f = f64::from(side);
+        let half = side_f * 0.5;
+        // ---- Pass 1: rebuild the carrier from the surface under the dab. ----
+        // Both samples are affine in the column / row, so the bilinear taps (floor index, fraction,
+        // both neighbour offsets) are tabulated once per dab with the same coordinate expressions
+        // the per-pixel sampler used. The inner loops then do four reads and three arithmetic ops
+        // per channel instead of a clamp + floor + division each.
+        let wr = work.rect;
+        let ww = work.width() as usize;
+        let wstride = ww * ch;
+        let work_cols = axis_table(side, wr.x0, wr.x1 - 1, ch, |x| {
+            let dx = f64::from(x) + 0.5 - half;
+            center.x + dx - 0.5
+        });
+        let work_rows = axis_table(side, wr.y0, wr.y1 - 1, wstride, |y| {
+            let dy = f64::from(y) + 0.5 - half;
+            center.y + dy - 0.5
+        });
+        let carrier_tables = self.carrier.as_ref().map(|c| {
+            let scale = self.carrier_radius / radius;
+            let cr = c.rect;
+            let cw = cr.width() as f64;
+            let chh = cr.height() as f64;
+            let cstride = c.width() * ch;
+            let cols = axis_table(side, cr.x0, cr.x1 - 1, ch, |x| {
+                let dx = f64::from(x) + 0.5 - half;
+                dx * f64::from(scale) + cw * 0.5 - 0.5
+            });
+            let rows = axis_table(side, cr.y0, cr.y1 - 1, cstride, |y| {
+                let dy = f64::from(y) + 0.5 - half;
+                dy * f64::from(scale) + chh * 0.5 - 0.5
+            });
+            (&c.data, cols, rows)
+        });
+        let work_data = work.data.as_slice();
+        let parallel_p1 = (side as usize) * (side as usize) >= 16384;
+        let fast4 = ch == 4;
+        if fast4 {
+            let build_row = |row: usize, next_row: &mut [f32]| {
+                let (ya, yb, fy) = work_rows[row];
+                let gy = 1.0 - fy;
+                let (cya, cyb, cfy) = match &carrier_tables {
+                    Some((_, _, crows)) => crows[row],
+                    None => (0, 0, 0.0),
+                };
+                for x in 0..side as usize {
+                    let (xa, xb, fx) = work_cols[x];
+                    let raw = bilinear4(work_data, ya + xa, ya + xb, yb + xa, yb + xb, fx, gy, fy);
+                    let mut prem = raw;
+                    if let Some(a) = alpha {
+                        let av = raw[a];
+                        for c in 0..4 {
+                            if c != a {
+                                prem[c] = raw[c] * av;
+                            }
                         }
                     }
+                    let retained = match &carrier_tables {
+                        Some((cdata, cols, _)) => {
+                            let (cxa, cxb, cfx) = cols[x];
+                            bilinear4(cdata, cya + cxa, cya + cxb, cyb + cxa, cyb + cxb, cfx, 1.0 - cfy, cfy)
+                        }
+                        None => raw,
+                    };
+                    let a = alpha.map_or(1.0, |a| prem[a]);
+                    let sample_alpha16 = (a.clamp(0.0, 1.0) * 65535.0).floor();
+                    if sample_alpha16 == 0.0 {
+                        let old_a = alpha.map_or(1.0, |a| retained[a]);
+                        for c in 0..4 {
+                            if Some(c) != alpha {
+                                prem[c] = if old_a > 0.0 { retained[c] / old_a * a } else { 0.0 };
+                            }
+                        }
+                    }
+                    let effective = if sample_alpha16 > 0.0 { effective_strength } else { effective_water };
+                    let pixel = &mut next_row[x * 4..(x + 1) * 4];
+                    for c in 0..4 {
+                        pixel[c] = (retained[c] + (prem[c] - retained[c]) * effective).clamp(0.0, 1.0);
+                    }
                 }
-                let base = if sample_alpha16 > 0.0 { (1.0 - strength).powi(2) } else { (1.0 - water).powi(2) };
-                let effective = (base * dynamic).clamp(0.0, 1.0) * (1.0 - retention);
-                let pixel = &mut next_row[x as usize * ch..(x as usize + 1) * ch];
-                for c in 0..ch {
-                    pixel[c] = (retained[c] + (prem[c] - retained[c]) * effective).clamp(0.0, 1.0);
+            };
+            if parallel_p1 {
+                next.data.par_chunks_mut(side as usize * 4).enumerate().for_each(|(row, next_row)| build_row(row, next_row));
+            } else {
+                for (row, next_row) in next.data.chunks_mut(side as usize * 4).enumerate() {
+                    build_row(row, next_row);
                 }
             }
-        });
+        } else {
+            let build_row = |row: usize, next_row: &mut [f32]| {
+                let (ya, yb, fy) = work_rows[row];
+                let gy = 1.0 - fy;
+                for x in 0..side as usize {
+                    let (xa, xb, fx) = work_cols[x];
+                    let mut raw = [0.0f32; MAX_CHANNELS];
+                    bilinear_taps(work_data, ya, yb, xa, xb, fx, gy, fy, &mut raw[..ch]);
+                    let mut prem = raw;
+                    if let Some(a) = alpha {
+                        let av = raw[a];
+                        for c in 0..ch {
+                            if c != a {
+                                prem[c] = raw[c] * av;
+                            }
+                        }
+                    }
+                    let mut retained = [0.0f32; MAX_CHANNELS];
+                    if let Some((cdata, cols, rows)) = &carrier_tables {
+                        let (cxa, cxb, cfx) = cols[x];
+                        let (cya, cyb, cfy) = rows[row];
+                        bilinear_taps(cdata, cya, cyb, cxa, cxb, cfx, 1.0 - cfy, cfy, &mut retained[..ch]);
+                    } else {
+                        retained[..ch].copy_from_slice(&raw[..ch]);
+                    }
+                    let a = alpha.map_or(1.0, |a| prem[a]);
+                    let sample_alpha16 = (a.clamp(0.0, 1.0) * 65535.0).floor();
+                    if sample_alpha16 == 0.0 {
+                        let old_a = alpha.map_or(1.0, |a| retained[a]);
+                        for c in 0..ch {
+                            if Some(c) != alpha {
+                                prem[c] = if old_a > 0.0 { retained[c] / old_a * a } else { 0.0 };
+                            }
+                        }
+                    }
+                    let effective = if sample_alpha16 > 0.0 { effective_strength } else { effective_water };
+                    let pixel = &mut next_row[x * ch..(x + 1) * ch];
+                    for c in 0..ch {
+                        pixel[c] = (retained[c] + (prem[c] - retained[c]) * effective).clamp(0.0, 1.0);
+                    }
+                }
+            };
+            if parallel_p1 {
+                next.data.par_chunks_mut(side as usize * ch).enumerate().for_each(|(row, next_row)| build_row(row, next_row));
+            } else {
+                for (row, next_row) in next.data.chunks_mut(side as usize * ch).enumerate() {
+                    build_row(row, next_row);
+                }
+            }
+        }
+        // ---- Pass 2: lay the new carrier down over the dab footprint. ----
         let rect = fp.rect.intersect(&work.rect);
-        let w = work.width();
         let pigment = self.pigment;
         let concentration = self.settings.concentration;
         let output_strength = self.settings.output_strength;
+        let mix_strength = fp.dab.mix_strength;
+        let next_data = next.data.as_slice();
+        let nstride = side as usize * ch;
+        let cols = axis_table(rect.width() as i32, 0, side - 1, ch, |x| {
+            let x = rect.x0 + x;
+            f64::from(x) + 0.5 - center.x + half - 0.5
+        });
+        let rows = axis_table(rect.height() as i32, 0, side - 1, nstride, |y| {
+            let y = rect.y0 + y;
+            f64::from(y) + 0.5 - center.y + half - 0.5
+        });
+        let fw = fp.rect.width() as usize;
+        let cov_base = (rect.x0 - fp.rect.x0) as usize;
+        let cov_y0 = (rect.y0 - fp.rect.y0) as usize;
+        let width = rect.width() as usize;
+        let fast = ch == 4 && alpha == Some(3) && pigment <= 0.0;
         let row0 = (rect.y0 - work.rect.y0) as usize;
         let row1 = (rect.y1 - work.rect.y0) as usize;
-        work.data
-            .par_chunks_mut(w * ch)
-            .enumerate()
-            .skip(row0)
-            .take(row1 - row0)
-            .for_each(|(row, row_data)| {
-                let y = work.rect.y0 + row as i32;
-                let mut carried = [0.0f32; MAX_CHANNELS];
-                for x in rect.x0..rect.x1 {
-                    let xx = (x - work.rect.x0) as usize;
-                    let local_x = f64::from(x) + 0.5 - center.x + f64::from(side) * 0.5 - 0.5;
-                    let local_y = f64::from(y) + 0.5 - center.y + f64::from(side) * 0.5 - 0.5;
-                    sample_into(&next, local_x, local_y, &mut carried[..ch]);
-                    let coverage = (fp.at(x, y) * fp.dab.mix_strength * concentration * output_strength).clamp(0.0, 1.0);
-                    let pixel = &mut row_data[xx * ch..(xx + 1) * ch];
+        let data = &mut work.data[row0 * wstride..row1 * wstride];
+        if fast {
+            let process = |row: usize, row_data: &mut [f32]| {
+                let (ya, yb, fy) = rows[row];
+                let gy = 1.0 - fy;
+                let cov_row = &fp.cov[(cov_y0 + row) * fw + cov_base..][..width];
+                for x in 0..width {
+                    let cov = cov_row[x];
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let coverage = (cov * mix_strength * concentration * output_strength).clamp(0.0, 1.0);
+                    if coverage <= 0.0 {
+                        continue;
+                    }
+                    let (xa, xb, fx) = cols[x];
+                    let carried = bilinear4(next_data, ya + xa, ya + xb, yb + xa, yb + xb, fx, gy, fy);
+                    let sa = carried[3] * coverage;
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    let pixel = &mut row_data[x * 4..(x + 1) * 4];
+                    let da = pixel[3];
+                    let omsa = 1.0 - sa;
+                    let result_a = sa + da * omsa;
+                    let denom = result_a.max(1e-6);
+                    pixel[0] = (carried[0] * coverage + pixel[0] * da * omsa) / denom;
+                    pixel[1] = (carried[1] * coverage + pixel[1] * da * omsa) / denom;
+                    pixel[2] = (carried[2] * coverage + pixel[2] * da * omsa) / denom;
+                    pixel[3] = result_a;
+                }
+            };
+            if (row1 - row0) * width >= 16384 {
+                data.par_chunks_mut(wstride).enumerate().for_each(|(i, row_data)| process(i, row_data));
+            } else {
+                for (i, row_data) in data.chunks_mut(wstride).enumerate() {
+                    process(i, row_data);
+                }
+            }
+        } else {
+            let process = |row: usize, row_data: &mut [f32]| {
+                let (ya, yb, fy) = rows[row];
+                let gy = 1.0 - fy;
+                let cov_row = &fp.cov[(cov_y0 + row) * fw + cov_base..][..width];
+                for x in 0..width {
+                    let cov = cov_row[x];
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let coverage = (cov * mix_strength * concentration * output_strength).clamp(0.0, 1.0);
+                    if coverage <= 0.0 {
+                        continue;
+                    }
+                    let (xa, xb, fx) = cols[x];
+                    let mut carried = [0.0f32; MAX_CHANNELS];
+                    bilinear_taps(next_data, ya, yb, xa, xb, fx, gy, fy, &mut carried[..ch]);
+                    let pixel = &mut row_data[x * ch..(x + 1) * ch];
                     over_carried(pixel, &carried[..ch], alpha, coverage, pigment);
                 }
-            });
+            };
+            if (row1 - row0) * width >= 16384 {
+                data.par_chunks_mut(wstride).enumerate().for_each(|(i, row_data)| process(i, row_data));
+            } else {
+                for (i, row_data) in data.chunks_mut(wstride).enumerate() {
+                    process(i, row_data);
+                }
+            }
+        }
         self.scratch = self.carrier.take();
         self.carrier = Some(next);
         self.carrier_radius = radius;
@@ -981,6 +1247,50 @@ pub fn sai_stretch_retention(stretch: f32, quality: f32, spatial_step: f32) -> f
     (1.0 - (1.0 - stretch.clamp(0.0, 1.0)).powi(2)).powf(32.0 * spatial_step / quality.max(1.0))
 }
 
+/// Per-column (or per-row) bilinear geometry for one dab: `(first, second, fraction)` offsets into
+/// the sampled region's flat buffer, clamped to `lo..=hi` exactly like [`sample_into`]. Offsets are
+/// in floats and already include the axis stride (1 pixel for columns, a row for rows).
+fn axis_table(count: i32, lo: i32, hi: i32, stride: usize, coord: impl Fn(i32) -> f64) -> Vec<(usize, usize, f32)> {
+    (0..count)
+        .map(|i| {
+            let c = coord(i).clamp(f64::from(lo), f64::from(hi));
+            let fl = c.floor();
+            let a = fl as i32;
+            let b = (a + 1).min(hi);
+            ((a - lo) as usize * stride, (b - lo) as usize * stride, (c - fl) as f32)
+        })
+        .collect()
+}
+
+/// Four-corner bilinear sample from a flat region using precomputed offsets. The expression order
+/// matches [`sample_into`] so results are bit-identical.
+#[inline]
+fn bilinear_taps(data: &[f32], ra: usize, rb: usize, ca: usize, cb: usize, fx: f32, gy: f32, fy: f32, out: &mut [f32]) {
+    for (i, v) in out.iter_mut().enumerate() {
+        let a = data[ra + ca + i];
+        let b = data[ra + cb + i];
+        let c = data[rb + ca + i];
+        let d = data[rb + cb + i];
+        *v = (a + (b - a) * fx) * gy + (c + (d - c) * fx) * fy;
+    }
+}
+
+/// RGBA fast path of [`bilinear_taps`]: fixed four channels so the loads and arithmetic unroll and
+/// vectorise, with the same expression order.
+#[inline(always)]
+fn bilinear4(data: &[f32], ia: usize, ib: usize, ic: usize, id: usize, fx: f32, gy: f32, fy: f32) -> [f32; 4] {
+    let a = &data[ia..ia + 4];
+    let b = &data[ib..ib + 4];
+    let c = &data[ic..ic + 4];
+    let d = &data[id..id + 4];
+    [
+        (a[0] + (b[0] - a[0]) * fx) * gy + (c[0] + (d[0] - c[0]) * fx) * fy,
+        (a[1] + (b[1] - a[1]) * fx) * gy + (c[1] + (d[1] - c[1]) * fx) * fy,
+        (a[2] + (b[2] - a[2]) * fx) * gy + (c[2] + (d[2] - c[2]) * fx) * fy,
+        (a[3] + (b[3] - a[3]) * fx) * gy + (c[3] + (d[3] - c[3]) * fx) * fy,
+    ]
+}
+
 fn sample_into(region: &Region, x: f64, y: f64, out: &mut [f32]) {
     let x = x.clamp(f64::from(region.rect.x0), f64::from(region.rect.x1 - 1));
     let y = y.clamp(f64::from(region.rect.y0), f64::from(region.rect.y1 - 1));
@@ -990,18 +1300,6 @@ fn sample_into(region: &Region, x: f64, y: f64, out: &mut [f32]) {
     let (a, b, c, d) = (region.px(ix, iy), region.px(jx, iy), region.px(ix, jy), region.px(jx, jy));
     for (n, value) in out.iter_mut().enumerate() {
         *value = (a[n] + (b[n] - a[n]) * fx) * (1.0 - fy) + (c[n] + (d[n] - c[n]) * fx) * fy;
-    }
-}
-
-fn premultiplied_into(pixel: &[f32], alpha: Option<usize>, out: &mut [f32]) {
-    out.copy_from_slice(pixel);
-    if let Some(a) = alpha {
-        let av = pixel[a];
-        for (c, v) in out.iter_mut().enumerate() {
-            if c != a {
-                *v *= av;
-            }
-        }
     }
 }
 
