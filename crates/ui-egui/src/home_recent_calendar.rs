@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use egui::{
-    Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
+    Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 
 use crate::chrome_ui::HomeRecentView;
@@ -638,6 +638,17 @@ fn draw_day(
         }
         if is_today {
             painter.rect_stroke(rect.shrink(2.0), CELL_RADIUS - 2.0, Stroke::new(1.6, t.accent), StrokeKind::Inside);
+            // Today's "+" stays reachable over its artwork: a small badge in the bottom-left corner,
+            // clear of the day number (top-left) and the stack count (bottom-right).
+            let badge = Rect::from_min_size(pos2(rect.left() + 5.0, rect.bottom() - 23.0), vec2(18.0, 18.0));
+            let plus = ui.interact(badge, ui.scope_id().with(("home_new", date)), Sense::click());
+            plus.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("New file")));
+            let plus = plus.on_hover_text(tl!("New file")).on_hover_cursor(CursorIcon::PointingHand);
+            painter.rect_filled(badge, 5.0, if plus.hovered() { t.accent } else { Color32::from_black_alpha(175) });
+            paint_plus(&painter, badge.center(), 4.5, Stroke::new(1.6, Color32::WHITE));
+            if plus.clicked() {
+                *action = Some(RecentAction::NewDocument);
+            }
         }
         // The open strip already shows which day is active; C3 keeps the cell itself borderless.
 
@@ -657,11 +668,27 @@ fn draw_day(
     } else {
         paint_day_number(&painter, rect, &day, false, t);
         if is_today {
-            painter.rect_stroke(rect.shrink(1.0), CELL_RADIUS - 1.0, Stroke::new(1.2, t.accent), StrokeKind::Inside);
+            // Today has no artwork yet: the whole cell is a "+" button that opens New Document.
+            let resp = ui.interact(rect, ui.scope_id().with(("home_new", date)), Sense::click());
+            let label = day_caption(crate::i18n::current().code(), date);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &format!("{label} · {}", tl!("New file"))));
+            let resp = resp.on_hover_text(tl!("New file")).on_hover_cursor(CursorIcon::PointingHand);
+            let color = if resp.hovered() { t.accent } else { Color32::from_rgba_unmultiplied(t.text.r(), t.text.g(), t.text.b(), 130) };
+            paint_plus(&painter, rect.center(), 10.0, Stroke::new(if resp.hovered() { 2.4 } else { 1.8 }, color));
+            painter.rect_stroke(rect.shrink(1.0), CELL_RADIUS - 1.0, Stroke::new(if resp.hovered() { 1.8 } else { 1.2 }, t.accent), StrokeKind::Inside);
+            if resp.clicked() {
+                *action = Some(RecentAction::NewDocument);
+            }
         } else {
             painter.rect_stroke(rect, CELL_RADIUS, Stroke::new(1.0, cell_border_color(t)), StrokeKind::Inside);
         }
     }
+}
+
+/// A plus sign centred on `center`: two strokes `arm` long from the middle.
+fn paint_plus(painter: &egui::Painter, center: Pos2, arm: f32, stroke: Stroke) {
+    painter.line_segment([pos2(center.x - arm, center.y), pos2(center.x + arm, center.y)], stroke);
+    painter.line_segment([pos2(center.x, center.y - arm), pos2(center.x, center.y + arm)], stroke);
 }
 
 fn day_context_menu(resp: &Response, files: &[String], action: &mut Option<RecentAction>, removable: bool) {
@@ -1545,7 +1572,7 @@ fn strip_open_frame(view: Rect, anchor: Rect, settled: Rect, reveal: f32) -> Rec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     #[test]
     fn month_grid_is_sunday_first_and_has_every_day() {
@@ -1840,6 +1867,81 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// The home calendar shows a "+" on today's cell; clicking it opens New Document.
+    #[test]
+    fn clicking_todays_plus_opens_new_document() {
+        let dir = std::env::temp_dir().join(format!("photocraft-home-calendar-plus-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("earlier.png");
+        std::fs::write(&old, b"not really a png").unwrap();
+        let f = std::fs::File::options().write(true).open(&old).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(60 * 60 * 48))).unwrap();
+        drop(f);
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.push_recent(&old.to_string_lossy());
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(900.0, 760.0)).build_ui_state(
+            |ui, (app, ready): &mut (PhotocraftApp, bool)| {
+                if *ready {
+                    let recent: Vec<String> = app.ui.recent_files.clone();
+                    let data = crate::home_recent_calendar::refresh(app);
+                    crate::home_recent_ui::show_home_recent(app, ui, &recent, 600.0, data.as_ref());
+                }
+            },
+            (app, false),
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::default());
+        h.state_mut().1 = true;
+        h.run_steps(2);
+
+        // Today has no artwork yet: its whole cell is the "+" button, labelled with the date and New file.
+        let today = Local::now().date_naive();
+        let label = format!("{} · {}", day_caption(crate::i18n::current().code(), today), tl!("New file"));
+        let node = h.query_by_label(&label).expect("today's + button");
+        assert_eq!(node.accesskit_node().role(), egui::accesskit::Role::Button);
+        h.get_by_label(&label).click();
+        h.run_steps(3);
+        assert!(h.state().0.ui.dialogs.iter().any(|d| d.kind == crate::state::DialogKind::NewDocument), "the + opens New Document");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When today already holds artwork, its "+" badge sits over the cover and still opens New Document.
+    #[test]
+    fn todays_plus_badge_over_artwork_opens_new_document() {
+        let dir = std::env::temp_dir().join(format!("photocraft-home-calendar-plus-badge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("today.png");
+        std::fs::write(&path, b"not really a png").unwrap();
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.push_recent(&path.to_string_lossy());
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(900.0, 760.0)).build_ui_state(
+            |ui, (app, ready): &mut (PhotocraftApp, bool)| {
+                if *ready {
+                    let recent: Vec<String> = app.ui.recent_files.clone();
+                    let data = crate::home_recent_calendar::refresh(app);
+                    crate::home_recent_ui::show_home_recent(app, ui, &recent, 600.0, data.as_ref());
+                }
+            },
+            (app, false),
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::default());
+        h.state_mut().1 = true;
+        h.run_steps(2);
+
+        let today = Local::now().date_naive();
+        assert!(h.query_by_label(&day_caption(crate::i18n::current().code(), today)).is_some(), "today's artwork cell keeps its date label");
+        h.get_by_label(tl!("New file")).click();
+        h.run_steps(3);
+        assert!(h.state().0.ui.dialogs.iter().any(|d| d.kind == crate::state::DialogKind::NewDocument), "the + badge opens New Document");
+        assert!(h.state().0.session.documents().is_empty(), "the artwork is not opened or created by the + click");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -794,6 +794,8 @@ pub(crate) enum RecentAction {
     Open(String),
     Remove(String),
     Clear,
+    /// Today's calendar cell "+": opens the New Document dialog.
+    NewDocument,
 }
 
 /// Row height in list view.
@@ -1027,6 +1029,10 @@ pub(crate) fn apply_recent_action(app: &mut PhotocraftApp, action: RecentAction)
         }
         RecentAction::Remove(path) => app.remove_recent(&path),
         RecentAction::Clear => app.clear_recent(),
+        RecentAction::NewDocument => {
+            let fields = app.new_document_fields();
+            app.ui.open_dialog(crate::state::DialogKind::NewDocument, fields);
+        }
     }
 }
 

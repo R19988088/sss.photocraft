@@ -697,9 +697,22 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
             // The close box (#5496) sits at the band's right end and is left out of the drag area:
             // egui would let a drag that starts on a button move the dialog.
             let close_rect = CLOSE_BOX.then(|| close_box_rect(ui.max_rect().right(), t.center().y));
-            let bar_right = close_rect.map_or(ui.max_rect().right() + 7.0, |r| r.left());
+            // File › New's category menu sits in the title band's top-right corner, left of the
+            // close box (#5496: the drag area leaves both controls out).
+            let category_rect = (d.kind == DialogKind::NewDocument).then(|| {
+                let width = 168.0;
+                let right = close_rect.map_or(ui.max_rect().right(), |r| r.left() - 8.0);
+                egui::Rect::from_min_size(egui::pos2(right - width, t.center().y - 12.0), egui::vec2(width, 24.0))
+            });
+            let bar_right = category_rect
+                .map(|r| r.left() - 4.0)
+                .unwrap_or_else(|| close_rect.map_or(ui.max_rect().right() + 7.0, |r| r.left()));
             let bar = egui::Rect::from_min_max(t.min - egui::vec2(7.0, 7.0), egui::pos2(bar_right, t.bottom() + 4.0));
             drag = ui.interact(bar, id.with("title"), egui::Sense::drag()).drag_delta();
+            if let Some(r) = category_rect {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                crate::new_doc_ui::category_menu(&mut child, &mut fields);
+            }
             if let Some(r) = close_rect {
                 close_clicked = close_box(ui, r);
             }

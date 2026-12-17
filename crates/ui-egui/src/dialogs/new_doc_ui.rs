@@ -1,5 +1,6 @@
-//! File › New: Photoshop's New Document dialog. Category tabs with blank-document presets on the
-//! left, Preset Details on the right. Values live in the dialog fields (`width`/`height` in pixels,
+//! File › New: Photoshop's New Document dialog. The category menu sits in the title bar at the
+//! top right, blank-document presets (with personally saved ones last) on the left and Preset
+//! Details on the right. Values live in the dialog fields (`width`/`height` in pixels,
 //! `resolution` in ppi, `mode`, `depth`, `background`, `name`), so `ui.dialog.set` drives it and
 //! Create runs `file.new` with them.
 
@@ -17,7 +18,8 @@ pub type Preset = (&'static str, u32, u32, f32);
 
 /// Photoshop's New Document categories and their blank-document presets.
 pub const CATEGORIES: &[(&str, &[Preset])] = &[
-    ("Recent", &[("Default PhotoCraft Size", 2100, 1500, 300.0), ("HDTV 1080p", 1920, 1080, 72.0)]),
+    // The default sizes follow C3's New Canvas presets (300 dpi): A4, A3 landscape, square, 4K.
+    ("Recent", &[("A4", 2480, 3508, 300.0), ("A3 Landscape", 4961, 3508, 300.0), ("Square", 3000, 3000, 300.0), ("4K", 3840, 2160, 300.0)]),
     (
         "Photo",
         &[
@@ -337,6 +339,16 @@ fn background_rgb(app: &crate::PhotocraftApp, f: &Map<String, Value>) -> Option<
     }
 }
 
+fn background_name(background: &str) -> &str {
+    match background {
+        "white" => tl!("White"),
+        "black" => tl!("Black"),
+        "transparent" => tl!("Transparent"),
+        "backgroundColor" => tl!("Background Color"),
+        hex => hex,
+    }
+}
+
 /// Restore a snapshot without replacing the new document's name or its clipboard offer.
 pub fn apply_saved_preset(f: &mut Map<String, Value>, preset: &photocraft_engine::document_preset_cmds::DocumentPreset) {
     apply_settings(f, &preset.settings);
@@ -380,10 +392,12 @@ fn holds(f: &Map<String, Value>, settings: &DocumentSettings) -> bool {
         && get_s(f, "background", "white") == settings.background
 }
 
-/// A card in the preset grid: a built-in preset or a recently created document.
+/// A card in the preset grid: a built-in preset, a recently created document or a personally
+/// saved preset.
 enum Card {
     Builtin(Preset),
     Recent(DocumentSettings),
+    Saved(photocraft_engine::document_preset_cmds::DocumentPreset),
 }
 
 impl Card {
@@ -395,25 +409,28 @@ impl Card {
                 (p.1, p.2, p.3)
             }
             Card::Recent(s) => (s.width, s.height, s.resolution),
+            Card::Saved(p) => (p.settings.width, p.settings.height, p.settings.resolution),
         }
     }
 
     /// The preset's name; a recent document takes the name of the built-in preset it matches.
-    fn title(&self) -> &'static str {
+    fn title(&self) -> &str {
         match self {
             Card::Builtin(p) => p.0,
             Card::Recent(s) => {
                 CATEGORIES.iter().flat_map(|c| c.1.iter()).find(|p| (p.1, p.2, p.3) == (s.width, s.height, s.resolution)).map_or("Custom", |p| p.0)
             }
+            Card::Saved(p) => &p.name,
         }
     }
 
-    /// The size line, in the unit the preset applies (a recent one: the unit it was made in).
+    /// The size line, in the unit the preset applies (a recent or saved one: the unit it was made in).
     fn size_line(&self, units: &UnitsAndRulers, f: &Map<String, Value>) -> String {
         let (w, h, ppi) = self.size(units);
         let unit = match self {
             Card::Builtin(p) => preset_unit(p, f),
             Card::Recent(s) => s.unit.clone(),
+            Card::Saved(p) => p.settings.unit.clone(),
         };
         if unit == "px" {
             format!("{w} x {h} px @ {} ppi", widgets::fmt_num(f64::from(ppi)))
@@ -424,16 +441,25 @@ impl Card {
     }
 }
 
-/// The Recent category: the Clipboard preset, the documents recently created here (newest
-/// first), then the built-in defaults they don't already cover.
-fn recent_cards(f: &Map<String, Value>, recent: &[DocumentSettings], units: &UnitsAndRulers) -> Vec<Card> {
+/// The Recent category: the Clipboard preset, the default sizes (never covered by anything else),
+/// the documents recently created here (newest first), then the personally saved presets last.
+fn recent_cards(
+    f: &Map<String, Value>,
+    recent: &[DocumentSettings],
+    saved: &[photocraft_engine::document_preset_cmds::DocumentPreset],
+    units: &UnitsAndRulers,
+) -> Vec<Card> {
     let mut cards: Vec<Card> = clipboard_preset(f).map(Card::Builtin).into_iter().collect();
-    cards.extend(recent.iter().cloned().map(Card::Recent));
-    let defaults = CATEGORIES[0].1.iter().filter(|p| {
-        let (_, w, h, ppi) = at_pref_resolutions(p, units);
-        !recent.iter().any(|s| (s.width, s.height, s.resolution) == (w, h, ppi))
-    });
-    cards.extend(defaults.copied().map(Card::Builtin));
+    let defaults = CATEGORIES[0].1;
+    cards.extend(defaults.iter().copied().map(Card::Builtin));
+    let covered = |s: &DocumentSettings| {
+        defaults.iter().any(|p| {
+            let (_, w, h, ppi) = at_pref_resolutions(p, units);
+            (s.width, s.height, s.resolution) == (w, h, ppi)
+        })
+    };
+    cards.extend(recent.iter().filter(|s| !covered(s)).cloned().map(Card::Recent));
+    cards.extend(saved.iter().cloned().map(Card::Saved));
     cards
 }
 
@@ -523,6 +549,16 @@ fn save_preset(app: &mut crate::PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<St
     }
 }
 
+/// The dialog's category menu, drawn in the title bar's top-right corner (see `dialogs::show`).
+pub fn category_menu(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
+    let cat = get_s(f, "__category", "Recent");
+    let mut current = if CATEGORIES.iter().any(|c| c.0 == cat) || cat == "Saved" { cat } else { "Recent".to_string() };
+    let opts: Vec<(String, &str)> = CATEGORIES.iter().map(|c| (c.0.to_string(), c.0)).chain(std::iter::once(("Saved".to_string(), "Saved"))).collect();
+    if widgets::dropdown(ui, "nd-category", tl!("Category"), &mut current, &opts, 168.0) {
+        f.insert("__category".into(), json!(current));
+    }
+}
+
 /// Returns whether a preset double-click requested creation, after applying its settings.
 /// A recent category click can make egui count the preset double-click as a triple-click.
 pub fn body(app: &mut crate::PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Value>) -> bool {
@@ -532,30 +568,10 @@ pub fn body(app: &mut crate::PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<Strin
     ui.style_mut().interaction.selectable_labels = false;
     let cat = get_s(f, "__category", "Recent");
     let mut create = false;
-    // Category tabs.
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 18.0;
-        for name in CATEGORIES.iter().map(|c| c.0).chain(["Saved"]) {
-            let on = cat == name;
-            let label = if name == "Saved" { tl!("Saved") } else { tl!(name) };
-            let r = ui
-                .add(egui::Label::new(RichText::new(label).size(13.0).color(if on { t.text } else { t.text_dim })).selectable(false).sense(Sense::click()))
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if on {
-                ui.painter().line_segment([r.rect.left_bottom() + vec2(0.0, 3.0), r.rect.right_bottom() + vec2(0.0, 3.0)], Stroke::new(2.0, t.text));
-            }
-            if r.clicked() {
-                f.insert("__category".into(), json!(name));
-            }
-        }
-    });
-    ui.add_space(6.0);
-    widgets::hairline(ui);
-    ui.add_space(8.0);
     let units = app.session.prefs().units_and_rulers.clone();
     let presets: Vec<Card> = match CATEGORIES.iter().find(|c| c.0 == cat) {
         Some(c) if c.0 != CATEGORIES[0].0 => c.1.iter().copied().map(Card::Builtin).collect(),
-        _ => recent_cards(f, &app.session.presets.recent_documents, &units),
+        _ => recent_cards(f, &app.session.presets.recent_documents, &app.session.presets.documents, &units),
     };
     let presets: Vec<Card> = presets
         .into_iter()
@@ -573,8 +589,6 @@ pub fn body(app: &mut crate::PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<Strin
                 create |= saved_presets(app, ui, f);
                 return;
             }
-            ui.label(RichText::new(crate::i18n::fmt(tl!("BLANK DOCUMENT PRESETS ({n})"), &[("n", &presets.len().to_string())])).size(11.0).color(t.text_faint));
-            ui.add_space(6.0);
             let card = vec2(164.0, 112.0);
             // Up to 20 recent documents: scroll past three rows rather than grow the dialog.
             egui::ScrollArea::vertical().id_salt("new-document-presets").max_height(3.0 * (card.y + 8.0)).show(ui, |ui| {
@@ -588,6 +602,7 @@ pub fn body(app: &mut crate::PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<Strin
                             let on = match c {
                                 Card::Builtin(p) => chosen == p.0,
                                 Card::Recent(settings) => holds(f, settings),
+                                Card::Saved(preset) => get_s(f, "__savedPreset", "") == preset.name,
                             };
                             ui.painter().rect_filled(
                                 r,
@@ -610,16 +625,15 @@ pub fn body(app: &mut crate::PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<Strin
                             let size = c.size_line(&units, f);
                             ui.painter().text(pos2(r.center().x, r.top() + 97.0), Align2::CENTER_CENTER, &size, egui::FontId::proportional(10.5), t.text_faint);
                             let resp = match c {
-                                // A recent document's tooltip names everything it restores.
+                                // A recent or saved document's tooltip names everything it restores.
                                 Card::Recent(s) => {
-                                    let background = match s.background.as_str() {
-                                        "white" => tl!("White"),
-                                        "black" => tl!("Black"),
-                                        "transparent" => tl!("Transparent"),
-                                        "backgroundColor" => tl!("Background Color"),
-                                        hex => hex,
-                                    };
+                                    let background = background_name(&s.background);
                                     resp.on_hover_text(format!("{} · {size} · {}/{} · {background}", tl!(c.title()), s.mode.to_uppercase(), s.depth))
+                                }
+                                Card::Saved(preset) => {
+                                    let s = &preset.settings;
+                                    let background = background_name(&s.background);
+                                    resp.on_hover_text(format!("{} · {size} · {}/{} · {background}", preset.name, s.mode.to_uppercase(), s.depth))
                                 }
                                 Card::Builtin(_) if elided => resp.on_hover_text(tl!(c.title())),
                                 Card::Builtin(_) => resp,
@@ -628,6 +642,7 @@ pub fn body(app: &mut crate::PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<Strin
                                 match c {
                                     Card::Builtin(p) => apply_preset(f, p, &units),
                                     Card::Recent(settings) => apply_settings(f, settings),
+                                    Card::Saved(preset) => apply_saved_preset(f, preset),
                                 }
                                 // Touch-tolerant double-tap (finger jitter > egui's 6 px); see `widgets::second_click`.
                                 create |= widgets::second_click(ui, &resp);

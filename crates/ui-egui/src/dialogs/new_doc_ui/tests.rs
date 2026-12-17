@@ -211,7 +211,7 @@ fn preset_card_titles_fit_the_card_in_every_language() {
 }
 
 #[test]
-fn recent_category_lists_clipboard_then_created_documents_then_uncovered_defaults() {
+fn recent_category_lists_clipboard_then_c3_defaults_then_personal_documents_and_presets_last() {
     let settings = |w, h, ppi| DocumentSettings {
         width: w,
         height: h,
@@ -224,17 +224,44 @@ fn recent_category_lists_clipboard_then_created_documents_then_uncovered_default
         unit: "px".into(),
         resolution_unit: "in".into(),
     };
+    assert_eq!(
+        CATEGORIES[0].1,
+        &[("A4", 2480, 3508, 300.0), ("A3 Landscape", 4961, 3508, 300.0), ("Square", 3000, 3000, 300.0), ("4K", 3840, 2160, 300.0)],
+        "the default sizes follow C3: A4, A3 landscape, square, 4K"
+    );
+    let saved = |name: &str, w, h| photocraft_engine::document_preset_cmds::DocumentPreset {
+        name: name.into(),
+        settings: DocumentSettings {
+            width: w,
+            height: h,
+            resolution: 72.0,
+            mode: "rgb".into(),
+            depth: 8,
+            background: "white".into(),
+            background_color: None,
+            profile: None,
+            unit: "px".into(),
+            resolution_unit: "in".into(),
+        },
+    };
     let mut f = Map::new();
     set_clipboard(&mut f, 20, 30);
-    let cards = recent_cards(&f, &[settings(800, 600, 72.0), settings(1920, 1080, 72.0)], &UnitsAndRulers::default());
+    let recent = [settings(800, 600, 72.0), settings(1920, 1080, 72.0), settings(2480, 3508, 300.0)];
+    let cards = recent_cards(&f, &recent, &[saved("My preset", 1600, 900)], &UnitsAndRulers::default());
     let titles: Vec<(&str, String)> = cards.iter().map(|c| (c.title(), c.size_line(&UnitsAndRulers::default(), &f))).collect();
     assert_eq!(
         titles,
         [
             (CLIPBOARD, "20 x 30 px @ 72 ppi".to_string()),
+            ("A4", "8.3 x 11.7 in @ 300 ppi".to_string()),
+            ("A3 Landscape", "16.5 x 11.7 in @ 300 ppi".to_string()),
+            ("Square", "10 x 10 in @ 300 ppi".to_string()),
+            ("4K", "12.8 x 7.2 in @ 300 ppi".to_string()),
+            // A recent document matching a default size doesn't repeat the card.
             ("Custom", "800 x 600 px @ 72 ppi".to_string()),
             ("HDTV 1080p", "1920 x 1080 px @ 72 ppi".to_string()),
-            ("Default PhotoCraft Size", "7 x 5 in @ 300 ppi".to_string()),
+            // Personally saved presets come last.
+            ("My preset", "1600 x 900 px @ 72 ppi".to_string()),
         ]
     );
     assert!(holds(&f, &settings(20, 30, 72.0)) && !holds(&f, &settings(800, 600, 72.0)));
@@ -313,7 +340,7 @@ mod dialog {
     use crate::PhotocraftApp;
     use crate::state::{DialogKind, UiState};
     use egui::accesskit::Role;
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui_kittest::{Harness, kittest::{NodeT, Queryable}};
     use std::sync::{Arc, Mutex};
 
     /// The real preference services, backed by an in-memory store shared across app restarts.
@@ -411,8 +438,7 @@ mod dialog {
         drop(h);
 
         let mut h = harness_with_store(&store);
-        h.get_by_label("Saved").click();
-        h.run_steps(2);
+        pick_category(&mut h, "Saved");
         h.get_by_label("Product square").click();
         h.run_steps(2);
         assert!(h.state().session.documents().is_empty(), "selection only populates the form");
@@ -426,14 +452,12 @@ mod dialog {
 
         h.state_mut().ui.open_dialog(DialogKind::NewDocument, UiState::new_document_fields());
         h.run_steps(2);
-        h.get_by_label("Saved").click();
-        h.run_steps(2);
+        pick_category(&mut h, "Saved");
         h.get_by_label("Delete").click();
         h.run_steps(3);
         drop(h);
         let mut h = harness_with_store(&store);
-        h.get_by_label("Saved").click();
-        h.run_steps(2);
+        pick_category(&mut h, "Saved");
         assert!(h.state().session.presets.documents.is_empty());
         assert!(h.query_by_label("No saved presets yet.").is_some());
     }
@@ -472,6 +496,14 @@ mod dialog {
         h.state_mut().ui.open_dialog(DialogKind::NewDocument, UiState::new_document_fields());
         h.run_steps(3);
         h
+    }
+
+    /// Pick a preset category from the title bar's category menu.
+    fn pick_category(h: &mut Harness<'static, PhotocraftApp>, name: &str) {
+        h.get_by_role_and_label(Role::ComboBox, "Category").click();
+        h.run_steps(2);
+        h.get_by_label(name).click();
+        h.run_steps(2);
     }
 
     fn click_at(h: &mut Harness<'static, PhotocraftApp>, at: egui::Pos2) {
@@ -583,9 +615,8 @@ mod dialog {
         // The name field still shows the text cursor, so the check above can tell them apart.
         let name = h.query_all_by_role(Role::TextInput).next().map(|n| n.rect().center()).expect("the name field");
         assert_eq!(cursor_over(&mut h, name), egui::CursorIcon::Text, "over the name field");
-        // The Saved tab's labels too.
-        h.get_by_label("Saved").click();
-        h.run_steps(2);
+        // The Saved category's labels too.
+        pick_category(&mut h, "Saved");
         let at = label_at(&h, "No saved presets yet.");
         assert_eq!(cursor_over(&mut h, at), egui::CursorIcon::Default, "over the empty Saved list");
     }
@@ -596,8 +627,7 @@ mod dialog {
         let mut f = fields(&h);
         f.extend(serde_json::json!({"name":"Portrait proof","mode":"cmyk","depth":16,"background":"transparent"}).as_object().unwrap().clone());
         set_fields(&mut h, f);
-        h.get_by_label("Photo").click();
-        h.run_steps(2);
+        pick_category(&mut h, "Photo");
         let at = preset_title_at(&h, "Portrait, 4 x 6");
         click_at(&mut h, at);
         assert_eq!(fields(&h)["__preset"], "Portrait, 4 x 6");
@@ -618,8 +648,7 @@ mod dialog {
     #[test]
     fn touch_double_tap_with_jitter_creates_from_builtin_preset() {
         let mut h = harness();
-        h.get_by_label("Photo").click();
-        h.run_steps(2);
+        pick_category(&mut h, "Photo");
         let at = preset_title_at(&h, "Portrait, 4 x 6");
         touch_tap_at(&mut h, at);
         assert_eq!(fields(&h)["__preset"], "Portrait, 4 x 6");
@@ -632,8 +661,7 @@ mod dialog {
     #[test]
     fn mouse_double_click_with_large_jitter_does_not_create() {
         let mut h = harness();
-        h.get_by_label("Photo").click();
-        h.run_steps(2);
+        pick_category(&mut h, "Photo");
         let at = preset_title_at(&h, "Portrait, 4 x 6");
         click_at(&mut h, at);
         click_at(&mut h, at + egui::vec2(20.0, 0.0));
@@ -680,8 +708,7 @@ mod dialog {
         let mut f = fields(&h);
         f.insert("name".into(), serde_json::json!("Current document name"));
         set_fields(&mut h, f);
-        h.get_by_label("Saved").click();
-        h.run_steps(2);
+        pick_category(&mut h, "Saved");
         let at = h.get_by_label("Saved proof").rect().center();
         click_at(&mut h, at);
         assert_eq!(fields(&h)["__savedPreset"], "Saved proof");
@@ -700,8 +727,7 @@ mod dialog {
         let mut h = harness();
         h.state_mut().run("prefs.set", serde_json::json!({"path": "unitsAndRulers.printResolution", "value": 150.0})).unwrap();
         h.state_mut().run("prefs.set", serde_json::json!({"path": "unitsAndRulers.screenResolution", "value": 96.0})).unwrap();
-        h.get_by_label("Photo").click();
-        h.run_steps(2);
+        pick_category(&mut h, "Photo");
         let at = preset_title_at(&h, "Landscape, 6 x 4");
         click_at(&mut h, at);
         assert_eq!(fields(&h)["__unit"], "in");
@@ -710,8 +736,7 @@ mod dialog {
 
         h.state_mut().ui.open_dialog(DialogKind::NewDocument, UiState::new_document_fields());
         h.run_steps(2);
-        h.get_by_label("Web").click();
-        h.run_steps(2);
+        pick_category(&mut h, "Web");
         let at = preset_title_at(&h, "Web Minimum");
         click_at(&mut h, at);
         enter(&mut h);
@@ -769,13 +794,10 @@ mod dialog {
         let mut f = fields(&h);
         super::super::set_clipboard(&mut f, 640, 360);
         set_fields(&mut h, f);
-        // Recent lists the Clipboard card first: three presets instead of two.
-        assert!(h.query_by_label_contains("BLANK DOCUMENT PRESETS (3)").is_some());
-        let heading = h.get_by_label_contains("BLANK DOCUMENT PRESETS").rect();
-        // Pick the second card, then the first (Clipboard) again.
-        click_at(&mut h, heading.left_bottom() + egui::vec2(80.0 + 172.0, 60.0));
-        assert_eq!(fields(&h).get("__preset").and_then(|v| v.as_str()), Some("Default PhotoCraft Size"));
-        click_at(&mut h, heading.left_bottom() + egui::vec2(80.0, 60.0));
+        // Recent lists the Clipboard card first, then the default sizes.
+        click_at(&mut h, preset_title_at(&h, "A4"));
+        assert_eq!(fields(&h).get("__preset").and_then(|v| v.as_str()), Some("A4"));
+        click_at(&mut h, preset_title_at(&h, super::super::CLIPBOARD));
         assert_eq!(fields(&h).get("__preset").and_then(|v| v.as_str()), Some(super::super::CLIPBOARD));
         enter(&mut h);
         assert_eq!(created(&h), (640, 360, 72.0));
@@ -785,14 +807,41 @@ mod dialog {
     fn clicking_a_preset_card_after_typing_sets_its_size() {
         let mut h = harness();
         type_into(&mut h, 0, "512");
-        h.get_by_label("Photo").click();
-        h.run_steps(2);
-        // The first card ("Landscape, 6 x 4") sits under the presets heading.
-        let heading = h.get_by_label_contains("BLANK DOCUMENT PRESETS").rect();
-        click_at(&mut h, heading.left_bottom() + egui::vec2(80.0, 60.0));
+        pick_category(&mut h, "Photo");
+        // The first card ("Landscape, 6 x 4") is at the top-left of the grid.
+        click_at(&mut h, preset_title_at(&h, "Landscape, 6 x 4"));
         assert_eq!(fields(&h).get("__preset").and_then(|v| v.as_str()), Some("Landscape, 6 x 4"));
         enter(&mut h);
         assert_eq!(created(&h), (1800, 1200, 300.0));
+    }
+
+    #[test]
+    fn default_a4_card_creates_the_c3_size() {
+        let mut h = harness();
+        let at = preset_title_at(&h, "A4");
+        click_at(&mut h, at);
+        assert_eq!(fields(&h)["__preset"], "A4");
+        second_click_creates_once(&mut h, at);
+        assert_eq!(created(&h), (2480, 3508, 300.0));
+    }
+
+    #[test]
+    fn saved_preset_card_in_recent_comes_last_and_creates() {
+        let mut h = harness();
+        h.state_mut()
+            .run(
+                "document.presets.save",
+                serde_json::json!({"name":"My card","settings":{"width":64,"height":48,"unit":"px"}}),
+            )
+            .unwrap();
+        h.run_steps(2);
+        let my_card = preset_title_at(&h, "My card");
+        let four_k = preset_title_at(&h, "4K");
+        assert!(my_card.y > four_k.y || (my_card.y == four_k.y && my_card.x > four_k.x), "the saved preset is the last card");
+        click_at(&mut h, my_card);
+        assert_eq!(fields(&h)["__savedPreset"], "My card");
+        enter(&mut h);
+        assert_eq!(created(&h), (64, 48, 72.0));
     }
 
     #[test]
@@ -853,8 +902,7 @@ mod dialog {
     #[test]
     fn picked_orientation_turns_the_presets() {
         let mut h = harness();
-        h.get_by_label("Print").click();
-        h.run_steps(2);
+        pick_category(&mut h, "Print");
         // The default 1920 x 1080 is already landscape: Landscape swaps nothing, but is picked.
         let label = h.get_by_label("Orientation").rect();
         let gap = h.ctx.global_style().spacing.item_spacing.x;
@@ -874,32 +922,30 @@ mod dialog {
         let mut f = fields(&h);
         f.insert("__unit".into(), serde_json::json!("mm"));
         set_fields(&mut h, f);
-        h.get_by_label("Print").click();
-        h.run_steps(2);
+        pick_category(&mut h, "Print");
         let _ = preset_title_at(&h, "210 x 297 mm @ 300 ppi");
         let at = preset_title_at(&h, "A4");
         click_at(&mut h, at);
         assert_eq!(fields(&h)["__unit"], "mm");
         // Screen presets stay in pixels.
-        h.get_by_label("Web").click();
-        h.run_steps(2);
+        pick_category(&mut h, "Web");
         let _ = preset_title_at(&h, "1024 x 768 px @ 72 ppi");
         enter(&mut h);
         assert_eq!(created(&h), (2480, 3508, 300.0));
     }
 
     #[test]
-    fn hovering_preset_tabs_shows_pointing_hand_not_text_cursor() {
-        let mut h = harness();
-        for tab in ["Recent", "Saved", "Photo", "Print", "Art & Illustration", "Web", "Mobile", "Film & Video"] {
-            let rect = h.get_by_label(tab).rect();
-            h.hover_at(rect.center());
-            h.run_steps(2);
-            assert_eq!(
-                h.output().platform_output.cursor_icon,
-                egui::CursorIcon::PointingHand,
-                "hovering preset tab {tab:?} must show PointingHand instead of text caret"
-            );
-        }
+    fn category_menu_sits_in_the_title_bar_top_right() {
+        let h = harness();
+        let combo = h
+            .query_all_by_role(Role::ComboBox)
+            .find(|n| n.accesskit_node().label().as_deref() == Some("Category"))
+            .expect("the category menu");
+        let r = combo.rect();
+        let body = h.get_by_label("PRESET DETAILS").rect();
+        assert!(r.right() > body.right(), "the category menu sits at the dialog's right side");
+        assert!(r.bottom() <= body.top(), "the category menu sits in the title bar, above the body");
+        assert!(h.query_by_label("Recent").is_none(), "no category tabs row in the body");
+        assert!(h.query_by_label_contains("BLANK DOCUMENT PRESETS").is_none(), "no presets heading or count");
     }
 }
