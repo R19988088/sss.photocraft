@@ -1,6 +1,6 @@
 use super::{
     DocId, ExportSettings, FormatChoices, PhotocraftApp, SAVE_OPTIONS_OPEN, SaveKind, Value, camera_raw_ui, dds_options_ui, file_open, jobs_ui,
-    jpeg_options_ui, json, notices, open_prompt, plain_raster, preset_files_ui, saved_revision_after_write, targa_options_ui, tiff_options_ui,
+    jpeg_options_ui, json, notices, open_prompt, plain_raster, preset_files_ui, saved_revision_after_write, targa_options_ui,
 };
 
 impl PhotocraftApp {
@@ -292,18 +292,15 @@ impl PhotocraftApp {
             jpeg_options_ui::park(self, path.clone(), copy, "file.saveAs")?;
             return Ok(serde_json::json!({"path": path, "warnings": []}));
         }
-        // A TIFF asks for TIFF Options (compression, pyramid, transparency, layers); the save
-        // continues from the prompt, which records the step once answered.
-        if choices.tiff.is_none() && tiff_options_ui::wants_prompt(self, &path) {
-            tiff_options_ui::park(self, path.clone(), false, "file.saveAs")?;
-            return Ok(serde_json::json!({"path": path, "warnings": []}));
-        }
+        // TIFF saves never open TIFF Options: without a script's answers they write LZW and
+        // keep the document's full layers (adjustment and fill layers included).
+        let choices = choices.with_tiff_defaults(&path);
         let tiff_layers = choices.tiff.and_then(|t| t.layers);
         self.save_as_step(path, tiff_layers, choices)
     }
 
     /// File › Save writing back the document's own flat file (a single plain layer the format keeps):
-    /// asks the format's options as Save As does (Targa, DDS, JPEG, TIFF), but records a plain Save
+    /// asks the format's options as Save As does (Targa, DDS, JPEG), but records a plain Save
     /// and writes the document's file in place, so a document that has a file never asks for a name
     /// again (#3531).
     pub(crate) fn save_own_flat(&mut self, path: String, choices: FormatChoices) -> Result<Value, String> {
@@ -322,10 +319,6 @@ impl PhotocraftApp {
             jpeg_options_ui::park(self, path.clone(), false, "file.save")?;
             return Ok(serde_json::json!({"path": path, "warnings": []}));
         }
-        if choices.tiff.is_none() && tiff_options_ui::wants_prompt(self, &path) {
-            tiff_options_ui::park(self, path.clone(), false, "file.save")?;
-            return Ok(serde_json::json!({"path": path, "warnings": []}));
-        }
         self.save_in_place(path, choices)
     }
 
@@ -340,12 +333,8 @@ impl PhotocraftApp {
         // TIFF is the document's own file now: a layered one holds everything the PSD path does
         // (`photocraft_io::tiff_layers`), and a plain one is written flat, exactly.
         let tiff = matches!(photocraft_engine::file_cmds::extension(&path).as_deref(), Some("tif" | "tiff"));
-        let choices = if tiff && choices.tiff.is_none() {
-            // No answer from a script: LZW, as Photoshop's TIFF Save writes it (no prompt).
-            FormatChoices { tiff: Some(tiff_options_ui::TiffChoice { compression: photocraft_codecs::TiffCompression::Lzw, ..Default::default() }), ..choices }
-        } else {
-            choices
-        };
+        // No answer from a script: LZW with the full layers, as Photoshop's TIFF Save writes it.
+        let choices = choices.with_tiff_defaults(&path);
         let tiff_layers = tiff.then_some(true);
         let r = self.write_save(path, tiff_layers, choices)?;
         // JPEG Options are recorded only where they change something
@@ -429,7 +418,7 @@ impl PhotocraftApp {
 
     /// Re-label the Save As just journaled for `path` as File › Save (see [`Self::save_dialog_flow`]),
     /// keeping its Targa, DDS, JPEG or TIFF answer so playback writes the file the same way. A save
-    /// parked behind Targa, DDS, JPEG or TIFF Options hasn't been journaled yet: it is recorded as
+    /// parked behind Targa, DDS or JPEG Options hasn't been journaled yet: it is recorded as
     /// File › Save once answered. Only a step journaled at index `from` or later (by this save)
     /// is re-labeled.
     pub(crate) fn journal_as_plain_save(&mut self, path: &str, from: usize) {
@@ -437,7 +426,6 @@ impl PhotocraftApp {
             self.targa_options.as_mut().map(|p| (&p.path, &mut p.record)),
             self.dds_options.as_mut().map(|p| (&p.path, &mut p.record)),
             self.jpeg_options.as_mut().map(|p| (&p.path, &mut p.record)),
-            self.tiff_options.as_mut().map(|p| (&p.path, &mut p.record)),
         ];
         if let Some((_, record)) = parked.into_iter().flatten().find(|(p, record)| p.as_str() == path && **record == "file.saveAs") {
             *record = "file.save";
@@ -752,12 +740,12 @@ impl PhotocraftApp {
         own == path && self.services.file_stamp.as_ref().and_then(|stamp| stamp(path)).is_some_and(|now| now != *then)
     }
 
-    /// TIFF, Targa, DDS or JPEG Options is waiting on an answer before a save is written.
+    /// Targa, DDS or JPEG Options is waiting on an answer before a save is written.
     pub(crate) fn save_options_open(&self) -> bool {
-        self.tiff_options.is_some() || self.targa_options.is_some() || self.dds_options.is_some() || self.jpeg_options.is_some()
+        self.targa_options.is_some() || self.dds_options.is_some() || self.jpeg_options.is_some()
     }
 
-    /// Writes a save that waited on a format prompt (Targa, DDS, JPEG or TIFF Options) once answered:
+    /// Writes a save that waited on a format prompt (Targa, DDS or JPEG Options) once answered:
     /// journals `step` as its command (`file.saveAs` for Save As, `file.saveACopy` for Save a
     /// Copy, `file.save` for a plain Save), so an action being recorded keeps it with this answer
     /// (#2032, #4373), reports a failure in the status bar, and releases a close prompt waiting on

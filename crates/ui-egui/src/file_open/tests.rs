@@ -234,13 +234,13 @@ fn documents_save_in_place_once_they_have_a_file() {
     for _ in 0..2 {
         assert_eq!(menus::invoke(&mut app, &ctx, "file.save", json!({})).unwrap()["path"], "/pics/art.tif");
         assert!(!app.file_dialog_open());
-        assert!(app.tiff_options.is_none());
+        assert!(!app.save_options_open());
     }
     assert_eq!(written.borrow().len(), 4);
     // A plain TIFF (one Background layer) writes itself back the same way.
     app.open_file("/pics/plain.tiff", b"x").unwrap();
     assert_eq!(menus::invoke(&mut app, &ctx, "file.save", json!({})).unwrap()["path"], "/pics/plain.tiff");
-    assert!(!app.file_dialog_open() && app.tiff_options.is_none());
+    assert!(!app.file_dialog_open() && !app.save_options_open());
     assert_eq!(written.borrow().len(), 5);
 }
 

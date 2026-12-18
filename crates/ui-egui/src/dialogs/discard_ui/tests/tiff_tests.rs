@@ -1,12 +1,17 @@
-//! The two-modal save/close workflow, including the writer's success/failure boundary.
+//! The save/close workflow for a document whose own file is a TIFF: closing saves in place with
+//! LZW and the full layers, without a file chooser or TIFF Options, and a failed write keeps the
+//! unsaved-changes prompt up.
 use super::*;
-use crate::{FileDialogAnswer, tiff_options_ui};
+use crate::tiff_options_ui;
 use egui_kittest::kittest::Queryable;
 use std::{cell::RefCell, rc::Rc};
 
 type Writes = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
 
-fn tiff_prompt(command: &str) -> (Prompted, Writes, DocId, DocId) {
+/// A harness over two documents, the first dirty with `original.tif` as its own file, with the
+/// close command intercepted. Exports record the document, the TIFF compression and whether the
+/// layers were kept.
+fn tiff_close_app(command: &str) -> (Prompted, Writes, DocId, DocId) {
     let _gpu = photocraft_testkit::gpu_lock();
     let mut app = app_with_docs(2);
     make_dirty(&mut app, 0);
@@ -14,18 +19,17 @@ fn tiff_prompt(command: &str) -> (Prompted, Writes, DocId, DocId) {
     app.session.active_mut().unwrap().path = Some("original.tif".into());
     let writes: Writes = Rc::default();
     let written = writes.clone();
-    app.services.file_dialog = Some(crate::file_dialog::fake(vec![Some(FileDialogAnswer::SaveTo("kept.tif".into()))]).0);
-    app.services.export = Some(Box::new(move |doc, _, settings| Ok((serde_json::to_vec(&(doc.id, settings.tiff_layers)).unwrap(), Vec::new()))));
+    app.services.export = Some(Box::new(move |doc, _, settings| {
+        Ok((serde_json::to_vec(&(doc.id, tiff_options_ui::compression_name(settings.tiff_compression), settings.tiff_layers)).unwrap(), Vec::new()))
+    }));
     app.services.write = Some(Box::new(move |path, bytes| {
         written.borrow_mut().push((path.to_string(), bytes.to_vec()));
         Ok(())
     }));
     let builder = egui_kittest::Harness::builder().with_size(egui::vec2(800.0, 600.0));
-    let builder = if std::env::var_os("PHOTOCRAFT_TIFF_SNAPSHOTS").is_some() { builder.wgpu() } else { builder };
     let mut h = builder.build_ui_state(
         |ui, app| {
             show(app, ui.ctx());
-            tiff_options_ui::show(app, ui.ctx());
             app.poll_file_dialog(ui.ctx(), None);
         },
         app,
@@ -37,35 +41,19 @@ fn tiff_prompt(command: &str) -> (Prompted, Writes, DocId, DocId) {
     (h, writes, saved, other)
 }
 
-fn capture(h: &mut Prompted, name: &str) {
-    if let Some(dir) = std::env::var_os("PHOTOCRAFT_TIFF_SNAPSHOTS") {
-        let dir = std::path::PathBuf::from(dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        h.render().unwrap().save(dir.join(format!("{name}.png"))).unwrap();
-    }
+fn tiff_payload(doc: DocId) -> Vec<u8> {
+    serde_json::to_vec(&(doc, "lzw", true)).unwrap()
 }
 
 #[test]
-fn closing_after_tiff_save_waits_for_options_and_writes_the_requested_document() {
+fn closing_a_dirty_tiff_saves_in_place_with_lzw_and_layers_without_a_dialog() {
     for command in ["file.close", "file.closeAll", EXIT] {
-        let (mut h, writes, saved, other) = tiff_prompt(command);
-        capture(&mut h, "01-unsaved");
+        let (mut h, writes, saved, other) = tiff_close_app(command);
         h.key_press(Key::Y);
         h.run_steps(3);
-        capture(&mut h, "02-tiff-options");
-        assert!(h.state().tiff_options.is_some());
-        assert_eq!(h.state().session.documents().len(), 2, "nothing closes before TIFF Options saves");
-        assert_eq!(docs_left(&h), Some(1));
-        assert!(!h.state().allow_close);
-        assert!(writes.borrow().is_empty());
-        assert!(h.query_by_label("(Y)es").is_none(), "the close prompt waits behind TIFF Options");
-        // Another window or a control request can change the active tab while the modal is up.
-        h.state_mut().refocus(other).unwrap();
-        h.key_press(Key::Enter);
-        h.run_steps(3);
-        assert_eq!(writes.borrow().as_slice(), &[("kept.tif".into(), serde_json::to_vec(&(saved, true)).unwrap())]);
-        assert!(h.state().discard.is_none());
-        assert!(h.state().tiff_options.is_none());
+        assert_eq!(writes.borrow().as_slice(), &[("original.tif".into(), tiff_payload(saved))], "{command}");
+        assert!(!h.state().file_dialog_open() && !h.state().save_options_open(), "{command}");
+        assert!(h.state().discard.is_none(), "{command}");
         match command {
             EXIT => assert!(h.state().allow_close),
             "file.closeAll" => assert!(h.state().session.documents().is_empty()),
@@ -78,84 +66,43 @@ fn closing_after_tiff_save_waits_for_options_and_writes_the_requested_document()
 }
 
 #[test]
-fn cancelling_failing_or_copying_a_tiff_keeps_the_original_unsaved() {
-    for outcome in ["cancel", "enter on cancel", "export error", "write error", "copy"] {
-        let (mut h, writes, saved, _) = tiff_prompt("file.close");
-        h.key_press(Key::Y);
-        h.run_steps(3);
+fn failing_a_tiff_save_keeps_the_original_unsaved_and_asks_again() {
+    for outcome in ["export error", "write error"] {
+        let (mut h, writes, _, _) = tiff_close_app("file.close");
         match outcome {
             "export error" => h.state_mut().services.export = Some(Box::new(|_, _, _| Err("cannot encode".into()))),
-            "write error" => h.state_mut().services.write = Some(Box::new(|_, _| Err("disk full".into()))),
-            "copy" => {
-                h.get_by_label("Discard Layers and Save a Copy").click();
-                h.run_steps(2);
-            }
-            // Enter on a focused Cancel is its click, not OK.
-            "enter on cancel" => {
-                h.get_by_label("Cancel").focus();
-                h.run_steps(2);
-            }
-            _ => {}
+            _ => h.state_mut().services.write = Some(Box::new(|_, _| Err("disk full".into()))),
         }
-        h.key_press(if outcome == "cancel" { Key::Escape } else { Key::Enter });
+        h.key_press(Key::Y);
         h.run_steps(3);
-        if outcome == "cancel" {
-            capture(&mut h, "03-cancelled");
-        }
-        assert!(h.state().tiff_options.is_none());
         assert_eq!(h.state().session.documents().len(), 2, "{outcome}");
         assert_eq!(docs_left(&h), Some(1), "{outcome}");
-        assert!(h.query_by_label("(Y)es").is_some());
+        assert!(h.query_by_label("(Y)es").is_some(), "{outcome}: the close prompt is still up");
         let original = &h.state().session.documents()[0];
-        assert!(original.is_dirty());
-        assert_eq!(original.path.as_deref(), Some("original.tif"));
-        if outcome == "copy" {
-            assert_eq!(writes.borrow().as_slice(), &[("kept.tif".into(), serde_json::to_vec(&(saved, false)).unwrap())]);
-        } else {
-            assert!(writes.borrow().is_empty());
-        }
-        if outcome.ends_with("error") {
-            assert!(h.state().ui.status_error);
-        }
+        assert!(original.is_dirty(), "{outcome}");
+        assert_eq!(original.path.as_deref(), Some("original.tif"), "{outcome}");
+        assert!(writes.borrow().is_empty(), "{outcome}");
+        assert!(h.state().ui.status_error, "{outcome}");
     }
 }
 
 #[test]
-fn tiff_options_cannot_be_replaced_or_retarget_a_closed_document() {
-    let (mut h, writes, _, other) = tiff_prompt("file.close");
-    h.key_press(Key::Y);
-    h.run_steps(3);
-    assert!(h.state_mut().save_as(Some("replacement.tif".into())).is_err());
-    assert_eq!(h.state().tiff_options.as_ref().unwrap().path, "kept.tif");
-    // A direct engine command bypasses the UI close guard. Never fall through to the next tab.
-    h.state_mut().run("file.close", json!({"document": 0})).unwrap();
-    h.key_press(Key::Enter);
-    h.run_steps(3);
-    assert!(writes.borrow().is_empty());
-    assert_eq!(h.state().session.documents().len(), 1);
-    assert_eq!(doc_id(h.state(), 0), other);
-    assert!(h.state().ui.status_error);
-}
-
-#[test]
-fn close_all_waits_for_each_layered_tiff_write() {
-    let (mut h, writes, first, second) = tiff_prompt("file.closeAll");
+fn close_all_saves_each_dirty_tiff_in_place() {
+    let (mut h, writes, first, second) = tiff_close_app("file.closeAll");
     make_dirty(h.state_mut(), 1);
+    h.state_mut().session.active_mut().unwrap().path = Some("second.tif".into());
     // Rebuild the prompt after making the second document dirty.
     h.state_mut().discard = None;
     assert!(intercept(h.state_mut(), "file.closeAll", &Value::Null));
-    h.state_mut().services.file_dialog =
-        Some(crate::file_dialog::fake(vec![Some(FileDialogAnswer::SaveTo("first.tif".into())), Some(FileDialogAnswer::SaveTo("second.tif".into()))]).0);
-    for (i, doc) in [first, second].into_iter().enumerate() {
-        h.key_press(Key::Y);
-        h.run_steps(3);
-        assert_eq!(h.state().session.documents().len(), 2 - i, "each saved document closes once written");
-        assert_eq!(writes.borrow().len(), i);
-        assert_eq!(docs_left(&h), Some(2 - i));
-        h.key_press(Key::Enter);
-        h.run_steps(3);
-        assert_eq!(writes.borrow()[i].1, serde_json::to_vec(&(doc, true)).unwrap());
-    }
+    h.run_steps(2);
+    h.key_press(Key::Y);
+    h.run_steps(3);
+    assert_eq!(writes.borrow().as_slice(), &[("original.tif".into(), tiff_payload(first))]);
+    assert_eq!(h.state().session.documents().len(), 1, "each saved document closes once written");
+    assert!(h.query_by_label("(Y)es").is_some(), "the next unsaved document is asked about");
+    h.key_press(Key::Y);
+    h.run_steps(3);
+    assert_eq!(writes.borrow().as_slice(), &[("original.tif".into(), tiff_payload(first)), ("second.tif".into(), tiff_payload(second))]);
     assert!(h.state().session.documents().is_empty());
     assert!(h.state().discard.is_none());
 }

@@ -796,3 +796,21 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
   文件对话框的过滤名走 `i18n::t`，其它格式的英文名不变。
 - 翻译表 `zh-hans` / `zh-hant` / `ja` 增加 `SSSP Project` → 小p 项目 / 小p 專案 / 小p プロジェクト。
 - 测试：`services::tests` 37 passed（新增顺序断言与中日文名称断言）。
+
+## 15. 自研改动：TIFF 保存/另存不弹窗、默认 LZW、保留完整图层与调整图层（2026-12-18）
+
+用户口径：修改 tif 文件的保存和另存，不要弹窗，直接启用 LZW 压缩，保留完整图层和调整图层。
+
+- `dialogs/tiff_options_ui.rs`：移除 TIFF Options 弹窗状态（`Prompt` / `Remembered` / `wants_prompt` /
+  `park` / `show` / `confirm`）与 `PhotocraftApp::tiff_options` / `tiff_remembered` 字段；新增
+  `TiffChoice::automatic()`（LZW，`layers: Some(true)`）作为无脚本参数时的默认。
+- `services.rs`：`FormatChoices::with_tiff_defaults(path)` 在路径为 `.tif`/`.tiff` 且脚本没给
+  `tiff*` 答案时补上 `automatic()`；显式 `tiffCompression` / `tiffTransparency` / `tiffPyramid` /
+  `tiffLayers` 仍按脚本执行。
+- `app/files.rs`、`menus/view_cmds/dialogs.rs`：Save As、Save、Save a Copy 写 TIFF 都不再等待
+  弹窗，直接 LZW + 完整图层（调整图层、填充图层随分层 TIFF 的 PSD 图层数据一起写出）；Save As /
+  Save a Copy 的录制步骤带上 `tiffCompression: "lzw"` 与 `tiffLayers: true`。`file.save` 对自有
+  文件的脚本参数此前被忽略，这次一并改为传入 `choices`。
+- 测试：`tiff_options_ui` 单测（自动默认 LZW+图层、参数解析与回放）；`tiff_tests` /
+  `tiff_options_tests` 按无弹窗行为重写；`crates/io/tests/it/tiff_layers.rs` 新增
+  `lzw_keeps_full_layers_and_adjustment_layers`（TIFF Compression tag=5，调整图层回读一致）。

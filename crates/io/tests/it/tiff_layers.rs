@@ -106,6 +106,25 @@ fn every_compression_keeps_the_layers() {
     }
 }
 
+/// The automatic Save / Save As answer — LZW with all layers kept — carries the complete layer
+/// stack, adjustment and fill layers included, through the TIFF layer data and compresses the
+/// composite with LZW (TIFF Compression tag 5).
+#[test]
+fn lzw_keeps_full_layers_and_adjustment_layers() {
+    use photocraft_codecs::TiffCompression;
+    let d = gen_doc(ColorMode::Rgb, SampleType::U8, Features::ALL);
+    assert!(d.layers.iter().any(|l| matches!(l.content, LayerContent::Adjustment(_))), "the fixture has adjustment layers");
+    let mut opts = ExportOptions { tiff_layers: true, ..Default::default() };
+    opts.encode.tiff_compression = TiffCompression::Lzw;
+    let r = export(&d, "x.tif", &opts).expect("export");
+    let mut dec = tiff::decoder::Decoder::new(std::io::Cursor::new(&r.bytes)).unwrap();
+    assert_eq!(dec.get_tag_u32(tiff::tags::Tag::Compression).ok(), Some(5), "LZW compression");
+    let back = import("x.tif", &r.bytes).expect("import").document;
+    assert_eq!(back.layers.len(), d.layers.len());
+    assert!(back.layers.iter().any(|l| matches!(l.content, LayerContent::Adjustment(_))), "adjustment layers survive");
+    assert_docs_eq(&d, &back);
+}
+
 /// The Artist tag's text, and the bytes every EXIF assertion looks for.
 const ARTIST: &[u8] = b"fixture-artist";
 

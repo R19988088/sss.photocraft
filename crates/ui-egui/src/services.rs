@@ -4,14 +4,15 @@ use super::{
 };
 
 /// The error a save gets while another save waits on its format prompt.
-pub(crate) const SAVE_OPTIONS_OPEN: &str = "Answer the TIFF, Targa, DDS or JPEG Options before starting another save";
+pub(crate) const SAVE_OPTIONS_OPEN: &str = "Answer the Targa, DDS or JPEG Options before starting another save";
 
 /// The format answers a save takes instead of asking: the Targa bits per pixel (`"tgaBits"`),
 /// the DDS options (`"ddsCompression"`, `"ddsMipmaps"`), JPEG Options (`"quality"` 0–12,
-/// `"jpegFormat"`), TIFF Options (`"tiffCompression"`, `"tiffTransparency"`, `"tiffPyramid"`,
+/// `"jpegFormat"`), TIFF answers (`"tiffCompression"`, `"tiffTransparency"`, `"tiffPyramid"`,
 /// `"tiffLayers"`) and a PSD/PSB's Maximize Compatibility (`"maximizeCompatibility"`). `None`
-/// asks in Save As and takes the default in automation saves, which never prompt (Maximize
-/// Compatibility: Preferences › File Handling decides).
+/// asks in Save As for Targa, DDS and JPEG and takes the default in automation saves, which never
+/// prompt (Maximize Compatibility: Preferences › File Handling decides). A TIFF save never asks:
+/// see [`Self::with_tiff_defaults`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FormatChoices {
     pub tga_bits: Option<photocraft_io::TgaBits>,
@@ -43,6 +44,16 @@ impl FormatChoices {
             tiff: tiff_options_ui::choice_param(params, cmd)?,
             maximize_compatibility: maximize_param(params, cmd)?,
         })
+    }
+
+    /// The answers a save to `path` takes when no TIFF answer was given: a TIFF writes with LZW
+    /// compression and keeps the document's full layers (adjustment and fill layers included),
+    /// without opening TIFF Options. An explicit TIFF answer is left as it is.
+    pub(crate) fn with_tiff_defaults(mut self, path: &str) -> Self {
+        if self.tiff.is_none() && tiff_options_ui::is_tiff_path(path) {
+            self.tiff = Some(tiff_options_ui::TiffChoice::automatic());
+        }
+        self
     }
 
     /// The export settings with these answers applied.

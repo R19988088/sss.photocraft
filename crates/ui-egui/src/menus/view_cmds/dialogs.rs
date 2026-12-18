@@ -665,9 +665,9 @@ fn save_a_copy(app: &mut PhotocraftApp) -> Result<Value, String> {
     let suggested = format!("{stem}{}.psd", app.session.prefs().file_handling.copy_suffix());
     // The copy is of the document as it was when asked.
     app.pick_save(&suggested, move |app, path| {
-        // An RGB Targa asks for its bits per pixel first, a DDS texture for its compression, a
-        // JPEG for its JPEG Options and a TIFF for its TIFF Options; the copy is written from the
-        // prompt.
+        // An RGB Targa asks for its bits per pixel first, a DDS texture for its compression and a
+        // JPEG for its JPEG Options; the copy is written from the prompt. A TIFF is written
+        // straight away with LZW and its full layers.
         let parked = app.with_document(doc.id, |app| {
             if crate::targa_options_ui::wants_prompt(app, &path) {
                 crate::targa_options_ui::park(app, path.clone(), true, "file.saveACopy")?;
@@ -681,26 +681,30 @@ fn save_a_copy(app: &mut PhotocraftApp) -> Result<Value, String> {
                 crate::jpeg_options_ui::park(app, path.clone(), true, "file.saveACopy")?;
                 return Ok(true);
             }
-            if crate::tiff_options_ui::wants_prompt(app, &path) {
-                crate::tiff_options_ui::park(app, path.clone(), true, "file.saveACopy")?;
-                return Ok(true);
-            }
             Ok(false)
         })?;
         if parked {
             return Ok(json!({"path": path, "warnings": []}));
         }
-        let r = write_copy(app, &doc, &path, crate::FormatChoices::default())?;
-        app.session.journal.push(("file.saveACopy".into(), json!({"path": path})));
+        let choices = crate::FormatChoices::default().with_tiff_defaults(&path);
+        let r = write_copy(app, &doc, &path, choices)?;
+        let mut step = json!({"path": path});
+        if let Some(t) = choices.tiff {
+            if let Some(layers) = t.layers {
+                step["tiffLayers"] = layers.into();
+            }
+            t.record(&mut step);
+        }
+        app.session.journal.push(("file.saveACopy".into(), step));
         Ok(r)
     })
 }
 
 /// Writes `doc` to `path` as a copy (Save a Copy, and its replayed action step): the document's
 /// path and saved state are untouched. `choices` are the Targa, DDS and JPEG answers, when there
-/// are any.
+/// are any; a TIFF with no answer writes LZW with its full layers.
 pub(crate) fn write_copy(app: &mut PhotocraftApp, doc: &photocraft_doc::Document, path: &str, choices: crate::FormatChoices) -> Result<Value, String> {
-    let settings = choices.apply(app.save_settings());
+    let settings = choices.with_tiff_defaults(path).apply(app.save_settings());
     crate::app::ensure_memory_to_save(doc, path)?;
     let export = app.services.export.as_ref().ok_or("no exporter configured")?;
     let (bytes, warnings) = export(doc, path, &settings)?;

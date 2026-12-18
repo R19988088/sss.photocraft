@@ -246,9 +246,9 @@ fn save(app: &mut PhotocraftApp, ctx: &egui::Context, doc: DocId) -> bool {
     }
 }
 
-/// A completed save may release the close prompt. Choosing a path only starts a layered TIFF
-/// save; TIFF Options calls this after the write, and `jobs_ui` when a background save ends.
-/// Copies and failed writes leave the doc dirty; so does any write when it is unconfirmed.
+/// A completed save may release the close prompt. `jobs_ui` calls this when a background save
+/// ends; format prompts (Targa, DDS, JPEG) call it after the write. Copies and failed writes
+/// leave the doc dirty; so does any write when it is unconfirmed.
 pub(crate) fn saved_document(app: &mut PhotocraftApp, ctx: &egui::Context, doc: DocId) {
     // Still the prompt that asked (quitting may have replaced it meanwhile).
     if !app.save_options_open()
