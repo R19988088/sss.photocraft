@@ -541,6 +541,7 @@ pub fn clear_brush_controls(current: &BrushSettings) -> BrushSettings {
     let l = &current.locks;
     if !l.shape_dynamics {
         b.shape_dynamics = d.shape_dynamics;
+        b.pressure_size = false;
     }
     if !l.scattering {
         b.scattering = d.scattering;
@@ -556,6 +557,8 @@ pub fn clear_brush_controls(current: &BrushSettings) -> BrushSettings {
     }
     if !l.transfer {
         b.transfer = d.transfer;
+        b.pressure_opacity = false;
+        b.pressure_flow = false;
     }
     if !l.pose {
         b.pose = d.pose;

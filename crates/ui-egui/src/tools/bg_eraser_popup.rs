@@ -28,13 +28,19 @@ fn pen_options() -> [(String, &'static str); 3] {
     [(OFF.into(), tl!("Off")), (PEN_PRESSURE.into(), tl!("Pen Pressure")), (STYLUS_WHEEL.into(), tl!("Stylus Wheel"))]
 }
 
-/// What the brush's "Size:" control is: Pen Pressure is the brush's pressure-for-size switch,
-/// Stylus Wheel its Shape Dynamics size control.
+/// What the brush's "Size:" control is: once Shape Dynamics is enabled its Size control is
+/// authoritative (including Pen Pressure — `base_diameter` ignores the legacy switch then);
+/// otherwise Pen Pressure is the brush's legacy pressure-for-size switch and Stylus Wheel its
+/// Shape Dynamics size control.
 pub fn size_control(b: &BrushSettings) -> &'static str {
-    if b.pressure_size {
+    if b.shape_dynamics.enabled {
+        match b.shape_dynamics.size.control {
+            Control::PenPressure => PEN_PRESSURE,
+            Control::StylusWheel => STYLUS_WHEEL,
+            _ => OFF,
+        }
+    } else if b.pressure_size {
         PEN_PRESSURE
-    } else if b.shape_dynamics.enabled && b.shape_dynamics.size.control == Control::StylusWheel {
-        STYLUS_WHEEL
     } else {
         OFF
     }
@@ -42,12 +48,29 @@ pub fn size_control(b: &BrushSettings) -> &'static str {
 
 /// Set the brush's "Size:" control.
 pub fn set_size_control(b: &mut BrushSettings, control: &str) {
-    b.pressure_size = control == PEN_PRESSURE;
-    if control == STYLUS_WHEEL {
-        b.shape_dynamics.enabled = true;
-        b.shape_dynamics.size.control = Control::StylusWheel;
-    } else if b.shape_dynamics.size.control == Control::StylusWheel {
-        b.shape_dynamics.size.control = Control::Off;
+    match control {
+        PEN_PRESSURE => {
+            if b.shape_dynamics.enabled {
+                b.shape_dynamics.size.control = Control::PenPressure;
+                b.pressure_size = false;
+            } else {
+                b.pressure_size = true;
+                if matches!(b.shape_dynamics.size.control, Control::StylusWheel) {
+                    b.shape_dynamics.size.control = Control::Off;
+                }
+            }
+        }
+        STYLUS_WHEEL => {
+            b.pressure_size = false;
+            b.shape_dynamics.enabled = true;
+            b.shape_dynamics.size.control = Control::StylusWheel;
+        }
+        _ => {
+            b.pressure_size = false;
+            if b.shape_dynamics.enabled && matches!(b.shape_dynamics.size.control, Control::PenPressure | Control::StylusWheel) {
+                b.shape_dynamics.size.control = Control::Off;
+            }
+        }
     }
 }
 

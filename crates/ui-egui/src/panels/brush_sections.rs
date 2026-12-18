@@ -1021,6 +1021,22 @@ pub fn section_body(ui: &mut egui::Ui, b: &mut BrushSettings, i: usize, presets:
     section_body_with_canvas(ui, b, i, presets, current, &[])
 }
 
+/// Keep the hidden legacy `pressure_*` shortcuts in step with the visible Control dropdowns:
+/// once the user picks a Control (including Off), that dropdown is authoritative, so clearing the
+/// stale shortcut keeps the `tools.setBrush` patch self-contained and saved presets clean. The
+/// engine enforces the same rule for non-UI callers in `merge_brush`.
+fn sync_pressure_shortcuts(b: &mut BrushSettings, old: &BrushSettings) {
+    if b.shape_dynamics.size.control != old.shape_dynamics.size.control {
+        b.pressure_size = false;
+    }
+    if b.transfer.opacity.control != old.transfer.opacity.control {
+        b.pressure_opacity = false;
+    }
+    if b.transfer.flow.control != old.transfer.flow.control {
+        b.pressure_flow = false;
+    }
+}
+
 pub(crate) fn section_body_with_canvas(
     ui: &mut egui::Ui,
     b: &mut BrushSettings,
@@ -1064,6 +1080,7 @@ pub(crate) fn section_body_with_canvas(
             if b.transfer != old.transfer {
                 b.transfer.enabled = true;
             }
+            sync_pressure_shortcuts(b, &old);
         }
         2 => motion_settings(ui, b),
         3 => {
@@ -1429,6 +1446,30 @@ mod tests {
         );
         h.run_steps(3);
         h
+    }
+
+    #[test]
+    fn picking_a_different_control_clears_the_hidden_pressure_shortcut() {
+        let mut old = BrushSettings::default();
+        old.pressure_size = true;
+        old.pressure_opacity = true;
+        old.pressure_flow = true;
+        old.shape_dynamics.size.control = Control::PenPressure;
+        old.transfer.opacity.control = Control::PenPressure;
+        old.transfer.flow.control = Control::PenPressure;
+
+        let mut off = old.clone();
+        off.shape_dynamics.size.control = Control::Off;
+        sync_pressure_shortcuts(&mut off, &old);
+        assert!(!off.pressure_size, "Size Control Off clears the legacy switch");
+        assert!(off.pressure_opacity && off.pressure_flow, "untouched Transfer controls keep theirs");
+
+        let mut transfer_off = old.clone();
+        transfer_off.transfer.opacity.control = Control::Off;
+        transfer_off.transfer.flow.control = Control::Off;
+        sync_pressure_shortcuts(&mut transfer_off, &old);
+        assert!(!transfer_off.pressure_opacity && !transfer_off.pressure_flow);
+        assert!(transfer_off.pressure_size, "the untouched Size control keeps its switch");
     }
 
     #[test]

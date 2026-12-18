@@ -108,6 +108,20 @@ fn tolerance_is_stored_with_the_tool_and_size_with_its_brush() {
         set_size_control(&mut b, c);
         assert_eq!(size_control(&b), c);
     }
+    // A Shape Dynamics Size control of Pen Pressure is what the brush actually paints with;
+    // choosing Off must clear it, not just the hidden legacy pressure_size switch.
+    let mut shape = BrushSettings::default();
+    shape.shape_dynamics.enabled = true;
+    shape.shape_dynamics.size.control = Control::PenPressure;
+    assert_eq!(size_control(&shape), PEN_PRESSURE, "Size › Pen Pressure is reported");
+    set_size_control(&mut shape, OFF);
+    assert_eq!(size_control(&shape), OFF);
+    assert_eq!(shape.shape_dynamics.size.control, Control::Off, "Off clears the Shape Dynamics size control");
+    // A stale hidden switch with no Size control is reported and cleared as Off too.
+    let mut stale = BrushSettings { pressure_size: true, ..Default::default() };
+    assert_eq!(size_control(&stale), PEN_PRESSURE);
+    set_size_control(&mut stale, OFF);
+    assert!(!stale.pressure_size);
 }
 
 #[test]

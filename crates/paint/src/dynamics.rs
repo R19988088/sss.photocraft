@@ -572,14 +572,20 @@ pub fn dynamic_color(b: &BrushSettings, s: &StepInput, seed: u64, index: u64) ->
 /// preset says Pen Pressure, the pen's pressure drives the diameter — the options bar's 压感
 /// button is a shortcut for the same thing, not a permission slip. (The buttons are hidden in
 /// this build, so a gate on `pressure_size` left every pressure brush painting one width.)
+/// Once Shape Dynamics is enabled its Size control is authoritative, including Off: the legacy
+/// `pressure_size` shortcut only applies to brushes with no Shape Dynamics at all, so a stale
+/// `true` (the old engine default, or an imported brush) can never keep driving the diameter
+/// after the user sets the control to Off.
 /// Its other controls (Fade, Tilt, Wheel, Rotation) shape the diameter whether or not the button
 /// is on, and the button alone still works for brushes with no Size control.
 pub fn base_diameter(b: &BrushSettings, s: &StepInput) -> f32 {
     let sd = &b.shape_dynamics;
     let mut f = 1.0;
-    if sd.enabled && sd.size.control != Control::Off {
-        let min = sd.size.minimum.clamp(0.0, 1.0);
-        f = min + (1.0 - min) * dynamic_value(&sd.size, s);
+    if sd.enabled {
+        if sd.size.control != Control::Off {
+            let min = sd.size.minimum.clamp(0.0, 1.0);
+            f = min + (1.0 - min) * dynamic_value(&sd.size, s);
+        }
     } else if b.pressure_size {
         f = s.point.pressure.clamp(0.0, 1.0);
     }
@@ -591,7 +597,9 @@ fn resolved_flow(b: &BrushSettings, seed: u64, index: u64, s: &StepInput) -> f32
     if b.transfer.enabled {
         flow *= scalar(&b.transfer.flow, s, rand01(seed, index, stream::FLOW));
     }
-    if b.pressure_flow && !(b.transfer.enabled && b.transfer.flow.control != Control::Off) {
+    // Once Transfer is enabled its Flow control is authoritative; the legacy `pressure_flow`
+    // shortcut is only for brushes with no Transfer section at all.
+    if !b.transfer.enabled && b.pressure_flow {
         flow *= s.point.pressure.clamp(0.0, 1.0);
     }
     if b.flow_algorithm_version == 2 { 0.12 + 0.88 * flow.clamp(0.0, 1.0) } else { flow.clamp(0.0, 1.0) }
@@ -802,7 +810,9 @@ impl DabBuilder {
             } else {
                 (1.0, 1.0)
             };
-            if b.pressure_opacity && !(tr.enabled && tr.opacity.control != Control::Off) {
+            // Once Transfer is enabled its Opacity control is authoritative; the legacy
+            // `pressure_opacity` shortcut is only for brushes with no Transfer section at all.
+            if !tr.enabled && b.pressure_opacity {
                 opacity *= s.point.pressure.clamp(0.0, 1.0);
             }
             // Colour.
@@ -1279,5 +1289,38 @@ mod size_pressure_tests {
         let first = base_diameter(&brush, &step(1.0));
         let last = base_diameter(&brush, &StepInput { step: 4, ..step(1.0) });
         assert!(first > last, "fade did nothing: {first} then {last}");
+    }
+
+    #[test]
+    fn off_is_authoritative_over_the_legacy_pressure_shortcuts() {
+        // A brush saved while the hidden switch defaulted on: Control Off must win over the
+        // stale `pressure_size`, even with a Minimum stored from when the control was on.
+        let mut brush = pen_pressure_brush(true, 0.5);
+        brush.shape_dynamics.size.control = Control::Off;
+        for p in [0.05_f32, 0.2, 1.0] {
+            assert!((base_diameter(&brush, &step(p)) - 45.0).abs() < 1e-3, "pressure {p} still thinned");
+        }
+        // The default brush has no pressure for size at all.
+        let fresh = BrushSettings::default();
+        assert!((base_diameter(&fresh, &step(0.2)) - fresh.size).abs() < 1e-3);
+
+        // Transfer owns opacity and flow once enabled, even with the legacy flags set.
+        let brush = BrushSettings {
+            flow: 0.8,
+            pressure_opacity: true,
+            pressure_flow: true,
+            transfer: crate::Transfer { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let mut builder = DabBuilder::new(&brush);
+        let mut dabs = Vec::new();
+        builder.build(&step(0.25), &mut dabs);
+        let dab = &dabs[0];
+        assert_eq!(dab.opacity, 1.0, "Opacity control Off ignores the legacy pressure_opacity");
+        assert!((dab.alpha - 0.8).abs() < 1e-6, "flow 0.8 with no pressure: {}", dab.alpha);
+        assert!((resolved_flow(&brush, 0, 0, &step(0.25)) - 0.8).abs() < 1e-6);
+        // Legacy brushes with no Transfer section keep their pressure flow.
+        let legacy = BrushSettings { pressure_flow: true, flow: 0.8, ..Default::default() };
+        assert!((resolved_flow(&legacy, 0, 0, &step(0.25)) - 0.2).abs() < 1e-6);
     }
 }

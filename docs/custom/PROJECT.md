@@ -814,3 +814,16 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
 - 测试：`tiff_options_ui` 单测（自动默认 LZW+图层、参数解析与回放）；`tiff_tests` /
   `tiff_options_tests` 按无弹窗行为重写；`crates/io/tests/it/tiff_layers.rs` 新增
   `lzw_keeps_full_layers_and_adjustment_layers`（TIFF Compression tag=5，调整图层回读一致）。
+
+## 16. 修复：画笔压力控件关闭失效（Size / Opacity / Flow 的隐藏 `pressure_*` 兜底覆盖 Control=Off，2026-12-18）
+
+用户口径：画笔无法关闭 "压力控制尺寸"；手动拉大最小尺寸虽可用，但怀疑其它参数同样受影响。根因是 0.23.5 引擎里旧隐藏开关 `pressureSize` 默认为 `true`，`dynamics::base_diameter` 在 Shape Dynamics Size Control 为 Off 时又回落到该开关；Opacity / Flow 的 `pressureOpacity` / `pressureFlow` 结构相同。选项栏压感按钮在本构建中已隐藏，面板/重置/预设读取也都不清这些字段。
+
+- `crates/paint/src/brush.rs`：`BrushSettings::default().pressure_size` 恢复为 `false`（#11809 口径，默认笔刷不再吃压力）。
+- `crates/paint/src/dynamics.rs`：`base_diameter` 在 Shape Dynamics 启用时只认 Size Control（含 Off，不再回落 `pressure_size`）；旧 `pressure_size` 仅对未启用 Shape Dynamics 的笔刷生效。`resolved_flow` / `DabBuilder` 的 Opacity 同样在 Transfer 启用时只认各自 Control，旧的 `pressure_flow` / `pressure_opacity` 仅对未启用 Transfer 的笔刷生效。新增 `size_pressure_tests::off_is_authoritative_over_the_legacy_pressure_shortcuts`。
+- `crates/engine/src/cmd/brush_cmds.rs`：`merge_brush` 中一旦 patch 明确写入 `shapeDynamics.size.control` / `transfer.opacity.control` / `transfer.flow.control`，或关闭 `shapeDynamics.enabled` / `transfer.enabled`，即清掉对应旧 `pressure_*` 字段；新增 `clear_stale_pressure_size`，在 preset 解析（`resolve_brush` / `set_brush`）与 `restore_brush` 时清理“无 Size Control 的陈旧 `pressureSize`”。
+- `crates/ui-egui/src/panels/brush_sections.rs`：section 1 提交前 `sync_pressure_shortcuts`，Control 变化时同步清旧开关。
+- `crates/ui-egui/src/panels/brush_panel.rs`：`clear_brush_controls`（Reset）同时清 Shape Dynamics / Transfer 对应的旧开关。
+- `crates/ui-egui/src/tools/bg_eraser_popup.rs`：`size_control` / `set_size_control` 改为在 Shape Dynamics 启用时读写其 `size.control`（PenPressure / StylusWheel / Off），未启用时才回落到 `pressure_size`；选 Off 会清 `pressure_size` 并关闭受支持的 Size 控件。
+- 测试：paint `size_pressure_tests` 3/3 通过、原有 `brush_tests::pressure_flow_is_independent` 通过；新增 engine `brush_pressure_size_default_tests::naming_a_control_clears_the_hidden_pressure_shortcut`、ui-egui `picking_a_different_control_clears_the_hidden_pressure_shortcut` 与 background eraser 弹窗断言。注意：本分支 0.23.5 引擎替换后 `photocraft-engine` / `photocraft-ui-egui` 的 `--lib` 测试目标本身有既有编译错误（`behind` / `spatial` / `live_background_eraser` 等旧 API），`photocraft-paint` 全量测试有 16 个既有的混合/动态回归失败（都在未改动的 `brush_tests`，helper 已显式 `pressure_size: false`），与本次改动无关；`cargo check --release -p photocraft` 通过。
+- 交付：release 构建包含 `c986444265`（TIF 保存简化：保存/另存不弹窗，默认 LZW 并保留完整图层与调整图层）。

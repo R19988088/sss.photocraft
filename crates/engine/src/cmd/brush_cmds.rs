@@ -12,7 +12,7 @@ use photocraft_paint::mixer::{MixerSettings, apply_mixer_stroke};
 use photocraft_paint::replace::{Limits, ReplaceMode, ReplaceSettings, Sampling, apply_color_replacement, color_replacement_effect};
 use photocraft_paint::tile::PREVIEW_SIDE;
 use photocraft_paint::{
-    BrushPreset, BrushSettings, GrayTile, Pattern, PresetCaptures, StoredTile, Stroke, StrokePoint, StrokeRenderer, TipShape, render_stroke,
+    BrushPreset, BrushSettings, Control, GrayTile, Pattern, PresetCaptures, StoredTile, Stroke, StrokePoint, StrokeRenderer, TipShape, render_stroke,
 };
 use photocraft_raster::Surface;
 use serde_json::{Value, json};
@@ -185,8 +185,32 @@ pub fn merge_brush(base: &BrushSettings, patch: &Value, cmd: &str) -> Result<Bru
         out.size = base.size;
         out.resize_with_dual_brush(new_size);
     }
+    // The options-bar pressure switches are hidden in this build; the direct Control dropdowns
+    // are the single source of truth. Whenever a patch explicitly names a Control (or switches
+    // its section off), clear the matching legacy `pressure_*` shortcut so a stale `true` (the
+    // old paint-engine default, or an imported brush) cannot keep driving the parameter after
+    // Control has been set to Off.
+    if touches(&["shapeDynamics", "size", "control"]) || (touches(&["shapeDynamics", "enabled"]) && !out.shape_dynamics.enabled) {
+        out.pressure_size = false;
+    }
+    if touches(&["transfer", "opacity", "control"]) || (touches(&["transfer", "enabled"]) && !out.transfer.enabled) {
+        out.pressure_opacity = false;
+    }
+    if touches(&["transfer", "flow", "control"]) || (touches(&["transfer", "enabled"]) && !out.transfer.enabled) {
+        out.pressure_flow = false;
+    }
     disable_build_up(&mut out);
     Ok(out)
+}
+
+/// A brush restored from preferences or picked from a preset may still carry the hidden
+/// `pressureSize` default from before the 0.23.5 engine swap. With no Shape Dynamics Size
+/// control there is no UI switch to turn it off, so drop it when the brush is restored or picked.
+/// Explicit `tools.setBrush {"brush": {"pressureSize": …}}` calls still write the field.
+pub(crate) fn clear_stale_pressure_size(b: &mut BrushSettings) {
+    if b.pressure_size && b.shape_dynamics.size.control == Control::Off {
+        b.pressure_size = false;
+    }
 }
 
 fn disable_build_up(b: &mut BrushSettings) {
@@ -326,6 +350,7 @@ pub fn resolve_brush(s: &Session, p: &Value, cmd: &str) -> Result<BrushSettings>
     let mut b = s.tools.brush.clone();
     if let Some(name) = p.get("preset").and_then(Value::as_str) {
         b = find_preset(s, name, cmd)?.picked_over(&s.tools.brush);
+        clear_stale_pressure_size(&mut b);
     }
     if let Some(patch) = p.get("brush").filter(|v| v.is_object()) {
         b = merge_brush(&b, patch, cmd)?;
@@ -1166,6 +1191,7 @@ pub(crate) fn set_brush(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(name) = p.get("preset").and_then(Value::as_str) {
         let preset = find_preset(s, name, cmd)?;
         b = preset.picked_over(&s.tools.brush);
+        clear_stale_pressure_size(&mut b);
         picked_color = preset.captures.color.then_some(preset.brush.color);
         picked = Some(name.to_string());
     }
@@ -1279,6 +1305,7 @@ pub fn restore_brush(s: &mut Session) {
     let v = s.prefs().last_brush.clone();
     let Some(patch) = v.get("brush").filter(|b| b.is_object()) else { return };
     let Ok(mut b) = merge_brush(&BrushSettings::default(), patch, "brush.restore") else { return };
+    clear_stale_pressure_size(&mut b);
     if validate_brush(&b, "brush.restore").is_err() {
         return;
     }

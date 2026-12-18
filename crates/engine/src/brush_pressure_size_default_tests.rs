@@ -83,3 +83,32 @@ fn a_default_brush_stroke_keeps_its_size_under_a_pressure_ramp() {
     assert_eq!(dflt_box, off_box, "and reaches as far under the whole ramp");
     assert_ne!(dflt_box, on_box, "the turned-on brush still tapers the stroke's ends");
 }
+
+/// The visible Control dropdowns are the single source of truth: naming one (including Off)
+/// clears the matching hidden `pressure_*` shortcut, so a stale `true` cannot keep driving the
+/// parameter after the user turns its Control off.
+#[test]
+fn naming_a_control_clears_the_hidden_pressure_shortcut() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 32, "height": 32})).unwrap();
+    s.execute("tools.setBrush", json!({"brush": {"pressureSize": true, "shapeDynamics": {"enabled": true, "size": {"control": "penPressure"}}}})).unwrap();
+    assert!(!s.tools.brush.pressure_size, "a named Size control is authoritative and clears the shortcut");
+    assert_eq!(s.tools.brush.shape_dynamics.size.control, photocraft_paint::Control::PenPressure);
+    s.execute("tools.setBrush", json!({"brush": {"pressureSize": true}})).unwrap();
+    assert!(s.tools.brush.pressure_size, "the legacy field is still writable directly");
+    s.execute("tools.setBrush", json!({"brush": {"shapeDynamics": {"size": {"control": "off"}}}})).unwrap();
+    assert!(!s.tools.brush.pressure_size, "Size Control Off clears the hidden pressureSize");
+
+    s.execute("tools.setBrush", json!({"brush": {"pressureOpacity": true, "pressureFlow": true, "transfer": {"enabled": true}}})).unwrap();
+    assert!(s.tools.brush.pressure_opacity && s.tools.brush.pressure_flow);
+    s.execute("tools.setBrush", json!({"brush": {"transfer": {"opacity": {"control": "off"}}}})).unwrap();
+    assert!(!s.tools.brush.pressure_opacity, "Opacity Control Off clears pressureOpacity");
+    assert!(s.tools.brush.pressure_flow, "Flow is untouched");
+    s.execute("tools.setBrush", json!({"brush": {"transfer": {"flow": {"control": "off"}}}})).unwrap();
+    assert!(!s.tools.brush.pressure_flow, "Flow Control Off clears pressureFlow");
+    // Turning the whole Transfer section off clears both legacy switches as well.
+    s.execute("tools.setBrush", json!({"brush": {"pressureOpacity": true, "pressureFlow": true}})).unwrap();
+    assert!(s.tools.brush.pressure_opacity && s.tools.brush.pressure_flow);
+    s.execute("tools.setBrush", json!({"brush": {"transfer": {"enabled": false}}})).unwrap();
+    assert!(!s.tools.brush.pressure_opacity && !s.tools.brush.pressure_flow);
+}
