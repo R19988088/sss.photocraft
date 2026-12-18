@@ -3383,7 +3383,8 @@ impl StrokeRenderer {
         }
         let brush = &self.ctx.brush;
         // Plain mix strokes (single lane, no wet edges, texture, material or attributes) output the
-        // transported pixel unchanged: coverage already shaped it, opacity is 1.
+        // transported pixel unchanged: coverage already shaped it, opacity is 1. A non-Normal Mode
+        // still needs its blend pass, so such strokes take the general path below.
         if self.dual.is_none()
             && !brush.color_attributes.enabled
             && brush.wet_edge.is_none()
@@ -3392,6 +3393,7 @@ impl StrokeRenderer {
             && brush.canvas_material.is_none()
             && brush.dual_brush.primary_strength >= 1.0
             && brush.opacity >= 0.999
+            && matches!(brush.mode, BlendMode::Normal | BlendMode::Dissolve)
             && let Some(t) = &self.transports[0]
         {
             return t.visible().rgba(x, y);
@@ -3437,7 +3439,8 @@ impl StrokeRenderer {
                 )
             },
             |t| {
-                let value = lane_wet_color(false, brush, t.visible().rgba(x, y));
+                let value = t.visible().rgba(x, y);
+                let value = paint_mode_over(brush.mode, destination, lane_wet_color(false, brush, value));
                 if brush.color_attributes.enabled { brush.color_attributes.composite(value, destination, value, self.cov.get(x, y) * value[3]) } else { value }
             },
         );
@@ -3452,7 +3455,8 @@ impl StrokeRenderer {
                     )
                 },
                 |t| {
-                    let value = lane_wet_color(true, &ctx.brush, t.visible().rgba(x, y));
+                    let value = t.visible().rgba(x, y);
+                    let value = paint_mode_over(ctx.brush.mode, destination, lane_wet_color(true, &ctx.brush, value));
                     if ctx.brush.color_attributes.enabled {
                         ctx.brush.color_attributes.composite(value, destination, value, dm.get(x, y) * value[3])
                     } else {
@@ -4068,6 +4072,17 @@ fn lane_composite(fmt: &PixelFormat, b: &BrushSettings, destination: [f32; 4], s
         normal[3] = destination[3];
     }
     normal
+}
+
+/// Read a transport lane's pixel back as the stroke's paint: the lane already holds the dab laid
+/// over the pre-stroke pixels, so the options-bar Mode has to blend that pixel with the backdrop
+/// here — otherwise a mixing brush paints the plain colour whatever the mode says. Normal and
+/// Dissolve need no pass: the lane is already a plain source-over of the dab.
+fn paint_mode_over(mode: BlendMode, destination: [f32; 4], painted: [f32; 4]) -> [f32; 4] {
+    if matches!(mode, BlendMode::Normal | BlendMode::Dissolve) {
+        return painted;
+    }
+    photocraft_color::blend::composite(mode, destination, painted, 1.0)
 }
 
 fn c3_tip_falloff(distance: f32, radius: f32, hardness: f32, subpixel: bool) -> f32 {

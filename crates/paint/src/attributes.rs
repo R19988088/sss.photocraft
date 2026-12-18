@@ -117,6 +117,12 @@ impl AttributeMode {
             Self::Invert => "Invert",
         }
     }
+    /// Per-channel monotone brightening modes: `B(dst, src) >= dst` for every channel
+    /// (`Lighten`, `Screen`, `Color Dodge`, `Linear Dodge`). The colour composite keeps these
+    /// from ever ending below the destination colour, however low the strength or coverage is.
+    pub fn is_brighten(self) -> bool {
+        matches!(self, Self::Lighten | Self::Screen | Self::ColorDodge | Self::LinearDodge)
+    }
     pub fn blend(self, d: [f32; 3], s: [f32; 3]) -> [f32; 3] {
         let ordinary = match self {
             Self::Darken => Some(BlendMode::Darken),
@@ -296,22 +302,108 @@ pub(crate) fn preserve_saturation(output: [f32; 3], recorded: f32, strength: f32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ColorAttributes;
+
+    fn attrs(blend: AttributeMode, blend_strength: f32, color: AttributeMode, color_strength: f32) -> ColorAttributes {
+        ColorAttributes { enabled: true, blend, blend_strength, color, color_strength }
+    }
+
+    /// Straight Normal-paint result over an opaque backdrop (brush alpha 1).
+    fn normal_over(dst: [f32; 4], src: [f32; 4], cov: f32) -> [f32; 4] {
+        std::array::from_fn(|i| if i < 3 { dst[i] + (src[i] - dst[i]) * cov } else { 1.0 })
+    }
+
     #[test]
     fn c3_color_attributes_use_independent_destination_and_preserve_alpha() {
-        let attrs =
-            crate::ColorAttributes { enabled: true, blend: AttributeMode::Multiply, blend_strength: 0.4, color: AttributeMode::Screen, color_strength: 0.6 };
+        let a = attrs(AttributeMode::Multiply, 0.4, AttributeMode::Screen, 0.6);
         let d = [0.2, 0.4, 0.8, 0.7];
         let s = [0.9, 0.3, 0.1, 1.0];
         let normal = [0.55, 0.35, 0.45, 0.85];
-        let out = attrs.composite(normal, d, s, 0.5);
-        for i in 0..3 {
-            let main = d[i] + (d[i] * s[i] - d[i]) * 0.5;
-            let secondary = d[i] + (1.0 - (1.0 - d[i]) * (1.0 - s[i]) - d[i]) * 0.5;
-            let expected = (normal[i] + (main - normal[i]) * 0.4) * 0.4 + secondary * 0.6;
-            assert!((out[i] - expected).abs() < 1e-6);
+        let out = a.composite(normal, d, s, 0.5);
+        // Both attributes read the same destination / brush pair (no chaining of the two blend
+        // results); the partial backdrop fades the attribute in with its alpha (0.7).
+        // Main Multiply @ 0.4: multiply 0.18/0.12/0.08 is clamped between dst and brush on the
+        // soft edge (coverage 0.5 < 0.75) to 0.2/0.3/0.1 -> 0.305/0.35/0.45 -> out 0.452/0.35/0.45.
+        // Secondary Screen @ 0.6: 0.51/0.371/0.597, then the brighten floor keeps it >= dst
+        // (0.371 -> 0.4, 0.597 -> 0.8).
+        for (got, want) in out[..3].iter().zip([0.5108, 0.4, 0.8]) {
+            assert!((got - want).abs() < 1e-5, "{out:?}");
         }
         assert_eq!(out[3], normal[3]);
     }
+
+    #[test]
+    fn transparent_destination_keeps_every_attribute_at_the_normal_result() {
+        let dst = [0.0, 0.0, 0.0, 0.0];
+        let src = [0.9, 0.3, 0.1, 1.0];
+        let normal = [src[0], src[1], src[2], 0.5];
+        for mode in AttributeMode::ALL {
+            for (blend, color) in [(mode, AttributeMode::Off), (AttributeMode::Off, mode)] {
+                let out = attrs(blend, 1.0, color, 1.0).composite(normal, dst, src, 0.5);
+                for i in 0..4 {
+                    assert!((out[i] - normal[i]).abs() < 1e-6, "{mode:?}: {out:?} != {normal:?}");
+                }
+            }
+        }
+        // Multiply on a new layer used to paint pure black (straight rgb 0 with alpha 0.5).
+        let out = attrs(AttributeMode::Multiply, 1.0, AttributeMode::Off, 0.0).composite(normal, dst, src, 0.5);
+        assert!(out[0] > 0.8 && out[3] > 0.4, "Multiply on a transparent layer: {out:?}");
+    }
+
+    #[test]
+    fn semi_transparent_destination_fades_attributes_in_with_its_alpha() {
+        let src = [0.9, 0.3, 0.1, 1.0];
+        let normal = [0.55, 0.35, 0.45, 0.85];
+        for mode in AttributeMode::ALL {
+            let a = attrs(mode, 1.0, AttributeMode::Off, 0.0);
+            let opaque = a.composite(normal, [0.2, 0.4, 0.8, 1.0], src, 0.5);
+            let half = a.composite(normal, [0.2, 0.4, 0.8, 0.5], src, 0.5);
+            for i in 0..3 {
+                let (lo, hi) = (normal[i].min(opaque[i]), normal[i].max(opaque[i]));
+                assert!(half[i] >= lo - 1e-6 && half[i] <= hi + 1e-6, "{mode:?} ch{i}: half {half:?}, normal {normal:?}, opaque {opaque:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn brighten_attributes_never_end_below_an_opaque_destination() {
+        let dst = [0.6, 0.6, 0.6, 1.0];
+        let src = [0.3, 0.3, 0.3, 1.0];
+        for mode in [AttributeMode::Lighten, AttributeMode::Screen, AttributeMode::ColorDodge, AttributeMode::LinearDodge] {
+            assert!(mode.is_brighten(), "{mode:?}");
+            for strength in [0.1, 0.25, 0.5, 0.75, 1.0] {
+                for cov in [0.05, 0.3, 0.6, 1.0] {
+                    let n = normal_over(dst, src, cov);
+                    for a in [attrs(mode, strength, AttributeMode::Off, 0.0), attrs(AttributeMode::Off, 0.0, mode, strength)] {
+                        let out = a.composite(n, dst, src, cov);
+                        for i in 0..3 {
+                            assert!(out[i] >= dst[i] - 1e-6, "{mode:?} {strength} cov {cov}: {out:?} < {dst:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // Screen @ 50 % over 0.6 with a 0.3 brush used to come out 0.51; it must stay >= 0.6.
+        let out = attrs(AttributeMode::Screen, 0.5, AttributeMode::Off, 0.0).composite(normal_over(dst, src, 1.0), dst, src, 1.0);
+        assert!(out[0] >= 0.6 - 1e-6, "{out:?}");
+        // Darken-family modes keep their own behaviour (no floor).
+        let mult = attrs(AttributeMode::Multiply, 1.0, AttributeMode::Off, 0.0).composite(normal_over(dst, src, 1.0), dst, src, 1.0);
+        assert!(mult[0] < dst[0], "{mult:?}");
+    }
+
+    #[test]
+    fn attribute_blend_is_clamped_between_destination_and_brush_on_soft_edges() {
+        let dst = [0.2, 0.2, 0.2, 1.0];
+        let src = [0.8, 0.8, 0.8, 1.0];
+        let a = attrs(AttributeMode::Screen, 1.0, AttributeMode::Off, 0.0);
+        // coverage 0.3 < 0.75: clamped to the brush colour (0.8) -> same as Normal, no halo.
+        let soft = a.composite(normal_over(dst, src, 0.3), dst, src, 0.3);
+        assert!((soft[0] - 0.38).abs() < 1e-5, "soft edge: {soft:?}");
+        // A solid interior lets the natural Screen through: 0.2 + 0.8 - 0.16 = 0.84.
+        let solid = a.composite(normal_over(dst, src, 1.0), dst, src, 1.0);
+        assert!((solid[0] - 0.84).abs() < 1e-5, "solid interior: {solid:?}");
+    }
+
     #[test]
     fn c3_darker_color_compares_channel_sums() {
         let red = [0.9, 0.0, 0.0];

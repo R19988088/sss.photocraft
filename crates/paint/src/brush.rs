@@ -830,9 +830,8 @@ impl BrushSettings {
         brush.build_up = false;
         // Pulled string is an explicit Motion control; legacy exponential settings stay inert.
         brush.smoothing.enabled &= brush.smoothing.pulled_string;
-        if !brush.erase && !brush.aliased {
-            brush.mode = BlendMode::Normal;
-        }
+        // The brush's own blend mode (options-bar Mode) is a real painting control: never pin it
+        // to Normal. Pencil (aliased) and the Eraser (erase) keep their own mode as before.
         reference_control(&mut brush.dual_brush.hardness_dynamic.control, REFERENCE_SIZE_CONTROLS);
         for control in [
             &mut brush.shape_dynamics.size.control,
@@ -1060,23 +1059,62 @@ impl Default for ColorAttributes {
 impl ColorAttributes {
     /// Apply both independent attributes to the same brush and destination after normal painting.
     /// The normal result owns alpha; coverage is the effect's alpha rather than output alpha.
+    ///
+    /// Port of C3's `c2BrushAttributeComposite` in straight RGBA (the paint surface this engine
+    /// composites in):
+    /// - a transparent destination has no backdrop to blend against: the attribute falls back to
+    ///   the plain normal result and fades in with the destination alpha (`dst_a`), instead of
+    ///   treating transparent black as the destination colour (which darkened soft edges and
+    ///   turned Multiply on a new layer black);
+    /// - the blend result is clamped between destination and brush colour while coverage is low
+    ///   (`covered = smoothstep(0.75, 0.98, coverage)`), so brighten-family modes cannot burn a
+    ///   halo brighter than both ends along a soft edge;
+    /// - both attributes start from `normal` and read the same destination / brush pair;
+    /// - the monotone brighten family (`Lighten / Screen / ColorDodge / LinearDodge`) never ends
+    ///   below the destination colour, whatever the strength or coverage.
     pub fn composite(&self, normal: [f32; 4], destination: [f32; 4], source: [f32; 4], coverage: f32) -> [f32; 4] {
         if !self.enabled || coverage <= 0.0001 || normal[3] <= 0.5 / 255.0 {
             return normal;
         }
-        let dst = [destination[0], destination[1], destination[2]];
+        let cov = coverage.clamp(0.0, 1.0);
+        let dst_a = destination[3].clamp(0.0, 1.0);
+        let has_backdrop = dst_a > 1.0 / 255.0;
         let brush = [source[0].clamp(0.0, 1.0), source[1].clamp(0.0, 1.0), source[2].clamp(0.0, 1.0)];
+        let dst =
+            if has_backdrop { [destination[0].clamp(0.0, 1.0), destination[1].clamp(0.0, 1.0), destination[2].clamp(0.0, 1.0)] } else { brush };
+        let low: [f32; 3] = std::array::from_fn(|i| dst[i].min(brush[i]));
+        let high: [f32; 3] = std::array::from_fn(|i| dst[i].max(brush[i]));
+        let t = ((cov - 0.75) / (0.98 - 0.75)).clamp(0.0, 1.0);
+        let covered = t * t * (3.0 - 2.0 * t);
         let mut out = normal;
         for (mode, strength) in [(self.blend, self.blend_strength), (self.color, self.color_strength)] {
             if mode == crate::AttributeMode::Off {
                 continue;
             }
-            let mixed = mode.blend(dst, brush);
+            let strength = strength.clamp(0.0, 1.0);
+            if strength <= 0.0 {
+                continue;
+            }
+            let natural = mode.blend(dst, brush);
             for i in 0..3 {
-                let value = dst[i] + (mixed[i] - dst[i]) * coverage.clamp(0.0, 1.0);
-                out[i] += (value - out[i]) * strength.clamp(0.0, 1.0);
+                let clamped = natural[i].clamp(low[i], high[i]);
+                let blended = clamped + (natural[i] - clamped) * covered;
+                // Opaque backdrop: the blend grows with coverage. A partial backdrop (or none)
+                // fades the attribute in with `dst_a` so a transparent layer stays plain normal.
+                let value = dst[i] + (blended - dst[i]) * cov;
+                let value = normal[i] + (value - normal[i]) * dst_a;
+                out[i] += (value - out[i]) * strength;
+            }
+            if has_backdrop && mode.is_brighten() {
+                for i in 0..3 {
+                    out[i] = out[i].max(dst[i]);
+                }
             }
         }
+        for v in &mut out[..3] {
+            *v = v.clamp(0.0, 1.0);
+        }
+        out[3] = normal[3];
         out
     }
 }

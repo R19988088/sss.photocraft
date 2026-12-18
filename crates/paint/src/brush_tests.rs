@@ -1521,6 +1521,99 @@ fn render_ignores_brush_options_outside_the_reference_panel() {
     assert!(rendered.canvas_material.is_none());
 }
 
+#[test]
+fn a_regular_brush_keeps_its_paint_mode() {
+    // The options-bar Mode is a real painting control for an ordinary (non-aliased) brush:
+    // `bounded_for_render` must not pin it to Normal (the 0.23.5 swap regression).
+    let base = || BrushSettings { size: 12.0, hardness: 1.0, color: [0.3, 0.3, 0.3, 1.0], ..brush() };
+    for mode in [BlendMode::Lighten, BlendMode::Screen] {
+        let b = BrushSettings { mode, ..base() };
+        assert_eq!(b.bounded_for_render().mode, mode, "bounded_for_render reset {mode:?} to Normal");
+        let mut s = Surface::new(PixelFormat::RGBA32F);
+        s.fill_rect(Rect::new(0, 0, 32, 32), &[0.6, 0.6, 0.6, 1.0]);
+        render_stroke(&mut s, &b, &[StrokePoint::new(16.0, 16.0, 1.0)], None, false, 1.0);
+        let c = s.rgba(16, 16);
+        assert!(c[0] >= 0.6 - 1e-4 && c[1] >= 0.6 - 1e-4 && c[2] >= 0.6 - 1e-4, "{mode:?} painted darker than the backdrop: {c:?}");
+    }
+    // Normal still paints the dark brush colour.
+    let mut s = Surface::new(PixelFormat::RGBA32F);
+    s.fill_rect(Rect::new(0, 0, 32, 32), &[0.6, 0.6, 0.6, 1.0]);
+    render_stroke(&mut s, &base(), &[StrokePoint::new(16.0, 16.0, 1.0)], None, false, 1.0);
+    assert!(s.rgba(16, 16)[0] < 0.35);
+}
+
+#[test]
+fn a_mixing_brush_still_applies_the_paint_mode() {
+    // Mixing routes the stroke through the transport lane, and a lane's pixels are read out as the
+    // stroke result, so the options-bar Mode has to be applied on that read-out as well. Two-tone
+    // canvas: a full-strength smudge drags dark paint into the light half, and the Mode decides
+    // whether that may darken it.
+    for (mode, brighten) in [(BlendMode::Normal, false), (BlendMode::Lighten, true), (BlendMode::Screen, true), (BlendMode::Multiply, false)] {
+        let b = BrushSettings {
+            size: 12.0,
+            hardness: 0.5,
+            color: [0.1, 0.1, 0.1, 1.0],
+            mode,
+            mix_settings: crate::transport::BrushMixSettings { enabled: true, strength: 1.0, ..Default::default() },
+            ..brush()
+        };
+        let mut pre = Surface::new(PixelFormat::RGBA32F);
+        pre.fill_rect(Rect::new(0, 0, 16, 32), &[0.2, 0.2, 0.2, 1.0]);
+        pre.fill_rect(Rect::new(16, 0, 32, 32), &[0.8, 0.8, 0.8, 1.0]);
+        let mut s = pre.clone();
+        render_stroke(&mut s, &b, &line(4.0, 28.0, 16.0), None, false, 1.0);
+        let mut changed = 0;
+        for y in 0..32 {
+            for x in 0..32 {
+                let (a, p) = (s.rgba(x, y), pre.rgba(x, y));
+                if a == p {
+                    continue;
+                }
+                changed += 1;
+                for i in 0..3 {
+                    if brighten {
+                        assert!(a[i] >= p[i] - 1e-4, "{mode:?} with mixing darkened ({x},{y}): {a:?} vs {p:?}");
+                    } else {
+                        assert!(a[i] <= p[i] + 1e-4, "{mode:?} with mixing lightened ({x},{y}): {a:?} vs {p:?}");
+                    }
+                }
+            }
+        }
+        assert!(changed > 50, "{mode:?} with mixing painted almost nothing: {changed} px");
+    }
+}
+
+#[test]
+fn color_attributes_screen_keeps_a_new_layer_plain_and_never_darkens_an_opaque_backdrop() {
+    let attrs = |enabled| ColorAttributes { enabled, blend: AttributeMode::Screen, blend_strength: 0.5, color: AttributeMode::Off, color_strength: 0.0 };
+    let b = |enabled| BrushSettings { size: 20.0, hardness: 0.5, color: [0.3, 0.3, 0.3, 1.0], color_attributes: attrs(enabled), ..brush() };
+    // A new (transparent) layer: the attribute is a no-op, identical to plain Normal painting.
+    let mut attributed = Surface::new(PixelFormat::RGBA32F);
+    let mut plain = Surface::new(PixelFormat::RGBA32F);
+    render_stroke(&mut attributed, &b(true), &line(4.0, 28.0, 16.0), None, false, 1.0);
+    render_stroke(&mut plain, &b(false), &line(4.0, 28.0, 16.0), None, false, 1.0);
+    for y in 0..32 {
+        for x in 0..32 {
+            let (a, p) = (attributed.rgba(x, y), plain.rgba(x, y));
+            for i in 0..4 {
+                assert!((a[i] - p[i]).abs() < 1e-5, "({x},{y}) attribute {a:?} != normal {p:?}");
+            }
+        }
+    }
+    // An opaque existing backdrop: Screen at 50 % with a darker brush never darkens any channel.
+    let mut back = Surface::new(PixelFormat::RGBA32F);
+    back.fill_rect(Rect::new(0, 0, 32, 32), &[0.6, 0.6, 0.6, 1.0]);
+    render_stroke(&mut back, &b(true), &line(4.0, 28.0, 16.0), None, false, 1.0);
+    for y in 0..32 {
+        for x in 0..32 {
+            let c = back.rgba(x, y);
+            for i in 0..3 {
+                assert!(c[i] >= 0.6 - 1e-4, "({x},{y}) Screen darkened the backdrop: {c:?}");
+            }
+        }
+    }
+}
+
 /// The dab rectangle of a hostile centre (non-finite or beyond `i32`), from a direct caller of the
 /// public API, saturates instead of overflowing (#977).
 #[test]
