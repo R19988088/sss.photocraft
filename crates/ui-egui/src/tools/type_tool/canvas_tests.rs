@@ -249,7 +249,10 @@ mod panel_defaults {
         let mut legacy = saved;
         legacy.as_object_mut().unwrap().remove("type_style_defaults");
         let legacy: ToolOptions = serde_json::from_value(legacy).unwrap();
-        assert_eq!((legacy.type_font.as_str(), legacy.type_style.as_str(), legacy.type_size), ("Inter", "Regular", 32.0));
+        assert_eq!(
+            (legacy.type_font.as_str(), legacy.type_style.as_str(), legacy.type_size),
+            (crate::state::default_type_font().as_str(), "Regular", 32.0)
+        );
         assert!(legacy.type_style_defaults.is_empty());
         for tool in [Tool::Type, Tool::VerticalType, Tool::HorizontalTypeMask, Tool::VerticalTypeMask] {
             let mut reset = restored.clone();

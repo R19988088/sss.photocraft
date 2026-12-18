@@ -257,10 +257,6 @@ pub(crate) fn rail_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) 
     let customized = app.ui.docking.is_some();
     let p = app.ui.panels.clone();
     let (_, rb) = rail_widths(t.pro);
-    // The separator is on the canvas side, inside the rail's inset.
-    let r = ui.max_rect();
-    let x = if crate::direction::is_rtl() { r.right() } else { r.left() };
-    ui.painter().line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, t.separator));
     ui.spacing_mut().item_spacing.y = 4.0;
     use crate::dock::Group;
     let all: [(&str, &str, Group); 7] = [
@@ -280,9 +276,20 @@ pub(crate) fn rail_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) 
     for (icon, name, g) in entries {
         // Studio floats Properties outside the dock.
         let docked = t.pro || g != Group::Properties;
-        let on = if customized { crate::panel_docking::rail_on(app, g) } else { g.shown(&p) && !(docked && app.ui.dock.is_collapsed(g)) };
+        // The D template keeps every rail panel out of the right dock: its rail icon switches the
+        // panel's own floating card instead.
+        let d_panel = crate::panel_docking::d_rail_panel_for(app, g);
+        let on = if let Some(panel) = d_panel {
+            crate::panels::floats::panel_card_open(app, panel)
+        } else if customized {
+            crate::panel_docking::rail_on(app, g)
+        } else {
+            g.shown(&p) && !(docked && app.ui.dock.is_collapsed(g))
+        };
         if icons::rail_button(ui, icon, rb, on, name).clicked() {
-            if customized {
+            if let Some(panel) = d_panel {
+                crate::panels::floats::set_panel_card(app, panel, !on);
+            } else if customized {
                 crate::panel_docking::rail_click(app, g);
             } else {
                 crate::dock::rail_click(app, g, docked);

@@ -276,14 +276,18 @@ pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: Modifiers) -> bool 
             let Some(d) = app.ui.corner_radius.take() else { return true };
             // One history step for every layer changed.
             let key = format!("corner-radius-{}", app.ui.alloc_id());
+            // The Properties fields show whole radii; a drag commits whole radii as well, so the
+            // document never keeps a fractional radius hidden behind a rounded readout.
             for (t, now) in d.targets.iter().zip(&d.now) {
-                if *now == t.radii {
+                let max = t.max_radius().floor().max(0.0);
+                let radii: [f64; 4] = std::array::from_fn(|i| now[i].round().clamp(0.0, max));
+                if radii == t.radii {
                     continue;
                 }
                 let params = if t.is_rect() {
-                    serde_json::json!({"layer": t.layer, "radii": now, "coalesce": key})
+                    serde_json::json!({"layer": t.layer, "radii": radii, "coalesce": key})
                 } else {
-                    serde_json::json!({"layer": t.layer, "cornerRadius": now[0], "coalesce": key})
+                    serde_json::json!({"layer": t.layer, "cornerRadius": radii[0], "coalesce": key})
                 };
                 if let Err(e) = app.run("shape.edit", params) {
                     app.ui.status = e;

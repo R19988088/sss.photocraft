@@ -190,6 +190,7 @@ pub(crate) fn enabled_stroke_width(width: f32) -> f32 {
 
 /// One corner of the live rectangle, preserving the other three radii.
 /// The engine takes the full [top-left, top-right, bottom-right, bottom-left] array.
+#[cfg(test)]
 pub(super) fn corner_radii_patch(radii: [f64; 4], corner: usize, radius: f32) -> Value {
     let mut next = radii;
     if let Some(r) = next.get_mut(corner) {
@@ -279,28 +280,36 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
                 picks.push((true, change));
             }
             let mut w = sh.stroke.as_ref().map_or(0.0, |s| s.width);
-            if crate::widgets::value_field(ui, &mut w, 0.0..=288.0, "px", 60.0).accessible_name(tl!("Stroke:")).changed() && (sh.stroke.is_some() || w > 0.0) {
+            if crate::widgets::value_field_integer(ui, &mut w, 0.0..=288.0, "px", 60.0).accessible_name(tl!("Stroke:")).changed() && (sh.stroke.is_some() || w > 0.0) {
                 edit = Some(json!({"stroke": {"width": w}, "coalesce": coalesce("stroke-w")}));
             }
         });
         let style = sh.stroke.as_ref().map(crate::shape_stroke_ui::StrokeOptions::from).unwrap_or_default();
         let stroke_enabled = sh.stroke.as_ref().is_some_and(|stroke| stroke.width > 0.0);
-        if let Some(change) = crate::shape_stroke_ui::button(
-            ui,
-            &key("style"),
-            &style,
-            &mut app.ui.stroke_editor,
-            sh.path.subpaths.iter().all(|s| s.closed),
-            !matches!(sh.live, Some(photocraft_doc::LiveShape::Ellipse { .. })),
-            app.session.active().map(|st| (st.doc.id, id)),
-            stroke_enabled,
-        ) {
-            let mut stroke = change.options.params();
-            if !stroke_enabled {
-                stroke["width"] = json!(3.0);
+        // The stroke's alignment (inside, centered, outside the path) sits beside the line style
+        // dropdown, as in Photoshop's Appearance row.
+        ui.horizontal(|ui| {
+            let mut align = style.align;
+            if crate::shape_stroke_ui::align_button(ui, &mut align, stroke_enabled) {
+                edit = Some(json!({"stroke": {"align": format!("{align:?}").to_ascii_lowercase()}, "coalesce": coalesce("stroke-align")}));
             }
-            edit = Some(json!({"stroke": stroke, "coalesce": change.coalesce}));
-        }
+            if let Some(change) = crate::shape_stroke_ui::button(
+                ui,
+                &key("style"),
+                &style,
+                &mut app.ui.stroke_editor,
+                sh.path.subpaths.iter().all(|s| s.closed),
+                !matches!(sh.live, Some(photocraft_doc::LiveShape::Ellipse { .. })),
+                app.session.active().map(|st| (st.doc.id, id)),
+                stroke_enabled,
+            ) {
+                let mut stroke = change.options.params();
+                if !stroke_enabled {
+                    stroke["width"] = json!(3.0);
+                }
+                edit = Some(json!({"stroke": stroke, "coalesce": change.coalesce}));
+            }
+        });
         for (is_stroke, change) in picks {
             match change {
                 PaintChange::OpenPicker => {
@@ -313,47 +322,23 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
         }
     }
     if let Some(live) = &sh.live
+        // An ellipse has nothing of its own to set once width and height move to Transform only.
+        && !matches!(live, photocraft_doc::vector::LiveShape::Ellipse { .. })
         && crate::props_layout::section(ui, "liveShape", tl!("Shape"))
     {
         let num = |ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, unit: &str| -> bool {
             ui.label(egui::RichText::new(tl!(&label)).color(t.text_dim).size(12.0));
-            crate::widgets::value_field(ui, v, range, unit, 64.0).accessible_name(tl!(&label)).changed()
+            crate::widgets::value_field_integer(ui, v, range, unit, 64.0).accessible_name(tl!(&label)).changed()
         };
-        match live {
-            photocraft_doc::vector::LiveShape::Rect { rect, .. }
-            | photocraft_doc::vector::LiveShape::Ellipse { rect }
-            | photocraft_doc::vector::LiveShape::Polygon { rect, .. } => {
-                ui.horizontal(|ui| {
-                    let (mut w, mut h) = (rect[2] as f32, rect[3] as f32);
-                    let cw = num(ui, "W", &mut w, 1.0..=300000.0, "px");
-                    let ch = num(ui, "H", &mut h, 1.0..=300000.0, "px");
-                    if cw || ch {
-                        edit = Some(json!({"rect": [rect[0], rect[1], w.round(), h.round()], "coalesce": key("wh")}));
-                    }
-                });
-            }
-            photocraft_doc::vector::LiveShape::Line { .. } | photocraft_doc::vector::LiveShape::ArrowLine { .. } => {}
-        }
+        // Width and height are already in the Transform section above; the shape section only
+        // carries what is its own (corners, sides, arrow geometry).
         ui.vertical(|ui| match live {
             photocraft_doc::vector::LiveShape::Rect { radii, .. } => {
-                // Keep the uniform workflow available after independent corner edits too.
-                ui.horizontal(|ui| {
-                    let mut all = radii[0] as f32;
-                    if num(ui, tl!("Corner radius"), &mut all, 0.0..=100000.0, "px") {
-                        edit = Some(json!({"radii": all, "coalesce": key("radius-all")}));
-                    }
-                });
-                // Separate rows also fit the narrow Properties dock. The labels use the
-                // localized corner names, rather than untranslated abbreviations.
-                for (index, label) in [(0, tl!("Top Left")), (1, tl!("Top Right")), (3, tl!("Bottom Left")), (2, tl!("Bottom Right"))] {
-                    ui.horizontal(|ui| {
-                        let mut radius = radii[index] as f32;
-                        if num(ui, label, &mut radius, 0.0..=100000.0, "px") {
-                            let mut patch = corner_radii_patch(*radii, index, radius);
-                            patch["coalesce"] = json!(key(&format!("radius-{index}")));
-                            edit = Some(patch);
-                        }
-                    });
+                let link_key = key("corners-link");
+                if let Some((next, field)) = super::shape_corners::rect_corners(ui, &link_key, *radii, &coalesce) {
+                    let mut patch = json!({"radii": next});
+                    patch["coalesce"] = json!(field);
+                    edit = Some(patch);
                 }
             }
             photocraft_doc::vector::LiveShape::Polygon { sides, star_ratio, corner_radius, .. } => {

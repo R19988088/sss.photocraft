@@ -244,6 +244,26 @@ fn panel_card(app: &mut PhotocraftApp, ui: &mut egui::Ui, frame_rect: Rect, plac
     place[3] = size.y;
 }
 
+/// Whether `panel` is the card the rail is holding open.
+pub(crate) fn panel_card_open(app: &PhotocraftApp, panel: &str) -> bool {
+    app.ui.panels.panel_float.as_ref().is_some_and(|(_, id)| id == panel)
+}
+
+/// Open or put away `panel`'s card without touching the dock layout. The D template's Properties
+/// panel is never a tab of the dock column there, so the card opens and closes on its own.
+pub(crate) fn set_panel_card(app: &mut PhotocraftApp, panel: &str, open: bool) {
+    if open {
+        if !panel_card_open(app, panel) {
+            // Switching to another panel's card keeps the card's place: the new card takes over
+            // where the open one sits instead of jumping back to the middle of the window.
+            let place = app.ui.panels.panel_float.as_ref().map_or([0.0; 4], |(place, _)| *place);
+            app.ui.panels.panel_float = Some((place, panel.to_owned()));
+        }
+    } else if panel_card_open(app, panel) {
+        app.ui.panels.panel_float = None;
+    }
+}
+
 /// Bring a panel out of the dock column as a card of its own in this window. A second call puts
 /// the card away again (the panel stays hidden, as the rail showed it — it does not jump back into
 /// the dock column). One panel, one place.

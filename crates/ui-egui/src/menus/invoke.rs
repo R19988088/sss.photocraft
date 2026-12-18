@@ -864,10 +864,20 @@ fn toggle_panel(app: &mut PhotocraftApp, id: &str) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
+/// The D template's rail cards belong to D alone: leaving D puts those panels back in their
+/// normal places, so a card the D rail opened does not stay floating over the new layout.
+fn release_d_rail_card(app: &mut PhotocraftApp, was_d: bool) {
+    if was_d && app.ui.workspace != crate::workspace_ui::DEFAULT && app.ui.panels.panel_float.as_ref().is_some_and(|(_, id)| crate::panel_docking::is_d_rail_panel(id)) {
+        app.ui.panels.panel_float = None;
+    }
+}
+
 /// Workspace presets (Window → Workspace): which panels are visible.
 pub fn apply_workspace(app: &mut PhotocraftApp) {
+    let was_d = app.ui.workspace == crate::workspace_ui::DEFAULT;
     // Saved workspaces (Window › Workspace › New Workspace…) restore their own layout.
     if crate::workspace_ui::apply_custom(app) {
+        release_d_rail_card(app, was_d);
         return;
     }
     // Presets use the default group order, heights and tabs (Reset brings everything back).
@@ -914,6 +924,7 @@ pub fn apply_workspace(app: &mut PhotocraftApp) {
     if !app.ui.timeline.open {
         app.ui.timeline.playing = false;
     }
+    release_d_rail_card(app, was_d);
 }
 
 /// Pointer-dependent shell command; pixel picking and selection remain engine commands.

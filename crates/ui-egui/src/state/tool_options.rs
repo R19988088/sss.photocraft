@@ -459,6 +459,12 @@ impl SampleAllLayers {
     }
 }
 
+/// Default family for new type: Windows's Chinese default is Microsoft YaHei (its localized
+/// label is 微软雅黑); the bundled Inter remains the default elsewhere.
+pub fn default_type_font() -> String {
+    if cfg!(target_os = "windows") { "Microsoft YaHei".into() } else { "Inter".into() }
+}
+
 impl Default for ToolOptions {
     fn default() -> Self {
         Self {
@@ -484,7 +490,7 @@ impl Default for ToolOptions {
             lasso_fill_blend_mode: photocraft_color::BlendMode::Normal,
             lasso_fill_clear: false,
             lasso_fill_color_jitter: 0.0,
-            type_font: "Inter".into(),
+            type_font: default_type_font(),
             type_style: "Regular".into(),
             type_size: 50.0,
             type_aa: "sharp".into(),

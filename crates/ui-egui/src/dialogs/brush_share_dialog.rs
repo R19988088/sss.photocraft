@@ -10,6 +10,64 @@ use crate::{PhotocraftApp, state::DialogKind, theme::Tokens, widgets};
 
 const MARK: &str = "__brushPack";
 const LIST_H: f32 = 260.0;
+/// Width of the group picker in Share Brushes' title band.
+const TITLE_SELECTOR_W: f32 = 174.0;
+
+/// Every brush group the Share dialog can export, in Brushes-panel order with each preset's name.
+fn export_groups(app: &PhotocraftApp) -> Vec<(String, Vec<String>)> {
+    let presets = &app.session.tools.presets;
+    crate::brush_panel::grouped_presets(presets)
+        .into_iter()
+        .map(|(label, indices)| (label, indices.into_iter().map(|i| presets[i].name.clone()).collect()))
+        .collect()
+}
+
+/// "<group> · <n> presets", using the shared plural for the count half.
+fn group_count_label(label: &str, n: usize) -> String {
+    let count = crate::i18n::fmt(
+        &crate::i18n::trn(crate::i18n::current(), n as u64, "{n} preset", "{n} presets"),
+        &[("n", &n.to_string())],
+    );
+    format!("{label} · {count}")
+}
+
+/// Where Share Brushes' group picker sits in the dialog title band: at the right, left of the
+/// close box.
+pub fn title_selector_rect(fields: &Map<String, Value>, max_right: f32, close_rect: Option<egui::Rect>, centre_y: f32) -> Option<egui::Rect> {
+    if !owns(fields) || mode(fields) != "export" {
+        return None;
+    }
+    let right = close_rect.map_or(max_right, |close| close.left() - 8.0);
+    Some(egui::Rect::from_min_size(egui::pos2(right - TITLE_SELECTOR_W, centre_y - 12.0), egui::vec2(TITLE_SELECTOR_W, 24.0)))
+}
+
+/// The Share dialog's title-band group picker: a dropdown showing "<group> · <n> presets" that
+/// switches the checklist and the exported pack to any brush group in the library.
+pub fn title_selector(app: &PhotocraftApp, ui: &mut egui::Ui, rect: egui::Rect, fields: &mut Map<String, Value>) {
+    let groups = export_groups(app);
+    let current = fields.get("groupLabel").and_then(Value::as_str).unwrap_or_default().to_string();
+    let n = strings(fields, "names").len();
+    let label = group_count_label(&current, n);
+    let mut chosen: Option<(String, Vec<String>)> = None;
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    let parent_layer = child.layer_id();
+    let combo = crate::widgets::combo_list(&mut child, "brush-share-group", label, TITLE_SELECTOR_W, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        crate::press_menu::above_parent_ui(parent_layer, ui);
+        for (group, names) in &groups {
+            let row = group_count_label(group, names.len());
+            if ui.selectable_label(*group == current, row).clicked() {
+                chosen = Some((group.clone(), names.clone()));
+            }
+        }
+    });
+    let _ = combo.response.accessible_name(tl!("Brush group"));
+    if let Some((group, names)) = chosen {
+        let count = names.len();
+        fields.insert("groupLabel".into(), json!(group));
+        fields.insert("names".into(), json!(names));
+        fields.insert("checked".into(), json!(vec![true; count]));
+    }
+}
 
 pub fn owns(fields: &Map<String, Value>) -> bool {
     fields.contains_key(MARK)
@@ -141,21 +199,21 @@ pub fn body(_app: &PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Value>,
     let mut checked = checks(f, names.len());
     let mode = mode(f).to_string();
     let n = names.len();
+    // Share shows the group in the title band's picker instead of a second header line.
     let header = match mode.as_str() {
-        "export" => {
-            let label = f.get("groupLabel").and_then(Value::as_str).unwrap_or_default().to_string();
-            crate::i18n::fmt(tl!("Group: {group} · {n} presets"), &[("group", &label), ("n", &n.to_string())])
-        }
-        "image" => tl!("Image tip as a new brush preset").to_string(),
+        "export" => None,
+        "image" => Some(tl!("Image tip as a new brush preset").to_string()),
         _ => {
             let format = f.get("format").and_then(Value::as_str).unwrap_or_default().to_string();
             let group = f.get("group").and_then(Value::as_str).unwrap_or_default().to_string();
             let line = crate::i18n::fmt(tl!("Format: {format} · {n} presets"), &[("format", &format), ("n", &n.to_string())]);
-            if group.is_empty() { line } else { format!("{line}  ·  {}", crate::i18n::fmt(tl!("Group: {group}"), &[("group", &group)])) }
+            if group.is_empty() { Some(line) } else { Some(format!("{line}  ·  {}", crate::i18n::fmt(tl!("Group: {group}"), &[("group", &group)]))) }
         }
     };
-    ui.label(egui::RichText::new(header).color(t.text_dim).size(12.0));
-    ui.add_space(6.0);
+    if let Some(header) = header {
+        ui.label(egui::RichText::new(header).color(t.text_dim).size(12.0));
+        ui.add_space(6.0);
+    }
     egui::ScrollArea::vertical().max_height(LIST_H).auto_shrink([false, true]).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 5.0;

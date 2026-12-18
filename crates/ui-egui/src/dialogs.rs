@@ -705,14 +705,23 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 let right = close_rect.map_or(ui.max_rect().right(), |r| r.left() - 8.0);
                 egui::Rect::from_min_size(egui::pos2(right - width, t.center().y - 12.0), egui::vec2(width, 24.0))
             });
-            let bar_right = category_rect
-                .map(|r| r.left() - 4.0)
-                .unwrap_or_else(|| close_rect.map_or(ui.max_rect().right() + 7.0, |r| r.left()));
+            // Share Brushes' group picker sits in the same title-band corner, left of the close box.
+            let selector_rect = crate::brush_share_dialog::title_selector_rect(&fields, ui.max_rect().right(), close_rect, t.center().y);
+            let bar_right = if let Some(r) = category_rect {
+                r.left() - 4.0
+            } else if let Some(r) = selector_rect {
+                r.left() - 4.0
+            } else {
+                close_rect.map_or(ui.max_rect().right() + 7.0, |r| r.left())
+            };
             let bar = egui::Rect::from_min_max(t.min - egui::vec2(7.0, 7.0), egui::pos2(bar_right, t.bottom() + 4.0));
             drag = ui.interact(bar, id.with("title"), egui::Sense::drag()).drag_delta();
             if let Some(r) = category_rect {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
                 crate::new_doc_ui::category_menu(&mut child, &mut fields);
+            }
+            if let Some(r) = selector_rect {
+                crate::brush_share_dialog::title_selector(app, ui, r, &mut fields);
             }
             if let Some(r) = close_rect {
                 close_clicked = close_box(ui, r);

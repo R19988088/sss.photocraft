@@ -977,7 +977,7 @@ fn font_menu_rows_search_both_names_and_sort_by_label() {
     let english = rows(None, "");
     assert!(english.iter().all(|(f, l)| f == l));
     let local = rows(Some(&labels), "");
-    assert_eq!(local.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>(), ["Arial", "微软雅黑", "ＭＳ ゴシック"]);
+    assert_eq!(local.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>(), ["微软雅黑", "Arial", "ＭＳ ゴシック"]);
     assert_eq!(rows(Some(&labels), "yahei"), [("Microsoft YaHei".to_string(), "微软雅黑".to_string())]);
     assert_eq!(rows(Some(&labels), "雅黑"), [("Microsoft YaHei".to_string(), "微软雅黑".to_string())]);
     assert!(rows(Some(&labels), "nothing").is_empty());

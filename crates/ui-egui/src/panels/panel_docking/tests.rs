@@ -135,6 +135,80 @@ fn second_rail_click_puts_the_panel_card_away_without_docking_it() {
 }
 
 #[test]
+fn template_d_holds_properties_in_the_rails_own_card() {
+    let mut app = app();
+    app.ui.workspace = crate::menus::workspace_ui::DEFAULT.into();
+    crate::menus::apply_workspace(&mut app);
+    let workspace = workspace_of(&app).expect("template D has a docking layout");
+    let returns = app.ui.docking_returns.clone();
+    commit(&mut app, workspace, returns);
+    assert!(!lay(&app).contains(&"properties".to_string()), "Properties is not a tab of the Color card in template D");
+    assert_ne!(app.ui.dock_tabs.color, 2, "the Color card selects Color, not Properties");
+    assert!(!rail_on(&app, Group::Properties), "the Properties card starts closed");
+    rail_click(&mut app, Group::Properties);
+    assert!(app.ui.panels.panel_float.as_ref().is_some_and(|(_, id)| id == "properties"), "the rail icon opens the Properties card");
+    assert!(rail_on(&app, Group::Properties), "the rail icon reads the card's state");
+    assert!(!lay(&app).contains(&"properties".to_string()), "opening the card leaves the dock layout alone");
+    rail_click(&mut app, Group::Properties);
+    assert!(app.ui.panels.panel_float.is_none(), "a second click puts the card away");
+    assert!(!lay(&app).contains(&"properties".to_string()));
+}
+
+#[test]
+fn template_d_every_rail_icon_floats_a_card_and_never_joins_the_right_dock() {
+    let mut app = app();
+    app.ui.workspace = crate::menus::workspace_ui::DEFAULT.into();
+    crate::menus::apply_workspace(&mut app);
+    // A saved layout where the old rail click had merged History into the right dock.
+    app.ui.workspace = "Essentials".into();
+    app.ui.panels.history = true;
+    let workspace = workspace_of(&app).expect("a customized workspace");
+    assert!(workspace.layout.contains(&"history".to_string()));
+    app.ui.workspace = crate::menus::workspace_ui::DEFAULT.into();
+    app.ui.docking = Some(workspace);
+    app.ui.panels.history = true;
+    strip_d_rail_panels(&mut app);
+    assert!(!lay(&app).contains(&"history".to_string()), "History leaves the right dock");
+    assert!(!app.ui.panels.history, "the legacy History flag stays off");
+    for (group, panel) in [
+        (Group::Properties, "properties"),
+        (Group::Navigator, "navigator"),
+        (Group::History, "history"),
+        (Group::Character, "character"),
+    ] {
+        assert!(!group_docked(&app, group), "{panel}: its rail icon stays on the rail");
+        rail_click(&mut app, group);
+        assert!(app.ui.panels.panel_float.as_ref().is_some_and(|(_, id)| id == panel), "{panel}: first click opens its floating card");
+        assert!(rail_on(&app, group), "{panel}: the rail icon reads the card's state");
+        assert!(!lay(&app).contains(&panel.to_string()), "{panel}: the card stays out of the right dock");
+        rail_click(&mut app, group);
+        assert!(app.ui.panels.panel_float.is_none(), "{panel}: a second click puts the card away");
+    }
+}
+
+#[test]
+fn a_saved_layout_with_properties_merged_into_color_loses_it_in_template_d() {
+    let mut app = app();
+    // A layout saved while Properties was still a Color-card tab (the pre-fix template D state).
+    app.ui.workspace = "Essentials".into();
+    let workspace = workspace_of(&app).expect("a customized workspace");
+    assert!(workspace.layout.contains(&"properties".to_string()));
+    app.ui.workspace = crate::menus::workspace_ui::DEFAULT.into();
+    app.ui.docking = Some(workspace);
+    app.ui.dock_tabs.color = 2;
+    strip_d_rail_panels(&mut app);
+    assert!(!lay(&app).contains(&"properties".to_string()), "Properties leaves the Color card");
+    assert_ne!(app.ui.dock_tabs.color, 2, "the card falls back to a tab it still has");
+    assert!(!hidden(&app, "properties"), "no return place keeps it hidden");
+    assert!(!app.ui.docking_returns.contains_key("properties"));
+    // Other templates keep Properties in the Color card.
+    app.ui.workspace = "Essentials".into();
+    crate::menus::apply_workspace(&mut app);
+    let workspace = workspace_of(&app).expect("a workspace");
+    assert!(workspace.layout.contains(&"properties".to_string()));
+}
+
+#[test]
 fn floating_panel_rail_toggle_closes_the_float_window() {
     let mut app = app();
     app.run("window.panel.float", json!({"panel":"properties","x":50,"y":70,"width":330,"height":410})).unwrap();

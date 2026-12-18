@@ -74,7 +74,7 @@ pub(crate) fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool
         fill_color = swatch(ui, &lib, fill.as_ref(), fg, tl!("Fill color"), &mut gradients);
         lbl(ui, tl!("Stroke:"));
         stroke_color = swatch(ui, &lib, stroke.as_ref().map(|s| &s.paint), bg, tl!("Stroke color"), &mut gradients);
-        if crate::widgets::value_field(ui, &mut width, 0.0..=288.0, "px", 58.0).accessible_name(tl!("Stroke:")).changed() {
+        if crate::widgets::value_field_integer(ui, &mut width, 0.0..=288.0, "px", 58.0).accessible_name(tl!("Stroke:")).changed() {
             o.stroke_width = width;
             // A 0 px "change" (an arrow step clamped at the minimum) must not add a stroke.
             if stroke.is_some() || width > 0.0 {
@@ -109,7 +109,7 @@ pub(crate) fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool
                 Some(photocraft_doc::LiveShape::Rect { radii, .. }) => radii[0] as f32,
                 _ => o.corner_radius,
             };
-            if crate::widgets::value_field(ui, &mut r, 0.0..=10000.0, "px", 62.0).changed() {
+            if crate::widgets::value_field_integer(ui, &mut r, 0.0..=10000.0, "px", 62.0).changed() {
                 o.corner_radius = r;
                 let rf = r as f64;
                 edit = Some(json!({"radii": [rf, rf, rf, rf], "coalesce": key("radius")}));
@@ -119,14 +119,14 @@ pub(crate) fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool
             crate::widgets::vline(ui, 22.0);
             lbl(ui, tl!("Sides:"));
             let mut s = o.polygon_sides as f32;
-            if crate::widgets::value_field(ui, &mut s, 3.0..=100.0, "", 48.0).changed() {
+            if crate::widgets::value_field_integer(ui, &mut s, 3.0..=100.0, "", 48.0).changed() {
                 o.polygon_sides = s.round().clamp(3.0, 100.0) as u32;
             }
         }
         Tool::Line => {
             crate::widgets::vline(ui, 22.0);
             lbl(ui, tl!("Weight:"));
-            crate::widgets::value_field(ui, &mut o.line_weight, 1.0..=1000.0, "px", 58.0);
+            crate::widgets::value_field_integer(ui, &mut o.line_weight, 1.0..=1000.0, "px", 58.0);
         }
         Tool::CustomShape => {
             crate::widgets::vline(ui, 22.0);
@@ -137,7 +137,7 @@ pub(crate) fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool
                 crate::widgets::vline(ui, 22.0);
                 lbl(ui, tl!("Radius:"));
                 let mut r = radii[0] as f32;
-                if crate::widgets::value_field(ui, &mut r, 0.0..=10000.0, "px", 62.0).changed() {
+                if crate::widgets::value_field_integer(ui, &mut r, 0.0..=10000.0, "px", 62.0).changed() {
                     o.corner_radius = r;
                     let rf = r as f64;
                     edit = Some(json!({"radii": [rf, rf, rf, rf], "coalesce": key("radius")}));

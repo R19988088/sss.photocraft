@@ -24,6 +24,7 @@ mod overlay;
 mod path_ops;
 mod paths_panel;
 mod pen;
+mod shape_corners;
 mod shapes;
 
 pub(crate) use curvature::curvature_anchor_at;

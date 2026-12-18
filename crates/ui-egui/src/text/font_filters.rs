@@ -152,9 +152,20 @@ pub(crate) fn clear_all(ui: &mut egui::Ui, filters: &mut FontFilters) -> bool {
 /// The preview banner's height.
 pub(crate) const PREVIEW_HEIGHT: f32 = 64.0;
 
+/// Id of the inline editable sample field in the preview banner, so the font name field's key
+/// handling stands aside while the user types there.
+pub(crate) fn preview_edit_id() -> egui::Id {
+    egui::Id::unique("font-menu-preview-edit")
+}
+
+fn preview_edit_buffer_id() -> egui::Id {
+    preview_edit_id().with("buffer")
+}
+
 /// The preview at the top of the font menu: `family` (the font under the pointer, else the
 /// current one) named and set large, `width` wide. It sets `text`, the user's own type, when
-/// there is some, else a sample.
+/// there is some, else a sample; clicking the sample area at the right lets the user type their
+/// own preview text. Enter commits it once, updating the font rows below; Escape cancels.
 pub(crate) fn preview_banner(ui: &mut egui::Ui, family: &str, label: &str, text: Option<&str>, width: f32) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, PREVIEW_HEIGHT), egui::Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{} {label}", tl!("Font preview:"))));
@@ -164,13 +175,60 @@ pub(crate) fn preview_banner(ui: &mut egui::Ui, family: &str, label: &str, text:
     let t = crate::theme::Tokens::get(ui.ctx());
     ui.painter().rect_filled(rect, t.radius_sm, t.canvas);
     ui.painter().text(rect.left_top() + egui::vec2(10.0, 8.0), egui::Align2::LEFT_TOP, label, egui::FontId::proportional(11.0), t.text_dim);
-    if let Some(text) = text {
-        let line = egui::Rect::from_min_max(rect.left_top() + egui::vec2(10.0, 20.0), rect.right_bottom() - egui::vec2(10.0, 2.0));
-        crate::font_preview::paint_text(ui, family, text, line, 30.0);
+    let sample_rect = egui::Rect::from_min_max(
+        egui::pos2((rect.left() + width * 0.45).max(rect.left() + 90.0), rect.top() + 4.0),
+        rect.right_bottom() - egui::vec2(6.0, 4.0),
+    );
+    let edit_id = preview_edit_id();
+    if ui.memory(|m| m.has_focus(edit_id)) {
+        let mut buffer: String = ui.data(|d| d.get_temp(preview_edit_buffer_id())).unwrap_or_default();
+        // Enter belongs to a composing IME until it commits the composition.
+        let ime_event = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+        let enter = !ime_event && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let escape = !ime_event && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if enter || escape {
+            if enter {
+                crate::font_preview::set_custom_sample(ui.ctx(), &buffer);
+            }
+            ui.memory_mut(|m| m.surrender_focus(edit_id));
+            ui.data_mut(|d| d.remove::<String>(preview_edit_buffer_id()));
+            ui.ctx().request_repaint();
+            return;
+        }
+        let hint = text.map(str::to_string).unwrap_or_else(|| crate::font_preview::sample_for_family(family).to_string());
+        // Match the painted preview exactly: same right edge, vertical centre and point size, so
+        // the text does not jump when editing starts or ends.
+        let edit = ui.put(
+            sample_rect,
+            egui::TextEdit::singleline(&mut buffer)
+                .id(edit_id)
+                .frame(egui::Frame::NONE)
+                .margin(egui::Margin::ZERO)
+                .font(egui::FontId::proportional(30.0))
+                .align(egui::Align2::RIGHT_CENTER)
+                .desired_width(sample_rect.width())
+                .hint_text(egui::RichText::new(hint).color(t.text_dim)),
+        );
+        if edit.changed() {
+            ui.data_mut(|d| d.insert_temp(preview_edit_buffer_id(), buffer));
+        }
         return;
     }
-    let Some((size, _)) = crate::font_preview::sample(photocraft_engine::prefs::FontPreview::Huge) else { return };
-    crate::font_preview::paint(ui, family, rect.translate(egui::vec2(0.0, 6.0)), size);
+    if let Some(custom) = crate::font_preview::custom_sample(ui.ctx()) {
+        crate::font_preview::paint_text_right(ui, family, custom.as_ref(), sample_rect, 30.0);
+    } else if let Some(text) = text {
+        let line = egui::Rect::from_min_max(rect.left_top() + egui::vec2(10.0, 20.0), rect.right_bottom() - egui::vec2(10.0, 2.0));
+        crate::font_preview::paint_text(ui, family, text, line, 30.0);
+    } else if let Some((size, _)) = crate::font_preview::sample(photocraft_engine::prefs::FontPreview::Huge) {
+        crate::font_preview::paint(ui, family, rect.translate(egui::vec2(0.0, 6.0)), size);
+    }
+    let hit = ui.interact(sample_rect, edit_id.with("hit"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::Text);
+    if hit.clicked() {
+        let current = crate::font_preview::custom_sample(ui.ctx()).map(|s| s.to_string()).unwrap_or_default();
+        ui.data_mut(|d| d.insert_temp(preview_edit_buffer_id(), current));
+        ui.memory_mut(|m| m.request_focus(edit_id));
+        ui.ctx().request_repaint();
+    }
 }
 
 /// The class list beside the fonts. Returns true when the class changed.

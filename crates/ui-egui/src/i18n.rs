@@ -449,6 +449,55 @@ pub fn current() -> Lang {
     CURRENT.get()
 }
 
+/// The sample phrase the font picker's preview rows and banner render beside each family, in
+/// the current UI language. The Chinese sample is the app's own "多画速写"; the other languages
+/// use a short natural translation.
+pub fn font_sample() -> &'static str {
+    font_sample_for(current().code())
+}
+
+/// [`font_sample`] for a language code (`zh-hans`, `ja`, …); English is the fallback.
+pub fn font_sample_for(code: &str) -> &'static str {
+    match code {
+        "en" => "Sketch more",
+        "ja" => "もっと描く",
+        "zh-hans" => "多画速写",
+        "zh-hant" => "多畫速寫",
+        "es" => "Dibuja más",
+        "ru" => "Рисуй больше",
+        "uk" => "Малюй більше",
+        "sr" => "Više skica",
+        "bs" => "Više skica",
+        "cs" => "Více skic",
+        "fr" => "Plus de croquis",
+        "id" => "Banyak sketsa",
+        "ko" => "더 그리기",
+        "pl" => "Więcej szkiców",
+        "de" => "Mehr Skizzen",
+        "pt-br" => "Mais esboços",
+        "el" => "Κάνε σκίτσα",
+        "nl" => "Meer schetsen",
+        "it" => "Più schizzi",
+        "hu" => "Több vázlat",
+        "tr" => "Daha çok çiz",
+        "az" => "Daha çox eskiz",
+        "vi" => "Vẽ nhiều hơn",
+        "th" => "วาดสเก็ตช์",
+        "hi" => "और स्केच",
+        "ar" => "ارسم المزيد",
+        "sv" => "Skissa mer",
+        "fi" => "Piirrä lisää",
+        "da" => "Tegn mere",
+        "nb" => "Tegn mer",
+        "he" => "צייר עוד",
+        "ur" => "مزید اسکیچ",
+        "ro" => "Mai multe schițe",
+        "ta" => "மேலும் வரை",
+        "ka" => "მეტი ესკიზი",
+        _ => "Sketch more",
+    }
+}
+
 /// Temporarily draw in another language, restoring the previous one even on unwinding.
 /// Preferences previews use this without changing the saved setting or other dialogs.
 pub fn with_language<R>(lang: Lang, draw: impl FnOnce() -> R) -> R {

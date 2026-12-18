@@ -244,7 +244,7 @@ fn a_triangle_radius_is_capped_and_a_click_on_a_sharp_corner_changes_nothing() {
     assert_eq!((corner_radius_of(&app, id), steps(&app)), (0.0, n), "a click commits nothing");
     // Dragged far in: the radius stops where the arcs meet halfway along the edges.
     drag(&mut app, w, [w[0] + step[0] * 1000.0, w[1] + step[1] * 1000.0], Modifiers::NONE);
-    let max = super::targets(&app)[0].max_radius();
+    let max = super::targets(&app)[0].max_radius().floor();
     assert!(max > 0.0 && (corner_radius_of(&app, id) - max).abs() < 1e-9, "{} vs {max}", corner_radius_of(&app, id));
 }
 

@@ -428,6 +428,66 @@ pub(crate) fn load(saved: &Value) -> Option<(Workspace, Returns)> {
     valid_workspace(&workspace).then_some((workspace, returns))
 }
 
+/// Take one panel out of `layout` without recording a return place for it; false when the result
+/// is not a valid layout (the layout is left untouched then).
+fn strip_layout_panel(layout: &mut Layout<String>, panel: &str) -> bool {
+    let mut probe = Workspace::new(layout.clone());
+    probe.locked = false;
+    if probe.apply(Action::Close { panel: panel.to_owned() }, permissions).is_err() || !valid(&probe.layout) {
+        return false;
+    }
+    *layout = probe.layout;
+    true
+}
+
+/// Panels the D template opens as the rail's own floating cards: never tabs of the right dock.
+/// `properties` is the Properties card; `adjustments` is the old Adjustments group the sliders
+/// icon used to open; the rest are the Navigator, History and Character groups.
+pub(crate) const D_RAIL_PANELS: &[&str] =
+    &["properties", "adjustments", "navigator", "histogram", "info", "history", "actions", "layerComps", "character", "paragraph"];
+
+/// Whether `id` belongs to a panel the D template keeps out of the right dock.
+pub(crate) fn is_d_rail_panel(id: &str) -> bool {
+    D_RAIL_PANELS.contains(&id)
+}
+
+/// The D template never shows the rail's panels as tabs of the right dock. A layout saved while
+/// they still were (or a legacy dock flag such as History) loses them here, together with their
+/// hidden return places, so the right dock keeps only its fixed Color, Layers and Brushes cards
+/// and every rail icon opens the panel as a floating card of its own.
+pub(crate) fn strip_d_rail_panels(app: &mut PhotocraftApp) {
+    if !d_properties_card(app) {
+        return;
+    }
+    // The legacy dock flags read these; in template D they stay off (the rail opens cards).
+    app.ui.panels.properties = false;
+    app.ui.panels.navigator = false;
+    app.ui.panels.history = false;
+    app.ui.panels.character = false;
+    let mut changed = false;
+    if let Some(workspace) = app.ui.docking.as_mut() {
+        for panel in D_RAIL_PANELS {
+            let id = panel.to_string();
+            if workspace.layout.contains(&id) && strip_layout_panel(&mut workspace.layout, panel) {
+                changed = true;
+            }
+            if workspace.saved.as_ref().is_some_and(|saved| saved.contains(&id))
+                && let Some(mut saved) = workspace.saved.take()
+            {
+                strip_layout_panel(&mut saved, panel);
+                workspace.saved = Some(saved);
+            }
+            let hidden = workspace.hidden.len();
+            workspace.hidden.retain(|(hid, _)| hid != panel);
+            changed |= workspace.hidden.len() != hidden;
+            app.ui.docking_returns.remove(*panel);
+        }
+    }
+    if changed {
+        sync_visibility(app);
+    }
+}
+
 /// The saved `docking` workspace is from a newer version than craft-ui reads.
 pub(crate) fn newer(saved: &Value) -> bool {
     saved.get("docking").and_then(|docking| docking.get("version")).and_then(Value::as_u64).is_some_and(|version| version > u64::from(Workspace::VERSION))
@@ -435,6 +495,39 @@ pub(crate) fn newer(saved: &Value) -> bool {
 
 fn legacy(app: &PhotocraftApp) -> Layout<String> {
     legacy_layout(app, false)
+}
+
+/// Whether the D template keeps the rail's panels out of the right dock: every rail icon opens
+/// its panel as a floating card of its own, never as a tab merged into another card.
+pub(crate) fn d_properties_card(app: &PhotocraftApp) -> bool {
+    app.ui.workspace == crate::menus::workspace_ui::DEFAULT
+}
+
+/// The panel id a rail icon switches in the D template, or `None` for the dock's fixed cards.
+/// The sliders icon belongs to Properties (Adjustments is no longer offered there); the Navigator,
+/// History and Character icons open the tab currently selected in their group.
+pub(crate) fn d_rail_panel_for(app: &PhotocraftApp, group: Group) -> Option<&'static str> {
+    if !d_properties_card(app) {
+        return None;
+    }
+    Some(match group {
+        Group::Properties => "properties",
+        Group::Navigator => match app.ui.dock_tabs.navigator {
+            1 => "histogram",
+            2 => "info",
+            _ => "navigator",
+        },
+        Group::History => match app.ui.dock_tabs.history {
+            1 => "actions",
+            2 => "layerComps",
+            _ => "history",
+        },
+        Group::Character => match app.ui.dock_tabs.character {
+            1 => "paragraph",
+            _ => "character",
+        },
+        _ => return None,
+    })
 }
 
 /// The native dock's arrangement as a craft-ui layout: the canvas beside one dock column of the
@@ -445,10 +538,16 @@ fn legacy_layout(app: &PhotocraftApp, all: bool) -> Layout<String> {
     let pro = app.ui.theme.is_pro();
     let mut groups = Vec::new();
     let mut floating = Vec::new();
+    let d_properties = d_properties_card(app);
     for group in app.ui.dock.order().into_iter().filter(|g| all || g.shown(&app.ui.panels)) {
         let labels = group.tabs(pro);
         let visible = if all { group.tabs(pro).iter().copied().enumerate().collect() } else { app.ui.dock.visible_tabs(group, pro) };
-        let panels: Vec<String> = visible.iter().filter_map(|(_, label)| normalize(label).map(str::to_owned)).collect();
+        let panels: Vec<String> = visible
+            .iter()
+            .filter_map(|(_, label)| normalize(label).map(str::to_owned))
+            // The D template's rail panels are floating cards, not tabs of a right-dock card.
+            .filter(|id| !(d_properties && is_d_rail_panel(id)))
+            .collect();
         if panels.is_empty() {
             continue;
         }
@@ -533,6 +632,10 @@ fn first_root(layout: &Layout<String>, except: &str) -> Option<String> {
 /// Show `panel` if it is not in the layout: a closed panel at its recorded place, one never laid
 /// out where the native dock puts it ([`default_place`]).
 fn ensure(app: &PhotocraftApp, workspace: &mut Workspace, panel: &str) -> Result<(), String> {
+    // The D template's rail panels live in the rail's floating cards; never add them to the dock.
+    if d_properties_card(app) && is_d_rail_panel(panel) {
+        return Ok(());
+    }
     if workspace.layout.contains(&panel.to_owned()) {
         return Ok(());
     }
@@ -640,6 +743,20 @@ pub(crate) fn command(app: &mut PhotocraftApp, id: &str, params: &Value) -> Opti
         return Some(group_command(app, params));
     }
     if let Some(panel) = id.strip_prefix("window.panel.").or_else(|| id.strip_prefix("window.toggle.")).and_then(normalize) {
+        // In the D template the rail's panels are floating cards of their own: these commands
+        // toggle the card without ever adding a tab to the right dock (also before customization).
+        if d_properties_card(app) && is_d_rail_panel(&panel) {
+            let showing = crate::panels::floats::panel_card_open(app, &panel);
+            let show = match params.get("show").or_else(|| params.get("on")) {
+                None => !showing,
+                Some(value) => match value.as_bool() {
+                    Some(show) => show,
+                    None => return Some(Err("show must be a boolean".into())),
+                },
+            };
+            crate::panels::floats::set_panel_card(app, &panel, show);
+            return Some(Ok(json!({"panel": panel, "visible": show})));
+        }
         if app.ui.docking.is_none() && panel != "brushes" {
             return None;
         }
@@ -666,8 +783,11 @@ pub(crate) fn command(app: &mut PhotocraftApp, id: &str, params: &Value) -> Opti
 }
 
 pub(crate) fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
-    let workspace = app.ui.docking.as_ref()?;
     let panel = id.strip_prefix("window.panel.").or_else(|| id.strip_prefix("window.toggle.")).and_then(normalize)?;
+    if d_properties_card(app) && is_d_rail_panel(&panel) {
+        return Some(crate::panels::floats::panel_card_open(app, &panel));
+    }
+    let workspace = app.ui.docking.as_ref()?;
     Some(workspace.layout.contains(&panel.to_string()))
 }
 
@@ -711,6 +831,19 @@ fn run(app: &mut PhotocraftApp, command: DockCommand<String>) -> Result<Value, S
             workspace.locked = on;
         }
         return Ok(json!({"locked": on}));
+    }
+    // In the D template the rail's panels are floating cards: any dock command about them opens,
+    // closes or keeps that card instead of adding the panel to the right dock column.
+    if d_properties_card(app)
+        && let Some(panel) = command_panel(&command).filter(|panel| is_d_rail_panel(panel)).cloned()
+    {
+        if reveals(&command) {
+            crate::panels::floats::set_panel_card(app, &panel, true);
+        } else if closes(&command) && crate::panels::floats::panel_card_open(app, &panel) {
+            crate::panels::floats::set_panel_card(app, &panel, false);
+        }
+        let layout = app.ui.docking.as_ref().map(|workspace| &workspace.layout);
+        return Ok(json!({"panel": panel, "layout": layout, "closed": []}));
     }
     if closes_d_fixed(app, &command) {
         return Err("the D workspace keeps Brushes, Color and Layers open".into());
@@ -1468,6 +1601,9 @@ fn reveal_group(app: &mut PhotocraftApp, panel: &str) {
 }
 
 pub(crate) fn rail_on(app: &PhotocraftApp, group: Group) -> bool {
+    if let Some(panel) = d_rail_panel_for(app, group) {
+        return crate::panels::floats::panel_card_open(app, panel);
+    }
     app.ui.docking.as_ref().is_some_and(|workspace| {
         let layout = &workspace.layout;
         let collapsed = collapsed_members(app, layout);
@@ -1478,6 +1614,11 @@ pub(crate) fn rail_on(app: &PhotocraftApp, group: Group) -> bool {
 /// Whether this group already stands in the dock column: its tabs are on screen and are not
 /// floating as a card. The rail leaves those out — it lists only what is not in the column.
 pub(crate) fn group_docked(app: &PhotocraftApp, group: Group) -> bool {
+    // The D template's rail panels never stand in the dock column: their icons always offer the
+    // panel as a floating card of its own.
+    if d_rail_panel_for(app, group).is_some() {
+        return false;
+    }
     let Some(workspace) = app.ui.docking.as_ref() else {
         return group.shown(&app.ui.panels);
     };
@@ -1486,6 +1627,13 @@ pub(crate) fn group_docked(app: &PhotocraftApp, group: Group) -> bool {
 }
 
 pub(crate) fn rail_click(app: &mut PhotocraftApp, group: Group) {
+    // In the D template every rail icon opens and closes its panel's own floating card; nothing
+    // the rail offers is ever docked or merged into the right dock.
+    if let Some(panel) = d_rail_panel_for(app, group) {
+        let open = !crate::panels::floats::panel_card_open(app, panel);
+        crate::panels::floats::set_panel_card(app, panel, open);
+        return;
+    }
     let Some(workspace) = app.ui.docking.as_ref() else { return };
     let layout = &workspace.layout;
     let floating = PANELS.iter().filter(|p| p.2 == group).any(|p| floats(layout, p.0));
@@ -1633,6 +1781,10 @@ pub(crate) fn prepare_legacy_update(
         let selected = request.get("dockTabs").and_then(|p| p.get(group.key())).is_some();
         let group_panels: Vec<_> = PANELS.iter().filter(|p| p.2 == group).collect();
         for &&(id, label, _) in &group_panels {
+            // The D template's rail panels are floating cards, not tabs of the dock.
+            if d_properties_card(app) && is_d_rail_panel(id) {
+                continue;
+            }
             let explicitly_hidden = dock.is_some_and(|d| d.hidden_tabs.get(&group).is_some_and(|names| names.iter().any(|name| name == label)));
             let explicitly_shown = dock.is_some() && !explicitly_hidden;
             if visibility == Some(false) || explicitly_hidden {
@@ -1655,6 +1807,9 @@ pub(crate) fn prepare_legacy_update(
                 Group::Presets => tabs.presets,
             };
             let id = group.tabs(pro).get(index).and_then(|label| normalize(label)).ok_or("dockTabs index is outside the panel group")?;
+            if d_properties_card(app) && is_d_rail_panel(id) {
+                continue;
+            }
             if visibility == Some(false) {
                 return Err("cannot select a tab in a hidden group".into());
             }
@@ -1818,8 +1973,11 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
     }
     fn group_header_width(&self, panels: &[String], _active: &String, _floating: bool, strip_width: f32) -> f32 {
         // The drag grip beside the ⋯ button; the Brushes strip also has its ☰ presets button.
+        // Template D hides the ⋯ panel menu, so its width is not reserved there.
         let button = tab_strip_height(self.app.ui.theme.is_pro());
-        let buttons = 1.0 + if panels.iter().any(|p| p == "brushes") { 1.0 } else { 0.0 };
+        let d_template = self.app.ui.workspace == crate::menus::workspace_ui::DEFAULT;
+        let menu = if d_template { 0.0 } else { 1.0 };
+        let buttons = menu + if panels.iter().any(|p| p == "brushes") { 1.0 } else { 0.0 };
         ((GROUP_HEADER_WIDTH - 28.0) + button * buttons).min(strip_width)
     }
     fn group_header(&mut self, ui: &mut egui::Ui, panels: &[String], active: &String, floating: bool) {
@@ -1828,77 +1986,84 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
         let locked = self.app.session.prefs().workspace_locked;
         // D's right-dock cards are fixed: no Close Tab Group row, closed through no command.
         let d_fixed = self.app.ui.workspace == crate::menus::workspace_ui::DEFAULT && crate::menus::workspace_ui::d_fixed_group(panels);
+        let d_template = self.app.ui.workspace == crate::menus::workspace_ui::DEFAULT;
         let pinned_group = panels.iter().any(|id| pinned(id));
         // The reference application's grip: a short bar beside ⋯ that drags the whole group (and
         // floats it when dragged onto the canvas). It is drawn here; the drag itself is craft-ui's.
-        let height = ui.available_height().min(28.0);
-        let (grip_rect, grip) = ui.allocate_exact_size(egui::vec2((GROUP_HEADER_WIDTH - 28.0).max(0.0), height), egui::Sense::click_and_drag());
-        let bar = 9.0;
-        ui.painter().line_segment(
-            [grip_rect.center() - egui::vec2(bar, 0.0), grip_rect.center() + egui::vec2(bar, 0.0)],
-            egui::Stroke::new(2.0, if grip.hovered() { t.text } else { t.text_faint }),
-        );
-        let grip = grip.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text(tl!("Drag panels"));
-        if !locked && (grip.drag_started() || grip.dragged()) {
-            craft_ui::docking::begin_drag(ui.ctx(), area_id(), active.clone(), grip_rect);
-        }
-        // The Brushes panel's ☰ button: Share / Import brush presets through a checklist dialog.
-        if panels.iter().any(|p| p == "brushes") {
-            let menu = crate::icons::button(ui, "align-justify", height, false, tl!("Brush presets menu"));
-            let mut share = false;
-            let mut import = false;
-            egui::Popup::menu(&menu).show(|ui| {
-                ui.set_min_width(120.0);
-                if ui.button(tl!("Share")).clicked() {
-                    share = true;
-                    ui.close();
-                }
-                if ui.button(tl!("Import")).clicked() {
-                    import = true;
-                    ui.close();
-                }
-            });
-            if share {
-                crate::brush_share_dialog::open_export(self.app);
+        // The header UI inherits the dock's vertical layout: lay the grip and the buttons out
+        // side by side here, or they stack below the 28-point strip and are never seen or hit.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let height = ui.available_height().min(28.0);
+            let (grip_rect, grip) = ui.allocate_exact_size(egui::vec2((GROUP_HEADER_WIDTH - 28.0).max(0.0), height), egui::Sense::click_and_drag());
+            let bar = 9.0;
+            ui.painter().line_segment(
+                [grip_rect.center() - egui::vec2(bar, 0.0), grip_rect.center() + egui::vec2(bar, 0.0)],
+                egui::Stroke::new(2.0, if grip.hovered() { t.text } else { t.text_faint }),
+            );
+            let grip = grip.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text(tl!("Drag panels"));
+            if !locked && (grip.drag_started() || grip.dragged()) {
+                craft_ui::docking::begin_drag(ui.ctx(), area_id(), active.clone(), grip_rect);
             }
-            if import {
-                crate::brush_share_dialog::open_import(self.app);
+            // The Brushes panel's ☰ button: Share / Import brush presets through a checklist dialog.
+            if panels.iter().any(|p| p == "brushes") {
+                let menu = crate::icons::button(ui, "align-justify", height, false, tl!("Brush presets menu"));
+                let mut share = false;
+                let mut import = false;
+                egui::Popup::menu(&menu).show(|ui| {
+                    ui.set_min_width(120.0);
+                    if ui.button(tl!("Share")).clicked() {
+                        share = true;
+                        ui.close();
+                    }
+                    if ui.button(tl!("Import")).clicked() {
+                        import = true;
+                        ui.close();
+                    }
+                });
+                if share {
+                    crate::brush_share_dialog::open_export(self.app);
+                }
+                if import {
+                    crate::brush_share_dialog::open_import(self.app);
+                }
             }
-        }
-        let resp = crate::icons::button(ui, "ellipsis", height, false, tl!("Panel menu"));
+            let resp = (!d_template).then(|| crate::icons::button(ui, "ellipsis", height, false, tl!("Panel menu")));
+        let Some(resp) = resp else { return };
         egui::Popup::menu(&resp).show(|ui| {
-            ui.set_min_width(180.0);
-            panel_menu(self.app, ui, active);
-            if ui.add_enabled(!locked, egui::Button::new(if collapsed { tl!("Expand Panel Group") } else { tl!("Collapse Panel Group") })).clicked() {
-                self.commands.push(("window.panel.group", json!({"panel":active,"operation":if collapsed {"expand"} else {"collapse"}})));
-                ui.close();
-            }
-            if ui
-                .add_enabled(!locked && (floating || !pinned_group), egui::Button::new(if floating { tl!("Dock Panel") } else { tl!("Float Panel") }))
-                .clicked()
-            {
-                self.commands.push((if floating { "window.panel.dock" } else { "window.panel.float" }, json!({"panel":active})));
-                ui.close();
-            }
-            if !floating {
-                let groups = self.app.ui.docking.as_ref().map(|workspace| root_groups(&workspace.layout)).unwrap_or_default();
-                let index = groups.iter().position(|g| g.contains(active));
-                for (operation, label, enabled) in
-                    [("up", tl!("Move Group Up"), index.is_some_and(|i| i > 0)), ("down", tl!("Move Group Down"), index.is_some_and(|i| i + 1 < groups.len()))]
+                ui.set_min_width(180.0);
+                panel_menu(self.app, ui, active);
+                if ui.add_enabled(!locked, egui::Button::new(if collapsed { tl!("Expand Panel Group") } else { tl!("Collapse Panel Group") })).clicked() {
+                    self.commands.push(("window.panel.group", json!({"panel":active,"operation":if collapsed {"expand"} else {"collapse"}})));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(!locked && (floating || !pinned_group), egui::Button::new(if floating { tl!("Dock Panel") } else { tl!("Float Panel") }))
+                    .clicked()
                 {
-                    if ui.add_enabled(!locked && enabled, egui::Button::new(label)).clicked() {
-                        self.commands.push(("window.panel.group", json!({"panel":active,"operation":operation})));
+                    self.commands.push((if floating { "window.panel.dock" } else { "window.panel.float" }, json!({"panel":active})));
+                    ui.close();
+                }
+                if !floating {
+                    let groups = self.app.ui.docking.as_ref().map(|workspace| root_groups(&workspace.layout)).unwrap_or_default();
+                    let index = groups.iter().position(|g| g.contains(active));
+                    for (operation, label, enabled) in
+                        [("up", tl!("Move Group Up"), index.is_some_and(|i| i > 0)), ("down", tl!("Move Group Down"), index.is_some_and(|i| i + 1 < groups.len()))]
+                    {
+                        if ui.add_enabled(!locked && enabled, egui::Button::new(label)).clicked() {
+                            self.commands.push(("window.panel.group", json!({"panel":active,"operation":operation})));
+                            ui.close();
+                        }
+                    }
+                }
+                if !d_fixed {
+                    ui.separator();
+                    if ui.add_enabled(!locked, egui::Button::new(tl!("Close Tab Group"))).clicked() {
+                        self.commands.push(("window.panel.group", json!({"panel":active,"operation":"close"})));
                         ui.close();
                     }
                 }
-            }
-            if !d_fixed {
-                ui.separator();
-                if ui.add_enabled(!locked, egui::Button::new(tl!("Close Tab Group"))).clicked() {
-                    self.commands.push(("window.panel.group", json!({"panel":active,"operation":"close"})));
-                    ui.close();
-                }
-            }
+            });
         });
     }
 }

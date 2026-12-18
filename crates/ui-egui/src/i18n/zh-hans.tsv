@@ -2718,6 +2718,8 @@ fontWeight	Italic	斜体
 	Color Burn (Paint.NET)	颜色加深 (Paint.NET)
 	Color Dodge (Paint.NET)	颜色减淡 (Paint.NET)
 	Stroke Options	描边选项
+	Stroke alignment	描边对齐
+	Link corners	链接圆角
 	Solid	实线
 	Mixing Strength	混合强度
 	Dashed	虚线
@@ -3695,6 +3697,7 @@ mixerBrush	Very Wet, Heavy Mix	非常潮湿，深混合
 	Share	分享
 	Share Brushes	分享画笔
 	Brush presets menu	画笔预设菜单
+	Brush group	画笔分组
 	Group: {group} · {n} presets	分组：{group} · {n} 个预设
 	Format: {format} · {n} presets	格式：{format} · {n} 个预设
 	Group: {group}	分组：{group}

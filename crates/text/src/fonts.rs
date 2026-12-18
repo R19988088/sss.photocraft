@@ -397,11 +397,20 @@ impl FontDb {
 
     /// Each listed family's localized (non-English) name, for font menus with Preferences ▸ Type ▸
     /// Show Font Names in English off (Photoshop then lists e.g. "MS Gothic" as "ＭＳ ゴシック").
-    /// Families without one are absent. Read from the same name ID the family name comes from
-    /// (typographic family, else family), so the pair always names the same family. Documents keep
-    /// the English family: this is a display label only.
+    /// A Chinese name (Simplified preferred) wins over any other localized name. Families without
+    /// one are absent. Read from the same name ID the family name comes from (typographic family,
+    /// else family), so the pair always names the same family. Documents keep the English family:
+    /// this is a display label only.
     pub fn localized_family_names(&mut self) -> HashMap<String, String> {
+        self.localized_family_names_with_chinese().0
+    }
+
+    /// All localized family names plus the subset whose label is a Chinese name, from one pass
+    /// over the faces. Menus use the Chinese subset even when other names are shown in English,
+    /// so fonts such as Microsoft YaHei always read 微软雅黑.
+    pub fn localized_family_names_with_chinese(&mut self) -> (HashMap<String, String>, HashMap<String, String>) {
         let mut out = HashMap::new();
+        let mut chinese = HashMap::new();
         for family in self.families() {
             let Some(info) = self.fcx.collection.family_by_name(&family) else {
                 continue;
@@ -419,11 +428,14 @@ impl FontDb {
                 |id| -> Vec<(String, Option<String>)> { font.localized_strings(id).map(|s| (s.chars().collect(), s.language().map(str::to_string))).collect() };
             let typographic = names(StringId::TYPOGRAPHIC_FAMILY_NAME);
             let names = if typographic.is_empty() { names(StringId::FAMILY_NAME) } else { typographic };
-            if let Some(local) = localized_name(&family, &names) {
+            if let Some(local) = chinese_localized_name(&family, &names).map(str::to_string) {
+                chinese.insert(family.clone(), local.clone());
+                out.insert(family, local);
+            } else if let Some(local) = localized_name(&family, &names) {
                 out.insert(family, local);
             }
         }
-        out
+        (out, chinese)
     }
 
     pub fn has_family(&mut self, name: &str) -> bool {
@@ -1006,19 +1018,45 @@ pub(crate) fn system_font_dirs() -> Vec<std::path::PathBuf> {
 
 /// A platform-private family (macOS names its UI faces with a leading '.'): never listed or
 /// picked by default.
-/// The localized family name among a font's `(name, language)` family-name records: the first
-/// one in a language other than English that differs from `english` (the name the font menus
-/// store). `None` when the font only names itself in English (most fonts).
-pub fn localized_name(english: &str, names: &[(String, Option<String>)]) -> Option<String> {
-    let is_english = |lang: &str| {
+/// One non-English family-name record matching `accept`, differing from `english` and non-blank.
+fn localized_candidate<'a>(
+    english: &str,
+    names: &'a [(String, Option<String>)],
+    accept: impl Fn(&str) -> bool,
+) -> Option<&'a str> {
+    names.iter().find_map(|(name, lang)| {
+        let lang = lang.as_deref().filter(|l| !l.is_empty())?;
         let primary = lang.split(['-', '_']).next().unwrap_or(lang);
-        primary.eq_ignore_ascii_case("en")
-    };
-    names
-        .iter()
-        .filter(|(name, lang)| lang.as_deref().is_some_and(|l| !l.is_empty() && !is_english(l)) && !name.trim().is_empty() && name != english)
-        .map(|(name, _)| name.clone())
-        .next()
+        (accept(lang) && !primary.eq_ignore_ascii_case("en") && !name.trim().is_empty() && name != english).then_some(name.as_str())
+    })
+}
+
+fn language_tag(lang: &str) -> String {
+    lang.to_ascii_lowercase().replace('_', "-")
+}
+
+fn is_simplified_chinese(lang: &str) -> bool {
+    let tag = language_tag(lang);
+    tag == "zh" || tag == "zh-cn" || tag == "zh-sg" || tag.starts_with("zh-hans") || tag.starts_with("zh-cn-") || tag.starts_with("zh-sg-")
+}
+
+fn is_chinese(lang: &str) -> bool {
+    language_tag(lang).split('-').next() == Some("zh")
+}
+
+/// The Chinese family-name record among `names`, preferring Simplified Chinese (`zh-CN`,
+/// `zh-Hans`, `zh-SG`, plain `zh`) over Traditional Chinese.
+pub fn chinese_localized_name<'a>(english: &str, names: &'a [(String, Option<String>)]) -> Option<&'a str> {
+    localized_candidate(english, names, is_simplified_chinese).or_else(|| localized_candidate(english, names, is_chinese))
+}
+
+/// The localized family name among a font's `(name, language)` family-name records: a Chinese
+/// name when one exists (Simplified preferred), else the first non-English one that differs from
+/// `english` (the name the font menus store). `None` when the font only names itself in English.
+pub fn localized_name(english: &str, names: &[(String, Option<String>)]) -> Option<String> {
+    chinese_localized_name(english, names)
+        .or_else(|| localized_candidate(english, names, |_| true))
+        .map(str::to_string)
 }
 
 pub fn is_hidden_family(name: &str) -> bool {
@@ -1103,6 +1141,11 @@ mod tests {
         assert_eq!(super::localized_name("MS Gothic", &ms_gothic).as_deref(), Some("ＭＳ ゴシック"));
         let yahei = names(&[("Microsoft YaHei", Some("en")), ("微软雅黑", Some("zh-CN")), ("微軟雅黑", Some("zh-TW"))]);
         assert_eq!(super::localized_name("Microsoft YaHei", &yahei).as_deref(), Some("微软雅黑"));
+        // A Chinese record wins even when another language comes first or only Traditional exists.
+        let mixed = names(&[("Mixed", Some("en-US")), ("ミックス", Some("ja-JP")), ("混合", Some("zh-CN"))]);
+        assert_eq!(super::localized_name("Mixed", &mixed).as_deref(), Some("混合"));
+        let traditional = names(&[("YaHei", Some("en")), ("微軟雅黑", Some("zh-TW")), ("微软雅黑", Some("zh-CN"))]);
+        assert_eq!(super::localized_name("YaHei", &traditional).as_deref(), Some("微软雅黑"));
         // English-only fonts, other English locales, unknown languages and copies of the English
         // name give no localized name.
         assert_eq!(super::localized_name("Arial", &names(&[("Arial", Some("en-US"))])), None);

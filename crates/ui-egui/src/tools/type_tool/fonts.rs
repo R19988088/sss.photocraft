@@ -32,21 +32,21 @@ pub(super) fn font_labels_id() -> egui::Id {
 
 /// Preferences ▸ Type ▸ Show Font Names in English: when off, font menus list a family that has a
 /// localized (native-language) name by that name, as Photoshop does ("MS Gothic" reads
-/// "ＭＳ ゴシック"). Called once a frame; the menus read the labels from the context.
+/// "ＭＳ ゴシック"). Even when on, fonts that carry a Chinese name always use it (Microsoft
+/// YaHei reads 微软雅黑). Called once a frame; the menus read the labels from the context.
 pub fn sync_font_names(ctx: &egui::Context, show_in_english: bool) {
-    let labels = (!show_in_english).then(localized_families);
+    let (all, chinese) = localized_families();
+    let labels = if show_in_english { chinese } else { all };
     ctx.data_mut(|d| {
-        if let Some(labels) = labels {
-            d.insert_temp(font_labels_id(), labels);
-        } else {
-            d.remove::<Arc<HashMap<String, String>>>(font_labels_id());
-        }
+        d.insert_temp(font_labels_id(), labels);
     });
 }
 
-/// The fonts' localized family names, keyed by family. Cached until the shared engine registers fonts.
-fn localized_families() -> Arc<HashMap<String, String>> {
-    type Cached = Option<(u64, Arc<HashMap<String, String>>)>;
+/// The fonts' localized family names, keyed by family: all of them, and the Chinese-name subset.
+/// Cached until the shared engine registers fonts.
+fn localized_families() -> (Arc<HashMap<String, String>>, Arc<HashMap<String, String>>) {
+    type Maps = (Arc<HashMap<String, String>>, Arc<HashMap<String, String>>);
+    type Cached = Option<(u64, Maps)>;
     static LOCALIZED: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
     let key = photocraft_text::fonts::shared_generation();
     let mut cached = LOCALIZED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -55,17 +55,29 @@ fn localized_families() -> Arc<HashMap<String, String>> {
     {
         return v.clone();
     }
-    let v = Arc::new(photocraft_text::shared().lock().map(|mut e| e.fonts.localized_family_names()).unwrap_or_default());
-    *cached = Some((key, v.clone()));
-    v
+    let maps = photocraft_text::shared()
+        .lock()
+        .map(|mut e| {
+            let (all, chinese) = e.fonts.localized_family_names_with_chinese();
+            (Arc::new(all), Arc::new(chinese))
+        })
+        .unwrap_or_else(|_| (Arc::new(HashMap::new()), Arc::new(HashMap::new())));
+    *cached = Some((key, maps.clone()));
+    maps
+}
+
+/// Font menu rows whose label is written in Han characters (the Chinese-native names) sort
+/// ahead of the Latin/other labels, so 微软雅黑 and other Chinese-named fonts lead the list.
+fn has_han_label(label: &str) -> bool {
+    label.chars().any(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F))
 }
 
 /// The font menu's rows: each family with the label it shows (its localized name when `labels`
 /// has one, else the family), matching `query` (lowercase) by either name. With localized labels
-/// the rows sort by label, so the menu stays alphabetical as shown. As in Photoshop, recently
-/// used families also head the menu in their own group, most recent first (Preferences ▸ Type ▸
-/// Recent Fonts), and keep their alphabetical place below it; a query shows each match once.
-/// Returns the rows and how many of them form the recent group.
+/// Chinese-named rows sort first, then the rest by label, so the menu stays alphabetical as shown.
+/// As in Photoshop, recently used families also head the menu in their own group, most recent
+/// first (Preferences ▸ Type ▸ Recent Fonts), and keep their alphabetical place below it; a query
+/// shows each match once. Returns the rows and how many of them form the recent group.
 pub(super) fn font_menu_rows<'a>(
     families: &'a [String],
     labels: Option<&'a HashMap<String, String>>,
@@ -79,7 +91,7 @@ pub(super) fn font_menu_rows<'a>(
         .filter(|(f, l)| query.is_empty() || f.to_lowercase().contains(query) || l.to_lowercase().contains(query))
         .collect();
     if labels.is_some_and(|l| !l.is_empty()) {
-        rows.sort_by_cached_key(|(_, l)| l.to_lowercase());
+        rows.sort_by_cached_key(|(_, l)| (!has_han_label(l), l.to_lowercase()));
     }
     if !query.is_empty() {
         return (rows, 0);
@@ -427,8 +439,10 @@ pub(crate) fn family_picker_in(
             menu_height: None,
             reveal: false,
         });
-    // Take navigation before TextEdit interprets it, and before the canvas can see it.
-    let owns_keys = ui.is_enabled() && (had_focus || was_open);
+    // Take navigation before TextEdit interprets it, and before the canvas can see it. While the
+    // preview banner's sample field has focus, keys belong to that field instead.
+    let preview_typing = ui.memory(|m| m.has_focus(crate::font_filters::preview_edit_id()));
+    let owns_keys = ui.is_enabled() && !preview_typing && (had_focus || was_open);
     if had_focus {
         ui.memory_mut(|m| m.set_focus_lock_filter(field, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
     }

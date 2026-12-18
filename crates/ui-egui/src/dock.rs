@@ -554,11 +554,18 @@ pub fn restore(app: &mut PhotocraftApp) {
         if let Some(ws) = saved.get("workspace").and_then(Value::as_str) {
             app.ui.workspace = ws.to_string();
         }
+        // The D template shows the rail's panels as floating cards of their own, never as tabs of
+        // the right dock: a layout saved while they still were drops them back out here.
+        crate::panel_docking::strip_d_rail_panels(app);
     } else {
         // First launch, or nothing remembered: the default template D shows Color → Layers →
         // Brushes → Tool Presets down the right dock, like the reference's opening workspace.
         app.ui.workspace = launch_template().to_string();
         crate::menus::apply_workspace(app);
+    }
+    // The Properties card belongs to the D template alone.
+    if app.ui.workspace != crate::workspace_ui::DEFAULT && app.ui.panels.panel_float.as_ref().is_some_and(|(_, id)| id == "properties") {
+        app.ui.panels.panel_float = None;
     }
     // The floating Brush Settings window is transient, not a dock panel: remembering the
     // workspace must not leave it open on a fresh launch, especially with no document.

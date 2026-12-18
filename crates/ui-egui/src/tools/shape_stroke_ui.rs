@@ -217,6 +217,54 @@ pub(crate) fn sync_editor(app: &mut crate::PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
+/// The stroke alignment dropdown in Properties: how the stroke sits on the path — inside,
+/// centered or outside — beside the line style dropdown, as in Photoshop's Appearance row.
+/// Returns true when the user picks another alignment. Disabled while the shape has no stroke:
+/// picking an alignment never turns a stroke on.
+pub fn align_button(ui: &mut egui::Ui, align: &mut StrokeAlign, enabled: bool) -> bool {
+    let t = crate::theme::Tokens::get(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(vec2(72.0, crate::widgets::VALUE_FIELD_H), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    let response = response.on_hover_text(tl!("Stroke alignment"));
+    let hovered = enabled && response.hovered();
+    crate::widgets::surface(ui, rect, if hovered { t.hover } else { t.field }, false);
+    if !t.bevel {
+        let border = if hovered { t.accent_border } else { t.field_border };
+        ui.painter().rect_stroke(rect, t.radius_sm, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    }
+    let ink = if enabled { t.text_dim } else { t.text_faint };
+    let glyph = egui::Rect::from_center_size(egui::pos2(rect.left() + 17.0, rect.center().y), vec2(14.0, 14.0));
+    // Photoshop's stroke alignment button: the path's square with its four corner handles and the
+    // stroke's filled square inside.
+    ui.painter().rect_stroke(glyph.shrink(1.0), 1.0, egui::Stroke::new(1.2, ink), egui::StrokeKind::Inside);
+    for corner in [glyph.left_top(), glyph.right_top(), glyph.left_bottom(), glyph.right_bottom()] {
+        ui.painter().rect_filled(egui::Rect::from_center_size(corner, vec2(2.6, 2.6)), 0.0, ink);
+    }
+    ui.painter().rect_filled(egui::Rect::from_center_size(glyph.center(), vec2(5.4, 5.4)), 0.5, ink);
+    let chevron = egui::Rect::from_center_size(egui::pos2(rect.right() - 11.0, rect.center().y), vec2(10.0, 10.0));
+    crate::icons::paint(ui, chevron, "chevron-down", 10.0, ink);
+    let name = |value: StrokeAlign| match value {
+        StrokeAlign::Inside => tl!("Inside"),
+        StrokeAlign::Center => tl!("Center"),
+        StrokeAlign::Outside => tl!("Outside"),
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, format!("{}: {}", tl!("Stroke alignment"), name(*align))));
+    let mut changed = false;
+    if enabled {
+        egui::Popup::menu(&response).show(|ui| {
+            for (value, label) in [(StrokeAlign::Inside, "Inside"), (StrokeAlign::Center, "Center"), (StrokeAlign::Outside, "Outside")] {
+                if ui.selectable_label(*align == value, tl!(label)).clicked() {
+                    if *align != value {
+                        *align = value;
+                        changed = true;
+                    }
+                    ui.close();
+                }
+            }
+        });
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests;
 
