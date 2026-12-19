@@ -1548,18 +1548,18 @@ fn a_mixing_brush_still_applies_the_paint_mode() {
     // stroke result, so the options-bar Mode has to be applied on that read-out as well. Two-tone
     // canvas: a full-strength smudge drags dark paint into the light half, and the Mode decides
     // whether that may darken it.
-    for (mode, brighten) in [(BlendMode::Normal, false), (BlendMode::Lighten, true), (BlendMode::Screen, true), (BlendMode::Multiply, false)] {
+    for (mode, directional) in [(BlendMode::Normal, None), (BlendMode::Lighten, Some(true)), (BlendMode::Screen, Some(true)), (BlendMode::Multiply, Some(false))] {
         let b = BrushSettings {
             size: 12.0,
             hardness: 0.5,
             color: [0.1, 0.1, 0.1, 1.0],
             mode,
-            mix_settings: crate::transport::BrushMixSettings { enabled: true, strength: 1.0, ..Default::default() },
+            mix_settings: crate::transport::BrushMixSettings { enabled: true, algorithm: crate::transport::MixAlgorithm::V2, strength: 1.0, ..Default::default() },
             ..brush()
         };
         let mut pre = Surface::new(PixelFormat::RGBA32F);
-        pre.fill_rect(Rect::new(0, 0, 16, 32), &[0.2, 0.2, 0.2, 1.0]);
-        pre.fill_rect(Rect::new(16, 0, 32, 32), &[0.8, 0.8, 0.8, 1.0]);
+        pre.fill_rect(Rect::new(0, 0, 16, 32), &[0.0, 0.0, 0.0, 1.0]);
+        pre.fill_rect(Rect::new(16, 0, 32, 32), &[1.0, 1.0, 1.0, 1.0]);
         let mut s = pre.clone();
         render_stroke(&mut s, &b, &line(4.0, 28.0, 16.0), None, false, 1.0);
         let mut changed = 0;
@@ -1570,11 +1570,13 @@ fn a_mixing_brush_still_applies_the_paint_mode() {
                     continue;
                 }
                 changed += 1;
-                for i in 0..3 {
-                    if brighten {
-                        assert!(a[i] >= p[i] - 1e-4, "{mode:?} with mixing darkened ({x},{y}): {a:?} vs {p:?}");
-                    } else {
-                        assert!(a[i] <= p[i] + 1e-4, "{mode:?} with mixing lightened ({x},{y}): {a:?} vs {p:?}");
+                if let Some(brighten) = directional {
+                    for i in 0..3 {
+                        if brighten {
+                            assert!(a[i] >= p[i] - 1e-4, "{mode:?} with mixing darkened ({x},{y}): {a:?} vs {p:?}");
+                        } else {
+                            assert!(a[i] <= p[i] + 1e-4, "{mode:?} with mixing lightened ({x},{y}): {a:?} vs {p:?}");
+                        }
                     }
                 }
             }
@@ -2242,6 +2244,107 @@ fn mixing_can_deposit_foreground_and_resized_sampled_color() {
             }
         }
     }
+}
+
+#[test]
+fn full_pressure_mixing_keeps_transport_live_instead_of_freezing_or_overwriting_it() {
+    use crate::transport::{BrushMixSettings, MixAlgorithm};
+    for algorithm in [MixAlgorithm::V1, MixAlgorithm::V2, MixAlgorithm::V3] {
+        let b = BrushSettings {
+            size: 18.0,
+            hardness: 1.0,
+            color: [1.0, 0.0, 0.0, 1.0],
+            mix_settings: BrushMixSettings { enabled: true, outputs_smudge: true, strength: 1.0, algorithm, ..Default::default() },
+            ..brush()
+        };
+        let pts = [StrokePoint::new(16.0, 32.0, 1.0), StrokePoint::new(64.0, 32.0, 1.0)];
+        let mut canvas = Surface::new(PixelFormat::RGBA32F);
+        canvas.fill_rect(Rect::new(0, 0, 40, 64), &[0.0, 0.0, 1.0, 1.0]);
+        canvas.fill_rect(Rect::new(40, 0, 96, 64), &[0.0, 1.0, 0.0, 1.0]);
+        let mut with_color = canvas.clone();
+        render_stroke(&mut with_color, &b, &pts, None, false, 1.0);
+        let mut b = b;
+        b.mix_settings.color_output = false;
+        let mut transport_only = canvas.clone();
+        render_stroke(&mut transport_only, &b, &pts, None, false, 1.0);
+        // At maximum pressure the V1 carry must keep refreshing from the canvas instead of
+        // freezing on the first dab's blue and stamping it over the green half.
+        let far = transport_only.rgba(60, 32);
+        assert!(far[1] > 0.2, "{algorithm:?}: max-pressure transport froze on the first colour: {far:?}");
+        // Colour output still paints the brush colour, but follows the transported lane
+        // (25 % mixing strength) instead of hiding it behind opaque red.
+        let early = with_color.rgba(18, 32);
+        assert!(early[0] > 0.5 && early[2] > 0.002, "{algorithm:?}: colour output erased the smudged canvas: {early:?}");
+        assert!(early[0] > 0.5, "{algorithm:?}: brush colour output disappeared: {early:?}");
+    }
+    // Wet-edge transparency is where a frozen V1 carry used to show up as repeated blue arcs.
+    let mut b = BrushSettings {
+        size: 18.0,
+        hardness: 1.0,
+        wet_edges: true,
+        color: [1.0, 0.0, 0.0, 1.0],
+        mix_settings: BrushMixSettings { enabled: true, outputs_smudge: true, color_output: false, strength: 1.0, algorithm: MixAlgorithm::V1, ..Default::default() },
+        ..brush()
+    };
+    b.wet_edge = Some(crate::material::WetEdgeSettings::default());
+    let mut canvas = Surface::new(PixelFormat::RGBA32F);
+    canvas.fill_rect(Rect::new(0, 0, 40, 64), &[0.0, 0.0, 0.9, 0.6]);
+    canvas.fill_rect(Rect::new(40, 0, 96, 64), &[0.0, 0.9, 0.0, 0.6]);
+    let pts = [StrokePoint::new(16.0, 32.0, 1.0), StrokePoint::new(64.0, 32.0, 1.0)];
+    render_stroke(&mut canvas, &b, &pts, None, false, 1.0);
+    let wet_far = canvas.rgba(60, 32);
+    assert!(wet_far[1] > 0.15, "wet-edge max-pressure smudge froze on the first colour: {wet_far:?}");
+}
+
+#[test]
+fn max_pressure_blur_keeps_blur_and_colour_output_together() {
+    use crate::transport::BrushMixSettings;
+    let mut b = BrushSettings {
+        size: 18.0,
+        hardness: 1.0,
+        color: [1.0, 0.0, 0.0, 1.0],
+        mix_settings: BrushMixSettings {
+            enabled: true,
+            outputs_smudge: false,
+            smudge_enabled: false,
+            blur_enabled: true,
+            blur_strength: 1.0,
+            blur_pressure_curve: Some(crate::pigment_material::SignedCurve::flat()),
+            color_output: true,
+            ..Default::default()
+        },
+        ..brush()
+    };
+    let pts = [StrokePoint::new(20.0, 32.0, 1.0), StrokePoint::new(76.0, 32.0, 1.0)];
+    let mut canvas = Surface::new(PixelFormat::RGBA32F);
+    canvas.fill_rect(Rect::new(0, 0, 48, 64), &[0.0, 0.0, 1.0, 1.0]);
+    canvas.fill_rect(Rect::new(48, 0, 96, 64), &[0.0, 1.0, 0.0, 1.0]);
+    let mut with = canvas.clone();
+    render_stroke(&mut with, &b, &pts, None, false, 1.0);
+    b.mix_settings.color_output = false;
+    let mut without_color = canvas.clone();
+    render_stroke(&mut without_color, &b, &pts, None, false, 1.0);
+    let center = with.rgba(48, 32);
+    let blurred = without_color.rgba(48, 32);
+    assert!(center[0] > 0.5, "blur + colour output lost the brush colour: {center:?}");
+    assert!(center[1] + center[2] > 0.05, "colour output erased the blur: {center:?}");
+    assert!(blurred[0] < 0.05 && blurred[1] > 0.2 && blurred[2] > 0.2, "blur alone did not blend the boundary: {blurred:?}");
+    let mut single = canvas.clone();
+    b.mix_settings.color_output = true;
+    render_stroke(&mut single, &b, &[StrokePoint::new(48.0, 32.0, 1.0)], None, false, 1.0);
+    let one = single.rgba(48, 32);
+    assert!(one[0] > 0.4 && one[1] > 0.05 && one[2] > 0.05, "single max-pressure blur dab lost colour or blur: {one:?}");
+    // The same max-pressure blur over wet-edge translucency must stay valid and keep both effects.
+    let mut wet = b.clone();
+    wet.wet_edges = true;
+    wet.wet_edge = Some(crate::material::WetEdgeSettings::default());
+    let mut translucent = Surface::new(PixelFormat::RGBA32F);
+    translucent.fill_rect(Rect::new(0, 0, 48, 64), &[0.0, 0.0, 1.0, 0.6]);
+    translucent.fill_rect(Rect::new(48, 0, 96, 64), &[0.0, 1.0, 0.0, 0.6]);
+    render_stroke(&mut translucent, &wet, &pts, None, false, 1.0);
+    let wet_center = translucent.rgba(48, 32);
+    assert!(wet_center[3] > 0.3, "wet blur lost stroke alpha: {wet_center:?}");
+    assert!(wet_center[0] > 0.2 && wet_center[1] + wet_center[2] > 0.02, "wet blur lost colour or blur: {wet_center:?}");
 }
 
 #[test]

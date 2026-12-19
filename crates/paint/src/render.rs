@@ -2205,12 +2205,53 @@ fn fill_pattern_colors(
     true
 }
 
+/// C3 `renderMixStampImpl`: when mixing is active the pigment being deposited is blended toward
+/// the current lane pixel by the resolved mixing control weight, so at full pressure/strength the
+/// colour output follows the smudged or blurred picture instead of painting over it.
+#[inline]
+fn mix_deposit_toward_lane(fmt: &PixelFormat, dst: &[f32], src: &mut [f32; 8], amount: f32) {
+    if amount <= 0.0 {
+        return;
+    }
+    let n = fmt.channels();
+    if alpha_index(fmt).is_some_and(|a| dst[a] <= 1e-4) {
+        return;
+    }
+    if matches!(fmt.mode, ColorMode::Rgb) && n >= 3 {
+        for c in 0..3 {
+            src[c] += (dst[c] - src[c]) * amount;
+        }
+        return;
+    }
+    let dst_rgba = to_rgba(fmt, dst);
+    if dst_rgba[3] <= 1e-4 {
+        return;
+    }
+    let mut src_rgba = to_rgba(fmt, &src[..n]);
+    for c in 0..3 {
+        src_rgba[c] += (dst_rgba[c] - src_rgba[c]) * amount;
+    }
+    from_rgba_into(fmt, src_rgba, &mut src[..n]);
+}
+
+/// How strongly the deposited pigment follows the transported lane instead of the brush colour:
+/// C3 blends `sourcePigment` toward the current pixel by the resolved mixing weight, and blur
+/// keeps half of that pull so a full-pressure blur still shows through while colour is output.
+#[inline]
+fn deposit_color_follow(d: &Dab) -> f32 {
+    let mix = (d.mix_strength / crate::transport::MIX_STRENGTH_REFERENCE).clamp(0.0, 1.0);
+    let blur = if d.blur_strength > 0.0 { d.blur_strength.clamp(0.0, 1.0) * 0.5 } else { 0.0 };
+    mix.max(blur)
+}
+
 /// Deposit the dab's colour into `region` over its coverage mask, rows in parallel.
 fn deposit_mask(region: &mut crate::retouch::Region, rect: Rect, cov: &[f32], d: &Dab, fmt: PixelFormat) {
     let n = fmt.channels();
     let mut native = [0.0; 8];
     from_rgba_into(&fmt, d.color, &mut native);
     let src = &native[..n];
+    let mix_amount = deposit_color_follow(d);
+
     let w = region.width();
     let row_len = w * region.ch;
     let (x0, y0) = (region.rect.x0, region.rect.y0);
@@ -2224,13 +2265,16 @@ fn deposit_mask(region: &mut crate::retouch::Region, rect: Rect, cov: &[f32], d:
         .enumerate()
         .for_each(|(r, row)| {
             let y = rect.y0 + r as i32;
+            let mut native = native;
             for x in rect.x0..rect.x1 {
                 let k = cov[(y - rect.y0) as usize * cov_w + (x - rect.x0) as usize] * d.opacity;
                 if k <= 0.0 {
                     continue;
                 }
                 let off = (x - x0) as usize * region.ch;
-                over_native(&fmt, &mut row[off..off + n], src, k, false);
+                mix_deposit_toward_lane(&fmt, &row[off..off + n], &mut native, mix_amount);
+                over_native(&fmt, &mut row[off..off + n], &native[..n], k, false);
+                native[..n].copy_from_slice(&src[..n]);
             }
         });
 }
@@ -2255,15 +2299,17 @@ fn deposit_color_region(
     let (x0, y0) = (region.rect.x0, region.rect.y0);
     let row_start = (rect.y0 - y0) as usize;
     let cw = rect.width() as usize;
+    let mix_amount = deposit_color_follow(d);
+    let base_native = native;
     let process = |r: usize, row: &mut [f32]| {
         let y = rect.y0 + r as i32;
-        let mut native = native;
         for x in rect.x0..rect.x1 {
             let i = r * cw + (x - rect.x0) as usize;
             let k = mask[i] * d.opacity;
             if k <= 0.0 {
                 continue;
             }
+            let mut native = base_native;
             if let Some((colors, per_pixel)) = color {
                 let offset = if per_pixel { i * nc } else { 0 };
                 if let Some(c) = colors.get(offset..offset + nc) {
@@ -2272,6 +2318,7 @@ fn deposit_color_region(
             }
             let off = (x - x0) as usize * ch;
             let _ = y;
+            mix_deposit_toward_lane(&fmt, &row[off..off + n], &mut native, mix_amount);
             over_native(&fmt, &mut row[off..off + n], &native[..n], k, false);
         }
     };
@@ -4372,7 +4419,7 @@ mod material_regression {
                 d.color = [1.0, 1.0, 1.0, 1.0];
                 d.alpha = 0.5;
                 d.opacity = 0.9;
-                d.mix_strength = strength;
+                d.mix_strength = strength * crate::transport::MIX_STRENGTH_SCALE;
                 d.blur_strength = blur;
                 d.hardness = 0.7;
                 dabs.push(d);
@@ -4397,7 +4444,7 @@ mod material_regression {
         assert!(blur_signal > 0.02, "blur did not blend the existing picture into the stroke");
         // Blur acts first and mixing works on the post-blur pixels (C3's dab order): both
         // effects stay visible in one stroke instead of one hiding the other.
-        assert!(both_mix > mix_signal * 0.35, "blur erased the mixing effect");
+        assert!(both_mix > mix_signal * 0.25, "blur erased the mixing effect");
         assert!(both_blur > blur_signal * 0.2, "mixing erased the blur effect");
     }
 

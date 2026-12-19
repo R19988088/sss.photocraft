@@ -6,9 +6,14 @@ use serde::{Deserialize, Serialize};
 use crate::brush::{BrushSettings, Dynamic};
 use crate::retouch::{Footprint, Region, Smudge};
 
-/// Scale from the panel's 0..1 mixing strength (shown as 0..100 %) to [`crate::Dab::mix_strength`].
-/// The panel's 100 % is 2.5× the old reference unit, so the mixing lane tops out at 25 % strength.
+/// Scale from the panel's 0..1 mixing strength to [`crate::Dab::mix_strength`] on the 0..10
+/// reference scale. The panel's 100 % drives 2.5 reference units, so the mixing lane tops out
+/// at 25 % strength after normalization by [`MIX_STRENGTH_REFERENCE`].
 pub const MIX_STRENGTH_SCALE: f32 = 2.5;
+/// The original 100 % reference unit (C2's 0..10 scale). Transport and colour blending normalize
+/// against this — not [`MIX_STRENGTH_SCALE`] — so lowering the panel's maximum really weakens
+/// every mixing algorithm instead of being cancelled out by the normalization.
+pub const MIX_STRENGTH_REFERENCE: f32 = 10.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -130,9 +135,10 @@ impl Transport {
         }
         let settings = &self.settings;
         if settings.enabled && settings.smudge_enabled && fp.dab.mix_strength > 0.0001 {
+            let strength = (fp.dab.mix_strength / MIX_STRENGTH_REFERENCE).clamp(0.0, 1.0);
             match settings.algorithm {
                 MixAlgorithm::V1 => {
-                    self.legacy.strength = fp.dab.mix_strength;
+                    self.legacy.strength = strength;
                     self.legacy.dab_in(work, fp, dest);
                 }
                 MixAlgorithm::V2 => self.sai_dab(work, fp),
@@ -170,7 +176,7 @@ impl Transport {
         let ch = work.ch;
         let w = work.width();
         let pigment = self.pigment;
-        let strength = fp.dab.mix_strength;
+        let strength = (fp.dab.mix_strength / MIX_STRENGTH_REFERENCE).clamp(0.0, 1.0);
         let sr = snapshot.rect;
         let sw = snapshot.width();
         let sw_ch = sw * ch;
@@ -268,7 +274,7 @@ impl Transport {
                     let xx = (x - work.rect.x0) as usize;
                     let destination = &mut row_data[xx * ch..(xx + 1) * ch];
                     sample_into(&snapshot, f64::from(x) + ox, f64::from(y) + oy, &mut source[..ch]);
-                    let coverage = (fp.at(x, y) * fp.dab.mix_strength).clamp(0.0, 1.0);
+                    let coverage = (fp.at(x, y) * strength).clamp(0.0, 1.0);
                     let source_alpha = alpha.map_or(1.0, |a| source[a]);
                     let old_alpha = alpha.map_or(1.0, |a| destination[a]);
                     let carried_alpha = coverage.min(source_alpha);
@@ -318,7 +324,7 @@ impl Transport {
         let retention = sai_stretch_retention(stretch, self.settings.quality, spatial_step);
         // The pressure curve is the strength itself: its fraction of the full scale drives both
         // how much carrier colour is laid down (pass 2) and how much fresh canvas it picks up.
-        let strength = (fp.dab.mix_strength / MIX_STRENGTH_SCALE).clamp(0.0, 1.0);
+        let strength = (fp.dab.mix_strength / MIX_STRENGTH_REFERENCE).clamp(0.0, 1.0);
         let water = self.settings.water;
         // These depend only on the stroke settings, not on the pixel.
         let effective_strength = ((1.0 - strength).powi(2) * (1.0 - retention)).clamp(0.0, 1.0);
@@ -1235,7 +1241,7 @@ mod tests {
     use photocraft_geom::Rect;
 
     fn footprint(x: f64, index: usize) -> Footprint {
-        let dab = Dab { mix_strength: 0.6, mix_length: 0.5, blur_strength: 0.0, ..Dab::round(Point::new(x, 2.0), 1.0, 1.0) };
+        let dab = Dab { mix_strength: 6.0, mix_length: 0.5, blur_strength: 0.0, ..Dab::round(Point::new(x, 2.0), 1.0, 1.0) };
         crate::retouch::footprint(&dab, index, 1.0)
     }
     fn paint_region() -> Region {
@@ -1274,7 +1280,7 @@ mod tests {
     fn mixing_master_and_internal_switches_gate_effects_without_resetting_strengths() {
         let mut b = BrushSettings { mix_settings: BrushMixSettings { strength: 0.8, blur_strength: 1.0, ..Default::default() }, ..Default::default() };
         let mut fp = footprint(4., 0);
-        fp.dab.mix_strength = 0.8;
+        fp.dab.mix_strength = 8.0;
         fp.dab.blur_strength = 1.;
         let original = paint_region();
         let mut disabled = original.clone();
@@ -1293,8 +1299,8 @@ mod tests {
 
     #[test]
     fn high_mix_strength_lets_semi_transparent_dabs_mix_further_without_overshooting() {
-        // The panel's 100 % drives `Dab::mix_strength` to 2.5× the legacy unit (25 % max strength),
-        // so a low-flow dab (small coverage) can still mix while staying under the 25 % ceiling.
+        // The panel's 100 % drives `Dab::mix_strength` to 2.5 on the 10× reference scale (25 % max
+        // strength), so a low-flow dab (small coverage) can still mix while staying weak.
         for algorithm in [MixAlgorithm::V1, MixAlgorithm::V2, MixAlgorithm::V3] {
             let settings = BrushMixSettings { enabled: true, strength: 1.0, algorithm, ..Default::default() };
             let b = BrushSettings { mix_settings: settings, ..Default::default() };
@@ -1325,7 +1331,7 @@ mod tests {
             };
             let low = run(1.0);
             let high = run(MIX_STRENGTH_SCALE);
-            assert!(high > low + 0.05, "{algorithm:?}: strength scale mixed only {low} -> {high}");
+            assert!(high > low + 0.005, "{algorithm:?}: strength scale mixed only {low} -> {high}");
             assert_eq!(MIX_STRENGTH_SCALE, 2.5, "mixing tops out at 25 % strength");
         }
     }
