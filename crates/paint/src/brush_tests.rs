@@ -2055,8 +2055,8 @@ fn c3_distance_fade_uses_travel_and_symmetric_jitter_follows_control() {
 #[test]
 fn mix_strength_follows_the_pressure_curve_directly() {
     use crate::transport::{BrushMixSettings, MIX_STRENGTH_SCALE};
-    // Mouse: full strength (5× the legacy unit, a 50 % maximum) with or without a curve.
-    assert_eq!(MIX_STRENGTH_SCALE, 5.0);
+    // Mouse: full strength (2.5× the legacy unit, a 25 % maximum) with or without a curve.
+    assert_eq!(MIX_STRENGTH_SCALE, 2.5);
     let b = BrushSettings {
         mix_settings: BrushMixSettings { enabled: true, ..Default::default() },
         ..brush()

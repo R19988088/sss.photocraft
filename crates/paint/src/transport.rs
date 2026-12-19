@@ -7,8 +7,8 @@ use crate::brush::{BrushSettings, Dynamic};
 use crate::retouch::{Footprint, Region, Smudge};
 
 /// Scale from the panel's 0..1 mixing strength (shown as 0..100 %) to [`crate::Dab::mix_strength`].
-/// The panel's 100 % is 5× the old reference unit, so the mixing lane tops out at 50 % strength.
-pub const MIX_STRENGTH_SCALE: f32 = 5.0;
+/// The panel's 100 % is 2.5× the old reference unit, so the mixing lane tops out at 25 % strength.
+pub const MIX_STRENGTH_SCALE: f32 = 2.5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1293,8 +1293,8 @@ mod tests {
 
     #[test]
     fn high_mix_strength_lets_semi_transparent_dabs_mix_further_without_overshooting() {
-        // The panel's 100 % drives `Dab::mix_strength` to 5× the legacy unit (50 % max strength),
-        // so a low-flow dab (small coverage) can still mix while staying under the 50 % ceiling.
+        // The panel's 100 % drives `Dab::mix_strength` to 2.5× the legacy unit (25 % max strength),
+        // so a low-flow dab (small coverage) can still mix while staying under the 25 % ceiling.
         for algorithm in [MixAlgorithm::V1, MixAlgorithm::V2, MixAlgorithm::V3] {
             let settings = BrushMixSettings { enabled: true, strength: 1.0, algorithm, ..Default::default() };
             let b = BrushSettings { mix_settings: settings, ..Default::default() };
@@ -1326,7 +1326,7 @@ mod tests {
             let low = run(1.0);
             let high = run(MIX_STRENGTH_SCALE);
             assert!(high > low + 0.05, "{algorithm:?}: strength scale mixed only {low} -> {high}");
-            assert_eq!(MIX_STRENGTH_SCALE, 5.0, "mixing tops out at 50 % strength");
+            assert_eq!(MIX_STRENGTH_SCALE, 2.5, "mixing tops out at 25 % strength");
         }
     }
 
