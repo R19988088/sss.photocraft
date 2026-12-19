@@ -56,6 +56,34 @@ impl SignedCurve {
         Self { points: [[0.0, 0.0], [1.0 / 3.0, 1.0], [2.0 / 3.0, 1.0], [1.0, 0.0]], enabled: true, absolute: false }
     }
 
+    /// A flat 100 % curve: the effect runs at the section's full strength regardless of pressure.
+    pub fn flat() -> Self {
+        Self { points: [[0.0, 1.0], [1.0 / 3.0, 1.0], [2.0 / 3.0, 1.0], [1.0, 1.0]], enabled: true, absolute: false }
+    }
+
+    /// A straight line from `start` at pressure 0 to `end` at pressure 1.
+    pub fn line_between(start: f32, end: f32) -> Self {
+        let y = |x: f32| start + (end - start) * x;
+        Self {
+            points: [[0.0, y(0.0)], [1.0 / 3.0, y(1.0 / 3.0)], [2.0 / 3.0, y(2.0 / 3.0)], [1.0, y(1.0)]],
+            enabled: true,
+            absolute: false,
+        }
+    }
+
+    /// Highest point of the stored curve; old absolute curves baked their strength into this height.
+    pub fn peak(&self) -> f32 {
+        self.points.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    /// True for curves left behind by the old absolute curve migration: a shallow 0..25 % shape
+    /// whose ends sit near zero. Those were full-height pressure curves whose strength used to be
+    /// baked into the Y axis; treating them as a flat 100 % curve restores the default behavior.
+    pub fn is_flattened_reference(&self) -> bool {
+        let peak = self.peak();
+        peak <= 0.25 && self.points[0][1].abs() <= 0.05 && self.points[3][1].abs() <= 0.05
+    }
+
     /// A curve from any list of points: seven-legacy two-segment curves keep their shape (fitted),
     /// four values are four points on this curve already (the Canvas Material stores them that
     /// way), and anything else is fitted to its own polyline.

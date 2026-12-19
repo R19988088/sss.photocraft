@@ -7,10 +7,8 @@ use crate::brush::{BrushSettings, Dynamic};
 use crate::retouch::{Footprint, Region, Smudge};
 
 /// Scale from the panel's 0..1 mixing strength (shown as 0..100 %) to [`crate::Dab::mix_strength`].
-/// The slider stays 0..100 % but its top is 10× the old reference unit, so a semi-transparent dab
-/// (low flow, soft edge) can still reach full mixing strength: the per-dab coverage products are
-/// clamped to 1 where they lay colour down.
-pub const MIX_STRENGTH_SCALE: f32 = 10.0;
+/// The panel's 100 % is 5× the old reference unit, so the mixing lane tops out at 50 % strength.
+pub const MIX_STRENGTH_SCALE: f32 = 5.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1209,13 +1207,13 @@ fn over_carried(destination: &mut [f32], carried: &[f32], alpha: Option<usize>, 
 /// - Unticked: mixing is off, so a brush can turn blur on without mixing.
 /// - Pen with the curve ticked: the curve value at the pen pressure.
 /// - Mouse (no pressure): flat full strength when ticked.
-/// - No curve stored yet: the reference bell for pens, flat full strength for a mouse.
+/// - No curve stored yet: a flat 100 % curve, for pens and mice alike.
 pub fn mix_pressure_value(curve: Option<&crate::pigment_material::SignedCurve>, pressure: f32, is_pen: bool) -> f32 {
     match curve {
         Some(c) if !c.enabled => 0.0,
-        Some(c) if is_pen => c.value(pressure).clamp(0.0, 1.0),
-        Some(_) => 1.0,
-        None if is_pen => crate::pigment_material::SignedCurve::bell().value(pressure).clamp(0.0, 1.0),
+        Some(_) if !is_pen => 1.0,
+        Some(c) if c.is_flattened_reference() => 1.0,
+        Some(c) => c.value(pressure).clamp(0.0, 1.0),
         None => 1.0,
     }
 }
@@ -1225,7 +1223,8 @@ pub fn mix_pressure_value(curve: Option<&crate::pigment_material::SignedCurve>, 
 /// uses the curve value for pens and flat full strength for a mouse.
 pub fn blur_pressure_value(curve: Option<&crate::pigment_material::SignedCurve>, pressure: f32, is_pen: bool) -> f32 {
     match curve {
-        Some(c) if c.enabled => if is_pen { c.value(pressure).clamp(0.0, 1.0) } else { 1.0 },
+        Some(c) if c.enabled && (!is_pen || c.is_flattened_reference()) => 1.0,
+        Some(c) if c.enabled => c.value(pressure).clamp(0.0, 1.0),
         _ => 0.0,
     }
 }
@@ -1295,8 +1294,8 @@ mod tests {
 
     #[test]
     fn high_mix_strength_lets_semi_transparent_dabs_mix_further_without_overshooting() {
-        // The panel's 100 % drives `Dab::mix_strength` to 10× the legacy unit, so a low-flow dab
-        // (small coverage) can still reach full mixing.
+        // The panel's 100 % drives `Dab::mix_strength` to 5× the legacy unit (50 % max strength),
+        // so a low-flow dab (small coverage) can still mix while staying under the 50 % ceiling.
         for algorithm in [MixAlgorithm::V1, MixAlgorithm::V2, MixAlgorithm::V3] {
             let settings = BrushMixSettings { enabled: true, strength: 1.0, algorithm, ..Default::default() };
             let b = BrushSettings { mix_settings: settings, ..Default::default() };
@@ -1327,7 +1326,8 @@ mod tests {
             };
             let low = run(1.0);
             let high = run(MIX_STRENGTH_SCALE);
-            assert!(high > low + 0.05, "{algorithm:?}: 10× strength mixed only {low} -> {high}");
+            assert!(high > low + 0.05, "{algorithm:?}: strength scale mixed only {low} -> {high}");
+            assert_eq!(MIX_STRENGTH_SCALE, 5.0, "mixing tops out at 50 % strength");
         }
     }
 
@@ -1349,20 +1349,32 @@ mod tests {
         disabled.enabled = false;
         assert_eq!(mix_pressure_value(Some(&disabled), 0.3, true), 0.0);
         assert_eq!(mix_pressure_value(Some(&disabled), 0.3, false), 0.0);
-        // No curve stored yet: the reference bell reaches full height at its middle and zero at the ends.
-        assert!(mix_pressure_value(None, 0.3, true) > 0.5, "{}", mix_pressure_value(None, 0.3, true));
-        assert_eq!(mix_pressure_value(None, 1.0, true), 0.0);
-        // Blur: its curve tick is the blur switch; ticked uses the curve for pens, full for a mouse.
+        // No curve stored yet: flat 100 % strength, for pens and mice alike.
+        assert_eq!(mix_pressure_value(None, 0.3, true), 1.0);
+        assert_eq!(mix_pressure_value(None, 1.0, true), 1.0);
+        let flat = crate::pigment_material::SignedCurve::flat();
+        assert_eq!(mix_pressure_value(Some(&flat), 0.3, true), 1.0);
+        assert_eq!(mix_pressure_value(Some(&flat), 1.0, true), 1.0);
+        // A shallow legacy absolute curve (flattened by an old migration) still runs at full strength.
+        let flattened = crate::pigment_material::SignedCurve::from_points(&[[0.0, 0.0], [0.1085, 0.1044], [0.5299, 0.1538], [1.0, 0.0]]);
+        assert!(flattened.is_flattened_reference());
+        assert_eq!(mix_pressure_value(Some(&flattened), 0.5, true), 1.0);
+        // Blur: its curve tick is the blur switch; ticked uses the curve for pens, flat full for a mouse.
         assert_eq!(blur_pressure_value(None, 0.5, true), 0.0);
         assert_eq!(blur_pressure_value(Some(&disabled), 0.5, true), 0.0);
         assert!((blur_pressure_value(Some(&bell), 0.5, true) - 1.0).abs() < 1e-5);
         assert_eq!(blur_pressure_value(Some(&bell), 0.5, false), 1.0);
         assert!((blur_pressure_value(Some(&line), 0.4, true) - 0.4).abs() < 1e-5);
+        assert_eq!(blur_pressure_value(Some(&flat), 0.2, true), 1.0);
+        assert_eq!(blur_pressure_value(Some(&flattened), 0.2, true), 1.0);
         // Old absolute presets keep their own reading until the panel converts them.
         let mut old = bell.clone();
         old.absolute = true;
         assert!((mix_pressure_value(Some(&old), 0.5, true) - 1.0).abs() < 1e-5);
         old.normalize_absolute(0.3, 0.0);
+        assert!(!old.absolute);
+        assert!((mix_pressure_value(Some(&old), 0.5, true) - 1.0).abs() < 1e-5);
+        // The C3 retention table is still exact.
         assert_eq!(sai_stretch_retention(0., 4., 1.), 0.);
         assert_eq!(sai_stretch_retention(1., 4., 1.), 1.);
     }

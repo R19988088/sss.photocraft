@@ -1312,6 +1312,28 @@ fn c3_section_masters_live_in_the_list_and_preserve_parameters() {
 }
 
 #[test]
+fn mix_panel_names_and_switches_mixing_and_blur_independently() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(0, 0);
+    h.state_mut().run("tools.setBrush", json!({"brush": {"mixSettings": {"enabled": true}}})).unwrap();
+    h.run_steps(2);
+    h.get_by_label("Mix").click();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.brush_section, 6);
+    // The two curves are labelled for the effects they switch, instead of both reading
+    // "Pressure curve".
+    assert!(h.query_by_label("Mixing").is_some(), "the mixing switch is named Mixing");
+    assert!(h.query_by_label("Blur").is_some(), "the blur switch is named Blur");
+    h.get_by_label("Mixing").click();
+    h.run_steps(3);
+    h.get_by_label("Blur").click();
+    h.run_steps(3);
+    let m = &h.state().session.tools.brush.mix_settings;
+    assert_eq!(m.mix_pressure_curve.as_ref().map(|c| c.enabled), Some(false), "the Mixing tick is off");
+    assert_eq!(m.blur_pressure_curve.as_ref().map(|c| c.enabled), Some(true), "the Blur tick is on");
+}
+
+#[test]
 fn primary_and_secondary_panels_edit_only_their_own_lane() {
     use egui_kittest::kittest::Queryable;
     let mut h = harness(0, 0);

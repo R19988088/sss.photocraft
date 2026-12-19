@@ -2055,7 +2055,8 @@ fn c3_distance_fade_uses_travel_and_symmetric_jitter_follows_control() {
 #[test]
 fn mix_strength_follows_the_pressure_curve_directly() {
     use crate::transport::{BrushMixSettings, MIX_STRENGTH_SCALE};
-    // Mouse: full strength (10× the legacy unit) with or without a curve.
+    // Mouse: full strength (5× the legacy unit, a 50 % maximum) with or without a curve.
+    assert_eq!(MIX_STRENGTH_SCALE, 5.0);
     let b = BrushSettings {
         mix_settings: BrushMixSettings { enabled: true, ..Default::default() },
         ..brush()
@@ -2067,6 +2068,9 @@ fn mix_strength_follows_the_pressure_curve_directly() {
     let mut p1 = StrokePoint::new(20.0, 0.0, 0.5);
     p0.is_pen = true;
     p1.is_pen = true;
+    // The default curve is flat 100 %, so a pen without a stored curve also gets full strength.
+    let pen_default = dabs_of(&b, &[p0, p1]);
+    assert!(pen_default.iter().all(|d| (d.mix_strength - MIX_STRENGTH_SCALE).abs() < 1e-3), "{:?}", pen_default.first().map(|d| d.mix_strength));
     let b = BrushSettings {
         mix_settings: BrushMixSettings { enabled: true, mix_pressure_curve: Some(crate::pigment_material::SignedCurve::line()), ..Default::default() },
         ..brush()
