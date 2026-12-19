@@ -1270,12 +1270,6 @@ fn reference_effect_curve(ui: &mut egui::Ui, id: &str, label: &str, curve: &mut 
         } else {
             value.normalize_absolute(peak, 0.0);
         }
-    } else if value.is_flattened_reference() {
-        // A curve already written back by the old migration lost its absolute flag; repair it to
-        // the flat 100 % default so mixing/blur do not run at a fraction of a percent.
-        let enabled = value.enabled;
-        value = paint::pigment_material::SignedCurve::flat();
-        value.enabled = enabled;
     }
     let before = value.clone();
     let mut ticked = false;

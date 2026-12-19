@@ -1212,7 +1212,6 @@ pub fn mix_pressure_value(curve: Option<&crate::pigment_material::SignedCurve>, 
     match curve {
         Some(c) if !c.enabled => 0.0,
         Some(_) if !is_pen => 1.0,
-        Some(c) if c.is_flattened_reference() => 1.0,
         Some(c) => c.value(pressure).clamp(0.0, 1.0),
         None => 1.0,
     }
@@ -1223,7 +1222,7 @@ pub fn mix_pressure_value(curve: Option<&crate::pigment_material::SignedCurve>, 
 /// uses the curve value for pens and flat full strength for a mouse.
 pub fn blur_pressure_value(curve: Option<&crate::pigment_material::SignedCurve>, pressure: f32, is_pen: bool) -> f32 {
     match curve {
-        Some(c) if c.enabled && (!is_pen || c.is_flattened_reference()) => 1.0,
+        Some(c) if c.enabled && !is_pen => 1.0,
         Some(c) if c.enabled => c.value(pressure).clamp(0.0, 1.0),
         _ => 0.0,
     }
@@ -1355,10 +1354,12 @@ mod tests {
         let flat = crate::pigment_material::SignedCurve::flat();
         assert_eq!(mix_pressure_value(Some(&flat), 0.3, true), 1.0);
         assert_eq!(mix_pressure_value(Some(&flat), 1.0, true), 1.0);
-        // A shallow legacy absolute curve (flattened by an old migration) still runs at full strength.
-        let flattened = crate::pigment_material::SignedCurve::from_points(&[[0.0, 0.0], [0.1085, 0.1044], [0.5299, 0.1538], [1.0, 0.0]]);
-        assert!(flattened.is_flattened_reference());
-        assert_eq!(mix_pressure_value(Some(&flattened), 0.5, true), 1.0);
+        // A deliberately shallow user curve is still the curve the pen follows; it is never
+        // silently promoted to full strength (that made a dragged-down middle point snap back).
+        let shallow = crate::pigment_material::SignedCurve::from_points(&[[0.0, 0.0], [0.1085, 0.1044], [0.5299, 0.1538], [1.0, 0.0]]);
+        let shallow_at_half = mix_pressure_value(Some(&shallow), 0.5, true);
+        assert!(shallow_at_half > 0.0 && shallow_at_half < 0.25, "{shallow_at_half}");
+        assert_eq!(shallow_at_half, blur_pressure_value(Some(&shallow), 0.5, true));
         // Blur: its curve tick is the blur switch; ticked uses the curve for pens, flat full for a mouse.
         assert_eq!(blur_pressure_value(None, 0.5, true), 0.0);
         assert_eq!(blur_pressure_value(Some(&disabled), 0.5, true), 0.0);
@@ -1366,7 +1367,6 @@ mod tests {
         assert_eq!(blur_pressure_value(Some(&bell), 0.5, false), 1.0);
         assert!((blur_pressure_value(Some(&line), 0.4, true) - 0.4).abs() < 1e-5);
         assert_eq!(blur_pressure_value(Some(&flat), 0.2, true), 1.0);
-        assert_eq!(blur_pressure_value(Some(&flattened), 0.2, true), 1.0);
         // Old absolute presets keep their own reading until the panel converts them.
         let mut old = bell.clone();
         old.absolute = true;

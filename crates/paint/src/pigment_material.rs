@@ -76,14 +76,7 @@ impl SignedCurve {
         self.points.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max)
     }
 
-    /// True for curves left behind by the old absolute curve migration: a shallow 0..25 % shape
-    /// whose ends sit near zero. Those were full-height pressure curves whose strength used to be
-    /// baked into the Y axis; treating them as a flat 100 % curve restores the default behavior.
-    pub fn is_flattened_reference(&self) -> bool {
-        let peak = self.peak();
-        peak <= 0.25 && self.points[0][1].abs() <= 0.05 && self.points[3][1].abs() <= 0.05
-    }
-
+    
     /// A curve from any list of points: seven-legacy two-segment curves keep their shape (fitted),
     /// four values are four points on this curve already (the Canvas Material stores them that
     /// way), and anything else is fitted to its own polyline.
