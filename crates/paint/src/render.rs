@@ -1868,9 +1868,6 @@ impl LaneTransport {
             // One shared pre-stroke surface behind all sparse working layers.
             let pre = Arc::new(pre.clone());
             let alpha = alpha_index(&pre.format());
-            // The mixing curve's tick is the mixing switch: unticked means the stroke only blurs
-            // (or does nothing) and must not lay brush colour down either.
-            let mixing = m.mix_pressure_curve.as_ref().is_none_or(|c| c.enabled);
             Self {
                 mix: MixTiles::new(pre),
                 state: crate::transport::Transport::new(brush, alpha),
@@ -1881,7 +1878,7 @@ impl LaneTransport {
                 pending: Vec::new(),
                 batch_v1: matches!(m.algorithm, crate::transport::MixAlgorithm::V1),
                 blur_enabled: m.blur_enabled,
-                deposit_color: m.color_output && mixing,
+                deposit_color: m.color_output,
                 mask_buf: Vec::new(),
             }
         })

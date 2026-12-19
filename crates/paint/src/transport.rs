@@ -1233,7 +1233,7 @@ pub fn blur_pressure_value(curve: Option<&crate::pigment_material::SignedCurve>,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Control, Dab, Dynamic};
+    use crate::Dab;
     use photocraft_geom::Rect;
 
     fn footprint(x: f64, index: usize) -> Footprint {

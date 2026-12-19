@@ -2089,6 +2089,52 @@ fn mix_strength_follows_the_pressure_curve_directly() {
 }
 
 #[test]
+fn blur_switch_is_independent_of_the_mixing_switch() {
+    use crate::transport::BrushMixSettings;
+    // Mixing curve unticked, blur curve ticked: mixing is off, blur runs, and the brush still
+    // deposits its colour. This is the state the panel is left in when the user turns mixing
+    // off and blur on.
+    let mut off = crate::pigment_material::SignedCurve::bell();
+    off.enabled = false;
+    let on = crate::pigment_material::SignedCurve::line();
+    let b = BrushSettings {
+        size: 16.0,
+        hardness: 1.0,
+        color: [1.0, 0.0, 0.0, 1.0],
+        mix_settings: BrushMixSettings { enabled: true, mix_pressure_curve: Some(off), blur_pressure_curve: Some(on), ..Default::default() },
+        ..brush()
+    };
+    let pts = [StrokePoint::new(10.0, 16.0, 1.0), StrokePoint::new(38.0, 16.0, 1.0)];
+    let dabs = dabs_of(&b, &pts);
+    assert!(dabs.iter().all(|d| d.mix_strength == 0.0), "unticked mixing curve must switch mixing off");
+    assert!(dabs.iter().all(|d| d.blur_strength > 0.0), "the ticked blur curve must still turn blur on");
+    // Over a two-tone canvas the seam softens (blur runs) and the brush still lays its colour
+    // down: the blur switch does not gate colour output.
+    let mut canvas = Surface::new(PixelFormat::RGBA32F);
+    canvas.fill_rect(Rect::new(0, 0, 24, 32), &[0.0, 0.0, 0.0, 1.0]);
+    canvas.fill_rect(Rect::new(24, 0, 48, 32), &[1.0, 1.0, 1.0, 1.0]);
+    let mut blurred_canvas = canvas.clone();
+    render_stroke(&mut blurred_canvas, &b, &pts, None, false, 1.0);
+    let mut no_blur = b.clone();
+    if let Some(c) = no_blur.mix_settings.blur_pressure_curve.as_mut() {
+        c.enabled = false;
+    }
+    let mut plain_canvas = canvas.clone();
+    render_stroke(&mut plain_canvas, &no_blur, &pts, None, false, 1.0);
+    let (mut cast, mut blur_diff) = (0.0f32, 0.0f32);
+    for y in 0..32 {
+        for x in 0..48 {
+            let a = blurred_canvas.rgba(x, y);
+            let p = plain_canvas.rgba(x, y);
+            cast = cast.max((a[0] - a[1]).abs());
+            blur_diff = blur_diff.max((0..3).map(|i| (a[i] - p[i]).abs()).fold(0.0f32, f32::max));
+        }
+    }
+    assert!(cast > 0.05, "blur-only stroke deposited no brush colour: red cast {cast}");
+    assert!(blur_diff > 0.02, "blur lane did not change the picture: {blur_diff}");
+}
+
+#[test]
 fn symmetry_transport_keeps_each_pass_and_its_smoothing_tail() {
     use crate::transport::{BrushMixSettings, MixAlgorithm};
     for algorithm in [MixAlgorithm::V1, MixAlgorithm::V2, MixAlgorithm::V3] {
