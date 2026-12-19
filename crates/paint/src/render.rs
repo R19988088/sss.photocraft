@@ -2234,12 +2234,18 @@ fn mix_deposit_toward_lane(fmt: &PixelFormat, dst: &[f32], src: &mut [f32; 8], a
     from_rgba_into(fmt, src_rgba, &mut src[..n]);
 }
 
+/// C2's 0..10 scale for the mixing control weight (`mix_strength` is stored on that scale, with
+/// the panel's current maximum capped through `MIX_STRENGTH_SCALE`). Only the colour-deposit
+/// blend uses it here; it never rescales the transport strength itself.
+const MIX_CONTROL_REFERENCE: f32 = 10.0;
+
 /// How strongly the deposited pigment follows the transported lane instead of the brush colour:
-/// C3 blends `sourcePigment` toward the current pixel by the resolved mixing weight, and blur
-/// keeps half of that pull so a full-pressure blur still shows through while colour is output.
+/// C3 blends `sourcePigment` toward the current pixel by the resolved mixing control weight
+/// (`mix_strength / 10`), and blur keeps half of that pull so a full-pressure blur still shows
+/// through while colour is output.
 #[inline]
 fn deposit_color_follow(d: &Dab) -> f32 {
-    let mix = (d.mix_strength / crate::transport::MIX_STRENGTH_REFERENCE).clamp(0.0, 1.0);
+    let mix = (d.mix_strength / MIX_CONTROL_REFERENCE).clamp(0.0, 1.0);
     let blur = if d.blur_strength > 0.0 { d.blur_strength.clamp(0.0, 1.0) * 0.5 } else { 0.0 };
     mix.max(blur)
 }
