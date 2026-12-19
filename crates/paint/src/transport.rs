@@ -89,8 +89,7 @@ pub struct Transport {
     pigment: f32,
     /// A previous carrier region, reused as the next dab's scratch instead of allocating.
     scratch: Option<Region>,
-    /// Pre-blur copy of the dab's footprint (plus the kernel's support), reused across dabs.
-    blur_snapshot: Option<Region>,
+    blur_out: Option<Region>,
     /// V3 pickup: pre-dab copy of the dab footprint plus the carry reach, reused across dabs.
     pickup_snapshot: Option<Region>,
 }
@@ -110,7 +109,7 @@ impl Transport {
             spacing: brush.spacing,
             pigment: brush.pigment_mix_strength,
             scratch: None,
-            blur_snapshot: None,
+            blur_out: None,
             pickup_snapshot: None,
         }
     }
@@ -560,691 +559,536 @@ impl Transport {
         self.carrier_radius = radius;
     }
 
+    /// Blur one dab in `work` (standalone path): the region itself is the pre-blur snapshot;
+    /// every pixel of the dab rect is rewritten and written back in place.
     fn blur(&mut self, work: &mut Region, fp: &Footprint) {
-        let alpha = self.alpha.filter(|a| *a < work.ch);
-        let radius = f64::from((fp.dab.radius * (0.18 + fp.dab.blur_strength * 0.82)).clamp(1.5, 127.0));
+        let work_ch = work.ch;
         let rect = fp.rect.intersect(&work.rect);
+        if rect.is_empty() || work_ch == 0 || !(fp.dab.blur_strength > 0.0) {
+            return;
+        }
+        let mut out = self.blur_out.take().unwrap_or_else(|| Region::new(rect, work_ch));
+        out.rect = rect;
+        out.ch = work_ch;
+        let len = rect.width() as usize * rect.height() as usize * work_ch;
+        if out.data.len() != len {
+            out.data.resize(len, 0.0);
+        }
+        self.blur_into(work, &mut out, fp);
+        write_sub(work, &out, rect);
+        self.blur_out = Some(out);
+    }
+
+    /// Blur one dab from an external pre-blur snapshot (`snap` must cover the dab plus the
+    /// kernel's reach) into `out`, whose rect becomes the dab rect. The lane transport gathers
+    /// only this snapshot from its sparse layer instead of copying an inflated halo region.
+    pub(crate) fn blur_snapshot_into(&mut self, snap: &Region, out: &mut Region, fp: &Footprint) {
+        let rect = fp.rect.intersect(&snap.rect);
+        let ch = snap.ch;
+        if rect.is_empty() || ch == 0 || !(fp.dab.blur_strength > 0.0) {
+            return;
+        }
+        out.rect = rect;
+        out.ch = ch;
+        let len = rect.width() as usize * rect.height() as usize * ch;
+        if out.data.len() != len {
+            out.data.resize(len, 0.0);
+        }
+        self.blur_into(snap, out, fp);
+    }
+
+    /// Blur one dab directly inside a dense `work` region (the lane's batched window): the
+    /// region itself is the pre-blur snapshot, so no halo copy is needed; only the dab rect is
+    /// rewritten in place.
+    pub(crate) fn blur_dense(&mut self, work: &mut Region, fp: &Footprint) {
+        let work_ch = work.ch;
+        let rect = fp.rect.intersect(&work.rect);
+        if rect.is_empty() || work_ch == 0 || !(fp.dab.blur_strength > 0.0) {
+            return;
+        }
+        let mut out = self.blur_out.take().unwrap_or_else(|| Region::new(rect, work_ch));
+        out.rect = rect;
+        out.ch = work_ch;
+        let len = rect.width() as usize * rect.height() as usize * work_ch;
+        if out.data.len() != len {
+            out.data.resize(len, 0.0);
+        }
+        if fp.dab.alpha > 1e-4 {
+            self.blur_into(work, &mut out, fp);
+            write_sub(work, &out, rect);
+        }
+        self.blur_out = Some(out);
+    }
+
+    /// C3's `renderBlurStamp`: for every pixel of `out.rect`, mix the old pixel with the
+    /// premultiplied average of nine point samples around it (`sampleBlur9`) by `tip mask ×
+    /// blur strength`. The flow (`dab.alpha`) is divided back out of `fp.cov`, so the blur amount
+    /// is the coverage mask alone and a low-flow brush blurs as strongly as a full-flow one.
+    fn blur_into(&self, snap: &Region, out: &mut Region, fp: &Footprint) {
+        let alpha = self.alpha.filter(|a| *a < snap.ch);
+        let work_ch = snap.ch;
+        let n = work_ch.min(MAX_CHANNELS);
+        let dab = &fp.dab;
+        let strength = dab.blur_strength.clamp(0.0, 1.0);
+        let rect = out.rect.intersect(&snap.rect);
         if rect.is_empty() {
             return;
         }
-        let work_ch = work.ch;
-        let n = work_ch.min(MAX_CHANNELS);
-        if n == 0 {
+        if strength <= 0.0 || n == 0 || !(dab.alpha > 1e-4) {
+            write_sub(out, snap, rect);
             return;
         }
-        // Only the footprint plus the kernel's reach is needed as the pre-blur source; sampling
-        // clamps to `work` bounds, and the support is wide enough that every tap a footprint pixel
-        // can read stays inside this crop.
-        let bounds = rect.inflate(radius.ceil() as i32 + 2).intersect(&work.rect);
-        let mut snap = self.blur_snapshot.take().unwrap_or_else(|| Region::new(bounds, work_ch));
-        copy_region(&mut snap, work, bounds);
-        // The nine samples are a fixed weighted sum. Each axis' grid position (floor index and
-        // fraction) only depends on the column / row, so they are tabulated once per dab: interior
-        // pixels (the common case) then skip every clamp/floor/f64 conversion and read the
-        // snapshot directly. Sample math and accumulation order match the scalar path exactly.
-        const AXIS_OFFSETS: [f64; 5] = [0.0, -1.0, 1.0, -0.7, 0.7];
-        const OFFSETS: [(usize, usize, f32); 9] = [
-            (0, 0, 0.18),
-            (0, 1, 0.14),
-            (0, 2, 0.14),
-            (1, 0, 0.14),
-            (2, 0, 0.14),
-            (3, 3, 0.10),
-            (4, 3, 0.10),
-            (3, 4, 0.10),
-            (4, 4, 0.10),
-        ];
+        let radius = f64::from((dab.radius * (0.18 + dab.blur_strength * 0.82)).clamp(1.5, 127.0));
+        let inv_alpha = 1.0 / dab.alpha;
+        let taps = BlurTaps::new(radius);
+        let (sx0, sy0, sx1, sy1) = (snap.rect.x0, snap.rect.y0, snap.rect.x1, snap.rect.y1);
+        let sw_ch = snap.width() * work_ch;
+        let out_w = rect.width() as usize;
+        let out_stride = out_w * work_ch;
+        // Interior pixels where all nine taps stay inside the snapshot skip the per-tap clamp.
+        let (mut min_dx, mut max_dx, mut min_dy, mut max_dy) = (0, 0, 0, 0);
+        for k in 0..9 {
+            min_dx = min_dx.min(taps.dx[k]);
+            max_dx = max_dx.max(taps.dx[k]);
+            min_dy = min_dy.min(taps.dy[k]);
+            max_dy = max_dy.max(taps.dy[k]);
+        }
+        let inner_x0 = (sx0 - min_dx).max(rect.x0);
+        let inner_x1 = (sx1 - max_dx).min(rect.x1);
+        let inner_y0 = (sy0 - min_dy).max(rect.y0);
+        let inner_y1 = (sy1 - max_dy).min(rect.y1);
         let target = self.settings.blur_color_target;
-        let total = OFFSETS.iter().fold(0.0f32, |t, (_, _, w)| t + w);
-        let inv_total = 1.0f32 / total;
-        let (sx0, sy0, sw) = (snap.rect.x0, snap.rect.y0, snap.width());
-        let sw_ch = sw * work_ch;
-        let mut xs = Vec::with_capacity(rect.width() as usize);
-        let (xlo, xhi) = (f64::from(snap.rect.x0), f64::from(snap.rect.x1 - 1));
-        for x in rect.x0..rect.x1 {
-            let (mut idx, f, fast) = blur_axis(x, radius, xlo, xhi, &AXIS_OFFSETS);
-            for v in &mut idx {
-                *v -= sx0;
+        let fw = fp.rect.width() as usize;
+        let (fx0, fy0) = (fp.rect.x0, fp.rect.y0);
+        let rgba_fast = work_ch == 4 && alpha == Some(3);
+        let scale = inv_alpha * strength;
+        let fast_rgba = rgba_fast && target.is_none();
+        let data = &mut out.data[..out_stride * rect.height() as usize];
+        let process = |row_index: usize, row_data: &mut [f32], cov4: &mut Vec<f32>| {
+            let y = rect.y0 + row_index as i32;
+            let cov_row = &fp.cov[(y - fy0) as usize * fw + (rect.x0 - fx0) as usize..][..out_w];
+            let mut row_off = [0usize; 9];
+            for k in 0..9 {
+                let yy = (y + taps.dy[k]).clamp(sy0, sy1 - 1);
+                row_off[k] = (yy - sy0) as usize * sw_ch;
             }
-            xs.push(BlurAxis { idx, f, fast });
-        }
-        let mut ys = Vec::with_capacity(rect.height() as usize);
-        let (ylo, yhi) = (f64::from(snap.rect.y0), f64::from(snap.rect.y1 - 1));
-        for y in rect.y0..rect.y1 {
-            let (mut idx, f, fast) = blur_axis(y, radius, ylo, yhi, &AXIS_OFFSETS);
-            for v in &mut idx {
-                *v -= sy0;
-            }
-            ys.push(BlurAxis { idx, f, fast });
-        }
-        let (wx0, wy0, ww) = (work.rect.x0, work.rect.y0, work.width());
-        // Interior (unclamped) columns / rows share the same bilinear fractions for every pixel:
-        // `frac(coord + offset * radius)` does not depend on the integer `coord`. Build a per-dab
-        // plan with those constants and the column offsets so the row kernel needs no per-pixel
-        // axis table; if the tables disagree (astronomically unlikely) fall back to per-pixel.
-        let x_fast: Option<(i32, i32)> = {
-            let mut range: Option<(usize, usize)> = None;
-            for (i, a) in xs.iter().enumerate() {
-                if a.fast {
-                    range = Some(match range {
-                        Some((lo, _)) => (lo, i + 1),
-                        None => (i, i + 1),
+            let inner_row = y >= inner_y0 && y < inner_y1;
+            let col0 = (rect.x0 - sx0) as isize * work_ch as isize;
+            if fast_rgba {
+                // Columns whose horizontal taps all stay inside the snapshot; rows already clamp
+                // their vertical taps in `row_off`, so every row can use this range.
+                let ix0 = (inner_x0 - rect.x0).clamp(0, out_w as i32) as usize;
+                let ix1 = ((inner_x1 - rect.x0).clamp(0, out_w as i32) as usize).max(ix0);
+                for xi in 0..ix0 {
+                    let out_ch = &mut row_data[xi * 4..xi * 4 + 4];
+                    let amount = (cov_row[xi] * scale).clamp(0.0, 1.0);
+                    blur_pixel_rgba_clamped(snap, row_off, sx0, sx1, rect.x0 + xi as i32, y, &taps, amount, out_ch);
+                }
+                let mut xi = ix0;
+                if ix1 > ix0 {
+                    let col = col0 + ix0 as isize * 4;
+                    let run_w = ix1 - ix0;
+                    cov4.clear();
+                    cov4.reserve(run_w * 4);
+                    for &c in &cov_row[ix0..ix1] {
+                        let amount = (c * scale).clamp(0.0, 1.0);
+                        cov4.extend_from_slice(&[amount; 4]);
+                    }
+                    let done = pulp::Arch::new().dispatch(BlurRgbaRun {
+                        snap: &snap.data,
+                        row_off,
+                        dx: taps.dx,
+                        col,
+                        cov4,
+                        out: &mut row_data[ix0 * 4..ix1 * 4],
                     });
+                    xi = ix0 + done;
                 }
-            }
-            range.map(|(a, b)| (rect.x0 + a as i32, rect.x0 + b as i32))
-        };
-        let plan: Option<BlurPlan> = x_fast.and_then(|(fx0, fx1)| {
-            let i0 = (fx0 - rect.x0) as usize;
-            let i1 = (fx1 - rect.x0) as usize;
-            let col_r = (fx0 - sx0) as isize;
-            let mut dx = [0isize; 5];
-            let mut fxv = [0.0f32; 5];
-            for k in 0..5 {
-                dx[k] = xs[i0].idx[k] as isize - col_r;
-                fxv[k] = xs[i0].f[k];
-            }
-            for (i, xg) in xs.iter().enumerate().take(i1).skip(i0) {
-                if !xg.fast {
-                    return None;
-                }
-                let col = (rect.x0 + i as i32 - sx0) as isize;
-                for k in 0..5 {
-                    if xg.idx[k] as isize != col + dx[k] || xg.f[k] != fxv[k] {
-                        return None;
-                    }
-                }
-            }
-            let jr = ys.iter().position(|a| a.fast)?;
-            let fy = ys[jr].f;
-            if ys.iter().any(|a| a.fast && a.f != fy) {
-                return None;
-            }
-            Some(BlurPlan { dx, fx: fxv, fy })
-        });
-        let row0 = (rect.y0 - wy0) as usize;
-        let rows = rect.height() as usize;
-        let stride = ww * work_ch;
-        let data = &mut work.data;
-        let snap_data = &snap.data;
-        data.par_chunks_mut(stride).enumerate().skip(row0).take(rows).for_each(|(row, row_data)| {
-            let y = wy0 + row as i32;
-            let yg = ys[(y - rect.y0) as usize];
-            let snap_row = ((y - sy0) as usize) * sw_ch;
-            let cov_row = &fp.cov[(y - fp.rect.y0) as usize * fp.rect.width() as usize..][..fp.rect.width() as usize];
-            if let (Some(pl), Some((fx0, fx1))) = (plan.as_ref(), x_fast)
-                && yg.fast
-                && target.is_none()
-            {
-                let fast = BlurFast {
-                    snap: snap_data,
-                    dx: pl.dx,
-                    fx: pl.fx,
-                    fy: pl.fy,
-                    alpha,
-                    inv_total,
-                    blur_strength: fp.dab.blur_strength,
-                    cov_row,
-                    cov_x0: fp.rect.x0,
-                    sx0,
-                    wx0,
-                };
-                let row_off = [
-                    yg.idx[0] as usize * sw_ch,
-                    yg.idx[1] as usize * sw_ch,
-                    yg.idx[2] as usize * sw_ch,
-                    yg.idx[3] as usize * sw_ch,
-                    yg.idx[4] as usize * sw_ch,
-                ];
-                for x in rect.x0..fx0 {
-                    let xx = (x - wx0) as usize;
-                    let out = &mut row_data[xx * work_ch..(xx + 1) * work_ch];
-                    blur_pixel_scalar(&snap, alpha, n, inv_total, x, y, radius, fp, out, work_ch);
-                }
-                let axis_zero = pl.fx[1] == 0.0 && pl.fx[2] == 0.0 && pl.fy[1] == 0.0 && pl.fy[2] == 0.0;
-                if n == 4 && alpha == Some(3) {
-                    if axis_zero {
-                        blur_row_fast_rgba::<true>(&fast, &row_off, sw_ch, fx0, fx1, row_data);
+                while xi < ix1 {
+                    let out_ch = &mut row_data[xi * 4..xi * 4 + 4];
+                    let amount = (cov_row[xi] * scale).clamp(0.0, 1.0);
+                    if amount <= 0.0 {
+                        let o = (row_off[0] as isize + col0 + xi as isize * 4) as usize;
+                        out_ch.copy_from_slice(&snap.data[o..o + 4]);
                     } else {
-                        blur_row_fast_rgba::<false>(&fast, &row_off, sw_ch, fx0, fx1, row_data);
+                        let col = col0 + xi as isize * 4;
+                        blur_pixel_rgba_fast(&snap.data, row_off, col, &taps, amount, out_ch);
                     }
-                } else {
-                    match (n, axis_zero) {
-                        (4, true) => blur_row_fast::<4, true>(&fast, &row_off, sw_ch, fx0, fx1, row_data),
-                        (4, false) => blur_row_fast::<4, false>(&fast, &row_off, sw_ch, fx0, fx1, row_data),
-                        (3, true) => blur_row_fast::<3, true>(&fast, &row_off, sw_ch, fx0, fx1, row_data),
-                        (3, false) => blur_row_fast::<3, false>(&fast, &row_off, sw_ch, fx0, fx1, row_data),
-                        (2, true) => blur_row_fast::<2, true>(&fast, &row_off, sw_ch, fx0, fx1, row_data),
-                        (2, false) => blur_row_fast::<2, false>(&fast, &row_off, sw_ch, fx0, fx1, row_data),
-                        (1, true) => blur_row_fast::<1, true>(&fast, &row_off, sw_ch, fx0, fx1, row_data),
-                        (1, false) => blur_row_fast::<1, false>(&fast, &row_off, sw_ch, fx0, fx1, row_data),
-                        _ => {
-                            for x in fx0..fx1 {
-                                let xx = (x - wx0) as usize;
-                                let out = &mut row_data[xx * work_ch..(xx + 1) * work_ch];
-                                blur_pixel_scalar(&snap, alpha, n, inv_total, x, y, radius, fp, out, work_ch);
-                            }
-                        }
-                    }
+                    xi += 1;
                 }
-                for x in fx1..rect.x1 {
-                    let xx = (x - wx0) as usize;
-                    let out = &mut row_data[xx * work_ch..(xx + 1) * work_ch];
-                    blur_pixel_scalar(&snap, alpha, n, inv_total, x, y, radius, fp, out, work_ch);
+                for xi in ix1..out_w {
+                    let out_ch = &mut row_data[xi * 4..xi * 4 + 4];
+                    let amount = (cov_row[xi] * scale).clamp(0.0, 1.0);
+                    blur_pixel_rgba_clamped(snap, row_off, sx0, sx1, rect.x0 + xi as i32, y, &taps, amount, out_ch);
                 }
-                return;
-            }
-            for x in rect.x0..rect.x1 {
-                if let Some(target) = target
-                    && work_ch >= 3
-                    && target[3] >= 0.0
-                {
-                    let p = snap.px(x, y);
-                    let distance = ((p[0] - target[0]).powi(2) + (p[1] - target[1]).powi(2) + (p[2] - target[2]).powi(2)).sqrt();
-                    if alpha.is_some_and(|a| p[a] <= 0.0001) || distance > target[3] {
+            } else {
+                for (xi, out_ch) in row_data.chunks_exact_mut(work_ch).enumerate() {
+                    let x = rect.x0 + xi as i32;
+                    let amount = (cov_row[xi] * scale).clamp(0.0, 1.0);
+                    let old = snap.px(x, y);
+                    if amount <= 0.0 {
+                        out_ch.copy_from_slice(old);
                         continue;
                     }
-                }
-                let xx = (x - wx0) as usize;
-                let out = &mut row_data[xx * work_ch..(xx + 1) * work_ch];
-                let xg = xs[(x - rect.x0) as usize];
-                if xg.fast && yg.fast {
-                    let cov_x = (x - fp.rect.x0) as usize;
-                    match n {
-                        4 => blur_pixel_fast::<4>(snap_data, sw_ch, snap_row, sx0, x, &xg, &yg, alpha, inv_total, fp, cov_row, cov_x, out),
-                        3 => blur_pixel_fast::<3>(snap_data, sw_ch, snap_row, sx0, x, &xg, &yg, alpha, inv_total, fp, cov_row, cov_x, out),
-                        2 => blur_pixel_fast::<2>(snap_data, sw_ch, snap_row, sx0, x, &xg, &yg, alpha, inv_total, fp, cov_row, cov_x, out),
-                        1 => blur_pixel_fast::<1>(snap_data, sw_ch, snap_row, sx0, x, &xg, &yg, alpha, inv_total, fp, cov_row, cov_x, out),
-                        _ => blur_pixel_scalar(&snap, alpha, n, inv_total, x, y, radius, fp, out, work_ch),
+                    if let Some(t) = target
+                        && work_ch >= 3
+                        && t[3] >= 0.0
+                    {
+                        let distance = ((old[0] - t[0]).powi(2) + (old[1] - t[1]).powi(2) + (old[2] - t[2]).powi(2)).sqrt();
+                        if alpha.is_some_and(|a| old[a] <= 0.0001) || distance > t[3] {
+                            out_ch.copy_from_slice(old);
+                            continue;
+                        }
                     }
-                } else {
-                    blur_pixel_scalar(&snap, alpha, n, inv_total, x, y, radius, fp, out, work_ch);
+                    let col = col0 + xi as isize * work_ch as isize;
+                    if rgba_fast && inner_row && x >= inner_x0 && x < inner_x1 {
+                        blur_pixel_rgba_fast(&snap.data, row_off, col, &taps, amount, out_ch);
+                    } else if rgba_fast {
+                        blur_pixel_rgba_clamped(snap, row_off, sx0, sx1, x, y, &taps, amount, out_ch);
+                    } else {
+                        blur_pixel_channels(snap, alpha, n, row_off, sx0, sx1, x, y, &taps, amount, out_ch);
+                    }
                 }
             }
-        });
-        self.blur_snapshot = Some(snap);
+        };
+        if out_w * rect.height() as usize >= 4096 {
+            data.par_chunks_mut(out_stride)
+                .enumerate()
+                .for_each_init(Vec::new, |cov4, (i, row)| process(i, row, cov4));
+        } else {
+            let mut cov4 = Vec::new();
+            for (i, row) in data.chunks_mut(out_stride).enumerate() {
+                process(i, row, &mut cov4);
+            }
+        }
     }
 }
 
-/// Per-dab constant bilinear geometry for interior pixels (see the plan built in `blur`).
-struct BlurPlan {
-    dx: [isize; 5],
-    fx: [f32; 5],
-    fy: [f32; 5],
+/// C3 `sampleBlur9`: one centre tap, four axis taps at `radius`, four diagonal taps at
+/// `0.7 × radius`, with these weights (their sum is the normalising total, 1.14).
+const BLUR_OFFSETS: [(f64, f64, f32); 9] = [
+    (0.0, 0.0, 0.18),
+    (0.0, -1.0, 0.14),
+    (0.0, 1.0, 0.14),
+    (-1.0, 0.0, 0.14),
+    (1.0, 0.0, 0.14),
+    (-0.7, -0.7, 0.10),
+    (0.7, -0.7, 0.10),
+    (-0.7, 0.7, 0.10),
+    (0.7, 0.7, 0.10),
+];
+const BLUR_INV_TOTAL: f32 = 1.0 / 1.14;
+
+/// Integer tap offsets for one dab. The taps are point samples (C3 reads the snapshot texel at
+/// `floor(pixel + 0.5 + offset × radius)`), so the displacement is constant over the whole dab
+/// rectangle and no per-pixel bilinear work is needed.
+struct BlurTaps {
+    dx: [i32; 9],
+    dy: [i32; 9],
 }
 
-/// Shared inputs of the fixed-channel-count interior row kernel.
-struct BlurFast<'a> {
-    snap: &'a [f32],
-    dx: [isize; 5],
-    fx: [f32; 5],
-    fy: [f32; 5],
-    alpha: Option<usize>,
-    inv_total: f32,
-    blur_strength: f32,
-    cov_row: &'a [f32],
-    cov_x0: i32,
-    sx0: i32,
-    wx0: i32,
+impl BlurTaps {
+    fn new(radius: f64) -> Self {
+        let mut dx = [0; 9];
+        let mut dy = [0; 9];
+        for k in 0..9 {
+            dx[k] = (0.5 + BLUR_OFFSETS[k].0 * radius).floor() as i32;
+            dy[k] = (0.5 + BLUR_OFFSETS[k].1 * radius).floor() as i32;
+        }
+        Self { dx, dy }
+    }
 }
 
-/// One blurred pixel's final write. Shared by every fast path so their results stay bit-identical.
-#[allow(clippy::too_many_arguments)]
+/// `out := mix(old, blurred, amount)` in premultiplied space, RGBA fast path. Every pixel of the
+/// output rectangle is written (skipped pixels keep the old pixel).
 #[inline(always)]
-fn blur_finish_n<const N: usize>(
-    out: &mut [f32; N],
-    old: &[f32; N],
-    sum: &[f32; N],
-    alpha: Option<usize>,
-    cov: f32,
-    blur_strength: f32,
-) {
-    let sampled_alpha = alpha.filter(|a| *a < N).map_or(1.0, |a| sum[a]);
-    if sampled_alpha <= 0.0 {
+fn blur_finish_rgba(old: [f32; 4], sum: &[f32; 4], amount: f32, out: &mut [f32]) {
+    let old_a = old[3];
+    let sampled_a = sum[3] * BLUR_INV_TOTAL;
+    let result_a = old_a + (sampled_a - old_a) * amount;
+    if result_a <= 1e-6 {
+        out.copy_from_slice(&old);
         return;
     }
-    let weight = (cov * blur_strength).clamp(0.0, 1.0);
-    let old_alpha = alpha.filter(|a| *a < N).map_or(1.0, |a| old[a]);
-    let result_alpha = old_alpha + (old_alpha.max(sampled_alpha) - old_alpha) * weight;
-    let inv_sa = 1.0 / sampled_alpha;
-    let inv_ra = 1.0 / result_alpha.max(1e-6);
-    for c in 0..N {
-        out[c] = if Some(c) == alpha {
-            result_alpha
-        } else {
-            (old[c] * old_alpha * (1.0 - weight) + sum[c] * inv_sa * old_alpha.max(sampled_alpha) * weight) * inv_ra
+    let inv = 1.0 / result_a;
+    let keep = old_a * (1.0 - amount);
+    let take = amount * BLUR_INV_TOTAL;
+    out[0] = (old[0] * keep + sum[0] * take) * inv;
+    out[1] = (old[1] * keep + sum[1] * take) * inv;
+    out[2] = (old[2] * keep + sum[2] * take) * inv;
+    out[3] = result_a;
+}
+
+/// Weighted, premultiplied sum of the nine taps at the given float offsets. The centre tap is
+/// `(0, 0)`, so `off[0]` is the pixel itself. The taps are summed as a balanced tree so the four
+/// channel lanes stay independent and the dependency chains stay short.
+#[inline(always)]
+fn blur_sum_rgba(snap: &[f32], off: [usize; 9]) -> [f32; 4] {
+    let tap = |k: usize, w: f32| -> [f32; 4] {
+        let p = &snap[off[k]..off[k] + 4];
+        let wa = w * p[3];
+        [wa * p[0], wa * p[1], wa * p[2], wa]
+    };
+    let t0 = tap(0, BLUR_OFFSETS[0].2);
+    let t1 = tap(1, BLUR_OFFSETS[1].2);
+    let t2 = tap(2, BLUR_OFFSETS[2].2);
+    let t3 = tap(3, BLUR_OFFSETS[3].2);
+    let t4 = tap(4, BLUR_OFFSETS[4].2);
+    let t5 = tap(5, BLUR_OFFSETS[5].2);
+    let t6 = tap(6, BLUR_OFFSETS[6].2);
+    let t7 = tap(7, BLUR_OFFSETS[7].2);
+    let t8 = tap(8, BLUR_OFFSETS[8].2);
+    let add = |x: [f32; 4], y: [f32; 4]| [x[0] + y[0], x[1] + y[1], x[2] + y[2], x[3] + y[3]];
+    let s01 = add(t0, t1);
+    let s23 = add(t2, t3);
+    let s45 = add(t4, t5);
+    let s67 = add(t6, t7);
+    add(add(add(s01, s23), add(s45, s67)), t8)
+}
+
+/// One run of horizontally interior RGBA pixels of a blur row, rendered with whatever SIMD width
+/// `pulp` picks at runtime (`S::F32_LANES` pixels per iteration, one register per channel plane).
+struct BlurRgbaRun<'a> {
+    snap: &'a [f32],
+    row_off: [usize; 9],
+    dx: [i32; 9],
+    col: isize,
+    /// Clamped blur amounts for the run, each repeated across the four RGBA lanes so it goes
+    /// through the same `deinterleave_shfl_f32s` pixel-lane permutation as the snapshot pixels.
+    cov4: &'a [f32],
+    out: &'a mut [f32],
+}
+
+impl pulp::WithSimd for BlurRgbaRun<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, simd: S) -> usize {
+        blur_rgba_run_simd(simd, self.snap, &self.row_off, &self.dx, self.col, self.cov4, self.out)
+    }
+}
+
+/// Processes the full SIMD blocks of `cov4.len() / 4` pixels and returns how many pixels were
+/// written; the caller handles the remaining tail (and the clamped borders) on the scalar path.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn blur_rgba_run_simd<S: pulp::Simd>(
+    simd: S,
+    snap: &[f32],
+    row_off: &[usize; 9],
+    dx: &[i32; 9],
+    col: isize,
+    cov4: &[f32],
+    out: &mut [f32],
+) -> usize {
+    let lanes = S::F32_LANES;
+    let blocks = cov4.len() / 4 / lanes;
+    if blocks == 0 {
+        return 0;
+    }
+    let zero = simd.splat_f32s(0.0);
+    let one = simd.splat_f32s(1.0);
+    let inv_total = simd.splat_f32s(BLUR_INV_TOTAL);
+    let eps = simd.splat_f32s(1e-6);
+    let weights: [S::f32s; 9] = core::array::from_fn(|k| simd.splat_f32s(BLUR_OFFSETS[k].2));
+    for b in 0..blocks {
+        let start = b * lanes;
+        let cov_regs = S::as_simd_f32s(&cov4[start * 4..start * 4 + lanes * 4]).0;
+        let amount = simd.deinterleave_shfl_f32s([cov_regs[0], cov_regs[1], cov_regs[2], cov_regs[3]])[0];
+        let load = |k: usize| -> [S::f32s; 4] {
+            let px = start as isize + dx[k] as isize;
+            let o = (row_off[k] as isize + col + px * 4) as usize;
+            let regs = S::as_simd_f32s(&snap[o..o + lanes * 4]).0;
+            [regs[0], regs[1], regs[2], regs[3]]
         };
+        let old = simd.deinterleave_shfl_f32s(load(0));
+        let (old_r, old_g, old_b, old_a) = (old[0], old[1], old[2], old[3]);
+        let w0a = simd.mul_f32s(weights[0], old_a);
+        let mut sr = simd.mul_f32s(w0a, old_r);
+        let mut sg = simd.mul_f32s(w0a, old_g);
+        let mut sb = simd.mul_f32s(w0a, old_b);
+        let mut sa = w0a;
+        for k in 1..9 {
+            let p = simd.deinterleave_shfl_f32s(load(k));
+            let wa = simd.mul_f32s(weights[k], p[3]);
+            sr = simd.mul_add_f32s(wa, p[0], sr);
+            sg = simd.mul_add_f32s(wa, p[1], sg);
+            sb = simd.mul_add_f32s(wa, p[2], sb);
+            sa = simd.add_f32s(sa, wa);
+        }
+        let sampled_a = simd.mul_f32s(sa, inv_total);
+        let result_a = simd.mul_add_f32s(simd.sub_f32s(sampled_a, old_a), amount, old_a);
+        let keep = simd.mul_f32s(old_a, simd.sub_f32s(one, amount));
+        let take = simd.mul_f32s(amount, inv_total);
+        let inv_a = simd.div_f32s(one, result_a);
+        let active = simd.greater_than_f32s(amount, zero);
+        let ok = simd.and_m32s(simd.greater_than_f32s(result_a, eps), active);
+        let ra = simd.select_f32s(ok, result_a, old_a);
+        let rr = simd.select_f32s(
+            ok,
+            simd.mul_f32s(simd.mul_add_f32s(old_r, keep, simd.mul_f32s(sr, take)), inv_a),
+            old_r,
+        );
+        let rg = simd.select_f32s(
+            ok,
+            simd.mul_f32s(simd.mul_add_f32s(old_g, keep, simd.mul_f32s(sg, take)), inv_a),
+            old_g,
+        );
+        let rb = simd.select_f32s(
+            ok,
+            simd.mul_f32s(simd.mul_add_f32s(old_b, keep, simd.mul_f32s(sb, take)), inv_a),
+            old_b,
+        );
+        let packed = simd.interleave_shfl_f32s([rr, rg, rb, ra]);
+        let dst = S::as_mut_simd_f32s(&mut out[start * 4..start * 4 + lanes * 4]).0;
+        dst[0] = packed[0];
+        dst[1] = packed[1];
+        dst[2] = packed[2];
+        dst[3] = packed[3];
     }
+    blocks * lanes
 }
 
-/// Accumulate one bilinear tap (corner at `a0`, next column `+N`, next row `+sw_ch`) into `sum`.
+/// Interior RGBA pixel: every tap is inside the snapshot, so the column offset is arithmetic.
 #[inline(always)]
+fn blur_pixel_rgba_fast(snap: &[f32], row_off: [usize; 9], col: isize, taps: &BlurTaps, amount: f32, out: &mut [f32]) {
+    let old_off = (row_off[0] as isize + col) as usize;
+    let old = [snap[old_off], snap[old_off + 1], snap[old_off + 2], snap[old_off + 3]];
+    if amount <= 0.0 {
+        out.copy_from_slice(&old);
+        return;
+    }
+    let mut off = [0usize; 9];
+    for k in 0..9 {
+        off[k] = (row_off[k] as isize + col + taps.dx[k] as isize * 4) as usize;
+    }
+    let sum = blur_sum_rgba(snap, off);
+    blur_finish_rgba(old, &sum, amount, out);
+}
+
+/// RGBA pixel near the snapshot border: taps are clamped to the snapshot's edge.
 #[allow(clippy::too_many_arguments)]
-fn blur_tap<const N: usize>(
-    snap: &[f32],
-    a0: usize,
-    sw_ch: usize,
-    fx: f32,
-    fy: f32,
-    alpha: Option<usize>,
-    weight: f32,
-    sum: &mut [f32; N],
-) {
-    let mut a = [0.0f32; N];
-    a.copy_from_slice(&snap[a0..a0 + N]);
-    let mut b = [0.0f32; N];
-    b.copy_from_slice(&snap[a0 + N..a0 + 2 * N]);
-    let mut c = [0.0f32; N];
-    c.copy_from_slice(&snap[a0 + sw_ch..a0 + sw_ch + N]);
-    let mut d = [0.0f32; N];
-    d.copy_from_slice(&snap[a0 + sw_ch + N..a0 + sw_ch + 2 * N]);
-    let gy = 1.0 - fy;
-    let mut tap = [0.0f32; N];
-    for i in 0..N {
-        tap[i] = (a[i] + (b[i] - a[i]) * fx) * gy + (c[i] + (d[i] - c[i]) * fx) * fy;
-    }
-    premultiply_tap(&mut tap, alpha);
-    for i in 0..N {
-        sum[i] += tap[i] * weight;
-    }
-}
-
-/// One tap that lands on a whole pixel (both bilinear fractions are zero).
-#[inline(always)]
-fn blur_tap_single<const N: usize>(snap: &[f32], a0: usize, alpha: Option<usize>, weight: f32, sum: &mut [f32; N]) {
-    let mut tap = [0.0f32; N];
-    tap.copy_from_slice(&snap[a0..a0 + N]);
-    premultiply_tap(&mut tap, alpha);
-    for i in 0..N {
-        sum[i] += tap[i] * weight;
-    }
-}
-
-/// Load a four-channel RGBA pixel.
-#[inline(always)]
-fn load_rgba(snap: &[f32], off: usize) -> [f32; 4] {
-    let mut a = [0.0f32; 4];
-    a.copy_from_slice(&snap[off..off + 4]);
-    a
-}
-
-/// One full bilinear tap for RGBA with alpha channel 3, premultiplied and weighted into `sum`.
-#[inline(always)]
-fn tap_rgba(snap: &[f32], a0: usize, sw_ch: usize, fx: f32, fy: f32, weight: f32, sum: &mut [f32; 4]) {
-    let a = load_rgba(snap, a0);
-    let b = load_rgba(snap, a0 + 4);
-    let c = load_rgba(snap, a0 + sw_ch);
-    let d = load_rgba(snap, a0 + sw_ch + 4);
-    let gy = 1.0 - fy;
-    let mut tap = [0.0f32; 4];
-    for i in 0..4 {
-        tap[i] = (a[i] + (b[i] - a[i]) * fx) * gy + (c[i] + (d[i] - c[i]) * fx) * fy;
-    }
-    let av = tap[3];
-    sum[0] += tap[0] * av * weight;
-    sum[1] += tap[1] * av * weight;
-    sum[2] += tap[2] * av * weight;
-    sum[3] += av * weight;
-}
-
-/// One whole-pixel tap for RGBA with alpha channel 3.
-#[inline(always)]
-fn tap_rgba_single(snap: &[f32], a0: usize, weight: f32, sum: &mut [f32; 4]) {
-    let t = load_rgba(snap, a0);
-    let av = t[3];
-    sum[0] += t[0] * av * weight;
-    sum[1] += t[1] * av * weight;
-    sum[2] += t[2] * av * weight;
-    sum[3] += av * weight;
-}
-
-/// Straight-line RGBA (alpha = channel 3) interior row kernel: the common 8-bit / 16-bit / f32
-/// surface layout, with every tap and the finish step specialised to four channels.
-#[allow(clippy::too_many_arguments)]
-fn blur_row_fast_rgba<const AXIS_ZERO: bool>(
-    f: &BlurFast,
-    row_off: &[usize; 5],
-    sw_ch: usize,
-    x0: i32,
-    x1: i32,
-    out_row: &mut [f32],
-) {
-    let snap = f.snap;
-    let count = (x1 - x0) as usize;
-    let cov_base = (x0 - f.cov_x0) as usize;
-    let out_base = (x0 - f.wx0) as usize * 4;
-    let cov_slice = &f.cov_row[cov_base..cov_base + count];
-    let out_slice = &mut out_row[out_base..out_base + count * 4];
-    for (x, (cov, out_ch)) in (x0..x1).zip(cov_slice.iter().zip(out_slice.chunks_exact_mut(4))) {
-        let cov = *cov;
-        if cov <= 0.0 {
-            continue;
-        }
-        let col = (x - f.sx0) as isize;
-        let cc = (col + f.dx[0]) as usize * 4;
-        let old = load_rgba(snap, row_off[0] + cc);
-        let oa = old[3];
-        let mut sum = [old[0] * oa * 0.18, old[1] * oa * 0.18, old[2] * oa * 0.18, oa * 0.18];
-        let c1 = (col + f.dx[1]) as usize * 4;
-        let c2 = (col + f.dx[2]) as usize * 4;
-        let c3 = (col + f.dx[3]) as usize * 4;
-        let c4 = (col + f.dx[4]) as usize * 4;
-        if AXIS_ZERO {
-            tap_rgba_single(snap, row_off[1] + cc, 0.14, &mut sum);
-            tap_rgba_single(snap, row_off[2] + cc, 0.14, &mut sum);
-            tap_rgba_single(snap, row_off[0] + c1, 0.14, &mut sum);
-            tap_rgba_single(snap, row_off[0] + c2, 0.14, &mut sum);
-        } else {
-            tap_rgba(snap, row_off[1] + cc, sw_ch, f.fx[0], f.fy[1], 0.14, &mut sum);
-            tap_rgba(snap, row_off[2] + cc, sw_ch, f.fx[0], f.fy[2], 0.14, &mut sum);
-            tap_rgba(snap, row_off[0] + c1, sw_ch, f.fx[1], f.fy[0], 0.14, &mut sum);
-            tap_rgba(snap, row_off[0] + c2, sw_ch, f.fx[2], f.fy[0], 0.14, &mut sum);
-        }
-        tap_rgba(snap, row_off[3] + c3, sw_ch, f.fx[3], f.fy[3], 0.10, &mut sum);
-        tap_rgba(snap, row_off[3] + c4, sw_ch, f.fx[4], f.fy[3], 0.10, &mut sum);
-        tap_rgba(snap, row_off[4] + c3, sw_ch, f.fx[3], f.fy[4], 0.10, &mut sum);
-        tap_rgba(snap, row_off[4] + c4, sw_ch, f.fx[4], f.fy[4], 0.10, &mut sum);
-        for v in &mut sum {
-            *v *= f.inv_total;
-        }
-        let sa = sum[3];
-        if sa <= 0.0 {
-            continue;
-        }
-        let weight = (cov * f.blur_strength).clamp(0.0, 1.0);
-        let ra = oa + (oa.max(sa) - oa) * weight;
-        let inv_sa = 1.0 / sa;
-        let inv_ra = 1.0 / ra.max(1e-6);
-        let m = oa.max(sa);
-        let out: &mut [f32; 4] = out_ch.try_into().unwrap();
-        out[0] = (old[0] * oa * (1.0 - weight) + sum[0] * inv_sa * m * weight) * inv_ra;
-        out[1] = (old[1] * oa * (1.0 - weight) + sum[1] * inv_sa * m * weight) * inv_ra;
-        out[2] = (old[2] * oa * (1.0 - weight) + sum[2] * inv_sa * m * weight) * inv_ra;
-        out[3] = ra;
-    }
-}
-
-/// Interior columns of one row with a fixed channel count and per-dab constant tap geometry.
-/// `AXIS_ZERO` skips the four axis taps' bilinear interpolation when both axis fractions are zero
-/// (an integer blur radius, e.g. the 127px clamp on large brushes).
-#[allow(clippy::too_many_arguments)]
-fn blur_row_fast<const N: usize, const AXIS_ZERO: bool>(
-    f: &BlurFast,
-    row_off: &[usize; 5],
-    sw_ch: usize,
-    x0: i32,
-    x1: i32,
-    out_row: &mut [f32],
-) {
-    let snap = f.snap;
-    let alpha = f.alpha;
-    let count = (x1 - x0) as usize;
-    let cov_base = (x0 - f.cov_x0) as usize;
-    let out_base = (x0 - f.wx0) as usize * N;
-    let cov_slice = &f.cov_row[cov_base..cov_base + count];
-    let out_slice = &mut out_row[out_base..out_base + count * N];
-    for (x, (cov, out_ch)) in (x0..x1).zip(cov_slice.iter().zip(out_slice.chunks_exact_mut(N))) {
-        let cov = *cov;
-        if cov <= 0.0 {
-            continue;
-        }
-        let col = (x - f.sx0) as isize;
-        let cc = (col + f.dx[0]) as usize * N;
-        let mut old = [0.0f32; N];
-        old.copy_from_slice(&snap[row_off[0] + cc..row_off[0] + cc + N]);
-        let mut sum = [0.0f32; N];
-        {
-            let mut p = old;
-            premultiply_tap(&mut p, alpha);
-            for i in 0..N {
-                sum[i] = p[i] * 0.18;
-            }
-        }
-        // Vertical axis taps (ox = 0) and horizontal axis taps (oy = 0).
-        let c1 = (col + f.dx[1]) as usize * N;
-        let c2 = (col + f.dx[2]) as usize * N;
-        let c3 = (col + f.dx[3]) as usize * N;
-        let c4 = (col + f.dx[4]) as usize * N;
-        if AXIS_ZERO {
-            blur_tap_single::<N>(snap, row_off[1] + cc, alpha, 0.14, &mut sum);
-            blur_tap_single::<N>(snap, row_off[2] + cc, alpha, 0.14, &mut sum);
-            blur_tap_single::<N>(snap, row_off[0] + c1, alpha, 0.14, &mut sum);
-            blur_tap_single::<N>(snap, row_off[0] + c2, alpha, 0.14, &mut sum);
-        } else {
-            blur_tap::<N>(snap, row_off[1] + cc, sw_ch, f.fx[0], f.fy[1], alpha, 0.14, &mut sum);
-            blur_tap::<N>(snap, row_off[2] + cc, sw_ch, f.fx[0], f.fy[2], alpha, 0.14, &mut sum);
-            blur_tap::<N>(snap, row_off[0] + c1, sw_ch, f.fx[1], f.fy[0], alpha, 0.14, &mut sum);
-            blur_tap::<N>(snap, row_off[0] + c2, sw_ch, f.fx[2], f.fy[0], alpha, 0.14, &mut sum);
-        }
-        blur_tap::<N>(snap, row_off[3] + c3, sw_ch, f.fx[3], f.fy[3], alpha, 0.10, &mut sum);
-        blur_tap::<N>(snap, row_off[3] + c4, sw_ch, f.fx[4], f.fy[3], alpha, 0.10, &mut sum);
-        blur_tap::<N>(snap, row_off[4] + c3, sw_ch, f.fx[3], f.fy[4], alpha, 0.10, &mut sum);
-        blur_tap::<N>(snap, row_off[4] + c4, sw_ch, f.fx[4], f.fy[4], alpha, 0.10, &mut sum);
-        for v in &mut sum {
-            *v *= f.inv_total;
-        }
-        let out: &mut [f32; N] = out_ch.try_into().unwrap();
-        blur_finish_n(out, &old, &sum, alpha, cov, f.blur_strength);
-    }
-}
-
-/// Per-column or per-row blur grid state: the snapshot index (relative to the snapshot origin) and
-/// the bilinear fraction for each of the five unique kernel offsets.
-#[derive(Clone, Copy, Default)]
-struct BlurAxis {
-    idx: [i32; 5],
-    f: [f32; 5],
-    fast: bool,
-}
-
-#[inline]
-fn blur_axis(coord: i32, radius: f64, lo: f64, hi: f64, offsets: &[f64; 5]) -> ([i32; 5], [f32; 5], bool) {
-    let mut idx = [0i32; 5];
-    let mut f = [0.0f32; 5];
-    let mut fast = true;
-    for (k, off) in offsets.iter().enumerate() {
-        let p = coord as f64 + off * radius;
-        // Fast pixels are strictly inside the snapshot, so no clamp can reach them and the second
-        // bilinear index is always `floor + 1` (in bounds).
-        if !(p >= lo && p < hi) {
-            fast = false;
-        }
-        let c = p.clamp(lo, hi);
-        let fl = c.floor();
-        idx[k] = fl as i32;
-        f[k] = (c - fl) as f32;
-    }
-    (idx, f, fast)
-}
-
-#[inline(always)]
-fn premultiply_tap<const N: usize>(tap: &mut [f32; N], alpha: Option<usize>) {
-    if let Some(al) = alpha
-        && al < N
-    {
-        let av = tap[al];
-        for i in 0..N {
-            if i != al {
-                tap[i] *= av;
-            }
-        }
-    }
-}
-
-/// One interior blur pixel with a fixed channel count: the nine taps are unrolled by offset
-/// group (centre pixel, vertical/horizontal pairs, diagonals) with compile-time array loads.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn blur_pixel_fast<const N: usize>(
-    snap: &[f32],
-    sw_ch: usize,
-    snap_row: usize,
+fn blur_pixel_rgba_clamped(
+    snap: &Region,
+    row_off: [usize; 9],
     sx0: i32,
+    sx1: i32,
     x: i32,
-    xg: &BlurAxis,
-    yg: &BlurAxis,
-    alpha: Option<usize>,
-    inv_total: f32,
-    fp: &Footprint,
-    cov_row: &[f32],
-    cov_x: usize,
+    y: i32,
+    taps: &BlurTaps,
+    amount: f32,
     out: &mut [f32],
 ) {
-    let cov = cov_row[cov_x];
-    if cov <= 0.0 {
+    let old_px = snap.px(x, y);
+    let old = [old_px[0], old_px[1], old_px[2], old_px[3]];
+    if amount <= 0.0 {
+        out.copy_from_slice(&old);
         return;
     }
-    let load = |off: usize| -> [f32; N] {
-        let mut a = [0.0f32; N];
-        a.copy_from_slice(&snap[off..off + N]);
-        a
-    };
-    let mut sum = [0.0f32; N];
-    let mut tap = [0.0f32; N];
-    // Centre tap: both fractions are zero, so the sample is the pixel itself; the same pixel is
-    // the `old` value in the finish step, so it is loaded once.
-    let old: [f32; N] = load(snap_row + (x - sx0) as usize * N);
-    {
-        let mut p = old;
-        premultiply_tap(&mut p, alpha);
-        for i in 0..N {
-            sum[i] = p[i] * 0.18;
-        }
+    let mut off = [0usize; 9];
+    for k in 0..9 {
+        let xx = (x + taps.dx[k]).clamp(sx0, sx1 - 1);
+        off[k] = row_off[k] + (xx - sx0) as usize * 4;
     }
-    // Vertical axis taps (ox = 0): fx = 0, so only the two rows matter.
-    for &(yi, weight) in &[(1usize, 0.14f32), (2usize, 0.14f32)] {
-        let fy = yg.f[yi];
-        let gy = 1.0 - fy;
-        let r0 = (yg.idx[yi] as usize) * sw_ch;
-        let ix = (x - sx0) as usize * N;
-        let a = load(r0 + ix);
-        let c = load(r0 + sw_ch + ix);
-        for i in 0..N {
-            tap[i] = a[i] * gy + c[i] * fy;
-        }
-        premultiply_tap(&mut tap, alpha);
-        for i in 0..N {
-            sum[i] += tap[i] * weight;
-        }
-    }
-    // Horizontal axis taps (oy = 0): fy = 0, so only two columns of the centre row matter.
-    for &(xi, weight) in &[(1usize, 0.14f32), (2usize, 0.14f32)] {
-        let ix = (xg.idx[xi] as usize) * N;
-        let a = load(snap_row + ix);
-        let b = load(snap_row + ix + N);
-        let fx = xg.f[xi];
-        for i in 0..N {
-            tap[i] = a[i] + (b[i] - a[i]) * fx;
-        }
-        premultiply_tap(&mut tap, alpha);
-        for i in 0..N {
-            sum[i] += tap[i] * weight;
-        }
-    }
-    // Diagonal taps.
-    for &(xi, yi, weight) in &[(3usize, 3usize, 0.10f32), (4, 3, 0.10), (3, 4, 0.10), (4, 4, 0.10)] {
-        let (fx, fy) = (xg.f[xi], yg.f[yi]);
-        let gy = 1.0 - fy;
-        let r0 = (yg.idx[yi] as usize) * sw_ch;
-        let ix = (xg.idx[xi] as usize) * N;
-        let a = load(r0 + ix);
-        let b = load(r0 + ix + N);
-        let c = load(r0 + sw_ch + ix);
-        let d = load(r0 + sw_ch + ix + N);
-        for i in 0..N {
-            tap[i] = (a[i] + (b[i] - a[i]) * fx) * gy + (c[i] + (d[i] - c[i]) * fx) * fy;
-        }
-        premultiply_tap(&mut tap, alpha);
-        for i in 0..N {
-            sum[i] += tap[i] * weight;
-        }
-    }
-    for v in &mut sum {
-        *v *= inv_total;
-    }
-    let sampled_alpha = alpha.filter(|a| *a < N).map_or(1.0, |a| sum[a]);
-    if sampled_alpha <= 0.0 {
-        return;
-    }
-    let weight = (cov * fp.dab.blur_strength).clamp(0.0, 1.0);
-    let old_alpha = alpha.filter(|a| *a < N).map_or(1.0, |a| old[a]);
-    let result_alpha = old_alpha + (old_alpha.max(sampled_alpha) - old_alpha) * weight;
-    let inv_sa = 1.0 / sampled_alpha;
-    let inv_ra = 1.0 / result_alpha.max(1e-6);
-    let out: &mut [f32; N] = (&mut out[..N]).try_into().unwrap();
-    for c in 0..N {
-        out[c] = if Some(c) == alpha {
-            result_alpha
-        } else {
-            (old[c] * old_alpha * (1.0 - weight) + sum[c] * inv_sa * old_alpha.max(sampled_alpha) * weight) * inv_ra
-        };
-    }
+    let sum = blur_sum_rgba(&snap.data, off);
+    blur_finish_rgba(old, &sum, amount, out);
 }
 
-/// Write one blurred pixel with the same formula as the scalar path.
+/// Any other channel layout (native channels, alpha at any index, or no alpha at all).
 #[allow(clippy::too_many_arguments)]
-#[inline]
-fn blur_finish(out: &mut [f32], old: &[f32], sum: &[f32], alpha: Option<usize>, n: usize, fp: &Footprint, x: i32, y: i32) {
-    let sampled_alpha = alpha.filter(|a| *a < n).map_or(1.0, |a| sum[a]);
-    if sampled_alpha <= 0.0 {
-        return;
-    }
-    let weight = (fp.at(x, y) * fp.dab.blur_strength).clamp(0.0, 1.0);
-    let old_alpha = alpha.filter(|a| *a < n).map_or(1.0, |a| old[a]);
-    let result_alpha = old_alpha + (old_alpha.max(sampled_alpha) - old_alpha) * weight;
-    let inv_sa = 1.0 / sampled_alpha;
-    let inv_ra = 1.0 / result_alpha.max(1e-6);
-    for c in 0..n {
-        out[c] = if Some(c) == alpha {
-            result_alpha
-        } else {
-            (old[c] * old_alpha * (1.0 - weight) + sum[c] * inv_sa * old_alpha.max(sampled_alpha) * weight) * inv_ra
-        };
-    }
-}
-
-/// The general per-pixel blur for footprint pixels near the snapshot's edge (clamped taps).
-#[allow(clippy::too_many_arguments)]
-fn blur_pixel_scalar(
+fn blur_pixel_channels(
     snap: &Region,
     alpha: Option<usize>,
     n: usize,
-    inv_total: f32,
+    row_off: [usize; 9],
+    sx0: i32,
+    sx1: i32,
     x: i32,
     y: i32,
-    radius: f64,
-    fp: &Footprint,
+    taps: &BlurTaps,
+    amount: f32,
     out: &mut [f32],
-    work_ch: usize,
 ) {
-    const OFFSETS: [(f64, f64, f32); 9] = [
-        (0., 0., 0.18),
-        (0., -1., 0.14),
-        (0., 1., 0.14),
-        (-1., 0., 0.14),
-        (1., 0., 0.14),
-        (-0.7, -0.7, 0.10),
-        (0.7, -0.7, 0.10),
-        (-0.7, 0.7, 0.10),
-        (0.7, 0.7, 0.10),
-    ];
-    let mut sum = [0.0f32; MAX_CHANNELS];
-    let mut tap = [0.0f32; MAX_CHANNELS];
-    if fp.at(x, y) <= 0.0 {
+    let old = snap.px(x, y);
+    if amount <= 0.0 {
+        out.copy_from_slice(old);
         return;
     }
-    for (ox, oy, weight) in OFFSETS {
-        sample_premultiplied_into(snap, x as f64 + ox * radius, y as f64 + oy * radius, alpha, n, &mut tap);
-        for c in 0..n {
-            sum[c] += tap[c] * weight;
+    let alpha = alpha.filter(|a| *a < n);
+    let mut sum = [0.0f32; MAX_CHANNELS];
+    for k in 0..9 {
+        let xx = (x + taps.dx[k]).clamp(sx0, sx1 - 1);
+        let o = row_off[k] + (xx - sx0) as usize * snap.ch;
+        let px = &snap.data[o..o + n];
+        let w = BLUR_OFFSETS[k].2;
+        match alpha {
+            Some(a) => {
+                let wa = w * px[a];
+                for c in 0..n {
+                    if c != a {
+                        sum[c] += wa * px[c];
+                    }
+                }
+                sum[a] += wa;
+            }
+            None => {
+                for c in 0..n {
+                    sum[c] += w * px[c];
+                }
+            }
         }
     }
-    for v in &mut sum[..n] {
-        *v *= inv_total;
+    match alpha {
+        Some(a) => {
+            let old_a = old[a];
+            let sampled_a = sum[a] * BLUR_INV_TOTAL;
+            let result_a = old_a + (sampled_a - old_a) * amount;
+            if result_a <= 1e-6 {
+                out.copy_from_slice(old);
+                return;
+            }
+            let inv = 1.0 / result_a;
+            let keep = old_a * (1.0 - amount);
+            let take = amount * BLUR_INV_TOTAL;
+            for c in 0..n {
+                if c != a {
+                    out[c] = (old[c] * keep + sum[c] * take) * inv;
+                }
+            }
+            out[a] = result_a;
+        }
+        None => {
+            let keep = 1.0 - amount;
+            let take = amount * BLUR_INV_TOTAL;
+            for c in 0..n {
+                out[c] = old[c] * keep + sum[c] * take;
+            }
+        }
     }
-    let old = &snap.px(x, y)[..n];
-    let _ = work_ch;
-    blur_finish(out, old, &sum[..n], alpha, n, fp, x, y);
+}
+
+/// Copy `bounds` from `src` into `dst` at the same document coordinates, keeping `dst.rect`.
+fn write_sub(dst: &mut Region, src: &Region, bounds: Rect) {
+    let r = bounds.intersect(&dst.rect).intersect(&src.rect);
+    if r.is_empty() || dst.ch != src.ch {
+        return;
+    }
+    let n = dst.ch;
+    let w = r.width() as usize * n;
+    let rows = r.height() as usize;
+    let dstride = dst.width() * n;
+    let sstride = src.width() * n;
+    let db = (r.y0 - dst.rect.y0) as usize * dstride + (r.x0 - dst.rect.x0) as usize * n;
+    let sb = (r.y0 - src.rect.y0) as usize * sstride + (r.x0 - src.rect.x0) as usize * n;
+    let dlen = (rows - 1) * dstride + w;
+    let slen = (rows - 1) * sstride + w;
+    let d = &mut dst.data[db..db + dlen];
+    let s = &src.data[sb..sb + slen];
+    if w * rows >= 16384 {
+        d.par_chunks_mut(dstride).zip(s.par_chunks(sstride)).for_each(|(dr, sr)| dr[..w].copy_from_slice(&sr[..w]));
+    } else {
+        d.chunks_mut(dstride).zip(s.chunks(sstride)).for_each(|(dr, sr)| dr[..w].copy_from_slice(&sr[..w]));
+    }
 }
 
 pub fn sai_stretch_retention(stretch: f32, quality: f32, spatial_step: f32) -> f32 {
@@ -1327,31 +1171,6 @@ fn copy_region(dst: &mut Region, src: &Region, bounds: Rect) {
     }
 }
 
-/// Bilinear sample premultiplied by the sampled alpha, into a stack buffer (no per-tap allocation).
-#[inline]
-fn sample_premultiplied_into(region: &Region, x: f64, y: f64, alpha: Option<usize>, n: usize, out: &mut [f32; MAX_CHANNELS]) {
-    let x = x.clamp(f64::from(region.rect.x0), f64::from(region.rect.x1 - 1));
-    let y = y.clamp(f64::from(region.rect.y0), f64::from(region.rect.y1 - 1));
-    let (ix, iy) = (x.floor() as i32, y.floor() as i32);
-    let (jx, jy) = ((ix + 1).min(region.rect.x1 - 1), (iy + 1).min(region.rect.y1 - 1));
-    let (fx, fy) = ((x - x.floor()) as f32, (y - y.floor()) as f32);
-    let a = region.px(ix, iy);
-    let b = region.px(jx, iy);
-    let c = region.px(ix, jy);
-    let d = region.px(jx, jy);
-    for i in 0..n {
-        out[i] = (a[i] + (b[i] - a[i]) * fx) * (1.0 - fy) + (c[i] + (d[i] - c[i]) * fx) * fy;
-    }
-    if let Some(al) = alpha.filter(|a| *a < n) {
-        let av = out[al];
-        for (i, v) in out[..n].iter_mut().enumerate() {
-            if i != al {
-                *v *= av;
-            }
-        }
-    }
-}
-
 fn over_carried(destination: &mut [f32], carried: &[f32], alpha: Option<usize>, coverage: f32, pigment: f32) {
     let da = alpha.map_or(1.0, |a| destination[a]);
     let sa = alpha.map_or(1.0, |a| carried[a]) * coverage;
@@ -1385,20 +1204,19 @@ fn over_carried(destination: &mut [f32], carried: &[f32], alpha: Option<usize>, 
 }
 
 /// Strength fraction (0..1) of the mixing lane from the pressure curve. The curve's own Y value
-/// is the strength, directly: there is no numeric strength field any more.
+/// is the strength, directly: there is no numeric strength field any more. Its tick is also the
+/// mixing switch, the same way [`blur_pressure_value`] reads the blur curve:
+/// - Unticked: mixing is off, so a brush can turn blur on without mixing.
 /// - Pen with the curve ticked: the curve value at the pen pressure.
-/// - Unticked curve (or none): flat full strength, so switching pressure control off does not
-///   switch mixing off.
-/// - Mouse (no pressure): flat full strength.
-/// - No curve stored yet: the reference bell.
+/// - Mouse (no pressure): flat full strength when ticked.
+/// - No curve stored yet: the reference bell for pens, flat full strength for a mouse.
 pub fn mix_pressure_value(curve: Option<&crate::pigment_material::SignedCurve>, pressure: f32, is_pen: bool) -> f32 {
-    if !is_pen {
-        return 1.0;
-    }
     match curve {
-        Some(c) if c.enabled => c.value(pressure).clamp(0.0, 1.0),
+        Some(c) if !c.enabled => 0.0,
+        Some(c) if is_pen => c.value(pressure).clamp(0.0, 1.0),
         Some(_) => 1.0,
-        None => crate::pigment_material::SignedCurve::bell().value(pressure).clamp(0.0, 1.0),
+        None if is_pen => crate::pigment_material::SignedCurve::bell().value(pressure).clamp(0.0, 1.0),
+        None => 1.0,
     }
 }
 
@@ -1525,10 +1343,12 @@ mod tests {
         let line = crate::pigment_material::SignedCurve::line();
         assert!((mix_pressure_value(Some(&line), 0.3, true) - 0.3).abs() < 1e-5);
         assert!((mix_pressure_value(Some(&line), 0.8, true) - 0.8).abs() < 1e-5);
-        // Unticking the mixing curve turns pressure control off, never mixing itself.
+        // Unticking the mixing curve turns mixing itself off (mouse and pen alike), so the mix
+        // and blur switches stay independent.
         let mut disabled = bell.clone();
         disabled.enabled = false;
-        assert_eq!(mix_pressure_value(Some(&disabled), 0.3, true), 1.0);
+        assert_eq!(mix_pressure_value(Some(&disabled), 0.3, true), 0.0);
+        assert_eq!(mix_pressure_value(Some(&disabled), 0.3, false), 0.0);
         // No curve stored yet: the reference bell reaches full height at its middle and zero at the ends.
         assert!(mix_pressure_value(None, 0.3, true) > 0.5, "{}", mix_pressure_value(None, 0.3, true));
         assert_eq!(mix_pressure_value(None, 1.0, true), 0.0);
@@ -1546,10 +1366,24 @@ mod tests {
         assert_eq!(sai_stretch_retention(0., 4., 1.), 0.);
         assert_eq!(sai_stretch_retention(1., 4., 1.), 1.);
     }
-    #[test]
-    fn blur_fast_path_matches_the_scalar_reference_bit_for_bit() {
-        let total = [0.18f32, 0.14, 0.14, 0.14, 0.14, 0.10, 0.10, 0.10, 0.10].into_iter().fold(0.0f32, |t, w| t + w);
-        for (ch, alpha) in [(4usize, Some(3usize)), (3, None)] {
+#[test]
+    fn blur_matches_the_c3_nine_tap_reference() {
+        // C3 `sampleBlur9`: nine point samples with weights 0.18 / 0.14 ×4 / 0.10 ×4 at
+        // radius-scaled offsets, mixed premultiplied by `tip mask × blur strength` (the dab's
+        // flow cancels out of the coverage mask).
+        let taps = [
+            (0.0f64, 0.0f64, 0.18f64),
+            (0.0, -1.0, 0.14),
+            (0.0, 1.0, 0.14),
+            (-1.0, 0.0, 0.14),
+            (1.0, 0.0, 0.14),
+            (-0.7, -0.7, 0.10),
+            (0.7, -0.7, 0.10),
+            (-0.7, 0.7, 0.10),
+            (0.7, 0.7, 0.10),
+        ];
+        let flow = 0.8f32;
+        for (ch, alpha) in [(4usize, Some(3usize)), (3, None), (5, Some(4))] {
             for (radius, strength) in [(1.0f32, 1.0f32), (4.0, 0.6), (9.0, 1.0), (130.0, 1.0)] {
                 for target in [None, Some([0.5f32, 0.2, 0.8, 0.4])] {
                     if target.is_some() && radius > 32.0 {
@@ -1563,7 +1397,7 @@ mod tests {
                     };
                     let side = if radius > 32.0 { 360 } else { 64 };
                     let center = if radius > 32.0 { 8.0 + side as f32 * 0.5 } else { 40.3 };
-                    let mut dab = Dab::round(Point::new(center as f64, (center as f64) - 0.6), radius, 0.8);
+                    let mut dab = Dab::round(Point::new(center as f64, (center as f64) - 0.6), radius, flow);
                     dab.blur_strength = strength;
                     let fp = crate::retouch::footprint(&dab, 0, 0.5);
                     let work_rect = fp.rect.inflate(radius.min(32.0) as i32 + 3).intersect(&Rect::new(8, 8, 8 + side, 8 + side));
@@ -1581,31 +1415,79 @@ mod tests {
                     let original = work.clone();
                     let mut transport = Transport::new(&brush, alpha);
                     transport.blur(&mut work, &fp);
-                    // Reference: every footprint pixel through the untouched scalar per-pixel routine.
-                    let mut expected = original.clone();
                     let rect = fp.rect.intersect(&original.rect);
-                    let blur_radius = f64::from((fp.dab.radius * (0.18 + fp.dab.blur_strength * 0.82)).clamp(1.5, 127.0));
+                    let blur_radius = f64::from((radius * (0.18 + strength * 0.82)).clamp(1.5, 127.0));
+                    let offsets: Vec<(i32, i32, f64)> = taps
+                        .iter()
+                        .map(|&(ox, oy, w)| ((0.5 + ox * blur_radius).floor() as i32, (0.5 + oy * blur_radius).floor() as i32, w))
+                        .collect();
                     let bounds = rect.inflate(blur_radius.ceil() as i32 + 2).intersect(&original.rect);
-                    let mut snap = Region::new(bounds, ch);
-                    copy_region(&mut snap, &original, bounds);
+                    let snap = original.crop(bounds);
+                    let n = ch.min(MAX_CHANNELS);
                     for y in rect.y0..rect.y1 {
                         for x in rect.x0..rect.x1 {
-                            if let Some(target) = target
-                                && target[3] >= 0.0
-                            {
-                                let p = snap.px(x, y);
-                                let distance = ((p[0] - target[0]).powi(2) + (p[1] - target[1]).powi(2) + (p[2] - target[2]).powi(2)).sqrt();
-                                if alpha.is_some_and(|a| p[a] <= 0.0001) || distance > target[3] {
-                                    continue;
+                            let old = original.px(x, y);
+                            let got = work.px(x, y);
+                            let amount = (fp.at(x, y) / flow * strength).clamp(0.0, 1.0) as f64;
+                            let skip = match target {
+                                Some(t) if t[3] >= 0.0 => {
+                                    let distance = ((old[0] - t[0]).powi(2) + (old[1] - t[1]).powi(2) + (old[2] - t[2]).powi(2)).sqrt();
+                                    alpha.is_some_and(|a| old[a] <= 0.0001) || distance > t[3]
+                                }
+                                _ => false,
+                            };
+                            if skip || amount <= 0.0 {
+                                assert_eq!(got, old, "untouched pixel {x},{y} ch {ch} radius {radius}");
+                                continue;
+                            }
+                            let mut sum = vec![0.0f64; n];
+                            for &(dx, dy, w) in &offsets {
+                                let xx = (x + dx).clamp(snap.rect.x0, snap.rect.x1 - 1);
+                                let yy = (y + dy).clamp(snap.rect.y0, snap.rect.y1 - 1);
+                                let px = snap.px(xx, yy);
+                                match alpha.filter(|a| *a < n) {
+                                    Some(a) => {
+                                        let wa = w * px[a] as f64;
+                                        for c in 0..n {
+                                            if c != a {
+                                                sum[c] += wa * px[c] as f64;
+                                            }
+                                        }
+                                        sum[a] += wa;
+                                    }
+                                    None => {
+                                        for c in 0..n {
+                                            sum[c] += w * px[c] as f64;
+                                        }
+                                    }
                                 }
                             }
-                            let i = expected.index(x, y) * ch;
-                            let (head, tail) = expected.data.split_at_mut(i);
-                            let _ = head;
-                            blur_pixel_scalar(&snap, alpha, ch.min(MAX_CHANNELS), 1.0 / total, x, y, blur_radius, &fp, &mut tail[..ch], ch);
+                            let mut want = old[..n].to_vec();
+                            match alpha.filter(|a| *a < n) {
+                                Some(a) => {
+                                    let old_a = old[a] as f64;
+                                    let sampled_a = sum[a] / 1.14;
+                                    let result_a = old_a + (sampled_a - old_a) * amount;
+                                    if result_a > 1e-6 {
+                                        for c in 0..n {
+                                            if c != a {
+                                                want[c] = (((old[c] as f64) * old_a * (1.0 - amount) + (sum[c] / 1.14) * amount) / result_a) as f32;
+                                            }
+                                        }
+                                        want[a] = result_a as f32;
+                                    }
+                                }
+                                None => {
+                                    for c in 0..n {
+                                        want[c] = ((old[c] as f64) * (1.0 - amount) + (sum[c] / 1.14) * amount) as f32;
+                                    }
+                                }
+                            }
+                            for c in 0..n {
+                                assert!((got[c] - want[c]).abs() <= 2e-5, "ch {ch} radius {radius} strength {strength} target {target:?} pixel {x},{y} channel {c}: got {} want {}", got[c], want[c]);
+                            }
                         }
                     }
-                    assert_eq!(work.data, expected.data, "ch {ch} radius {radius} strength {strength} target {target:?}");
                 }
             }
         }

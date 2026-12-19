@@ -88,14 +88,69 @@ fn main() {
                 },
             );
         } else {
+            use photocraft_paint::pigment_material::SignedCurve;
             use photocraft_paint::transport::{BrushMixSettings, MixAlgorithm};
-            for algorithm in [MixAlgorithm::V1, MixAlgorithm::V2, MixAlgorithm::V3] {
+            // The blur curve's tick is the blur switch (a mouse gives flat 1.0 strength).
+            let mut blur_curve = SignedCurve::line();
+            blur_curve.enabled = true;
+            let mut mix_curve = SignedCurve::line();
+            mix_curve.enabled = true;
+            for size in [320.0, 80.0] {
+                let small = BrushSettings {
+                    size,
+                    hardness: 0.5,
+                    flow: 0.35,
+                    spacing: 0.25,
+                    pressure_size: false,
+                    ..Default::default()
+                };
+                run(PixelFormat::RGBA8, &format!("RGBA8 plain {size}px"), &small);
                 run(
                     PixelFormat::RGBA8,
-                    &format!("RGBA8 mixblur {algorithm:?} 320px"),
+                    &format!("RGBA8 mix {size}px"),
                     &BrushSettings {
-                        mix_settings: BrushMixSettings { enabled: true, strength: 0.0, blur_strength: 1.0, algorithm, ..Default::default() },
-                        ..base.clone()
+                        mix_settings: BrushMixSettings {
+                            enabled: true,
+                            strength: 0.9,
+                            length: 0.8,
+                            algorithm: MixAlgorithm::V1,
+                            mix_pressure_curve: Some(mix_curve.clone()),
+                            ..Default::default()
+                        },
+                        ..small.clone()
+                    },
+                );
+                run(
+                    PixelFormat::RGBA8,
+                    &format!("RGBA8 blur {size}px"),
+                    &BrushSettings {
+                        mix_settings: BrushMixSettings {
+                            enabled: true,
+                            blur_enabled: true,
+                            blur_strength: 1.0,
+                            algorithm: MixAlgorithm::V1,
+                            blur_pressure_curve: Some(blur_curve.clone()),
+                            ..Default::default()
+                        },
+                        ..small.clone()
+                    },
+                );
+                run(
+                    PixelFormat::RGBA8,
+                    &format!("RGBA8 mix+blur {size}px"),
+                    &BrushSettings {
+                        mix_settings: BrushMixSettings {
+                            enabled: true,
+                            strength: 0.9,
+                            length: 0.8,
+                            blur_enabled: true,
+                            blur_strength: 1.0,
+                            algorithm: MixAlgorithm::V1,
+                            mix_pressure_curve: Some(mix_curve.clone()),
+                            blur_pressure_curve: Some(blur_curve.clone()),
+                            ..Default::default()
+                        },
+                        ..small.clone()
                     },
                 );
             }
