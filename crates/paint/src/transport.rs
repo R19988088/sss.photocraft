@@ -142,6 +142,12 @@ impl Transport {
         self.previous = Some(fp.dab.center);
     }
 
+    /// Mirror the dab-centre history for a lane that skips strength-less dabs, so V2/V3 spacing
+    /// stays in step with the main lane.
+    pub(crate) fn note_previous(&mut self, center: Point) {
+        self.previous = Some(center);
+    }
+
     pub(crate) fn blur_dab(&mut self, work: &mut Region, fp: &Footprint) {
         if !work.rect.is_empty() && work.ch > 0 && self.settings.enabled && self.settings.blur_enabled && fp.dab.blur_strength > 0.0001 {
             self.blur(work, fp);

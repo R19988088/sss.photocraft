@@ -2359,6 +2359,104 @@ fn max_pressure_blur_keeps_blur_and_colour_output_together() {
 }
 
 #[test]
+fn wet_edges_do_not_dilute_smudge_or_blur_transport() {
+    use crate::material::WetEdgeSettings;
+    use crate::transport::{BrushMixSettings, MixAlgorithm};
+    let pts = [StrokePoint::new(16.0, 32.0, 1.0), StrokePoint::new(64.0, 32.0, 1.0)];
+    let mut canvas = Surface::new(PixelFormat::RGBA32F);
+    canvas.fill_rect(Rect::new(0, 0, 40, 64), &[0.0, 0.0, 0.9, 0.6]);
+    canvas.fill_rect(Rect::new(40, 0, 96, 64), &[0.0, 0.9, 0.0, 0.6]);
+    for (label, mix) in [
+        (
+            "smudge",
+            BrushMixSettings {
+                enabled: true,
+                outputs_smudge: true,
+                smudge_enabled: true,
+                blur_enabled: false,
+                color_output: false,
+                strength: 1.0,
+                algorithm: MixAlgorithm::V1,
+                ..Default::default()
+            },
+        ),
+        (
+            "blur",
+            BrushMixSettings {
+                enabled: true,
+                smudge_enabled: false,
+                blur_enabled: true,
+                blur_strength: 1.0,
+                blur_pressure_curve: Some(crate::pigment_material::SignedCurve::flat()),
+                color_output: false,
+                algorithm: MixAlgorithm::V1,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let base = BrushSettings {
+            size: 18.0,
+            hardness: 1.0,
+            color: [1.0, 0.0, 0.0, 1.0],
+            wet_edges: true,
+            wet_edge: Some(WetEdgeSettings::default()),
+            mix_settings: mix,
+            ..brush()
+        };
+        let mut wet = canvas.clone();
+        render_stroke(&mut wet, &base, &pts, None, false, 1.0);
+        let mut plain_brush = base.clone();
+        plain_brush.wet_edges = false;
+        let mut plain = canvas.clone();
+        render_stroke(&mut plain, &plain_brush, &pts, None, false, 1.0);
+        let mut worst = 0.0f32;
+        for y in 0..64 {
+            for x in 0..96 {
+                let (a, b) = (wet.rgba(x, y), plain.rgba(x, y));
+                for i in 0..4 {
+                    worst = worst.max((a[i] - b[i]).abs());
+                }
+            }
+        }
+        assert!(
+            worst < 1e-4,
+            "{label}: wet edges diluted the pure transport result by {worst}"
+        );
+    }
+    // With colour output enabled, wet-edge transparency shapes the deposited pigment but must
+    // still keep the carried/blurred picture at full strength underneath it.
+    let mixed = BrushSettings {
+        size: 18.0,
+        hardness: 1.0,
+        color: [1.0, 0.0, 0.0, 1.0],
+        wet_edges: true,
+        wet_edge: Some(WetEdgeSettings::default()),
+        mix_settings: BrushMixSettings {
+            enabled: true,
+            outputs_smudge: true,
+            smudge_enabled: true,
+            color_output: true,
+            strength: 1.0,
+            algorithm: MixAlgorithm::V1,
+            ..Default::default()
+        },
+        ..brush()
+    };
+    let mut transport = mixed.clone();
+    transport.mix_settings.color_output = false;
+    let mut wet = canvas.clone();
+    render_stroke(&mut wet, &mixed, &pts, None, false, 1.0);
+    let mut pure = canvas.clone();
+    render_stroke(&mut pure, &transport, &pts, None, false, 1.0);
+    let wet_px = wet.rgba(60, 32);
+    let transport_px = pure.rgba(60, 32);
+    assert!(
+        wet_px[2] > transport_px[2] * 0.3,
+        "wet mixing lost the carried blue transport: {wet_px:?} vs {transport_px:?}"
+    );
+}
+
+#[test]
 fn low_flow_spacing_tracks_live_pressure_without_changing_dab_geometry() {
     let points = [StrokePoint::new(0., 0., 0.25), StrokePoint::new(200., 0., 1.)];
     let mut b = BrushSettings { c3_tip_math: true, size: 40., hardness: 0., pressure_flow: true, spacing: 0.5, ..brush() };

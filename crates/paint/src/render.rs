@@ -1682,16 +1682,26 @@ struct LaneTransport {
     mix: MixTiles,
     state: crate::transport::Transport,
     blur_state: crate::transport::Transport,
+    /// Wet Edges: a parallel lane holding only the transported (smudged/blurred) picture without
+    /// any colour deposit. The final composite uses it as the un-wet base so wet-edge coverage
+    /// shapes the brush pigment without diluting the smudge/blur result.
+    base: Option<MixTiles>,
+    base_state: Option<crate::transport::Transport>,
+    base_blur_state: Option<crate::transport::Transport>,
     /// Mix lane working pixels for the current dab (also the blur output on a blur dab).
     region: crate::retouch::Region,
     /// Pre-blur snapshot for a blur dab (the dab rect grown by the kernel's reach).
     blur_region: crate::retouch::Region,
     /// V1 dense window over a chunk's queued dabs, reused across chunks.
     window: crate::retouch::Region,
+    base_region: crate::retouch::Region,
+    base_blur_region: crate::retouch::Region,
+    base_window: crate::retouch::Region,
     /// V1 batches the chunk's dabs onto one dense window: overlapping dabs then share a single
     /// read/write of the working layer instead of copying each dab rectangle in and out.
     pending: Vec<(Dab, Rect, Vec<f32>)>,
     batch_v1: bool,
+    smudge_enabled: bool,
     blur_enabled: bool,
     deposit_color: bool,
     /// Reused footprint coverage buffer so a dab does not allocate its mask copy every time.
@@ -1868,15 +1878,23 @@ impl LaneTransport {
             // One shared pre-stroke surface behind all sparse working layers.
             let pre = Arc::new(pre.clone());
             let alpha = alpha_index(&pre.format());
+            let wet_base = brush.wet_edges && m.color_output && (m.smudge_enabled || m.blur_enabled);
             Self {
-                mix: MixTiles::new(pre),
+                mix: MixTiles::new(pre.clone()),
                 state: crate::transport::Transport::new(brush, alpha),
                 blur_state: crate::transport::Transport::new(brush, alpha),
+                base: wet_base.then(|| MixTiles::new(pre)),
+                base_state: wet_base.then(|| crate::transport::Transport::new(brush, alpha)),
+                base_blur_state: wet_base.then(|| crate::transport::Transport::new(brush, alpha)),
                 region: crate::retouch::Region::new(Rect::EMPTY, 0),
                 blur_region: crate::retouch::Region::new(Rect::EMPTY, 0),
                 window: crate::retouch::Region::new(Rect::EMPTY, 0),
+                base_region: crate::retouch::Region::new(Rect::EMPTY, 0),
+                base_blur_region: crate::retouch::Region::new(Rect::EMPTY, 0),
+                base_window: crate::retouch::Region::new(Rect::EMPTY, 0),
                 pending: Vec::new(),
                 batch_v1: matches!(m.algorithm, crate::transport::MixAlgorithm::V1),
+                smudge_enabled: m.smudge_enabled,
                 blur_enabled: m.blur_enabled,
                 deposit_color: m.color_output,
                 mask_buf: Vec::new(),
@@ -1917,7 +1935,21 @@ impl LaneTransport {
         let work_rect = if max_reach > 0 { bbox.inflate(max_reach) } else { bbox };
         let ch = self.mix.ch;
         let fmt = self.mix.pre.format();
-        let Self { state, blur_state, mix, window, deposit_color, pending, blur_enabled, .. } = self;
+        let Self {
+            state,
+            blur_state,
+            mix,
+            window,
+            deposit_color,
+            pending,
+            blur_enabled,
+            smudge_enabled,
+            base,
+            base_state,
+            base_blur_state,
+            base_window,
+            ..
+        } = self;
         let mut win = std::mem::replace(window, crate::retouch::Region::new(Rect::EMPTY, 0));
         win.rect = work_rect;
         win.ch = ch;
@@ -1928,14 +1960,48 @@ impl LaneTransport {
         let t0 = std::time::Instant::now();
         mix.read_into(work_rect, &mut win.data);
         prof_extra(4, t0);
+        let base_exists = base.is_some();
+        let base_dirty = base_exists
+            && pending.iter().any(|(d, _, _)| {
+                (*blur_enabled && d.blur_strength > 0.0001)
+                    || (*smudge_enabled && d.mix_strength > 0.0001)
+            });
+        let mut bwin = std::mem::replace(base_window, crate::retouch::Region::new(Rect::EMPTY, 0));
+        if base_dirty {
+            bwin.rect = work_rect;
+            bwin.ch = ch;
+            if bwin.data.len() != len {
+                bwin.data.resize(len, 0.0);
+            }
+            if let Some(base_mix) = base.as_mut() {
+                base_mix.read_into(work_rect, &mut bwin.data);
+            }
+        }
         for (d, rect, cov) in std::mem::take(pending) {
             let fp = Footprint { dab: d, index: 0, rect, cov };
-            if *blur_enabled && d.blur_strength > 0.0001 {
+            let blur_active = *blur_enabled && d.blur_strength > 0.0001;
+            if blur_active {
                 blur_state.blur_dense(&mut win, &fp);
+                if base_dirty {
+                    if let Some(bs) = base_blur_state.as_mut() {
+                        bs.blur_dense(&mut bwin, &fp);
+                    }
+                }
             }
             let t1 = std::time::Instant::now();
             state.smudge_dab_in(&mut win, &fp, rect);
             prof_extra(5, t1);
+            if base_dirty {
+                if let Some(bs) = base_state.as_mut() {
+                    if *smudge_enabled && d.mix_strength > 0.0001 {
+                        bs.smudge_dab_in(&mut bwin, &fp, rect);
+                    } else {
+                        bs.note_previous(d.center);
+                    }
+                }
+            } else if let Some(bs) = base_state.as_mut() {
+                bs.note_previous(d.center);
+            }
             if *deposit_color {
                 let t2 = std::time::Instant::now();
                 deposit_mask(&mut win, rect, &fp.cov, &d, fmt);
@@ -1944,8 +2010,14 @@ impl LaneTransport {
         }
         let t3 = std::time::Instant::now();
         mix.write_from(bbox, work_rect, &win.data);
+        if base_dirty {
+            if let Some(base_mix) = base.as_mut() {
+                base_mix.write_from(bbox, work_rect, &bwin.data);
+            }
+        }
         prof_extra(7, t3);
         *window = win;
+        *base_window = bwin;
     }
     fn dab(&mut self, ctx: &BrushContext, d: &Dab, rect: Rect, mask: &[f32], color: Option<(&[f32], bool)>) {
         let m = &ctx.brush.mix_settings;
@@ -1989,6 +2061,40 @@ impl LaneTransport {
             let t2 = std::time::Instant::now();
             deposit_color_region(&mut self.region, rect, mask, d, fmt, color);
             prof_extra(2, t2);
+        }
+        let has_base = self.base.is_some();
+        let base_active =
+            has_base && (blur_active || (self.smudge_enabled && d.mix_strength > 0.0001));
+        if base_active {
+            if blur_active {
+                let radius = (d.radius * (0.18 + d.blur_strength * 0.82)).clamp(1.5, 127.0);
+                let snap_rect = rect.inflate(radius.ceil() as i32 + 2);
+                if let Some(base_mix) = self.base.as_mut() {
+                    base_mix.read_into(snap_rect, &mut self.base_blur_region.data);
+                }
+                self.base_blur_region.rect = snap_rect;
+                self.base_blur_region.ch = ch;
+                let Self { base_blur_state, base_blur_region, base_region, .. } = self;
+                if let Some(bs) = base_blur_state.as_mut() {
+                    bs.blur_snapshot_into(base_blur_region, base_region, &footprint);
+                }
+            } else {
+                if let Some(base_mix) = self.base.as_mut() {
+                    base_mix.read_into(rect, &mut self.base_region.data);
+                }
+                self.base_region.rect = rect;
+                self.base_region.ch = ch;
+            }
+            if let Some(bs) = self.base_state.as_mut() {
+                bs.smudge_dab(&mut self.base_region, &footprint);
+            }
+            if let Some(base_mix) = self.base.as_mut() {
+                base_mix.write_from(rect, rect, &self.base_region.data);
+            }
+        } else if has_base {
+            if let Some(bs) = self.base_state.as_mut() {
+                bs.note_previous(d.center);
+            }
         }
         let t3 = std::time::Instant::now();
         self.mix.write_from(rect, rect, &self.region.data);
@@ -3419,7 +3525,45 @@ impl StrokeRenderer {
             let base = self.cov.get(x, y);
             let masked = self.coverage_at(x, y);
             let factor = if base > 0.0 { (masked / base).clamp(0.0, 1.0) } else { 0.0 };
-            std::array::from_fn(|i| destination[i] + (primary[i] - destination[i]) * factor * brush.opacity)
+            let weight = factor * brush.opacity;
+            // With wet edges and active colour transport, separate the smudged/blurred picture
+            // from the pigment deposited on top of it. Wet-edge coverage thins only the pigment;
+            // anchoring on the transport-only lane keeps mixing/blur at their full strength.
+            let anchor = if brush.wet_edges {
+                self.transports[0].as_ref().and_then(|t| {
+                    t.base.as_ref().map(|b| {
+                        let value = b.rgba(x, y);
+                        let value = paint_mode_over(
+                            brush.mode,
+                            destination,
+                            lane_wet_color(false, brush, value),
+                        );
+                        if brush.color_attributes.enabled {
+                            brush.color_attributes.composite(
+                                value,
+                                destination,
+                                value,
+                                self.cov.get(x, y) * value[3],
+                            )
+                        } else {
+                            value
+                        }
+                    })
+                })
+            } else {
+                None
+            };
+            if brush.wet_edges
+                && self.transports[0].as_ref().is_some_and(|t| !t.deposit_color)
+            {
+                // No pigment is being deposited, so the lane is pure smudge/blur output: wet
+                // edges must not scale it.
+                primary
+            } else if let Some(anchor) = anchor {
+                std::array::from_fn(|i| anchor[i] + (primary[i] - anchor[i]) * weight)
+            } else {
+                std::array::from_fn(|i| destination[i] + (primary[i] - destination[i]) * weight)
+            }
         };
         let mut result = std::array::from_fn(|i| destination[i] + (output[i] - destination[i]) * selection);
         if brush.erase {
