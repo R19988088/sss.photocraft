@@ -109,45 +109,86 @@ fn curve_pieces(before: Option<[f64; 2]>, a: &StrokePoint, p: &StrokePoint) -> V
 // Smoothing
 // ---------------------------------------------------------------------------
 
-/// The smoothed brush moved `f` of the way from `brush` towards the pointer `p`. Its pose
-/// (pressure, tilt, rotation, wheel) moves with it, so the lagging brush paints with the pose the
-/// pen had along the way, not the pointer's newest one. Taking the pointer's pressure made a fast
-/// stroke's lift thin the brush while it still trailed far behind, and the end catch-up a hairline
-/// (#5713). Time is the pointer's.
-fn pull(brush: &StrokePoint, p: &StrokePoint, f: f64) -> StrokePoint {
+/// Pose (pressure, tilt, rotation, wheel) at fraction `f` from `a` towards `b`. `x`/`y` are
+/// copied from `a` and the caller places the point; barrel rotation takes the shorter way round.
+fn lerp_pose(a: &StrokePoint, b: &StrokePoint, f: f64) -> StrokePoint {
     let ff = f as f32;
-    // Barrel rotation takes the shorter way round.
-    let dr = (p.rotation - brush.rotation + 540.0).rem_euclid(360.0) - 180.0;
+    let dr = (b.rotation - a.rotation + 540.0).rem_euclid(360.0) - 180.0;
     StrokePoint {
-        is_pen: brush.is_pen || p.is_pen,
-        x: brush.x + (p.x - brush.x) * f,
-        y: brush.y + (p.y - brush.y) * f,
-        pressure: brush.pressure + (p.pressure - brush.pressure) * ff,
-        tilt_x: brush.tilt_x + (p.tilt_x - brush.tilt_x) * ff,
-        tilt_y: brush.tilt_y + (p.tilt_y - brush.tilt_y) * ff,
-        rotation: (brush.rotation + dr * ff).rem_euclid(360.0),
-        wheel: brush.wheel + (p.wheel - brush.wheel) * ff,
-        time: p.time,
+        is_pen: a.is_pen || b.is_pen,
+        x: a.x,
+        y: a.y,
+        pressure: a.pressure + (b.pressure - a.pressure) * ff,
+        tilt_x: a.tilt_x + (b.tilt_x - a.tilt_x) * ff,
+        tilt_y: a.tilt_y + (b.tilt_y - a.tilt_y) * ff,
+        rotation: (a.rotation + dr * ff).rem_euclid(360.0),
+        wheel: a.wheel + (b.wheel - a.wheel) * ff,
+        time: b.time,
     }
 }
 
 /// Incremental pulled-string stroke control.
+///
+/// The string only decides *where* the lagging brush is. Its pose (pressure, tilt, rotation,
+/// wheel) is read back from the input samples recorded at that place on the pen's path, so every
+/// pen sample keeps its own pressure-driven stroke parameters and the lag is a pure delay. Blending
+/// the previous emitted pose towards the newest pointer pose instead smeared pressure changes
+/// across the whole string length (a light-pressure stretch painted with heavier parameters
+/// until the trailing brush caught up).
 #[derive(Clone, Debug)]
 pub struct Smoother {
     cfg: Smoothing,
     zoom: f64,
     pos: Option<StrokePoint>,
     last_input: Option<StrokePoint>,
+    /// Input samples of the current stroke for reading the recorded pose back; the segment
+    /// `cursor_segment` at `cursor_t` is where the last emitted point lay on it.
+    trail: Vec<StrokePoint>,
+    cursor_segment: usize,
+    cursor_t: f64,
 }
 
 impl Smoother {
     /// `zoom` is the view zoom (only used with `adjust_for_zoom`).
     pub fn new(cfg: &Smoothing, zoom: f32) -> Self {
-        Self { cfg: cfg.clone(), zoom: f64::from(zoom.max(0.01)), pos: None, last_input: None }
+        Self {
+            cfg: cfg.clone(),
+            zoom: f64::from(zoom.max(0.01)),
+            pos: None,
+            last_input: None,
+            trail: Vec::new(),
+            cursor_segment: 0,
+            cursor_t: 0.0,
+        }
     }
 
     fn active(&self) -> bool {
         self.cfg.enabled && self.cfg.pulled_string && self.cfg.amount > 0.0
+    }
+
+    /// The input sample recorded on the trail nearest to `(x, y)`, searching forward from the
+    /// cursor. Returns the pose there and the cursor's new place on the trail.
+    fn pose_on_trail(&self, x: f64, y: f64) -> (StrokePoint, usize, f64) {
+        let last_segment = self.trail.len().saturating_sub(2);
+        let first = self.cursor_segment.min(last_segment);
+        let mut best: Option<(f64, usize, f64)> = None;
+        for i in first..=last_segment {
+            let (a, b) = (&self.trail[i], &self.trail[i + 1]);
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let len2 = dx * dx + dy * dy;
+            let mut t = if len2 > 1e-18 { ((x - a.x) * dx + (y - a.y) * dy) / len2 } else { 0.0 };
+            if i == first {
+                t = t.max(self.cursor_t);
+            }
+            let t = t.clamp(0.0, 1.0);
+            let (px, py) = (a.x + dx * t, a.y + dy * t);
+            let d2 = (x - px).powi(2) + (y - py).powi(2);
+            if best.is_none_or(|(best_d2, _, _)| d2 < best_d2) {
+                best = Some((d2, i, t));
+            }
+        }
+        let (_, segment, t) = best.expect("the trail has a segment once the brush has moved");
+        (lerp_pose(&self.trail[segment], &self.trail[segment + 1], t), segment, t)
     }
 
     /// Feed one input point; returns the brush positions to paint through.
@@ -158,10 +199,15 @@ impl Smoother {
             return;
         }
         let Some(pos) = self.pos else {
+            self.trail.clear();
+            self.trail.push(p);
+            self.cursor_segment = 0;
+            self.cursor_t = 0.0;
             self.pos = Some(p);
             out.push(p);
             return;
         };
+        self.trail.push(p);
         let amount = f64::from(self.cfg.amount.clamp(0.0, 1.0));
         let mut len = amount * MAX_STRING_PX;
         if self.cfg.adjust_for_zoom {
@@ -170,9 +216,21 @@ impl Smoother {
         let (dx, dy) = (p.x - pos.x, p.y - pos.y);
         let d = (dx * dx + dy * dy).sqrt();
         if d > len {
-            let np = pull(&pos, &p, (d - len) / d);
-            self.pos = Some(np);
-            out.push(np);
+            let f = (d - len) / d;
+            let (nx, ny) = (pos.x + dx * f, pos.y + dy * f);
+            let (mut pose, segment, t) = self.pose_on_trail(nx, ny);
+            pose.x = nx;
+            pose.y = ny;
+            pose.is_pen = pos.is_pen || p.is_pen;
+            pose.time = p.time;
+            self.cursor_segment = segment;
+            self.cursor_t = t;
+            self.pos = Some(pose);
+            out.push(pose);
+            if self.cursor_segment >= 256 {
+                self.trail.drain(..self.cursor_segment);
+                self.cursor_segment = 0;
+            }
         }
     }
 
@@ -612,6 +670,9 @@ pub struct DabBuilder {
     pub seed: u64,
     next_index: u64,
     sampled_extents: Option<std::sync::Arc<[f32; 256]>>,
+    /// No dab while the pen reads below [`crate::brush::PRESSURE_START`] (true for pressure-driven
+    /// brushes, and for the whole stroke when its Dual Brush uses pressure).
+    suppress_zero_pressure: bool,
 }
 
 impl DabBuilder {
@@ -632,7 +693,8 @@ impl DabBuilder {
             }
             std::sync::Arc::new(extents)
         });
-        Self { brush: brush.clone(), seed: brush.seed, next_index: 0, sampled_extents }
+        let suppress_zero_pressure = brush.uses_pressure_control();
+        Self { brush: brush.clone(), seed: brush.seed, next_index: 0, sampled_extents, suppress_zero_pressure }
     }
 
     fn controlled_input(&self, s: &StepInput) -> StepInput {
@@ -643,7 +705,7 @@ impl DabBuilder {
     pub fn step_len(&self, s: &StepInput) -> f64 {
         let s = self.controlled_input(s);
         let b = &self.brush;
-        let diameter = self.diameter_at(&s, s.step).max(1.0);
+        let diameter = self.diameter_at(&s, s.step).max(crate::brush::MIN_BRUSH_SIZE);
         let alpha = resolved_flow(b, self.seed, s.step, &s);
         let hardness = self.hardness_at(&s, s.step);
         let radius = diameter * 0.5;
@@ -695,6 +757,12 @@ impl DabBuilder {
     }
 
     pub fn build(&mut self, s: &StepInput, out: &mut Vec<Dab>) {
+        // Zero pressure is not a brush stroke: while the pen reads below PRESSURE_START (0.001) a
+        // pressure-driven brush lays no ink, whatever Minimum its channels carry — the Minimum only
+        // scales the stroke once pressure has started. Non-pressure brushes keep painting.
+        if self.suppress_zero_pressure && s.point.pressure < crate::brush::PRESSURE_START {
+            return;
+        }
         let s = &self.controlled_input(s);
         let b = &self.brush;
         let seed = self.seed;
@@ -760,7 +828,13 @@ impl DabBuilder {
                     }
                 }
             }
-            let radius = (diameter / 2.0).max(0.5);
+            // C3 `BrushDynamics`: the real tip radius goes down to 0.0005 px, and a tip thinner than
+            // the 0.5 px a pixel cell can resolve keeps its coverage through the opacity ceiling
+            // (`subpixelScale = min(1, radius / 0.5)`), so a 0.001-pressure contact is a faint
+            // fraction of a pixel instead of a full-strength hairline.
+            let true_radius = (diameter / 2.0).max(0.0005);
+            let radius = true_radius.max(0.5);
+            let subpixel_scale = (true_radius / 0.5).min(1.0);
             // Scatter.
             let mut c = Point::new(s.point.x, s.point.y);
             if sd.enabled && sd.stroke_jitter.jitter > 0.0 {
@@ -867,7 +941,7 @@ impl DabBuilder {
                 roundness,
                 flip_x: fx,
                 flip_y: fy,
-                opacity: opacity.clamp(0.0, 1.0),
+                opacity: (opacity.clamp(0.0, 1.0) * subpixel_scale).clamp(0.0, 1.0),
                 color,
                 depth,
                 index: i,
@@ -891,20 +965,31 @@ pub struct DualBuilder {
     pub brush: BrushSettings,
     next_index: u64,
     full: Option<DabBuilder>,
+    /// See [`DabBuilder::suppress_zero_pressure`]; covers the Dual Brush's own pressure controls.
+    suppress_zero_pressure: bool,
 }
 
 impl DualBuilder {
     pub fn new(brush: &BrushSettings) -> Self {
-        Self { brush: brush.clone(), next_index: 0, full: brush.dual_brush.resolved_brush(brush).as_ref().map(DabBuilder::new) }
+        let suppress_zero_pressure = brush.uses_pressure_control() || brush.dual_uses_pressure_control();
+        Self {
+            brush: brush.clone(),
+            next_index: 0,
+            full: brush.dual_brush.resolved_brush(brush).as_ref().map(DabBuilder::new),
+            suppress_zero_pressure,
+        }
     }
     pub fn step_len(&self, _p: &StepInput) -> f64 {
         if let Some(full) = &self.full {
             return full.step_len(_p);
         }
         let d = &self.brush.dual_brush;
-        f64::from(d.size.max(1.0) * d.spacing.max(0.01)).max(0.5)
+        f64::from(d.size.max(crate::brush::MIN_BRUSH_SIZE) * d.spacing.max(0.01)).max(0.5)
     }
     pub fn build(&mut self, s: &StepInput, out: &mut Vec<Dab>) {
+        if self.suppress_zero_pressure && s.point.pressure < crate::brush::PRESSURE_START {
+            return;
+        }
         if let Some(full) = &mut self.full {
             let start = out.len();
             full.build(s, out);
@@ -920,7 +1005,9 @@ impl DualBuilder {
         for _ in 0..d.count.clamp(1, 16) {
             let i = self.next_index;
             self.next_index += 1;
-            let radius = (d.size / 2.0).max(0.5);
+            let true_radius = (d.size / 2.0).max(0.0005);
+            let radius = true_radius.max(0.5);
+            let subpixel_scale = (true_radius / 0.5).min(1.0);
             let amt = f64::from(d.scatter * radius);
             let (ox, oy) = (rand_signed(seed, i, stream::DUAL_X) as f64 * amt, rand_signed(seed, i, stream::DUAL_Y) as f64 * amt);
             let mut c = Point::new(s.point.x, s.point.y);
@@ -946,7 +1033,7 @@ impl DualBuilder {
                 roundness: d.roundness.clamp(0.01, 1.0),
                 flip_x: flip,
                 flip_y: false,
-                opacity: 1.0,
+                opacity: subpixel_scale,
                 color: [0.0, 0.0, 0.0, 1.0],
                 depth: 1.0,
                 index: i,
@@ -1018,6 +1105,17 @@ impl DabGenerator {
         if brush.aliased && brush.size * brush.spacing.max(0.01) <= 1.0 {
             walker = walker.pixel_grid(f64::from(crate::render::grid_center(0.0, 0.0, brush.size).0));
         }
+        let suppress_zero_pressure = brush.uses_pressure_control() || brush.dual_uses_pressure_control();
+        let mut builder = DabBuilder::new(&brush);
+        builder.suppress_zero_pressure = suppress_zero_pressure;
+        let dual = dual_on.then(|| {
+            let mut d = DualBuilder::new(&brush);
+            d.suppress_zero_pressure = suppress_zero_pressure;
+            if let Some(full) = &mut d.full {
+                full.suppress_zero_pressure = suppress_zero_pressure;
+            }
+            d
+        });
         Self {
             smoother: Smoother::new(&brush.smoothing, zoom),
             walker,
@@ -1030,8 +1128,8 @@ impl DabGenerator {
             dual_motion: crate::motion::Motion::default(),
             inertia: crate::motion::Inertia::default(),
             dual_inertia: crate::motion::Inertia::default(),
-            builder: DabBuilder::new(&brush),
-            dual: dual_on.then(|| DualBuilder::new(&brush)),
+            builder,
+            dual,
             scratch: Vec::new(),
         }
     }
@@ -1093,17 +1191,42 @@ impl DabGenerator {
         let mut sm = std::mem::take(&mut self.scratch);
         sm.clear();
         for p in pts {
+            // C3 resolves the anchor radius from the sample's own (pre-motion) diameter, so a
+            // pressure-shrunk tip gets a proportionally smaller anchor offset.
+            let input = self.walker.input(*p);
+            let controlled = self.builder.controlled_input(&input);
+            let diameter = base_diameter(&self.builder.brush, &controlled);
             let brush = &self.builder.brush;
-            let point = self.motion.resolve(*p, &brush.motion, brush.size);
+            let point = self.motion.resolve(*p, &brush.motion, diameter);
             self.smoother.push(point, &mut sm);
         }
         self.walk(&sm, dabs);
         self.scratch = sm;
         if let Some(smoother) = &mut self.dual_smoother {
             let mut secondary = Vec::new();
-            let brush = self.dual.as_ref().map(|d| d.full.as_ref().map_or(&d.brush, |b| &b.brush));
             for p in pts {
-                let point = brush.map_or(*p, |b| self.dual_motion.resolve(*p, &b.motion, b.size));
+                let point = if let Some(walker) = self.dual_walker.as_ref() {
+                    if let Some(full) = self.dual.as_ref().and_then(|d| d.full.as_ref()) {
+                        let input = walker.input(*p);
+                        let controlled = full.controlled_input(&input);
+                        let diameter = base_diameter(&full.brush, &controlled);
+                        self.dual_motion.resolve(*p, &full.brush.motion, diameter)
+                    } else if let Some(d) = self.dual.as_ref() {
+                        let input = walker.input(*p);
+                        let speed = (input.speed / (d.brush.size * 0.022).max(0.16)).clamp(0.0, 1.0);
+                        let controlled = StepInput {
+                            speed: speed * speed * (3.0 - 2.0 * speed),
+                            distance: input.distance / (d.brush.size * d.brush.spacing.max(0.05) * 32.0).max(96.0),
+                            ..input
+                        };
+                        let diameter = base_diameter(&d.brush, &controlled);
+                        self.dual_motion.resolve(*p, &d.brush.motion, diameter)
+                    } else {
+                        *p
+                    }
+                } else {
+                    *p
+                };
                 smoother.push(point, &mut secondary);
             }
             self.walk_dual(&secondary, dual);
@@ -1222,6 +1345,235 @@ mod c3_full_secondary_tests {
         builder.build(&StepInput { point: StrokePoint::new(1., 0., 1.), step: 1, ..base }, &mut d);
         assert_eq!(d[0].color, [1., 0., 0., 0.4]);
         assert_eq!(d[1].color, [1., 1., 1., 0.4]);
+    }
+}
+
+#[cfg(test)]
+mod anchor_and_low_pressure_tests {
+    use super::*;
+
+    fn pressure_brush() -> BrushSettings {
+        BrushSettings {
+            size: 40.0,
+            spacing: 0.25,
+            hardness: 1.0,
+            opacity: 1.0,
+            flow: 1.0,
+            shape_dynamics: crate::ShapeDynamics {
+                enabled: true,
+                size: crate::Dynamic { control: Control::PenPressure, minimum: 0.0, ..Default::default() },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn first_dab(brush: &BrushSettings, points: &[StrokePoint]) -> Dab {
+        let mut g = DabGenerator::new(brush, 1.0);
+        let (mut dabs, mut dual) = (Vec::new(), Vec::new());
+        g.push(points, &mut dabs, &mut dual);
+        g.finish(&mut dabs, &mut dual);
+        *dabs.first().expect("a dab")
+    }
+
+    #[test]
+    fn anchor_position_pins_the_pen_down_edge_and_scales_the_tip_backwards() {
+        // C3 `BrushStrokeMotion.resolveAnchor`: the dab centre moves away from the input point by
+        // anchor × live radius, so the anchor edge stays on the pen-down position while pressure
+        // scaling grows (or shrinks) the opposite edge.
+        let plain = pressure_brush();
+        let anchored = BrushSettings {
+            motion: crate::motion::MotionSettings {
+                enabled: true,
+                guide_mode: crate::motion::GuideMode::Anchor,
+                anchor_point_x: 1.0,
+                ..Default::default()
+            },
+            ..plain.clone()
+        };
+        for (pressure, radius) in [(0.25_f32, 5.0_f32), (0.5, 10.0), (1.0, 20.0)] {
+            let r = f64::from(radius);
+            let p = [StrokePoint::new(120.0, 100.0, pressure)];
+            let free = first_dab(&plain, &p);
+            assert!((free.center.x - 120.0).abs() < 1e-4 && (free.radius - radius).abs() < 1e-4, "{pressure}: {free:?}");
+            let pinned = first_dab(&anchored, &p);
+            assert!((pinned.radius - radius).abs() < 1e-4, "{pressure}: radius {}", pinned.radius);
+            assert!((pinned.center.x - (120.0 - r)).abs() < 1e-4, "{pressure}: centre {}", pinned.center.x);
+            assert!((pinned.center.x + f64::from(pinned.radius) - 120.0).abs() < 1e-4, "{pressure}: the anchor edge left the pen-down point");
+        }
+        // A second anchor point moves the tip the other way instead.
+        let anchored_y = BrushSettings {
+            motion: crate::motion::MotionSettings {
+                enabled: true,
+                guide_mode: crate::motion::GuideMode::Anchor,
+                anchor_point_y: -0.5,
+                ..Default::default()
+            },
+            ..plain
+        };
+        let dab = first_dab(&anchored_y, &[StrokePoint::new(120.0, 100.0, 1.0)]);
+        assert!((dab.center.y - 110.0).abs() < 1e-4, "{}", dab.center.y);
+    }
+
+    #[test]
+    fn a_subpixel_tip_keeps_its_coverage_in_the_opacity_ceiling() {
+        // C3 `BrushDynamics`: radius floors at 0.0005 px, the render radius at 0.5 px and the
+        // opacity ceiling takes the ratio, so a hairline contact stays faint instead of solid.
+        let brush = pressure_brush();
+        let tiny = first_dab(&brush, &[StrokePoint::new(20.0, 20.0, 0.01)]);
+        assert_eq!(tiny.radius, 0.5);
+        assert!((tiny.opacity - 0.4).abs() < 1e-5, "0.2 px true radius: {}", tiny.opacity);
+        let visible = first_dab(&brush, &[StrokePoint::new(20.0, 20.0, 0.05)]);
+        assert!((visible.radius - 1.0).abs() < 1e-5, "{}", visible.radius);
+        assert_eq!(visible.opacity, 1.0, "tips wider than the pixel cell keep their full opacity");
+        let full = first_dab(&brush, &[StrokePoint::new(20.0, 20.0, 1.0)]);
+        assert_eq!((full.radius, full.opacity), (20.0, 1.0));
+    }
+
+    #[test]
+    fn a_low_pressure_contact_is_a_faint_fraction_of_a_pixel_even_with_the_pulled_string() {
+        let points: Vec<StrokePoint> = (0..=40).map(|i| StrokePoint::new(50.0 + f64::from(i) * 2.0, 100.0, 0.001)).collect();
+        let max_alpha = |pulled: bool| -> f32 {
+            let mut b = pressure_brush();
+            b.smoothing = Smoothing { enabled: pulled, amount: if pulled { 0.5 } else { 0.0 }, pulled_string: pulled, ..Default::default() };
+            let mut s = photocraft_raster::Surface::new(photocraft_color::PixelFormat::RGBA8);
+            crate::render::render_stroke(&mut s, &b, &points, None, false, 1.0);
+            (40..160).flat_map(|x| (70..130).map(move |y| (x, y))).fold(0.0_f32, |max, (x, y)| max.max(s.rgba(x, y)[3]))
+        };
+        for pulled in [false, true] {
+            let alpha = max_alpha(pulled);
+            assert!(alpha > 0.0, "the contact still paints its sub-pixel coverage (pulled {pulled})");
+            assert!(alpha < 0.05, "pressure 0.001 should not leave a solid hairline (pulled {pulled}): {alpha}");
+        }
+        let full: Vec<StrokePoint> = points.iter().map(|p| StrokePoint { pressure: 1.0, ..*p }).collect();
+        let b = pressure_brush();
+        let mut s = photocraft_raster::Surface::new(photocraft_color::PixelFormat::RGBA8);
+        crate::render::render_stroke(&mut s, &b, &full, None, false, 1.0);
+        let full_alpha = (40..160).flat_map(|x| (70..130).map(move |y| (x, y))).fold(0.0_f32, |max, (x, y)| max.max(s.rgba(x, y)[3]));
+        assert!(full_alpha > 0.99, "full pressure stays solid: {full_alpha}");
+    }
+}
+
+#[cfg(test)]
+mod zero_pressure_tests {
+    use super::*;
+
+    /// The brush from the bug report: Size on Pen Pressure (Minimum 0), Flow on Pen Pressure with
+    /// a nonzero Minimum, Opacity Off.
+    fn flow_min_brush(flow_min: f32, flow_control: Control) -> BrushSettings {
+        BrushSettings {
+            size: 30.0,
+            spacing: 0.25,
+            flow: 1.0,
+            opacity: 1.0,
+            shape_dynamics: crate::ShapeDynamics {
+                enabled: true,
+                size: crate::Dynamic { control: Control::PenPressure, minimum: 0.0, ..Default::default() },
+                ..Default::default()
+            },
+            transfer: crate::Transfer {
+                enabled: true,
+                flow: crate::Dynamic { control: flow_control, minimum: flow_min, ..Default::default() },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn dabs_at(brush: &BrushSettings, pressure: f32) -> Vec<Dab> {
+        let mut g = DabGenerator::new(brush, 1.0);
+        let (mut dabs, mut dual) = (Vec::new(), Vec::new());
+        let pts: Vec<StrokePoint> = (0..=8).map(|i| StrokePoint::new(20.0 + f64::from(i) * 2.0, 20.0, pressure)).collect();
+        g.push(&pts, &mut dabs, &mut dual);
+        g.finish(&mut dabs, &mut dual);
+        dabs
+    }
+
+    #[test]
+    fn flow_minimum_does_not_paint_at_zero_pressure() {
+        // The reported bug: Flow on Pen Pressure with a nonzero Minimum (7 %) still painted while
+        // the pen read 0 pressure. Zero pressure must lay nothing; 0.001 is where the parameter
+        // starts, Minimum and all.
+        let brush = flow_min_brush(0.07, Control::PenPressure);
+        assert!(brush.uses_pressure_control());
+        assert!(dabs_at(&brush, 0.0).is_empty(), "pressure 0 must not paint, Minimum or not");
+        assert!(dabs_at(&brush, 0.0005).is_empty(), "below the 0.001 start nothing paints");
+        let started = dabs_at(&brush, 0.001);
+        assert!(!started.is_empty(), "pressure 0.001 is where the parameter starts");
+        assert!(started.iter().all(|d| d.alpha > 0.05), "flow keeps its Minimum once started");
+        let full = dabs_at(&brush, 1.0);
+        assert!(full.iter().all(|d| (d.alpha - 1.0).abs() < 1e-6));
+        // And nothing reaches the canvas over a whole zero-pressure stroke.
+        let pts: Vec<StrokePoint> = (0..=30).map(|i| StrokePoint::new(20.0 + f64::from(i) * 2.0, 20.0, 0.0)).collect();
+        let mut s = photocraft_raster::Surface::new(photocraft_color::PixelFormat::RGBA8);
+        crate::render::render_stroke(&mut s, &brush, &pts, None, false, 1.0);
+        let max_alpha = (0..160).flat_map(|x| (0..80).map(move |y| (x, y))).fold(0.0_f32, |max, (x, y)| max.max(s.rgba(x, y)[3]));
+        assert_eq!(max_alpha, 0.0, "a zero-pressure stroke leaves the canvas empty");
+    }
+
+    #[test]
+    fn zero_pressure_suppression_covers_the_other_pressure_channels() {
+        // Size on Pen Pressure with a 50 % Minimum used to paint at pressure 0 when Flow was Off
+        // (flow 1.0); a pressure-driven brush now lays nothing at zero pressure.
+        let mut brush = flow_min_brush(0.0, Control::Off);
+        brush.transfer.enabled = false;
+        brush.shape_dynamics.size.minimum = 0.5;
+        assert!(brush.uses_pressure_control());
+        assert!(dabs_at(&brush, 0.0).is_empty());
+        assert!(!dabs_at(&brush, 1.0).is_empty());
+        // Opacity on pressure with a nonzero Minimum likewise.
+        let mut brush = flow_min_brush(0.0, Control::Off);
+        brush.shape_dynamics.enabled = false;
+        brush.transfer.opacity = crate::Dynamic { control: Control::PenPressure, minimum: 0.5, ..Default::default() };
+        assert!(brush.uses_pressure_control());
+        assert!(dabs_at(&brush, 0.0).is_empty());
+        // Hardness on pressure counts as pressure-driven too.
+        let brush = BrushSettings {
+            size: 20.0,
+            hardness_dynamic: crate::Dynamic { control: Control::PenPressure, minimum: 0.5, ..Default::default() },
+            ..Default::default()
+        };
+        assert!(brush.uses_pressure_control());
+        assert!(dabs_at(&brush, 0.0).is_empty());
+        // Legacy pressure shortcuts count too.
+        let legacy = BrushSettings { pressure_flow: true, flow: 0.8, ..Default::default() };
+        assert!(legacy.uses_pressure_control());
+        let mut g = DabGenerator::new(&legacy, 1.0);
+        let (mut dabs, mut dual) = (Vec::new(), Vec::new());
+        g.push(&[StrokePoint::new(10.0, 10.0, 0.0)], &mut dabs, &mut dual);
+        assert!(dabs.is_empty());
+        // A brush that does not read pressure still paints at zero pressure (mouse / touch).
+        let plain = BrushSettings { size: 20.0, ..Default::default() };
+        assert!(!plain.uses_pressure_control());
+        assert!(!dabs_at(&plain, 0.0).is_empty());
+    }
+
+    #[test]
+    fn dual_brush_pressure_control_suppresses_the_whole_stroke_at_zero_pressure() {
+        // C3: prim == primary || (dual && secondary). A plain primary paired with a pressure-driven
+        // full Dual Brush starts at 0.001 just like a pressure primary.
+        let secondary = BrushSettings {
+            size: 12.0,
+            shape_dynamics: crate::ShapeDynamics {
+                enabled: true,
+                size: crate::Dynamic { control: Control::PenPressure, ..Default::default() },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let brush = BrushSettings {
+            size: 20.0,
+            dual_brush: crate::DualBrush { enabled: true, full_parameters: Some(Box::new(secondary)), ..Default::default() },
+            ..Default::default()
+        };
+        assert!(!brush.uses_pressure_control());
+        assert!(brush.dual_uses_pressure_control());
+        let mut g = DabGenerator::new(&brush, 1.0);
+        let (mut main, mut dual) = (Vec::new(), Vec::new());
+        g.push(&[StrokePoint::new(30.0, 30.0, 0.0)], &mut main, &mut dual);
+        assert!(main.is_empty() && dual.is_empty(), "zero pressure lays neither primary nor dual dabs");
+        g.push(&[StrokePoint::new(40.0, 30.0, 1.0)], &mut main, &mut dual);
+        assert!(!main.is_empty() && !dual.is_empty(), "pressure 1.0 brings both back");
     }
 }
 

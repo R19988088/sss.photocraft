@@ -7,6 +7,7 @@ mod adjust_preview_gpu;
 mod arbitrary_rotation_preview;
 mod background_eraser_reset_tip;
 mod batch_export_options;
+mod brush_motion_anchor;
 mod brush_reset_defaults;
 mod camera_raw_histogram;
 mod camera_raw_localization;

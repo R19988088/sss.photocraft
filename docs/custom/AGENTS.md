@@ -164,8 +164,17 @@ cargo test -p photocraft-gpu --test it --release paint_transport:: # 已删除�
    **2026-12-15：换 0.23.5 引擎时这段速度间距被带回**（`spacing_enabled` 为 false 就每 8 ms 一个
    dab，快画变稀、慢画变密），用户判定「间距必须和实际尺寸绑定，按单位时间是错误的」，已再次删除；
    `brush_tests::spacing_off_still_steps_by_the_dab_diameter` 守住它（快慢笔、带不带时间戳都是 21 个 dab）。
-   Flow 的下限同时定在 0.01%（`paint::brush::FLOW_FLOOR`，0.0001）：面板的百分比字段只显示整数，
-   所以底部读作 `0`，但笔不会完全干掉。
+   Flow 的下限同时定在 0.1%（`paint::brush::FLOW_FLOOR`，0.001）：面板的百分比字段只显示整数，
+   所以底部读作 `0`，但笔不会完全干掉；`bounded_for_render` 把基础 Flow 夹到同一个下限。
+   尺寸的下限也定在 0.001 px（`paint::brush::MIN_BRUSH_SIZE`，C3 `size = max(0.001, size)`）：
+   `bounded_for_render`、`DabBuilder::step_len`、`DualBuilder::step_len/build`、`motion.rs` 都夹到
+   0.001 直径（半径 0.0005），亚像素尺寸靠 `Dab.opacity` 的覆盖率缩放生效，不是放大成 1 px。
+   **压感起点 0.001**（`paint::brush::PRESSURE_START`）：凡是吃压感的笔刷（Size/Opacity/Flow/
+   Hardness/Wet Edge/Grain 的控制为 PenPressure、PenPressureInverse、PressureRelease，或遗留
+   `pressure_*` 捷径；`BrushSettings::uses_pressure_control` / `dual_uses_pressure_control`），
+   压力 < 0.001 时 `DabBuilder` / `DualBuilder` 不落任何 dab——各通道的最小值只在压力起来之后
+   缩放笔触，不能把零压力撑成墨（2026-12-20 用户判定「压力为 0 时流量最小值不为 0 还输出」是
+   bug；C3 的「压力未越过死区不落墨」）。不吃压感的笔刷（鼠标/触摸）零压力照常落墨。
 2. **输入点之间沿向心 Catmull–Rom 曲线走**（ProCraft `walk_curve` 口径，2026-11-19 用户
    「尽量跟 procraft 一样」后改定）：`PathWalker::push` 把「上一个点 → 这个点」这一段交给
    `curve_pieces`，切成最多 `MOST_CURVE_PIECES=64` 段、每段不超过 `CURVE_STEP=4` px，段内位置取

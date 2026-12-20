@@ -197,9 +197,9 @@ C3 实际用的是 `BrushSeededRandom.bits`（6 字 avalanche 哈希，含 targe
 
 | # | 问题 | 位置 | 影响 |
 |---|---|---|---|
-| 1 | `anchor_smooth` 是死字段，`resolve()` 从不读 | `motion.rs:23`（仅声明） | Anchor 模式的两级 EMA（基座 + 方向偏移 + 死区）完全缺失，高 smooth 时无拖尾 |
-| 2 | Anchor 半径用 `brush.size` 而非当前解析直径 | `motion.rs:113` | 压感变细时偏移量不对 |
-| 3 | 笔迹平滑是「拉绳」模型，C3 是 EMA | `dynamics.rs:99-143` vs `BrushStrokeMotion.swift:88-98` | 模型不同；`MotionSettings.smoothing` 也是死字段 |
+| 1 | `anchor_smooth` 是死字段，`resolve()` 从不读 | `motion.rs:23`（仅声明） | **已修（2026-12-19）**：`motion.rs` 移植 C3 `BrushStrokeMotionResolver`，两级 EMA + 方向偏移 + 死区 |
+| 2 | Anchor 半径用 `brush.size` 而非当前解析直径 | `motion.rs:113` | **已修（2026-12-19）**：`DabGenerator::push` 传 `base_diameter` 解析直径（主/副笔刷） |
+| 3 | 笔迹平滑是「拉绳」模型，C3 是 EMA | `dynamics.rs:99-143` vs `BrushStrokeMotion.swift:88-98` | **已修（2026-12-19）**：`MotionSettings.smoothing` 用 C3 笔迹平滑 EMA，Anchor 模式跳过；拉绳保留为独立运笔区块，`Smoother` 只延迟位置、pose 回放输入路径记录值 |
 | 4 | V1 混色用 Smudge 线性 lerp，C3 用 carrier 反馈 | `transport.rs:112-115` | 拖尾长度/浓度的决定因素不同 |
 | 5 | V3 推移上限 `min(dist, 2r*spacing)` vs C3 `min(r, max(dist, 0.45r*length))` | `transport.rs:134` | 默认 spacing=0.25 时最大推移只有 C3 一半 |
 | 6 | V2 缺 `min(strength, 0.85)` 上限 | `transport.rs:206` | >85% 时保留过多旧颜料 |
@@ -231,9 +231,9 @@ brush.mix_settings.blur_pressure_inverted = false;
 
 ### 4.4 C3 有、Rust 没有
 
-- `anchor_smooth` 的两级 EMA 平滑
-- 笔迹平滑的 EMA 模型（`strokeSmoothingLevel`）
-- Anchored 模式下跳过平滑（C3 `BrushStrokeMotion.swift:78-85`）
+- ~~`anchor_smooth` 的两级 EMA 平滑~~（2026-12-19 已补）
+- ~~笔迹平滑的 EMA 模型（`strokeSmoothingLevel`）~~（2026-12-19 已补）
+- ~~Anchored 模式下跳过平滑（C3 `BrushStrokeMotion.swift:78-85`）~~（2026-12-19 已补）
 
 ### 4.5 Rust 有、C3 没有
 

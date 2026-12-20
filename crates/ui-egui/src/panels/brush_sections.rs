@@ -240,8 +240,8 @@ fn control_row(ui: &mut egui::Ui, id: &str, d: &mut Dynamic, angle: bool) {
     ui.add_space(2.0);
 }
 
-/// A parameter and its controller form the reference's two-row block.
-fn parameter(
+/// The value row of a [`parameter`] block: the label and its Minimum / Maximum / Jitter fields.
+fn parameter_values(
     ui: &mut egui::Ui,
     id: &str,
     label: &str,
@@ -310,8 +310,32 @@ fn parameter(
             }
         });
     });
+}
+
+/// A parameter and its controller form the reference's two-row block.
+fn parameter(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    value: &mut f32,
+    d: &mut Dynamic,
+    range: std::ops::RangeInclusive<f32>,
+    percent: bool,
+    angle: bool,
+    dynamics_enabled: bool,
+) {
+    parameter_values(ui, id, label, value, d, range, percent, angle, dynamics_enabled);
     ui.add_enabled_ui(dynamics_enabled, |ui| control_row(ui, id, d, angle));
     ui.add_space(6.0);
+}
+
+/// The Flow algorithm picker, on its own row between the Flow values and Flow's Control row.
+fn flow_algorithm_row(ui: &mut egui::Ui, version: &mut u8) {
+    ui.horizontal(|ui| {
+        let width = ui.available_width() * 0.31;
+        parameter_label(ui, tl!("Flow Algorithm:"), width);
+        widgets::dropdown(ui, "brush-flow-algorithm", "", version, &[(1u8, "V1"), (2u8, "V2")], ui.available_width());
+    });
 }
 
 fn size_row(ui: &mut egui::Ui, label: &str, size: &mut f32, max: f32, restore: Option<f32>) {
@@ -1055,15 +1079,14 @@ pub(crate) fn section_body_with_canvas(
             let old = b.clone();
             parameter(ui, "brush-size-ctl", tl!("Size"), &mut b.size, &mut b.shape_dynamics.size, 1.0..=MAX_BRUSH_SIZE, false, false, true);
             parameter(ui, "brush-opacity-ctl", tl!("Opacity"), &mut b.opacity, &mut b.transfer.opacity, 0.0..=1.0, true, false, true);
-            parameter(ui, "brush-flow-ctl", tl!("Flow"), &mut b.flow, &mut b.transfer.flow, 0.0..=1.0, true, false, true);
-            // Flow stops at 0.01 % : the field shows whole percents, so its bottom reads
+            parameter_values(ui, "brush-flow-ctl", tl!("Flow"), &mut b.flow, &mut b.transfer.flow, 0.0..=1.0, true, false, true);
+            // Flow stops at 0.1 % (0.001): the field shows whole percents, so its bottom reads
             // `0` while the brush keeps the faintest flow instead of going dry.
             b.flow = if b.flow.is_finite() { b.flow.max(paint::brush::FLOW_FLOOR) } else { paint::brush::FLOW_FLOOR };
-            ui.horizontal(|ui| {
-                let width = ui.available_width() * 0.31;
-                parameter_label(ui, tl!("Flow Algorithm:"), width);
-                widgets::dropdown(ui, "brush-flow-algorithm", "", &mut b.flow_algorithm_version, &[(1u8, "V1"), (2u8, "V2")], ui.available_width());
-            });
+            // Flow Algorithm sits right under the Flow values, above Flow's Control row.
+            flow_algorithm_row(ui, &mut b.flow_algorithm_version);
+            control_row(ui, "brush-flow-ctl", &mut b.transfer.flow, false);
+            ui.add_space(6.0);
             ui.add_enabled_ui(b.c3_tip_math || matches!(b.tip, TipShape::Round), |ui| {
                 parameter(ui, "hardness-control", tl!("Hardness"), &mut b.hardness, &mut b.hardness_dynamic, 0.0..=1.0, true, false, true);
             });
@@ -1300,6 +1323,7 @@ fn anchor_pad_point(relative: egui::Vec2, radius: f32) -> egui::Vec2 {
 fn anchor_pad(ui: &mut egui::Ui, x: &mut f32, y: &mut f32, brush_size: f32) {
     let t = Tokens::get(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(vec2(84.0, 84.0), Sense::click_and_drag());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, ui.is_enabled(), tl!("Anchor Point")));
     let center = rect.center();
     let radius = (brush_size.min(42.0) * 0.65).max(10.0);
     if ui.is_enabled() && (response.is_pointer_button_down_on() || response.clicked())
@@ -1328,20 +1352,26 @@ fn motion_settings(ui: &mut egui::Ui, b: &mut BrushSettings) {
     let motion = &mut b.motion;
     ui.add_enabled_ui(motion.enabled, |ui| {
         anchor_pad(ui, &mut motion.anchor_point_x, &mut motion.anchor_point_y, brush_size);
-        signed_pct(ui, tl!("Anchor X"), &mut motion.anchor_point_x, -1.0, 1.0);
-        signed_pct(ui, tl!("Anchor Y"), &mut motion.anchor_point_y, -1.0, 1.0);
-        widgets::dropdown(ui, "motion-guide-mode", "", &mut motion.guide_mode, &[(GuideMode::Off, "Off"), (GuideMode::Anchor, "Anchor")], 150.0);
+        ui.horizontal(|ui| {
+            let (label_width, _) = field_grid(ui, ui.available_width());
+            parameter_label(ui, tl!("Guide"), label_width);
+            widgets::dropdown(
+                ui,
+                "motion-guide-mode",
+                tl!("Guide"),
+                &mut motion.guide_mode,
+                &[(GuideMode::Off, "Off"), (GuideMode::Anchor, "Anchor")],
+                150.0,
+            );
+        });
         pct(ui, tl!("Anchor Delay"), &mut motion.anchor_delay, 1.0);
+        pct(ui, tl!("Anchor Smooth"), &mut motion.anchor_smooth, 1.0);
+        pct(ui, tl!("Stroke Smoothing"), &mut motion.smoothing, 1.0);
         pct(ui, tl!("Tilt Delay"), &mut motion.tilt_delay, 1.0);
         widgets::checkbox(ui, &mut motion.anchor_delay_pressure_enabled, tl!("Pressure Controls Anchor Delay"));
     });
     ui.separator();
-    // 运笔 › 笔迹平滑: ProCraft's stabilisation, smoothing the path where it is so the stamp stays
-    // under the pen. The string below is the mode that deliberately paints behind the pointer.
-    ui.add_enabled_ui(b.smoothing.enabled, |ui| {
-        // 0.23.5 的 Smoothing 没有独立的实时平滑百分比，保留空白。
-    });
-    ui.separator();
+    // 运笔 › 拉绳模式: ProCraft's pulled-string lag, kept independently editable.
     let rope = &mut b.smoothing;
     let mut enabled = rope.enabled && rope.pulled_string;
     if widgets::checkbox(ui, &mut enabled, tl!("Pulled String Mode")).changed() {
@@ -1499,7 +1529,15 @@ mod tests {
     fn motion_page_keeps_pulled_string_independent_of_anchor_enable() {
         let mut h = section_harness(2, BrushSettings::default());
         assert!(!h.state().motion.enabled);
-        for label in ["Smoothing", "Stroke Smoothing", "Anchor Smooth", "Stroke Catch-up"] {
+        // C3's Motion page: guide selector, anchor delay/smooth, stroke smoothing, tilt delay. The
+        // old anchor X/Y spin boxes and the blank smoothing row are gone; the pulled string block
+        // has no independent "Smoothing" / "Stroke Catch-up" checkboxes.
+        for label in ["Anchor Delay", "Anchor Smooth", "Stroke Smoothing", "Tilt Delay"] {
+            assert!(h.query_all_by_label(label).next().is_some(), "{label} is on the Motion page");
+        }
+        // The guide selector's row label and its own accessible name are both "Guide".
+        assert!(h.query_all_by_label("Guide").next().is_some(), "Guide is on the Motion page");
+        for label in ["Smoothing", "Stroke Catch-up", "Anchor X", "Anchor Y"] {
             assert!(h.query_by_label(label).is_none(), "{label} was removed");
         }
         h.get_by_label("Pulled String Mode").click();

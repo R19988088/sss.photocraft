@@ -18,15 +18,26 @@ use crate::tile::{GrayTile, StoredTile};
 /// Largest brush diameter accepted by the rasterizer and brush controls.
 pub const MAX_BRUSH_SIZE: f32 = 5000.0;
 
+/// Smallest brush tip diameter the engine builds: 0.001 px (C3 `BrushDynamics.size =
+/// max(0.001, size)`). Below one pixel the dab keeps its sub-pixel coverage through `Dab.opacity`
+/// (`DabBuilder::build`), so a tiny diameter is a faint fraction of a pixel, never a full dab.
+pub const MIN_BRUSH_SIZE: f32 = 0.001;
+
 /// Largest Scatter amount (primary and Dual Brush): 10 = 1000 %, the Brush Settings slider's top.
 /// Beyond it a dab could land arbitrarily far away, and an unbounded amount overflowed the dab
 /// centre to infinity (#977).
 pub const MAX_SCATTER: f32 = 10.0;
 pub const MAX_C3_SCATTER: f32 = 50.0;
 
-/// The lowest Flow a stroke keeps: 0.01 % (0.0001). The Flow fields show whole percents, so their
+/// The lowest Flow a stroke keeps: 0.1 % (0.001). The Flow fields show whole percents, so their
 /// bottom reads `0` while the brush still lays the faintest dab instead of going dry.
-pub const FLOW_FLOOR: f32 = 0.0001;
+pub const FLOW_FLOOR: f32 = 0.001;
+
+/// The pressure a pressure-driven parameter starts from: 0.001 (0.1 % of full pressure). Below
+/// it the pen is treated as not pressing: a brush driven by pen pressure lays no ink at all,
+/// whatever its channels' Minimum values are (C3: pressure that has not left the dead zone does
+/// not paint). Brushes that ignore pressure keep painting at zero pressure.
+pub const PRESSURE_START: f32 = 0.001;
 
 /// What drives a dynamic parameter (Photoshop's "Control" pop-ups).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +63,14 @@ pub enum Control {
     InitialDirection,
     /// Angle only: the current stroke direction.
     Direction,
+}
+
+impl Control {
+    /// Whether this control reads the pen's pressure (either direction, or the falling-pressure
+    /// latch). C3 `TabletPressurePipeline.usesPressure` uses the same set.
+    pub fn uses_pressure(self) -> bool {
+        matches!(self, Control::PenPressure | Control::PenPressureInverse | Control::PressureRelease)
+    }
 }
 
 pub const REFERENCE_BASE_CONTROLS: &[Control] = &[Control::Off, Control::PenPressure, Control::Direction, Control::PenTilt, Control::Rotation];
@@ -794,6 +813,40 @@ impl BrushSettings {
         self.size = new_size;
     }
 
+    /// Whether any ink channel is driven by pen pressure (C3 `TabletPressurePipeline.usesPressureControl`:
+    /// Size, Opacity, Flow, Hardness, Wet Edge, plus the grain density). A pressure-driven brush
+    /// paints nothing below [`PRESSURE_START`]; a brush that ignores pressure still paints on a
+    /// zero-pressure contact (mouse, finger, pen resting inside the tablet driver's dead zone).
+    pub fn uses_pressure_control(&self) -> bool {
+        let size = if self.shape_dynamics.enabled { self.shape_dynamics.size.control.uses_pressure() } else { self.pressure_size };
+        let (opacity, flow) = if self.transfer.enabled {
+            (self.transfer.opacity.control.uses_pressure(), self.transfer.flow.control.uses_pressure())
+        } else {
+            (self.pressure_opacity, self.pressure_flow)
+        };
+        size || opacity
+            || flow
+            || self.hardness_dynamic.control.uses_pressure()
+            || self.wet_edge.as_ref().is_some_and(|w| w.control.uses_pressure())
+            || self.grain.as_ref().is_some_and(|g| g.control.uses_pressure())
+            || self.mix_settings.blur_dynamic.control.uses_pressure()
+    }
+
+    /// [`Self::uses_pressure_control`] for the active Dual Brush (its own channels when it brings a
+    /// full C3 parameter set, otherwise the few controls the plain dual tip has).
+    pub fn dual_uses_pressure_control(&self) -> bool {
+        let d = &self.dual_brush;
+        if !d.enabled {
+            return false;
+        }
+        if let Some(full) = d.resolved_brush(self) {
+            return full.uses_pressure_control();
+        }
+        d.hardness_dynamic.control.uses_pressure()
+            || d.grain.as_ref().is_some_and(|g| g.control.uses_pressure())
+            || d.wet_edge.as_ref().is_some_and(|w| w.control.uses_pressure())
+    }
+
     /// Copy the settings with the primary and dual diameters and Scatter amounts constrained for
     /// rasterization.
     ///
@@ -802,7 +855,7 @@ impl BrushSettings {
     /// nor a huge Scatter amount into non-finite dab centres (#977).
     pub fn bounded_for_render(&self) -> Self {
         let safe_size = |size: f32| {
-            if size.is_finite() { size.clamp(0.5, MAX_BRUSH_SIZE) } else { 0.5 }
+            if size.is_finite() { size.clamp(MIN_BRUSH_SIZE, MAX_BRUSH_SIZE) } else { MIN_BRUSH_SIZE }
         };
         // NaN scatters nothing (as before: it never passed the `> 0` check); infinity is the maximum.
         let scatter_limit = if self.c3_tip_math { MAX_C3_SCATTER } else { MAX_SCATTER };
@@ -891,6 +944,11 @@ impl BrushSettings {
         brush.mix_settings.blur_color_target = None;
         brush.size = safe_size(brush.size);
         brush.dual_brush.size = safe_size(brush.dual_brush.size);
+        // The base Flow follows the same floor the Brush Settings panel enforces (0.1 %, the
+        // fields display whole percents so their bottom reads 0): never a dry brush. Pressure /
+        // dynamics still multiply this afterwards, so a pressure-driven Flow can reach 0 at zero
+        // pressure when its Minimum is 0.
+        brush.flow = if brush.flow.is_finite() { brush.flow.clamp(FLOW_FLOOR, 1.0) } else { FLOW_FLOOR };
         brush.dual_brush.opacity = finite_unit(brush.dual_brush.opacity);
         brush.dual_brush.flow = finite_unit(brush.dual_brush.flow);
         brush.dual_brush.primary_strength = finite_unit(brush.dual_brush.primary_strength);

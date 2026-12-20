@@ -43,7 +43,8 @@ pub mod transport;
 
 pub use attributes::AttributeMode;
 pub use brush::{
-    BrushPreset, BrushSettings, ColorDynamics, Control, DualBrush, Dynamic, MAX_BRUSH_SIZE, MAX_SCATTER, MaskMode, Pattern, PatternStyle, Pose, PresetCaptures,
+    BrushPreset, BrushSettings, ColorDynamics, Control, DualBrush, Dynamic, FLOW_FLOOR, MAX_BRUSH_SIZE, MAX_SCATTER, MIN_BRUSH_SIZE, MaskMode, Pattern,
+    PatternStyle, Pose, PresetCaptures,
     Scattering, SectionLocks, ShapeDynamics, Smoothing, Texture, TipShape, Transfer,
 };
 pub use brush::{ColorAttributes, ColorPattern};

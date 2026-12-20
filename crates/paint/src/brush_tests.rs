@@ -291,7 +291,10 @@ fn pressure_controls_size_with_minimum() {
     };
     let pts = vec![StrokePoint::new(0.0, 0.0, 0.0), StrokePoint::new(200.0, 0.0, 1.0)];
     let d = dabs_of(&b, &pts);
-    assert!((d[0].radius - 5.0).abs() < 1e-3, "min diameter 25 % of 40 → r 5, got {}", d[0].radius);
+    // Zero pressure paints nothing: the first dab lands once the ramp passes PRESSURE_START
+    // (0.001), just above the 25 % Minimum, and never at the pen-down position itself.
+    assert!(d[0].center.x > 0.0, "a dab was laid at the zero-pressure start: {}", d[0].center.x);
+    assert!((d[0].radius - 5.0).abs() < 0.5, "min diameter 25 % of 40 → r 5, got {}", d[0].radius);
     assert!((d.last().unwrap().radius - 20.0).abs() < 0.5);
     assert!(d.windows(2).all(|w| w[1].radius >= w[0].radius - 1e-4));
 }
@@ -554,7 +557,7 @@ fn unbounded_brush_dimensions_are_safe_in_the_public_renderer() {
     let brush = BrushSettings { size: f32::MAX, dual_brush: DualBrush { enabled: true, size: f32::INFINITY, ..Default::default() }, ..brush() };
     let ctx = BrushContext::new(&brush);
     assert_eq!(ctx.brush.size, crate::MAX_BRUSH_SIZE);
-    assert_eq!(ctx.brush.dual_brush.size, 0.5);
+    assert_eq!(ctx.brush.dual_brush.size, crate::MIN_BRUSH_SIZE);
 
     let d = dabs_of(&brush, &[StrokePoint::new(10.0, 10.0, 1.0)]);
     assert!(d.iter().all(|dab| dab.radius <= crate::MAX_BRUSH_SIZE / 2.0));
@@ -984,6 +987,27 @@ fn a_pulled_string_brush_takes_the_pose_along_the_string() {
 }
 
 #[test]
+fn a_pulled_string_brush_reads_the_pressure_recorded_where_it_paints() {
+    // Dense input along a straight line: full pressure up to x = 100, then a light 0.2 tail. The
+    // string only delays *where* the brush is; every trailing dab must take the pressure the pen
+    // recorded at that place. Blending the previous emitted pose towards the newest pointer pose
+    // smeared the light pressure back along the whole string and dragged low-pressure size/flow
+    // parameters into the earlier full-pressure stretch.
+    let pts: Vec<StrokePoint> =
+        (0..=20).map(|i| StrokePoint::new(f64::from(i) * 10.0, 0.0, if i <= 10 { 1.0 } else { 0.2 })).collect();
+    let ps = Smoothing { amount: 0.8, pulled_string: true, catch_up_on_end: false, ..Default::default() };
+    let out = smooth_points(&ps, 1.0, &pts);
+    assert!(out.len() > 10, "the stroke emits trailing dabs");
+    for p in &out {
+        let expected = if p.x <= 100.0 + 1e-6 { 1.0 } else { 0.2 };
+        assert!((p.pressure - expected).abs() < 1e-4, "x {} pressure {} (expected {expected})", p.x, p.pressure);
+    }
+    let last = out.last().unwrap();
+    assert!((last.x - 120.0).abs() < 1e-4, "{}", last.x);
+    assert!((last.pressure - 0.2).abs() < 1e-4, "{}", last.pressure);
+}
+
+#[test]
 fn pose_overrides_stylus_values() {
     let b = BrushSettings {
         size: 40.0,
@@ -1311,11 +1335,15 @@ fn brush_projection_foreshortens_along_tilt_and_turns_with_rotation() {
 }
 
 #[test]
-fn flow_stops_at_one_hundredth_of_a_percent() {
+fn flow_stops_at_one_tenth_of_a_percent() {
     // The Flow fields show whole percents, so their bottom reads `0` while the brush keeps
-    // 0.01 %: the floor is what the panel's Flow field stops at (`brush_sections`).
-    assert_eq!((crate::brush::FLOW_FLOOR * 100.0).round(), 0.0, "0.01 % is shown as 0");
+    // 0.1 %: the floor is what the panel's Flow field stops at (`brush_sections`) and what
+    // `bounded_for_render` clamps the base Flow to.
+    assert!((crate::brush::FLOW_FLOOR - 0.001).abs() < 1e-9, "flow floor is 0.001 (0.1 %)");
+    assert_eq!((crate::brush::FLOW_FLOOR * 100.0).round(), 0.0, "0.1 % is shown as 0");
     assert!(crate::brush::FLOW_FLOOR > 0.0, "the brush never goes dry");
+    let dry = BrushSettings { flow: 0.0, ..Default::default() }.bounded_for_render();
+    assert_eq!(dry.flow, crate::brush::FLOW_FLOOR, "render bounds lift a dry flow to the floor");
 }
 
 #[test]
@@ -1789,10 +1817,17 @@ fn resizing_scales_the_dual_tip_like_photoshop() {
     assert_eq!(b.dual_brush.size, MAX_BRUSH_SIZE);
     b.resize_with_dual_brush(100.0);
     assert_eq!(b.dual_brush.size, 100.0);
-    // A sub-pixel dual tip renders at the renderer's smallest diameter.
+    // A sub-pixel dual tip keeps its own diameter above the 0.001 px floor (0.2 px, not lifted
+    // to a pixel); anything under the floor renders at 0.001 px (C3's size floor).
     b.dual_brush.size = 20.0;
     b.resize_with_dual_brush(1.0);
-    assert_eq!(b.bounded_for_render().dual_brush.size, 0.5);
+    assert!((b.dual_brush.size - 0.2).abs() < 1e-4);
+    assert!((b.bounded_for_render().dual_brush.size - 0.2).abs() < 1e-4);
+    b.dual_brush.size = 0.0001;
+    assert_eq!(b.bounded_for_render().dual_brush.size, crate::brush::MIN_BRUSH_SIZE);
+    assert_eq!(crate::brush::MIN_BRUSH_SIZE, 0.001);
+    let tiny = BrushSettings { size: 0.0, ..Default::default() }.bounded_for_render();
+    assert_eq!(tiny.size, crate::brush::MIN_BRUSH_SIZE, "a zero size is lifted to the 0.001 px floor");
 }
 
 #[test]
@@ -2045,7 +2080,7 @@ fn c3_distance_fade_uses_travel_and_symmetric_jitter_follows_control() {
         },
         ..brush()
     };
-    let pts = [StrokePoint::new(0.0, 0.0, 0.0), StrokePoint::new(500.0, 0.0, 0.0)];
+    let pts = [StrokePoint::new(0.0, 0.0, 0.001), StrokePoint::new(500.0, 0.0, 0.001)];
     let d = dabs_of(&b, &pts);
     assert!(d.iter().any(|d| d.radius < 10.0));
     assert!(d.iter().any(|d| d.radius > 10.0));
