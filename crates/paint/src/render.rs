@@ -350,6 +350,43 @@ impl BrushContext {
         self.rasterize_into(d, dual, rect, out, None);
     }
 
+    /// Circle parameters `(cx, cy, ro, reach2)` for dabs that take the plain round grain-view
+    /// fast path. `None` means the generic raster may read the whole dab rectangle, so the chunk
+    /// prefetcher must bake every tile it touches instead of pruning to the circle.
+    pub(crate) fn round_grain_circle(&self, d: &Dab) -> Option<(f32, f32, f32, f32)> {
+        let b = &self.brush;
+        if !(b.noise && b.grain.is_some())
+            || d.grain_density <= 0.0001
+            || b.erase
+            || b.c3_tip_math
+            || b.triangle
+            || b.aliased
+            || b.wet_edges
+            || b.texture.enabled
+            || b.dual_brush.enabled
+            || self.tip.is_some()
+            || d.angle != 0.0
+            || d.proj_scale < 0.999
+        {
+            return None;
+        }
+        let hardness = if b.hardness_dynamic.is_active() || b.pigment.is_some() || b.contour.is_some() { d.hardness } else { b.hardness };
+        let r = d.radius;
+        if !(r.is_finite() && d.roundness.is_finite() && d.alpha.is_finite() && hardness.is_finite() && d.center.x.is_finite() && d.center.y.is_finite()) {
+            return None;
+        }
+        let ro = d.roundness.max(0.5 / r).min(1.0);
+        let rm = (r * ro).max(0.5);
+        if !rm.is_finite() || rm < SMALL_TIP_RADIUS {
+            return None;
+        }
+        let reach = crate::tip_reach(rm, hardness).max(rm);
+        if !reach.is_finite() {
+            return None;
+        }
+        Some((d.center.x as f32, d.center.y as f32, ro, (reach + 0.5) * (reach + 0.5)))
+    }
+
     /// A dab the fused round path can draw directly into the coverage tiles. Requires the plain round
 /// tip used by ordinary wet-edge strokes (no bitmap tip, texture, grain, scatter, tilt or dual).
     fn round_batch_dab(&self, d: &Dab) -> Option<RoundDab> {
@@ -416,8 +453,6 @@ impl BrushContext {
             return;
         }
         let (w, h) = (rect.width() as usize, rect.height() as usize);
-        out.clear();
-        out.resize(w * h, 0.0);
         if let Some(dp) = depth.as_deref_mut() {
             dp.clear();
             dp.resize(w * h, 0.0);
@@ -446,7 +481,36 @@ impl BrushContext {
         let grain = if dual { b.dual_brush.grain.as_ref() } else { b.noise.then_some(b.grain.as_ref()).flatten() };
         let grain_field = match (grain, grain_cache) {
             (Some(g), Some((cache, field))) if d.grain_density > 0.0001 => {
-                field.fill(cache, g, rect.x0, rect.y0, w, h);
+                if !field.covers(g, rect.x0, rect.y0, w, h) {
+                    // A lone round dab only samples the tiles its reach touches: prefetch (and
+                    // view) just the circle instead of baking the bounding rectangle's corners.
+                    if depth.is_none()
+                        && let Some((cx, cy, ro, reach2)) = self.round_grain_circle(d)
+                    {
+                        let rr = reach2.sqrt() + 3.0;
+                        let pref_reach2 = rr * rr;
+                        let mut keys: Vec<(i32, i32)> = Vec::new();
+                        crate::material::round_circle_tiles(cx, cy, ro, pref_reach2, (0, 0), rect.x0, rect.y0, w, h, &mut keys);
+                        if g.mask_amount() > 0.0001 {
+                            crate::material::round_circle_tiles(
+                                cx,
+                                cy,
+                                ro,
+                                pref_reach2,
+                                (crate::material::GRAIN_MASK_DX, crate::material::GRAIN_MASK_DY),
+                                rect.x0,
+                                rect.y0,
+                                w,
+                                h,
+                                &mut keys,
+                            );
+                        }
+                        let n = keys.len();
+                        cache.prefetch_and_fill_views(g, &keys, &[(true, rect.x0, rect.y0, w, h)], std::slice::from_mut(field), n);
+                    } else {
+                        field.fill(cache, g, rect.x0, rect.y0, w, h);
+                    }
+                }
                 Some(&*field)
             }
             _ => None,
@@ -499,7 +563,7 @@ impl BrushContext {
         let small_reach2 = (reach + 0.75) * (reach + 0.75);
         // Keep ordinary computed tips separate from the feature loop, so their dense rows
         // can be vectorised without the per-pixel sampled-mask and stroke-depth branches.
-        if !(b.c3_tip_math
+        let plain_round = !(b.c3_tip_math
             || mips.is_some()
             || b.triangle
             || small
@@ -519,9 +583,48 @@ impl BrushContext {
             && cy.is_finite()
             && hardness.is_finite()
             && d.alpha.is_finite()
-            && w > 0
-        {
+            && w > 0;
+        // Plain computed round tip with the cached procedural grain field: the hot path for
+        // grainy brushes. Same pixel maths as the generic loop below, with the tip shape hoisted
+        // and the grain overlay read straight from the pre-filled field.
+        let plain_grain = grain_field.is_some()
+            && !(b.c3_tip_math
+                || mips.is_some()
+                || b.triangle
+                || small
+                || aliased
+                || noise
+                || tex_tip
+                || wet
+                || single_wet.is_some())
+            && depth.is_none()
+            && proj.is_none()
+            && d.angle == 0.0
+            && d.radius.is_finite()
+            && d.roundness.is_finite()
+            && rm.is_finite()
+            && cx.is_finite()
+            && cy.is_finite()
+            && hardness.is_finite()
+            && d.alpha.is_finite()
+            && w > 0;
+        // The two plain round fast paths overwrite every pixel of `out`, so they reuse the scratch
+        // buffer without zero-filling it; only the generic loop relies on cleared zeros.
+        if !(plain_round || plain_grain) || out.len() != w * h {
+            out.clear();
+            out.resize(w * h, 0.0);
+        }
+        if plain_round {
             rasterize_round(d, rect, out, hardness, aliased);
+            return;
+        }
+        if plain_grain
+            && let Some(f) = grain_field
+        {
+            match f.view() {
+                Some(view) => rasterize_round_grain_view(cx, cy, rm, ro, reach2, hardness, d, rect, out, view, row_parallel),
+                None => rasterize_round_grain(cx, cy, rm, ro, reach2, hardness, d, rect, out, f, row_parallel),
+            }
             return;
         }
         // The single-dab Wet Edges outline (Photoshop / Watercolor / Watercolor 2) is a plain
@@ -2652,16 +2755,90 @@ impl StrokeRenderer {
             }
         }
         let t_batch = std::time::Instant::now();
-        let mut batch = (dabs.len() > 1 && !self.ctx.brush.noise && self.ctx.brush.grain.is_none() && !self.ctx.brush.texture.enabled).then(|| {
-            dabs.par_iter()
-                .map(|d| {
-                    let rect = self.ctx.dab_rect(d, false);
-                    let mut out = Vec::new();
-                    let mut dep = Vec::new();
-                    self.ctx.rasterize_into_cached(d, false, rect, &mut out, if wet { Some(&mut dep) } else { None }, None, false);
-                    (rect, out, dep)
-                })
-                .collect::<Vec<_>>()
+        let has_grain = self.ctx.brush.noise && self.ctx.brush.grain.is_some();
+        let batch_ok = dabs.len() > 1
+            && !self.ctx.brush.texture.enabled
+            && (has_grain || (!self.ctx.brush.noise && self.ctx.brush.grain.is_none()));
+        let mut batch = batch_ok.then(|| {
+            if has_grain {
+                // Grain: bake every missing tile for the chunk in one parallel pass (a single
+                // dab only touches a few tiles, which barely fills the thread pool), then give
+                // each dab a zero-copy tile view and rasterise the dabs in parallel.
+                let g = self.ctx.brush.grain.as_ref();
+                let rects: Vec<Rect> = dabs.iter().map(|d| self.ctx.dab_rect(d, false)).collect();
+                let mut fields: Vec<GrainField> = (0..rects.len()).map(|_| GrainField::default()).collect();
+                if let Some(g) = g {
+                    let masked = g.mask_amount() > 0.0001;
+                    let mut keys: Vec<(i32, i32)> = Vec::new();
+                    let mut specs: Vec<(bool, i32, i32, usize, usize)> = Vec::with_capacity(rects.len());
+                    let mut needed = 0usize;
+                    for (r, d) in rects.iter().zip(dabs.iter()) {
+                        let (w, h) = (r.width() as usize, r.height() as usize);
+                        if d.grain_density <= 0.0001 {
+                            specs.push((false, r.x0, r.y0, w, h));
+                            continue;
+                        }
+                        let before = keys.len();
+                        if let Some((cx, cy, ro, reach2)) = self.ctx.round_grain_circle(d) {
+                            // The round raster runs its inner loop over a per-row span widened by
+                            // 2 px, so prefetch with a 3 px margin around the true reach.
+                            let rr = reach2.sqrt() + 3.0;
+                            let pref_reach2 = rr * rr;
+                            crate::material::round_circle_tiles(cx, cy, ro, pref_reach2, (0, 0), r.x0, r.y0, w, h, &mut keys);
+                            if masked {
+                                crate::material::round_circle_tiles(
+                                    cx,
+                                    cy,
+                                    ro,
+                                    pref_reach2,
+                                    (crate::material::GRAIN_MASK_DX, crate::material::GRAIN_MASK_DY),
+                                    r.x0,
+                                    r.y0,
+                                    w,
+                                    h,
+                                    &mut keys,
+                                );
+                            }
+                        } else {
+                            crate::material::rect_tiles(r.x0, r.y0, w, h, &mut keys);
+                            if masked {
+                                crate::material::rect_tiles(
+                                    r.x0.saturating_add(crate::material::GRAIN_MASK_DX),
+                                    r.y0.saturating_add(crate::material::GRAIN_MASK_DY),
+                                    w,
+                                    h,
+                                    &mut keys,
+                                );
+                            }
+                        }
+                        needed = needed.max(keys.len() - before);
+                        specs.push((true, r.x0, r.y0, w, h));
+                    }
+                    self.grain_cache.prefetch_and_fill_views(g, &keys, &specs, &mut fields, needed);
+                }
+                dabs.par_iter()
+                    .zip(rects.into_par_iter())
+                    .zip(fields.into_par_iter())
+                    .map(|((d, rect), mut field)| {
+                        let mut out = Vec::new();
+                        let mut dep = Vec::new();
+                        let mut cache = GrainCache::default();
+                        let big = rect.width() as usize * rect.height() as usize > 65536;
+                        self.ctx.rasterize_into_cached(d, false, rect, &mut out, if wet { Some(&mut dep) } else { None }, Some((&mut cache, &mut field)), big);
+                        (rect, out, dep)
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                dabs.par_iter()
+                    .map(|d| {
+                        let rect = self.ctx.dab_rect(d, false);
+                        let mut out = Vec::new();
+                        let mut dep = Vec::new();
+                        self.ctx.rasterize_into_cached(d, false, rect, &mut out, if wet { Some(&mut dep) } else { None }, None, false);
+                        (rect, out, dep)
+                    })
+                    .collect::<Vec<_>>()
+            }
         });
         if prof_on() {
             self.prof[2] += t_batch.elapsed().as_nanos() as u64;
@@ -4076,6 +4253,194 @@ fn rasterize_round(d: &Dab, rect: Rect, out: &mut [f32], hardness: f32, aliased:
                 let val = if d2 >= reach2 { 0.0 } else { tip_falloff(d2.sqrt(), rm, hardness) };
                 *dst = if val <= 0.0 { 0.0 } else { val * d.alpha };
             }
+        }
+    }
+}
+
+/// Plain computed round tip modulated by a pre-filled [`GrainField`]: the vectoriser-friendly twin
+/// of the generic loop, used whenever a brush has procedural grain and no other per-pixel feature.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn rasterize_round_grain(
+    cx: f32,
+    cy: f32,
+    rm: f32,
+    ro: f32,
+    reach2: f32,
+    hardness: f32,
+    d: &Dab,
+    rect: Rect,
+    out: &mut [f32],
+    grain: &GrainField,
+    row_parallel: bool,
+) {
+    let w = rect.width() as usize;
+    let h = rect.height() as usize;
+    let (r0, s) = crate::tip_shape(rm, hardness);
+    let (alpha, density) = (d.alpha, d.grain_density);
+    let render_row = |yy: usize, row: &mut [f32]| {
+        let dy = (rect.y0 + yy as i32) as f32 + 0.5 - cy;
+        let base = yy * w;
+        for (xx, dst) in row.iter_mut().enumerate() {
+            let dx = (rect.x0 + xx as i32) as f32 + 0.5 - cx;
+            let d2 = (dx * ro).powi(2) + dy * dy;
+            if d2 >= reach2 {
+                *dst = 0.0;
+                continue;
+            }
+            let dd = d2.sqrt();
+            let val = if dd <= r0 {
+                1.0
+            } else {
+                let x = (dd - r0) / s;
+                crate::soft_exp(x * x)
+            };
+            *dst = if val <= 0.0 { 0.0 } else { grain.alpha_at(val, density, base + xx) * alpha };
+        }
+    };
+    if row_parallel && h > 1 && w * h >= 4096 {
+        out.par_chunks_mut(w).enumerate().for_each(|(yy, row)| render_row(yy, row));
+    } else {
+        for yy in 0..h {
+            render_row(yy, &mut out[yy * w..(yy + 1) * w]);
+        }
+    }
+}
+
+/// [`rasterize_round_grain`] reading the grain straight from the shared pre-baked tiles instead
+/// of copied fields: no per-dab noise/mask copy, and each row is split at tile column edges so the
+/// branchless inner loop streams contiguous tile slices.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn rasterize_round_grain_view(
+    cx: f32,
+    cy: f32,
+    rm: f32,
+    ro: f32,
+    reach2: f32,
+    hardness: f32,
+    d: &Dab,
+    rect: Rect,
+    out: &mut [f32],
+    view: &crate::material::GrainTilesView,
+    row_parallel: bool,
+) {
+    const TILE: i32 = crate::material::GRAIN_TILE;
+    let w = rect.width() as usize;
+    let h = rect.height() as usize;
+    if w == 0 || h == 0 || out.len() != w * h {
+        return;
+    }
+    let (x0, y0) = (view.x0, view.y0);
+    let (n, m) = (&view.noise, &view.mask);
+    let (r0, s) = crate::tip_shape(rm, hardness);
+    let (alpha, density) = (d.alpha, d.grain_density);
+    let density_u = density.clamp(0.0, 1.0);
+    let amount = if view.amount > 0.0001 { view.amount } else { 0.0 };
+    // Segment boundaries along x: every tile column edge of both grids inside the rectangle,
+    // expressed in noise coordinates (the mask grid lives GRAIN_MASK_DX pixels to the right).
+    let x1 = x0 + w as i32;
+    let mut bounds: Vec<i32> = Vec::with_capacity(n.nx + m.nx + 2);
+    bounds.push(x0);
+    bounds.push(x1);
+    for i in 0..=n.nx as i32 {
+        let bx = (n.origin_tx + i) * TILE;
+        if bx > x0 && bx < x1 {
+            bounds.push(bx);
+        }
+    }
+    // Always include the mask grid's tile edges: even an unmasked field has a zero mask grid
+    // with the shifted origin, and each segment must stay inside one mask tile for the slicing.
+    for i in 0..=m.nx as i32 {
+        let bx = (m.origin_tx + i) * TILE - crate::material::GRAIN_MASK_DX;
+        if bx > x0 && bx < x1 {
+            bounds.push(bx);
+        }
+    }
+    bounds.sort_unstable();
+    bounds.dedup();
+    struct Seg {
+        xx0: usize,
+        len: usize,
+        n_tile: usize,
+        n_col: usize,
+        m_tile: usize,
+        m_col: usize,
+    }
+    let segs: Vec<Seg> = bounds
+        .windows(2)
+        .map(|p| {
+            let (a, b) = (p[0], p[1]);
+            let ntx = a.div_euclid(TILE);
+            let mxa = a.saturating_add(crate::material::GRAIN_MASK_DX);
+            let mtx = mxa.div_euclid(TILE);
+            Seg {
+                xx0: (a - x0) as usize,
+                len: (b - a) as usize,
+                n_tile: (ntx - n.origin_tx) as usize,
+                n_col: (a - ntx * TILE) as usize,
+                m_tile: (mtx - m.origin_tx) as usize,
+                m_col: (mxa - mtx * TILE) as usize,
+            }
+        })
+        .collect();
+    let render_row = |yy: usize, dst_row: &mut [f32]| {
+        dst_row.fill(0.0);
+        let y = y0 + yy as i32;
+        let dy = y as f32 + 0.5 - cy;
+        let dy2 = dy * dy;
+        if dy2 >= reach2 {
+            return;
+        }
+        // Horizontal span of this row that can be inside the reach (+2 px slack for the trimmed
+        // prefetch margin); rows and columns outside stay zero and never touch the tile arrays.
+        let rx = (reach2 - dy2).sqrt() / ro;
+        let x_lo = ((cx - 0.5 - rx - 2.0).floor() as i32).max(x0);
+        let x_hi = ((cx - 0.5 + rx + 2.0).ceil() as i32).min(x0 + w as i32);
+        if x_lo >= x_hi {
+            return;
+        }
+        let (a_rel, b_rel) = ((x_lo - x0) as usize, (x_hi - x0) as usize);
+        let nty = y.div_euclid(TILE);
+        let n_row = (nty - n.origin_ty) as usize * n.nx;
+        let n_ly = (y - nty * TILE) as usize * TILE as usize;
+        let ym = y.saturating_add(crate::material::GRAIN_MASK_DY);
+        let mty = ym.div_euclid(TILE);
+        let m_row = (mty - m.origin_ty) as usize * m.nx;
+        let m_ly = (ym - mty * TILE) as usize * TILE as usize;
+        for seg in &segs {
+            let a = seg.xx0.max(a_rel);
+            let b = (seg.xx0 + seg.len).min(b_rel);
+            if a >= b {
+                continue;
+            }
+            let (o0, o1) = (a - seg.xx0, b - seg.xx0);
+            let nsrc = &n.tiles[n_row + seg.n_tile][n_ly + seg.n_col + o0..n_ly + seg.n_col + o1];
+            let msrc = &m.tiles[m_row + seg.m_tile][m_ly + seg.m_col + o0..m_ly + seg.m_col + o1];
+            let dst = &mut dst_row[a..b];
+            let bx = x0 + a as i32;
+            for i in 0..b - a {
+                let dx = (bx + i as i32) as f32 + 0.5 - cx;
+                let dxr = dx * ro;
+                let d2 = dxr * dxr + dy2;
+                let dd = d2.sqrt();
+                let t = (dd - r0) / s;
+                let fall = crate::soft_exp(t * t);
+                let val = if dd <= r0 { 1.0f32 } else { fall };
+                let val = if d2 < reach2 { val } else { 0.0 };
+                let noise = nsrc[i];
+                let overlay = if val < 0.5 { 2.0 * val * noise } else { 1.0 - 2.0 * (1.0 - val) * (1.0 - noise) };
+                let mask = 1.0 - amount + msrc[i] * amount;
+                let g = (val + (overlay - val) * density_u) * mask;
+                dst[i] = g.clamp(0.0, 1.0) * alpha;
+            }
+        }
+    };
+    if row_parallel && h > 1 && w * h >= 4096 {
+        out.par_chunks_mut(w).enumerate().for_each(|(yy, row)| render_row(yy, row));
+    } else {
+        for yy in 0..h {
+            render_row(yy, &mut out[yy * w..(yy + 1) * w]);
         }
     }
 }

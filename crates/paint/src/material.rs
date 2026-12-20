@@ -654,6 +654,9 @@ impl GrainSettings {
         let warp = scale * 0.55 * unit(self.size_jitter).powf(1.35);
         GrainSampler { scale, warp }
     }
+    pub(crate) fn mask_amount(&self) -> f32 {
+        unit(self.density_jitter).powf(1.15)
+    }
     pub fn sample(&self, x: f32, y: f32) -> f32 {
         self.sampler().sample(x, y)
     }
@@ -690,88 +693,640 @@ impl GrainSampler {
 
 /// Edge of a cached noise tile. 32² keeps an 80 px dab at ~1.4× the samples it actually needs,
 /// while every later dab reuses the same field.
-const GRAIN_TILE: i32 = 32;
+pub(crate) const GRAIN_TILE: i32 = 32;
+/// Density-jitter mask samples the noise this far from the pixel (document pixels).
+pub(crate) const GRAIN_MASK_DX: i32 = 157;
+pub(crate) const GRAIN_MASK_DY: i32 = 89;
 /// ~32 MB of cached f32 tiles; a long 900 px stroke touches a few thousand.
 const GRAIN_TILE_LIMIT: usize = 8192;
 
-/// Per-stroke memo of [`GrainSettings::sample`] over the canvas.
+/// Shared, canvas-locked grain noise tiles (pre-baked once per brush grain size).
 ///
-/// Grain is canvas-locked: the value at a pixel depends only on the brush settings and its document
-/// position. A dab's field is built from these tiles, so overlapping dabs no longer recompute the
-/// same fbm (and two `powf`) per pixel.
-#[derive(Debug)]
-pub struct GrainCache {
-    size: u32,
-    size_jitter: u32,
-    ready: bool,
-    tiles: HashMap<(i32, i32), Arc<[f32]>>,
+/// Grain is a pure function of document position and (`size`, `size_jitter`), so the tiles can be
+/// baked once — across dabs *and* across strokes — instead of being recomputed for every stroke
+/// start. Tiles beyond the memory budget are evicted least-recently-used, so a long large-brush
+/// stroke never throws away the tiles it is still painting over.
+#[derive(Debug, Default)]
+struct GrainTileStore {
+    key: Option<(u32, u32)>,
+    tick: u64,
+    tiles: HashMap<(i32, i32), (u64, Arc<[f32]>)>,
 }
-impl Default for GrainCache {
-    fn default() -> Self {
-        Self { size: 0, size_jitter: 0, ready: false, tiles: HashMap::new() }
+
+fn grain_tile_store() -> std::sync::MutexGuard<'static, GrainTileStore> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<GrainTileStore>> = std::sync::OnceLock::new();
+    let store = STORE.get_or_init(|| std::sync::Mutex::new(GrainTileStore::default()));
+    store.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Shared warp-field tiles: `fbm(x·0.013 + 3.1, y·0.013 + 7.2)` and
+/// `fbm(x·0.013 + 11.3, y·0.013 + 17.5)` at every pixel, two f32 per pixel. The warp displacement
+/// does not depend on the grain size, so these fields are pre-baked once and shared by every
+/// `GrainSettings` (and every stroke).
+#[derive(Debug, Default)]
+struct WarpTileStore {
+    tick: u64,
+    tiles: HashMap<(i32, i32), (u64, Arc<[f32]>)>,
+}
+const WARP_TILE_LIMIT: usize = 2048;
+
+fn warp_tile_store() -> std::sync::MutexGuard<'static, WarpTileStore> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<WarpTileStore>> = std::sync::OnceLock::new();
+    let store = STORE.get_or_init(|| std::sync::Mutex::new(WarpTileStore::default()));
+    store.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Hashes of the integer noise lattice over one tile patch. A 32² tile only touches a handful of
+/// lattice corners, so an octave is evaluated with one bilinear lookup per pixel instead of four
+/// fresh 64-bit hashes. The interpolation repeats [`value_noise`]'s exact arithmetic, so baked
+/// values stay bit-identical to direct sampling.
+struct LatticeGrid {
+    ix0: i32,
+    iy0: i32,
+    gw: usize,
+    vals: Vec<f32>,
+}
+impl LatticeGrid {
+    fn new(umin: f32, umax: f32, vmin: f32, vmax: f32) -> Self {
+        let (umin, umax) = if umin <= umax { (umin, umax) } else { (umax, umin) };
+        let (vmin, vmax) = if vmin <= vmax { (vmin, vmax) } else { (vmax, vmin) };
+        // One lattice cell of slack on every side absorbs float rounding at the tile edges.
+        let ix0 = umin.floor() as i32 - 1;
+        let ix1 = umax.floor() as i32 + 2;
+        let iy0 = vmin.floor() as i32 - 1;
+        let iy1 = vmax.floor() as i32 + 2;
+        let gw = (ix1 - ix0 + 1) as usize;
+        let gh = (iy1 - iy0 + 1) as usize;
+        let mut vals = Vec::with_capacity(gw * gh);
+        for iy in iy0..=iy1 {
+            for ix in ix0..=ix1 {
+                vals.push(crate::rng::hash2(ix, iy, 0));
+            }
+        }
+        Self { ix0, iy0, gw, vals }
+    }
+    #[inline(always)]
+    fn tap(&self, ix: usize, iy: usize, fx: f32, fy: f32) -> f32 {
+        let gw = self.gw;
+        let i = iy * gw + ix;
+        // One bounds check covers the whole 2×2 window (the grid keeps a slack cell on every side).
+        let w = &self.vals[i..i + gw + 2];
+        let n00 = w[0];
+        let n10 = w[1];
+        let n01 = w[gw];
+        let n11 = w[gw + 1];
+        let a = n00 + (n10 - n00) * fx;
+        let b = n01 + (n11 - n01) * fx;
+        a + (b - a) * fy
+    }
+    #[inline(always)]
+    fn sample(&self, x: f32, y: f32) -> f32 {
+        let xf = x.floor();
+        let yf = y.floor();
+        let ix = (xf as i32 - self.ix0) as usize;
+        let iy = (yf as i32 - self.iy0) as usize;
+        let fx = x - xf;
+        let fy = y - yf;
+        let fx = fx * fx * (3.0 - 2.0 * fx);
+        let fy = fy * fy * (3.0 - 2.0 * fy);
+        self.tap(ix, iy, fx, fy)
+    }
+    #[inline(always)]
+    fn tap_axis(x: f32, origin: i32) -> (usize, f32) {
+        let xf = x.floor();
+        let fx = x - xf;
+        ((xf as i32 - origin) as usize, fx * fx * (3.0 - 2.0 * fx))
     }
 }
+
+/// Lattice taps for a field whose `u` depends only on the column and `v` only on the row
+/// (warp tiles and unwarped grain tiles). Precomputing the per-column/row floor, index and
+/// smoothstep removes all coordinate math from the per-pixel loop.
+struct AxisTaps {
+    ix: [usize; GRAIN_TILE as usize],
+    fx: [f32; GRAIN_TILE as usize],
+    iy: [usize; GRAIN_TILE as usize],
+    fy: [f32; GRAIN_TILE as usize],
+}
+struct PreparedFbm<'a> {
+    grid: &'a FbmLattice,
+    oct: [AxisTaps; 3],
+}
+impl<'a> PreparedFbm<'a> {
+    fn new(grid: &'a FbmLattice, us: [f32; GRAIN_TILE as usize], vs: [f32; GRAIN_TILE as usize]) -> Self {
+        let muls = [1.0f32, 2.07, 4.2849];
+        let oct = std::array::from_fn(|o| {
+            let g = match o {
+                0 => &grid.g0,
+                1 => &grid.g1,
+                _ => &grid.g2,
+            };
+            let mut t = AxisTaps {
+                ix: [0; GRAIN_TILE as usize],
+                fx: [0.0; GRAIN_TILE as usize],
+                iy: [0; GRAIN_TILE as usize],
+                fy: [0.0; GRAIN_TILE as usize],
+            };
+            for j in 0..GRAIN_TILE as usize {
+                let (ix, fx) = LatticeGrid::tap_axis(us[j] * muls[o], g.ix0);
+                let (iy, fy) = LatticeGrid::tap_axis(vs[j] * muls[o], g.iy0);
+                t.ix[j] = ix;
+                t.fx[j] = fx;
+                t.iy[j] = iy;
+                t.fy[j] = fy;
+            }
+            t
+        });
+        Self { grid, oct }
+    }
+    #[inline(always)]
+    fn tap_oct(g: &LatticeGrid, t: &AxisTaps, xx: usize, yy: usize) -> f32 {
+        g.tap(t.ix[xx], t.iy[yy], t.fx[xx], t.fy[yy])
+    }
+    #[inline(always)]
+    fn eval(&self, xx: usize, yy: usize) -> f32 {
+        let v0 = Self::tap_oct(&self.grid.g0, &self.oct[0], xx, yy);
+        let v1 = Self::tap_oct(&self.grid.g1, &self.oct[1], xx, yy);
+        let v2 = Self::tap_oct(&self.grid.g2, &self.oct[2], xx, yy);
+        (v0 * 0.56 + v1 * 0.28 + v2 * 0.14) / 0.98
+    }
+}
+
+/// The three octave lattices of one `fbm` over a tile patch.
+struct FbmLattice {
+    g0: LatticeGrid,
+    g1: LatticeGrid,
+    g2: LatticeGrid,
+}
+impl FbmLattice {
+    fn new(u_min: f32, u_max: f32, v_min: f32, v_max: f32) -> Self {
+        Self {
+            g0: LatticeGrid::new(u_min, u_max, v_min, v_max),
+            g1: LatticeGrid::new(u_min * 2.07, u_max * 2.07, v_min * 2.07, v_max * 2.07),
+            g2: LatticeGrid::new(u_min * 4.2849, u_max * 4.2849, v_min * 4.2849, v_max * 4.2849),
+        }
+    }
+    /// Bit-identical to [`fbm`] at `(u, v)`.
+    #[inline(always)]
+    fn eval(&self, u: f32, v: f32) -> f32 {
+        (self.g0.sample(u, v) * 0.56 + self.g1.sample(u * 2.07, v * 2.07) * 0.28 + self.g2.sample(u * 4.2849, v * 4.2849) * 0.14) / 0.98
+    }
+}
+
+fn build_warp_tile(tx: i32, ty: i32) -> Arc<[f32]> {
+    let (bx, by) = (tx * GRAIN_TILE, ty * GRAIN_TILE);
+    let (x0, y0) = (bx as f32, by as f32);
+    let (x1, y1) = ((bx + GRAIN_TILE - 1) as f32, (by + GRAIN_TILE - 1) as f32);
+    // fbm(x·0.013 + 3.1, y·0.013 + 7.2) and fbm(x·0.013 + 11.3, y·0.013 + 17.5): the low-frequency
+    // warp field spans at most a couple of lattice cells per tile, so baking its lattice once is
+    // ~100× fewer hashes than sampling every pixel directly.
+    let mut us_x = [0.0f32; GRAIN_TILE as usize];
+    let mut vs_x = [0.0f32; GRAIN_TILE as usize];
+    let mut us_y = [0.0f32; GRAIN_TILE as usize];
+    let mut vs_y = [0.0f32; GRAIN_TILE as usize];
+    for j in 0..GRAIN_TILE {
+        us_x[j as usize] = (bx + j) as f32 * 0.013 + 3.1;
+        vs_x[j as usize] = (by + j) as f32 * 0.013 + 7.2;
+        us_y[j as usize] = (bx + j) as f32 * 0.013 + 11.3;
+        vs_y[j as usize] = (by + j) as f32 * 0.013 + 17.5;
+    }
+    let (a, b) = (x0 * 0.013 + 3.1, x1 * 0.013 + 3.1);
+    let (c, d) = (y0 * 0.013 + 7.2, y1 * 0.013 + 7.2);
+    let fx = FbmLattice::new(a, b, c, d);
+    let (a, b) = (x0 * 0.013 + 11.3, x1 * 0.013 + 11.3);
+    let (c, d) = (y0 * 0.013 + 17.5, y1 * 0.013 + 17.5);
+    let fy = FbmLattice::new(a, b, c, d);
+    let prep_x = PreparedFbm::new(&fx, us_x, vs_x);
+    let prep_y = PreparedFbm::new(&fy, us_y, vs_y);
+    let mut tile = vec![0.0f32; (GRAIN_TILE * GRAIN_TILE * 2) as usize];
+    for yy in 0..GRAIN_TILE {
+        for xx in 0..GRAIN_TILE {
+            let i = ((yy * GRAIN_TILE + xx) * 2) as usize;
+            tile[i] = prep_x.eval(xx as usize, yy as usize);
+            tile[i + 1] = prep_y.eval(xx as usize, yy as usize);
+        }
+    }
+    Arc::from(tile)
+}
+
+/// The warp tiles for a batch of grain tiles; bakes any missing ones in one parallel pass.
+fn warp_tiles_for(keys: &[(i32, i32)]) -> Vec<Arc<[f32]>> {
+    let mut store = warp_tile_store();
+    let mut missing: Vec<(i32, i32)> = Vec::new();
+    for &k in keys {
+        if !store.tiles.contains_key(&k) {
+            missing.push(k);
+        }
+    }
+    missing.sort_unstable();
+    missing.dedup();
+    if !missing.is_empty() {
+        use rayon::prelude::*;
+        let built: Vec<((i32, i32), Arc<[f32]>)> = if missing.len() >= 2 {
+            missing.par_iter().map(|&(tx, ty)| ((tx, ty), build_warp_tile(tx, ty))).collect()
+        } else {
+            missing.iter().map(|&(tx, ty)| ((tx, ty), build_warp_tile(tx, ty))).collect()
+        };
+        for (k, tile) in built {
+            store.tiles.insert(k, (0, tile));
+        }
+    }
+    store.tick = store.tick.wrapping_add(1);
+    let tick = store.tick;
+    let mut out = Vec::with_capacity(keys.len());
+    for &k in keys {
+        let Some((last, arr)) = store.tiles.get_mut(&k) else {
+            out.push(Arc::from(Vec::<f32>::new()));
+            continue;
+        };
+        *last = tick;
+        out.push(Arc::clone(arr));
+    }
+    if store.tiles.len() > WARP_TILE_LIMIT {
+        let target = WARP_TILE_LIMIT - WARP_TILE_LIMIT / 8;
+        let mut ages: Vec<(u64, (i32, i32))> = store.tiles.iter().map(|(&k, &(t, _))| (t, k)).collect();
+        ages.sort_unstable();
+        for &(_, k) in ages.iter().take(store.tiles.len().saturating_sub(target)) {
+            store.tiles.remove(&k);
+        }
+    }
+    out
+}
+
+/// Evaluate one `GRAIN_TILE`² block of [`GrainSampler::sample`]. Pure, so tiles can be baked in
+/// parallel. `warp` is the matching warp-field tile (two f32 per pixel) when `sampler.warp`
+/// warps coordinates, else `None`.
+fn build_grain_tile(sampler: GrainSampler, tx: i32, ty: i32, warp: Option<&[f32]>) -> Arc<[f32]> {
+    let (bx, by) = (tx * GRAIN_TILE, ty * GRAIN_TILE);
+    let mut tile = vec![0.0f32; (GRAIN_TILE * GRAIN_TILE) as usize];
+    let (x0, y0) = (bx as f32, by as f32);
+    let (x1, y1) = ((bx + GRAIN_TILE - 1) as f32, (by + GRAIN_TILE - 1) as f32);
+    let warped = sampler.warp > 0.0001;
+    match warp {
+        Some(w) if warped && w.len() == (GRAIN_TILE * GRAIN_TILE * 2) as usize => {
+            let half = sampler.warp * 0.5;
+            let scale = sampler.scale;
+            let warp = sampler.warp;
+            let grid = FbmLattice::new((x0 - half) / scale, (x1 + half) / scale, (y0 - half) / scale, (y1 + half) / scale);
+            for yy in 0..GRAIN_TILE {
+                let y = (by + yy) as f32;
+                for xx in 0..GRAIN_TILE {
+                    let x = (bx + xx) as f32;
+                    let i = (yy * GRAIN_TILE + xx) as usize;
+                    let (wx, wy) = ((w[2 * i] - 0.5) * warp, (w[2 * i + 1] - 0.5) * warp);
+                    tile[i] = grid.eval((x + wx) / scale, (y + wy) / scale);
+                }
+            }
+        }
+        _ if !warped => {
+            let scale = sampler.scale;
+            let grid = FbmLattice::new(x0 / scale, x1 / scale, y0 / scale, y1 / scale);
+            let mut us = [0.0f32; GRAIN_TILE as usize];
+            let mut vs = [0.0f32; GRAIN_TILE as usize];
+            for j in 0..GRAIN_TILE {
+                us[j as usize] = (bx + j) as f32 / scale;
+                vs[j as usize] = (by + j) as f32 / scale;
+            }
+            let prep = PreparedFbm::new(&grid, us, vs);
+            for yy in 0..GRAIN_TILE {
+                for xx in 0..GRAIN_TILE {
+                    let i = (yy * GRAIN_TILE + xx) as usize;
+                    tile[i] = prep.eval(xx as usize, yy as usize);
+                }
+            }
+        }
+        // A warped tile whose warp tile is unavailable: evaluate the reference formula directly.
+        _ => {
+            for yy in 0..GRAIN_TILE {
+                for xx in 0..GRAIN_TILE {
+                    let (x, y) = ((bx + xx) as f32, (by + yy) as f32);
+                    let i = (yy * GRAIN_TILE + xx) as usize;
+                    tile[i] = sampler.sample(x, y);
+                }
+            }
+        }
+    }
+    Arc::from(tile)
+}
+
+/// Top-left and bottom-right tile coordinates touched by a document rectangle.
+fn tile_span(x0: i32, y0: i32, w: usize, h: usize) -> (i32, i32, i32, i32) {
+    let x1 = x0.saturating_add(w as i32);
+    let y1 = y0.saturating_add(h as i32);
+    (x0.div_euclid(GRAIN_TILE), y0.div_euclid(GRAIN_TILE), (x1 - 1).div_euclid(GRAIN_TILE), (y1 - 1).div_euclid(GRAIN_TILE))
+}
+
+fn prepare_buf(out: &mut Vec<f32>, len: usize) {
+    if out.len() != len {
+        out.clear();
+        out.resize(len, 0.0);
+    }
+}
+
+/// Copy a document rectangle out of the tile store, row by row (sequential writes, one tile lookup
+/// per tile-row) and mark the tiles used at `tick` for LRU eviction.
+fn copy_from_store(store: &mut GrainTileStore, x0: i32, y0: i32, w: usize, h: usize, out: &mut [f32], tick: u64) {
+    let (tx0, _, tx1, _) = tile_span(x0, y0, w, h);
+    let x1 = x0.saturating_add(w as i32);
+    let y1 = y0.saturating_add(h as i32);
+    let mut row_tiles: Vec<(i32, Arc<[f32]>)> = Vec::with_capacity((tx1 - tx0 + 1) as usize);
+    let mut current_ty = i32::MIN;
+    for y in y0..y1 {
+        let ty = y.div_euclid(GRAIN_TILE);
+        if ty != current_ty {
+            current_ty = ty;
+            row_tiles.clear();
+            for tx in tx0..=tx1 {
+                let Some((last, arr)) = store.tiles.get_mut(&(tx, ty)) else { continue };
+                *last = tick;
+                row_tiles.push((tx, Arc::clone(arr)));
+            }
+        }
+        let iy = (y - ty * GRAIN_TILE) as usize * GRAIN_TILE as usize;
+        let dst_row = (y - y0) as usize * w;
+        for (tx, arr) in &row_tiles {
+            let ix0 = x0.max(tx * GRAIN_TILE);
+            let ix1 = x1.min((tx + 1) * GRAIN_TILE);
+            let len = (ix1 - ix0) as usize;
+            if len == 0 {
+                continue;
+            }
+            let src = iy + (ix0 - tx * GRAIN_TILE) as usize;
+            let dst = dst_row + (ix0 - x0) as usize;
+            let src = &arr[src..src + len];
+            let dst_row_out = &mut out[dst..dst + len];
+            if len == GRAIN_TILE as usize {
+                // Full tile segment (the common case): fixed-size copy stays inline/vectorised.
+                for i in 0..GRAIN_TILE as usize {
+                    dst_row_out[i] = src[i];
+                }
+            } else {
+                dst_row_out.copy_from_slice(src);
+            }
+        }
+    }
+}
+
+/// Shared zero tile standing in for a disabled density mask (density jitter ~0), so the direct
+/// tile raster path needs no mask branch.
+fn zero_grain_tile() -> Arc<[f32]> {
+    static ZERO: std::sync::OnceLock<Arc<[f32]>> = std::sync::OnceLock::new();
+    Arc::clone(ZERO.get_or_init(|| Arc::from(vec![0.0f32; (GRAIN_TILE * GRAIN_TILE) as usize])))
+}
+
+/// Tile references covering one document rectangle, row-major over its tile span.
+#[derive(Debug)]
+pub(crate) struct TileGrid {
+    pub(crate) origin_tx: i32,
+    pub(crate) origin_ty: i32,
+    pub(crate) nx: usize,
+    #[allow(dead_code)]
+    pub(crate) ny: usize,
+    pub(crate) tiles: Vec<Arc<[f32]>>,
+}
+impl TileGrid {
+    fn span(x0: i32, y0: i32, w: usize, h: usize) -> (i32, i32, usize, usize) {
+        let (tx0, ty0, tx1, ty1) = tile_span(x0, y0, w, h);
+        (tx0, ty0, (tx1 - tx0 + 1) as usize, (ty1 - ty0 + 1) as usize)
+    }
+    /// Locks the tile references for a rectangle into the grid and marks them used at `tick`.
+    fn build(store: &mut GrainTileStore, x0: i32, y0: i32, w: usize, h: usize, tick: u64) -> Self {
+        let (tx0, ty0, nx, ny) = Self::span(x0, y0, w, h);
+        let mut tiles = Vec::with_capacity(nx * ny);
+        for ty in 0..ny as i32 {
+            for tx in 0..nx as i32 {
+                match store.tiles.get_mut(&(tx0 + tx, ty0 + ty)) {
+                    Some((last, arr)) => {
+                        *last = tick;
+                        tiles.push(Arc::clone(arr));
+                    }
+                    None => tiles.push(zero_grain_tile()),
+                }
+            }
+        }
+        Self { origin_tx: tx0, origin_ty: ty0, nx, ny, tiles }
+    }
+    /// A grid over the rectangle's shape that reads as zeros without touching the store.
+    fn zeros(x0: i32, y0: i32, w: usize, h: usize) -> Self {
+        let (tx0, ty0, nx, ny) = Self::span(x0, y0, w, h);
+        Self { origin_tx: tx0, origin_ty: ty0, nx, ny, tiles: vec![zero_grain_tile(); nx * ny] }
+    }
+    /// Sample the tile covering document point `(x, y)` (slow path for the generic raster loop).
+    #[inline]
+    fn get(&self, x: i32, y: i32) -> f32 {
+        let tx = (x.div_euclid(GRAIN_TILE) - self.origin_tx) as usize;
+        let ty = (y.div_euclid(GRAIN_TILE) - self.origin_ty) as usize;
+        let lx = x.rem_euclid(GRAIN_TILE) as usize;
+        let ly = y.rem_euclid(GRAIN_TILE) as usize;
+        self.tiles[ty * self.nx + tx][ly * GRAIN_TILE as usize + lx]
+    }
+}
+
+/// Read-only view of one dab's grain: references to the shared pre-baked noise and density-mask
+/// tiles instead of copied rows. The fast round-tip raster path reads these tiles directly, so a
+/// dab pays no per-dab copy of two full w×h fields (several MB for a large brush).
+#[derive(Debug)]
+pub(crate) struct GrainTilesView {
+    pub(crate) x0: i32,
+    pub(crate) y0: i32,
+    pub(crate) amount: f32,
+    pub(crate) noise: TileGrid,
+    pub(crate) mask: TileGrid,
+}
+impl GrainTilesView {
+    #[inline]
+    fn alpha_at(&self, a: f32, density: f32, x: i32, y: i32) -> f32 {
+        if density <= 0.0001 || a <= 0.0 {
+            return a;
+        }
+        let noise = self.noise.get(x, y);
+        let overlay = if a < 0.5 { 2.0 * a * noise } else { 1.0 - 2.0 * (1.0 - a) * (1.0 - noise) };
+        let mask = if self.amount <= 0.0001 {
+            1.0
+        } else {
+            1.0 - self.amount + self.mask.get(x.saturating_add(GRAIN_MASK_DX), y.saturating_add(GRAIN_MASK_DY)) * self.amount
+        };
+        unit(mix(a, overlay, unit(density)) * mask)
+    }
+}
+
+/// Make sure every tile touched by `rects` is in the store, baking the missing ones in one
+/// parallel pass (warp field first, then noise). Returns the largest tile count touched by a
+/// single rectangle, the cache-budget floor.
+fn ensure_tiles(store: &mut GrainTileStore, g: &GrainSettings, rects: &[(i32, i32, usize, usize)]) -> usize {
+    let key = (g.size.to_bits(), g.size_jitter.to_bits());
+    if store.key != Some(key) {
+        store.key = Some(key);
+        store.tiles.clear();
+    }
+    let mut missing: Vec<(i32, i32)> = Vec::new();
+    let mut needed = 0usize;
+    for &(x0, y0, w, h) in rects {
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let (tx0, ty0, tx1, ty1) = tile_span(x0, y0, w, h);
+        needed = needed.max((tx1 - tx0 + 1) as usize * (ty1 - ty0 + 1) as usize);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let k = (tx, ty);
+                if !store.tiles.contains_key(&k) {
+                    missing.push(k);
+                }
+            }
+        }
+    }
+    bake_missing_tiles(store, g, missing);
+    needed
+}
+
+/// Bake an explicit list of missing tiles (already checked against the store).
+fn bake_missing_tiles(store: &mut GrainTileStore, g: &GrainSettings, mut missing: Vec<(i32, i32)>) {
+    if missing.is_empty() {
+        return;
+    }
+    missing.sort_unstable();
+    missing.dedup();
+    use rayon::prelude::*;
+    let sampler = g.sampler();
+    let warps = if sampler.warp > 0.0001 { warp_tiles_for(&missing) } else { Vec::new() };
+    let eval = |(i, &(tx, ty)): (usize, &(i32, i32))| {
+        let warp = warps.get(i).map(|w| &w[..]);
+        ((tx, ty), build_grain_tile(sampler, tx, ty, warp))
+    };
+    let built: Vec<((i32, i32), Arc<[f32]>)> = if missing.len() >= 2 {
+        missing.par_iter().enumerate().map(eval).collect()
+    } else {
+        missing.iter().enumerate().map(eval).collect()
+    };
+    for (k, tile) in built {
+        store.tiles.insert(k, (0, tile));
+    }
+}
+
+/// Append every tile touched by a rectangle to `out`.
+pub(crate) fn rect_tiles(x0: i32, y0: i32, w: usize, h: usize, out: &mut Vec<(i32, i32)>) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let (tx0, ty0, tx1, ty1) = tile_span(x0, y0, w, h);
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            out.push((tx, ty));
+        }
+    }
+}
+
+/// Append every tile a round dab actually samples. The fast round grain raster skips pixels with
+/// `d2 >= reach2` without reading noise or mask, so tiles whose nearest pixel centre lies outside
+/// that reach never need baking. `shift` is the document offset of the sampled field (0,0 for the
+/// noise field, `GRAIN_MASK_DX,DY` for the density mask).
+pub(crate) fn round_circle_tiles(cx: f32, cy: f32, ro: f32, reach2: f32, shift: (i32, i32), x0: i32, y0: i32, w: usize, h: usize, out: &mut Vec<(i32, i32)>) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let (sx, sy) = shift;
+    let (tx0, ty0, tx1, ty1) = tile_span(x0.saturating_add(sx), y0.saturating_add(sy), w, h);
+    for ty in ty0..=ty1 {
+        // Pixel centres of the sampled field's tile, mapped back to document coordinates.
+        let lo_y = (ty * GRAIN_TILE - sy) as f32 + 0.5;
+        let hi_y = (ty * GRAIN_TILE + GRAIN_TILE - 1 - sy) as f32 + 0.5;
+        let dy = if cy < lo_y { lo_y - cy } else if cy > hi_y { cy - hi_y } else { 0.0 };
+        for tx in tx0..=tx1 {
+            let lo_x = (tx * GRAIN_TILE - sx) as f32 + 0.5;
+            let hi_x = (tx * GRAIN_TILE + GRAIN_TILE - 1 - sx) as f32 + 0.5;
+            let dx = if cx < lo_x { lo_x - cx } else if cx > hi_x { cx - hi_x } else { 0.0 };
+            let dxr = dx * ro;
+            if dxr * dxr + dy * dy < reach2 {
+                out.push((tx, ty));
+            }
+        }
+    }
+}
+
+/// Evict least-recently-used tiles down to a low-water mark so eviction runs rarely.
+fn trim_store(store: &mut GrainTileStore, needed: usize) {
+    let limit = GRAIN_TILE_LIMIT.max(needed.saturating_add(needed / 4));
+    if store.tiles.len() > limit {
+        let target = limit.saturating_sub(limit / 8).max(needed);
+        let mut ages: Vec<(u64, (i32, i32))> = store.tiles.iter().map(|(&k, &(t, _))| (t, k)).collect();
+        ages.sort_unstable();
+        for &(_, k) in ages.iter().take(store.tiles.len().saturating_sub(target)) {
+            store.tiles.remove(&k);
+        }
+    }
+}
+
+impl GrainTileStore {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+}
+
+/// Handle to the shared pre-baked grain tile store. Kept as a type (rather than using the store
+/// directly) so callers keep a per-renderer cache object; tiles are shared across strokes.
+#[derive(Debug, Default)]
+pub struct GrainCache {
+    _private: (),
+}
 impl Clone for GrainCache {
-    /// A clone is a fresh memo, not a copy of the tiles.
     fn clone(&self) -> Self {
         Self::default()
     }
 }
 impl GrainCache {
-    fn fill(&mut self, g: &GrainSettings, x0: i32, y0: i32, w: usize, h: usize, out: &mut Vec<f32>) {
-        out.clear();
-        out.resize(w * h, 0.0);
+    /// Fill the noise field (and, when `mask` is given, the density-jitter mask field) for one dab
+    /// rectangle: bake any missing tiles in parallel once, then copy both fields out.
+    fn fill_pair(&mut self, g: &GrainSettings, x0: i32, y0: i32, w: usize, h: usize, noise: &mut Vec<f32>, mask: Option<(i32, i32, &mut Vec<f32>)>) {
+        prepare_buf(noise, w * h);
+        let mut mask = mask.map(|(mx, my, buf)| {
+            prepare_buf(buf, w * h);
+            (mx, my, buf)
+        });
         if w == 0 || h == 0 {
             return;
         }
-        let (size, size_jitter) = (g.size.to_bits(), g.size_jitter.to_bits());
-        if !self.ready || self.size != size || self.size_jitter != size_jitter {
-            self.tiles.clear();
-            self.size = size;
-            self.size_jitter = size_jitter;
-            self.ready = true;
-        } else if self.tiles.len() > GRAIN_TILE_LIMIT {
-            self.tiles.clear();
+        let mut rects: Vec<(i32, i32, usize, usize)> = Vec::with_capacity(2);
+        rects.push((x0, y0, w, h));
+        if let Some((mx, my, _)) = &mask {
+            rects.push((*mx, *my, w, h));
         }
-        let sampler = g.sampler();
-        let x1 = x0.saturating_add(w as i32);
-        let y1 = y0.saturating_add(h as i32);
-        let tx0 = x0.div_euclid(GRAIN_TILE);
-        let ty0 = y0.div_euclid(GRAIN_TILE);
-        let tx1 = (x1 - 1).div_euclid(GRAIN_TILE);
-        let ty1 = (y1 - 1).div_euclid(GRAIN_TILE);
-        for ty in ty0..=ty1 {
-            for tx in tx0..=tx1 {
-                let arr = if let Some(tile) = self.tiles.get(&(tx, ty)) {
-                    tile.clone()
-                } else {
-                    let mut tile = vec![0.0f32; (GRAIN_TILE * GRAIN_TILE) as usize];
-                    let bx = tx * GRAIN_TILE;
-                    let by = ty * GRAIN_TILE;
-                    for yy in 0..GRAIN_TILE {
-                        for xx in 0..GRAIN_TILE {
-                            tile[(yy * GRAIN_TILE + xx) as usize] = sampler.sample((bx + xx) as f32, (by + yy) as f32);
-                        }
-                    }
-                    let tile: Arc<[f32]> = Arc::from(tile);
-                    self.tiles.insert((tx, ty), tile.clone());
-                    tile
-                };
-                let ix0 = x0.max(tx * GRAIN_TILE);
-                let ix1 = x1.min((tx + 1) * GRAIN_TILE);
-                let iy0 = y0.max(ty * GRAIN_TILE);
-                let iy1 = y1.min((ty + 1) * GRAIN_TILE);
-                let len = (ix1 - ix0) as usize;
-                if len == 0 {
-                    continue;
-                }
-                for y in iy0..iy1 {
-                    let src = ((y - ty * GRAIN_TILE) * GRAIN_TILE + (ix0 - tx * GRAIN_TILE)) as usize;
-                    let dst = (y - y0) as usize * w + (ix0 - x0) as usize;
-                    out[dst..dst + len].copy_from_slice(&arr[src..src + len]);
-                }
+        let mut store = grain_tile_store();
+        let needed = ensure_tiles(&mut store, g, &rects);
+        let tick = store.next_tick();
+        copy_from_store(&mut store, x0, y0, w, h, noise, tick);
+        if let Some((mx, my, buf)) = mask.as_mut() {
+            copy_from_store(&mut store, *mx, *my, w, h, buf, tick);
+        }
+        trim_store(&mut store, needed);
+    }
+
+    /// Bake every explicit tile key and build all chunk dab views under one store lock, so a
+    /// concurrent consumer with different grain settings cannot swap the store between prefetch
+    /// and view construction. `specs[i] = (active, x0, y0, w, h)` matches `fields[i]`.
+    pub(crate) fn prefetch_and_fill_views(
+        &mut self,
+        g: &GrainSettings,
+        keys: &[(i32, i32)],
+        specs: &[(bool, i32, i32, usize, usize)],
+        fields: &mut [GrainField],
+        needed: usize,
+    ) {
+        let key = (g.size.to_bits(), g.size_jitter.to_bits());
+        let mut store = grain_tile_store();
+        if store.key != Some(key) {
+            store.key = Some(key);
+            store.tiles.clear();
+        }
+        let missing: Vec<(i32, i32)> = keys.iter().copied().filter(|k| !store.tiles.contains_key(k)).collect();
+        bake_missing_tiles(&mut store, g, missing);
+        for ((active, x0, y0, w, h), field) in specs.iter().zip(fields.iter_mut()) {
+            if *active {
+                field.fill_view_locked(&mut store, g, *x0, *y0, *w, *h);
             }
         }
+        trim_store(&mut store, needed);
     }
 }
 
@@ -785,6 +1340,11 @@ pub struct GrainField {
     noise: Vec<f32>,
     mask: Vec<f32>,
     amount: f32,
+    /// Settings bits the samples were baked for (lets a batch pre-fill skip a second fill).
+    key: (u32, u32),
+    /// Set by [`GrainField::fill_view`]: the samples are read straight from the shared tiles
+    /// instead of being copied into `noise`/`mask`.
+    view: Option<GrainTilesView>,
 }
 impl Clone for GrainField {
     /// A clone is an empty field; the renderer refills it for the next dab.
@@ -793,23 +1353,83 @@ impl Clone for GrainField {
     }
 }
 impl GrainField {
+    /// True when this field already holds the samples for `g` over the given rectangle.
+    pub fn covers(&self, g: &GrainSettings, x0: i32, y0: i32, w: usize, h: usize) -> bool {
+        self.w == w
+            && self.h == h
+            && self.x0 == x0
+            && self.y0 == y0
+            && self.key == (g.size.to_bits(), g.size_jitter.to_bits())
+            && (self.view.is_some() || !self.noise.is_empty())
+    }
     pub fn fill(&mut self, cache: &mut GrainCache, g: &GrainSettings, x0: i32, y0: i32, w: usize, h: usize) {
         self.x0 = x0;
         self.y0 = y0;
         self.w = w;
         self.h = h;
-        cache.fill(g, x0, y0, w, h, &mut self.noise);
-        self.amount = unit(g.density_jitter).powf(1.15);
-        if self.amount <= 0.0001 {
+        self.key = (g.size.to_bits(), g.size_jitter.to_bits());
+        self.view = None;
+        let amount = g.mask_amount();
+        self.amount = amount;
+        let mask = if amount <= 0.0001 {
             self.mask.clear();
+            None
         } else {
-            cache.fill(g, x0.saturating_add(157), y0.saturating_add(89), w, h, &mut self.mask);
-        }
+            Some((x0.saturating_add(GRAIN_MASK_DX), y0.saturating_add(GRAIN_MASK_DY), &mut self.mask))
+        };
+        cache.fill_pair(g, x0, y0, w, h, &mut self.noise, mask);
+    }
+    /// Pre-fill the field as a zero-copy view of the shared tiles (tests and direct callers; the
+    /// chunk batch uses the locked prefetch-and-fill path).
+    #[cfg(test)]
+    pub(crate) fn fill_view(&mut self, g: &GrainSettings, x0: i32, y0: i32, w: usize, h: usize) {
+        self.x0 = x0;
+        self.y0 = y0;
+        self.w = w;
+        self.h = h;
+        self.key = (g.size.to_bits(), g.size_jitter.to_bits());
+        self.amount = g.mask_amount();
+        self.noise.clear();
+        self.mask.clear();
+        let (mx, my) = (x0.saturating_add(GRAIN_MASK_DX), y0.saturating_add(GRAIN_MASK_DY));
+        let mut store = grain_tile_store();
+        ensure_tiles(&mut store, g, &[(x0, y0, w, h), (mx, my, w, h)]);
+        let tick = store.next_tick();
+        let noise = TileGrid::build(&mut store, x0, y0, w, h, tick);
+        let mask = if self.amount <= 0.0001 { TileGrid::zeros(mx, my, w, h) } else { TileGrid::build(&mut store, mx, my, w, h, tick) };
+        self.view = Some(GrainTilesView { x0, y0, amount: self.amount, noise, mask });
+    }
+    /// Pre-fill the field as a zero-copy view of already-prefetched shared tiles while the caller
+    /// holds the store lock. Missing tiles read as zeros, which is safe because the round raster
+    /// skips every pixel outside its reach before touching the view, and the chunk batch
+    /// prefetched a superset of the tiles those pixels can read.
+    fn fill_view_locked(&mut self, store: &mut GrainTileStore, g: &GrainSettings, x0: i32, y0: i32, w: usize, h: usize) {
+        self.x0 = x0;
+        self.y0 = y0;
+        self.w = w;
+        self.h = h;
+        self.key = (g.size.to_bits(), g.size_jitter.to_bits());
+        self.amount = g.mask_amount();
+        self.noise.clear();
+        self.mask.clear();
+        let (mx, my) = (x0.saturating_add(GRAIN_MASK_DX), y0.saturating_add(GRAIN_MASK_DY));
+        let tick = store.next_tick();
+        let noise = TileGrid::build(store, x0, y0, w, h, tick);
+        let mask = if self.amount <= 0.0001 { TileGrid::zeros(mx, my, w, h) } else { TileGrid::build(store, mx, my, w, h, tick) };
+        self.view = Some(GrainTilesView { x0, y0, amount: self.amount, noise, mask });
+    }
+    pub(crate) fn view(&self) -> Option<&GrainTilesView> {
+        self.view.as_ref()
     }
     #[inline]
     pub fn alpha_at(&self, a: f32, density: f32, index: usize) -> f32 {
         if density <= 0.0001 || a <= 0.0 {
             return a;
+        }
+        if let Some(v) = &self.view {
+            let x = self.x0 + (index % self.w) as i32;
+            let y = self.y0 + (index / self.w) as i32;
+            return v.alpha_at(a, density, x, y);
         }
         let noise = self.noise[index];
         let overlay = if a < 0.5 { 2.0 * a * noise } else { 1.0 - 2.0 * (1.0 - a) * (1.0 - noise) };
@@ -872,6 +1492,69 @@ mod grain_cache_tests {
     use super::*;
 
     #[test]
+    fn baked_tiles_are_bit_exact_with_direct_sampling() {
+        let g = GrainSettings { density: 0.8, size: 40.0, size_jitter: 0.4, density_jitter: 0.5, ..Default::default() };
+        let sampler = g.sampler();
+        let w = build_warp_tile(5, 7);
+        for y in 0..GRAIN_TILE {
+            for x in 0..GRAIN_TILE {
+                let (px, py) = ((5 * GRAIN_TILE + x) as f32, (7 * GRAIN_TILE + y) as f32);
+                let i = ((y * GRAIN_TILE + x) * 2) as usize;
+                assert_eq!(w[i], fbm(px * 0.013 + 3.1, py * 0.013 + 7.2), "warp x {x},{y}");
+                assert_eq!(w[i + 1], fbm(px * 0.013 + 11.3, py * 0.013 + 17.5), "warp y {x},{y}");
+            }
+        }
+        let gt = build_grain_tile(sampler, 1000, 3, Some(&w));
+        for y in 0..GRAIN_TILE {
+            for x in 0..GRAIN_TILE {
+                let (px, py) = ((1000 * GRAIN_TILE + x) as f32, (3 * GRAIN_TILE + y) as f32);
+                let i = (y * GRAIN_TILE + x) as usize;
+                let (wx, wy) = ((w[2 * i] - 0.5) * sampler.warp, (w[2 * i + 1] - 0.5) * sampler.warp);
+                let expect = fbm((px + wx) / sampler.scale, (py + wy) / sampler.scale);
+                assert_eq!(gt[i], expect, "warped grain {x},{y}");
+            }
+        }
+        let plain_s = GrainSettings { size_jitter: 0.0, ..g.clone() }.sampler();
+        let gt0 = build_grain_tile(plain_s, -4, 9, None);
+        for y in 0..GRAIN_TILE {
+            for x in 0..GRAIN_TILE {
+                let (px, py) = ((-4 * GRAIN_TILE + x) as f32, (9 * GRAIN_TILE + y) as f32);
+                let i = (y * GRAIN_TILE + x) as usize;
+                let expect = fbm(px / plain_s.scale, py / plain_s.scale);
+                assert_eq!(gt0[i], expect, "plain grain {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn round_circle_tiles_cover_reachable_pixels() {
+        use std::collections::HashSet;
+        for (cx, cy, reach, ro) in [(10.3f32, 12.7f32, 20.0f32, 1.0f32), (-35.2, 80.9, 47.0, 0.6), (110.0, 70.0, 16.0, 1.0)] {
+            let (x0, y0, w, h) = ((cx - reach - 2.0).floor() as i32, (cy - reach - 2.0).floor() as i32, (reach * 2.0 + 5.0) as usize, (reach * 2.0 + 5.0) as usize);
+            let reach2 = (reach + 0.5) * (reach + 0.5);
+            let mut keys = Vec::new();
+            round_circle_tiles(cx, cy, ro, reach2, (0, 0), x0, y0, w, h, &mut keys);
+            let set: HashSet<(i32, i32)> = keys.into_iter().collect();
+            let mut mkeys = Vec::new();
+            round_circle_tiles(cx, cy, ro, reach2, (GRAIN_MASK_DX, GRAIN_MASK_DY), x0, y0, w, h, &mut mkeys);
+            let mset: HashSet<(i32, i32)> = mkeys.into_iter().collect();
+            for y in y0..y0 + h as i32 {
+                for x in x0..x0 + w as i32 {
+                    let dx = x as f32 + 0.5 - cx;
+                    let dxr = dx * ro;
+                    let dy = y as f32 + 0.5 - cy;
+                    if dxr * dxr + dy * dy < reach2 {
+                        assert!(set.contains(&(x.div_euclid(GRAIN_TILE), y.div_euclid(GRAIN_TILE))), "noise tile missing for ({x},{y})");
+                        let mx = x + GRAIN_MASK_DX;
+                        let my = y + GRAIN_MASK_DY;
+                        assert!(mset.contains(&(mx.div_euclid(GRAIN_TILE), my.div_euclid(GRAIN_TILE))), "mask tile missing for ({x},{y})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cached_field_matches_direct_alpha() {
         let g = GrainSettings { density: 0.8, size: 48.0, size_jitter: 0.3, density_jitter: 0.4, ..Default::default() };
         let mut cache = GrainCache::default();
@@ -891,6 +1574,95 @@ mod grain_cache_tests {
         // A second fill over the same rect reuses the tiles and stays exact.
         field.fill(&mut cache, &g, x0, y0, w, h);
         assert!((field.alpha_at(0.4, 0.73, 20 * w + 20) - g.alpha(0.4, 0.73, x0 + 20, y0 + 20)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn grain_fast_round_raster_matches_generic_loop() {
+        use crate::brush::BrushSettings;
+        use crate::{BrushContext, Dab};
+        use photocraft_geom::Point;
+        let g = GrainSettings { density: 0.85, size: 24.0, size_jitter: 0.4, density_jitter: 0.5, ..Default::default() };
+        let brush = BrushSettings { size: 48.0, hardness: 0.5, flow: 0.4, noise: true, grain: Some(g.clone()), ..Default::default() };
+        let ctx = BrushContext::new(&brush);
+        let d = Dab { grain_density: 0.85, ..Dab::round(Point::new(90.0, 70.0), 24.0, 0.4) };
+        let rect = ctx.dab_rect(&d, false);
+        let mut cache = GrainCache::default();
+        let mut field = GrainField::default();
+        let mut fast = Vec::new();
+        ctx.rasterize_into_cached(&d, false, rect, &mut fast, None, Some((&mut cache, &mut field)), true);
+        let mut generic = Vec::new();
+        ctx.rasterize_into_cached(&d, false, rect, &mut generic, None, None, true);
+        assert_eq!(fast.len(), generic.len());
+        let worst = fast.iter().zip(&generic).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(worst < 2e-6, "fast grain raster differs from the generic loop: {worst}");
+    }
+
+    #[test]
+    fn grain_tile_view_matches_copied_field_and_generic_loop() {
+        use crate::brush::BrushSettings;
+        use crate::{BrushContext, Dab};
+        use photocraft_geom::Point;
+        let g = GrainSettings { density: 0.8, size: 48.0, size_jitter: 0.35, density_jitter: 0.5, ..Default::default() };
+        let brush = BrushSettings { size: 64.0, hardness: 0.5, flow: 0.4, noise: true, grain: Some(g.clone()), ..Default::default() };
+        let ctx = BrushContext::new(&brush);
+        let d = Dab { grain_density: 0.8, ..Dab::round(Point::new(120.0, 95.0), 31.0, 0.4) };
+        let rect = ctx.dab_rect(&d, false);
+        let (w, h) = (rect.width() as usize, rect.height() as usize);
+        let mut copied_cache = GrainCache::default();
+        let mut copied = GrainField::default();
+        copied.fill(&mut copied_cache, &g, rect.x0, rect.y0, w, h);
+        let mut out_copied = Vec::new();
+        ctx.rasterize_into_cached(&d, false, rect, &mut out_copied, None, Some((&mut copied_cache, &mut copied)), true);
+        let mut view = GrainField::default();
+        view.fill_view(&g, rect.x0, rect.y0, w, h);
+        let mut dummy = GrainCache::default();
+        let mut out_view = Vec::new();
+        ctx.rasterize_into_cached(&d, false, rect, &mut out_view, None, Some((&mut dummy, &mut view)), true);
+        let mut generic = Vec::new();
+        ctx.rasterize_into_cached(&d, false, rect, &mut generic, None, None, true);
+        assert_eq!(out_copied.len(), out_view.len());
+        let worst = out_copied.iter().zip(&out_view).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(worst < 2e-6, "tile view raster differs from the copied field: {worst}");
+        let worst = generic.iter().zip(&out_view).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(worst < 2e-6, "tile view raster differs from the generic loop: {worst}");
+    }
+
+    #[test]
+    fn grain_batch_matches_single_dab_render() {
+        use crate::brush::BrushSettings;
+        use crate::render::{StrokeRenderer, render_stroke};
+        use crate::StrokePoint;
+        use photocraft_color::PixelFormat;
+        use photocraft_geom::Rect;
+        use photocraft_raster::Surface;
+        let g = GrainSettings { density: 0.8, size: 40.0, size_jitter: 0.4, density_jitter: 0.5, ..Default::default() };
+        let brush =
+            BrushSettings { size: 32.0, hardness: 0.5, flow: 0.35, spacing: 0.25, pressure_size: false, noise: true, grain: Some(g), ..Default::default() };
+        let pts: Vec<StrokePoint> = (0..64)
+            .map(|i| {
+                let t = i as f64 / 63.0;
+                StrokePoint {
+                    time: i as f64 * 8.0,
+                    ..StrokePoint::new(20.0 + t * 100.0, 60.0 + (t * 9.0).sin() * 25.0, 0.6 + 0.4 * (t * 20.0).sin().abs() as f32)
+                }
+            })
+            .collect();
+        let fmt = PixelFormat::RGBA8;
+        let base = Surface::with_default(fmt, &photocraft_raster::from_rgba(&fmt, [0.8, 0.7, 0.6, 1.0]));
+        let pre = base.clone();
+        let mut batched = base.clone();
+        render_stroke(&mut batched, &brush, &pts, None, false, 1.0);
+        let mut live = base.clone();
+        let mut r = StrokeRenderer::on_surface(&brush, &pre, 1.0);
+        for p in &pts {
+            r.push(&[*p]);
+        }
+        r.finish();
+        r.composite(&pre, &mut live, None, false, false);
+        let all = Rect::new(0, 0, 160, 120);
+        let (a, b) = (batched.read_region(all), live.read_region(all));
+        let worst = a.iter().zip(&b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(worst <= 1e-4, "chunked grain render differs from the single-dab path: {worst}");
     }
 }
 
