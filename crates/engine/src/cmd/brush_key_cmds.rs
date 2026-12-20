@@ -205,6 +205,7 @@ mod tests {
 
     fn preset(name: &str, group: &str, folder: &[&str], size: f32) -> photocraft_paint::BrushPreset {
         photocraft_paint::BrushPreset {
+            id: photocraft_paint::BrushPreset::new_id(),
             name: name.into(),
             brush: photocraft_paint::BrushSettings { size, ..Default::default() },
             builtin: false,

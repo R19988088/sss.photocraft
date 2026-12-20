@@ -405,15 +405,22 @@ pub fn confirm(app: &mut PhotocraftApp, f: &Map<String, Value>) -> Result<Value,
             let kinds: Vec<&str> = ["brushes", "customShapes", "tools"].into_iter().filter(|k| f.get(*k).and_then(Value::as_bool).unwrap_or(true)).collect();
             if f.get("action").and_then(Value::as_str) == Some("import") {
                 app.pick_file_bytes(move |app, name, bytes| {
-                    let text = String::from_utf8(bytes).map_err(|_| format!("{name} is not a preset file"))?;
-                    app.run("edit.presets.exportImportPresets", json!({"action": "import", "kinds": kinds, "data": text}))
+                    // Both a `.pcpresets` ZIP pack and a legacy JSON file arrive as bytes; the
+                    // engine decodes whichever it is (without a UTF-8 round trip).
+                    let data = photocraft_engine::paint::tile::b64_encode(&bytes);
+                    app.run("edit.presets.exportImportPresets", json!({"action": "import", "kinds": kinds, "bytes": data}))
+                        .map_err(|e| format!("{name}: {e}"))
                 })
             } else {
-                let out = app.run("edit.presets.exportImportPresets", json!({"action": "export", "kinds": kinds}))?;
-                let text = serde_json::to_string_pretty(&out["data"]).map_err(|e| e.to_string())?;
+                let out = app.run("edit.presets.exportImportPresets", json!({"action": "export", "kinds": kinds, "container": true}))?;
+                let bytes = out
+                    .get("bytes")
+                    .and_then(Value::as_str)
+                    .and_then(photocraft_engine::paint::tile::b64_decode)
+                    .ok_or("the preset export failed")?;
                 app.pick_save("Presets.pcpresets", move |app, path| {
                     let write = app.services.write.as_mut().ok_or("no writer configured")?;
-                    write(&path, text.as_bytes())?;
+                    write(&path, &bytes)?;
                     let template = "Exported presets to {path}";
                     app.ui.status = crate::i18n::fmt(tl!(template), &[("path", &path)]);
                     Ok(json!({"path": path}))

@@ -1,6 +1,8 @@
 //! Preset files opened like documents (File › Open, drag-and-drop, the Brushes panel's
 //! Import Brushes…, the Preset Manager's Load…): Photoshop brushes (`.abr`) go to the brush
-//! library through `brush.presets.importAbr`, gradients (`.grd`) to the Gradients panel through
+//! library through `brush.presets.importAbr`, shared preset packs (`.pcpresets`) through
+//! `brush.presets.importSelection` (overwriting in place by preset id), gradients (`.grd`) to
+//! the Gradients panel through
 //! `gradient.presets.importGrd`, layer styles (`.asl`) to the Styles panel through
 //! `style.presets.importAsl`, swatches (`.aco`, `.act`, `.ase`) to the Swatches panel through
 //! `swatches.import`, patterns (`.pat`) to the Patterns panel through `pattern.import`, keyboard
@@ -17,7 +19,7 @@ use crate::PhotocraftApp;
 /// `.psp` is Photoshop's live `Keyboard Shortcuts.psp` (the same XML as a `.kys`); other `.psp`
 /// settings files are refused with a clear message.
 pub const PRESET_EXTS: &[&str] = &[
-    "abr", "grd", "asl", "pat", "aco", "act", "ase", "kys", "psp", "brush", "brushset", "kpp", "bundle", "gbr", "gih", "myb", "tpl", "sai2", "gobrush", "gobrushes", "mdp", "ini", "sut", "brushlibrary", "brushcategory",
+    "abr", "pcpresets", "grd", "asl", "pat", "aco", "act", "ase", "kys", "psp", "brush", "brushset", "kpp", "bundle", "gbr", "gih", "myb", "tpl", "sai2", "gobrush", "gobrushes", "mdp", "ini", "sut", "brushlibrary", "brushcategory",
 ];
 
 pub(crate) fn ext(name: &str) -> String {
@@ -44,7 +46,11 @@ pub const BRUSH_FILE_EXTS: &[&str] = &[
 /// Brushes panel / brush preset picker › Import Brushes…: a brush file joins the brush library as
 /// a group (as File › Open does), an image file becomes a new brush preset with that image as its tip.
 pub fn import_brushes(app: &mut PhotocraftApp) -> Result<Value, String> {
-    let exts: Vec<&str> = std::iter::once("abr").chain(BRUSH_FILE_EXTS.iter().copied()).chain(BRUSH_IMAGE_EXTS.iter().copied()).collect();
+    let exts: Vec<&str> = std::iter::once("abr")
+        .chain(std::iter::once("pcpresets"))
+        .chain(BRUSH_FILE_EXTS.iter().copied())
+        .chain(BRUSH_IMAGE_EXTS.iter().copied())
+        .collect();
     app.pick_file_bytes_filtered(&exts, |app, name, bytes| match open(app, &name, &bytes) {
         Some(r) => r.map(|()| Value::Null),
         None => import_brush_image(app, &name, &bytes),
@@ -99,6 +105,7 @@ pub(crate) fn source(name: &str, bytes: &[u8]) -> Value {
 pub fn open(app: &mut PhotocraftApp, name: &str, bytes: &[u8]) -> Option<Result<(), String>> {
     let (cmd, what) = match ext(name).as_str() {
         "abr" => ("brush.presets.importAbr", "brushes"),
+        "pcpresets" => ("brush.presets.importSelection", "brushes"),
         "brush" | "brushset" | "kpp" | "bundle" | "gbr" | "gih" | "myb" | "tpl" | "sai2" | "gobrush" | "gobrushes" | "mdp" | "ini" | "sut"
         | "brushlibrary" | "brushcategory" => ("brush.presets.importBrushFile", "brushes"),
         "grd" => ("gradient.presets.importGrd", "gradients"),
@@ -124,7 +131,8 @@ pub fn open(app: &mut PhotocraftApp, name: &str, bytes: &[u8]) -> Option<Result<
         p["select"] = json!(true);
     }
     // A group of the same name with the user's presets: ask before importing (#10640).
-    if matches!(what, "brushes" | "gradients") {
+    // Shared `.pcpresets` packs overwrite in place by preset id, so they never ask.
+    if matches!(what, "brushes" | "gradients") && ext(name) != "pcpresets" {
         let held = crate::preset_group_prompt::Held { cmd, what, stem, params: p };
         return Some(match crate::preset_group_prompt::intercept(app, held) {
             Ok(Some(held)) => run_import(app, held.cmd, held.what, &held.stem, held.params),
@@ -287,6 +295,46 @@ mod tests {
         }
         crate::dialogs::confirm(&mut app, id).unwrap();
         assert_eq!((groups(&app, "Fire"), groups(&app, "Fire (2)"), groups(&app, "Fire (3)")), (1, 1, 0));
+    }
+
+    /// Opening a shared `.pcpresets` pack (File › Open, drag-and-drop, Import Brushes…) imports
+    /// its presets into the brush library instead of trying to decode the file as an image.
+    /// Importing the same pack again overwrites in place, without a same-group prompt.
+    #[test]
+    fn opening_a_shared_pcpresets_pack_imports_it() {
+        let mut src = photocraft_engine::Session::new();
+        let mut p = src.tools.presets[0].clone();
+        p.id = photocraft_engine::paint::BrushPreset::new_id();
+        p.name = "Shared Brush".into();
+        p.group = "Kit".into();
+        p.builtin = false;
+        p.brush.size = 21.0;
+        src.tools.presets.push(p);
+        let out = src.execute("edit.presets.exportImportPresets", json!({"action": "export", "kinds": ["brushes"], "names": ["Shared Brush"]})).unwrap();
+        let bytes = serde_json::to_vec(&out["data"]).unwrap();
+        assert!(is_preset_file("My Brushes.pcpresets"));
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        open(&mut app, "My Brushes.pcpresets", &bytes).unwrap().unwrap();
+        assert!(!app.ui.status_error, "{}", app.ui.status);
+        let got = app.session.tools.presets.iter().find(|p| p.name == "Shared Brush").expect("imported");
+        assert_eq!((got.group.as_str(), got.brush.size), ("My Brushes", 21.0));
+        assert_eq!(app.ui.status, "Imported 1 brush from My Brushes");
+
+        open(&mut app, "My Brushes.pcpresets", &bytes).unwrap().unwrap();
+        assert_eq!(app.session.tools.presets.iter().filter(|p| p.name == "Shared Brush" || p.name.starts_with("Shared Brush ")).count(), 1, "{}", app.ui.status);
+        assert!(!app.ui.dialogs.iter().any(|d| crate::preset_group_prompt::owns(&d.fields)), "no same-group prompt");
+
+        // The current `.pcpresets` export is a ZIP pack (presets.json + images/*.png).
+        let packed = src
+            .execute("edit.presets.exportImportPresets", json!({"action": "export", "kinds": ["brushes"], "names": ["Shared Brush"], "container": true}))
+            .unwrap();
+        let zipped = photocraft_engine::paint::tile::b64_decode(packed["bytes"].as_str().unwrap()).unwrap();
+        assert!(zipped.starts_with(b"PK\x03\x04"));
+        let mut zipped_app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        open(&mut zipped_app, "My Brushes.pcpresets", &zipped).unwrap().unwrap();
+        assert!(!zipped_app.ui.status_error, "{}", zipped_app.ui.status);
+        assert!(zipped_app.session.tools.presets.iter().any(|p| p.name == "Shared Brush" && p.brush.size == 21.0));
     }
 
     /// Import Brushes… with a PNG: the image becomes the current brush's tip (TOOL-213-12).

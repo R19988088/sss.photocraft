@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 
 use crate::FormatError;
 
@@ -53,16 +53,31 @@ impl ZipWriter {
     /// Adds a STORE entry, rejecting names or data that exceed ZIP field limits.
     /// The entry path has a 16-bit byte length, independent of filesystem limits.
     pub fn add(&mut self, name: &str, data: &[u8]) -> Result<(), FormatError> {
+        self.add_raw(name, data, 0, data)
+    }
+
+    /// Adds a DEFLATE-compressed entry (method 8): for text manifests whose payload is not
+    /// already compressed. `data` is the uncompressed content; the archive stores its deflate.
+    pub fn add_deflated(&mut self, name: &str, data: &[u8]) -> Result<(), FormatError> {
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data)?;
+        let packed = encoder.finish()?;
+        self.add_raw(name, data, 8, &packed)
+    }
+
+    /// Appends one entry with the given ZIP compression method and its stored bytes.
+    fn add_raw(&mut self, name: &str, data: &[u8], method: u16, stored: &[u8]) -> Result<(), FormatError> {
         if self.count == u16::MAX {
             return Err(FormatError::Unsupported("more than 65535 zip entries (ZIP64 not supported)".into()));
         }
         let size = u32::try_from(data.len()).map_err(|_| FormatError::Unsupported("zip entry over 4 GiB".into()))?;
+        let packed_size = u32::try_from(stored.len()).map_err(|_| FormatError::Unsupported("zip entry over 4 GiB".into()))?;
         let offset = u32::try_from(self.out.len()).map_err(|_| FormatError::Unsupported("zip over 4 GiB".into()))?;
         let name_b = name.as_bytes();
         let name_len = u16::try_from(name_b.len()).map_err(|_| FormatError::Unsupported("zip entry path exceeds the 65535-byte format limit".into()))?;
         let local_len = 30usize
             .checked_add(name_b.len())
-            .and_then(|n| n.checked_add(data.len()))
+            .and_then(|n| n.checked_add(stored.len()))
             .ok_or_else(|| FormatError::Unsupported("zip entry size overflow".into()))?;
         self.out.try_reserve(local_len).map_err(|_| FormatError::LimitExceeded("not enough memory for zip entry".into()))?;
         self.central.try_reserve(46 + name_b.len()).map_err(|_| FormatError::LimitExceeded("not enough memory for zip directory".into()))?;
@@ -72,27 +87,27 @@ impl ZipWriter {
         o.extend_from_slice(&LOCAL_SIG.to_le_bytes());
         o.extend_from_slice(&20u16.to_le_bytes()); // version needed
         o.extend_from_slice(&0x0800u16.to_le_bytes()); // flags: UTF-8 names
-        o.extend_from_slice(&0u16.to_le_bytes()); // method: store
+        o.extend_from_slice(&method.to_le_bytes());
         o.extend_from_slice(&0u16.to_le_bytes()); // time
         o.extend_from_slice(&0x21u16.to_le_bytes()); // date: 1980-01-01
         o.extend_from_slice(&crc.to_le_bytes());
-        o.extend_from_slice(&size.to_le_bytes());
+        o.extend_from_slice(&packed_size.to_le_bytes());
         o.extend_from_slice(&size.to_le_bytes());
         o.extend_from_slice(&name_len.to_le_bytes());
         o.extend_from_slice(&0u16.to_le_bytes());
         o.extend_from_slice(name_b);
-        o.extend_from_slice(data);
+        o.extend_from_slice(stored);
         // Central directory entry.
         let c = &mut self.central;
         c.extend_from_slice(&CENTRAL_SIG.to_le_bytes());
         c.extend_from_slice(&20u16.to_le_bytes()); // made by
         c.extend_from_slice(&20u16.to_le_bytes()); // needed
         c.extend_from_slice(&0x0800u16.to_le_bytes());
-        c.extend_from_slice(&0u16.to_le_bytes());
+        c.extend_from_slice(&method.to_le_bytes());
         c.extend_from_slice(&0u16.to_le_bytes());
         c.extend_from_slice(&0x21u16.to_le_bytes());
         c.extend_from_slice(&crc.to_le_bytes());
-        c.extend_from_slice(&size.to_le_bytes());
+        c.extend_from_slice(&packed_size.to_le_bytes());
         c.extend_from_slice(&size.to_le_bytes());
         c.extend_from_slice(&name_len.to_le_bytes());
         c.extend_from_slice(&[0; 8]); // extra len, comment len, disk, internal attrs

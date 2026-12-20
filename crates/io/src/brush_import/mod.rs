@@ -136,7 +136,7 @@ impl ImportedBrush {
     /// The preset this brush becomes in `group` under `name`.
     pub fn preset(self, name: String, group: &str) -> BrushPreset {
         let brush = self.settings(name.as_str());
-        BrushPreset { name, brush, builtin: false, group: group.to_string(), folder: Vec::new(), captures: Default::default() }
+        BrushPreset { id: BrushPreset::new_id(), name, brush, builtin: false, group: group.to_string(), folder: Vec::new(), captures: Default::default() }
     }
 
     /// The brush settings for this brush (also used by tests).

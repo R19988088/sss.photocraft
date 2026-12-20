@@ -231,18 +231,43 @@ fn export_import(s: &mut Session, p: &Value) -> Result<Value> {
                     Vec::new()
                 },
             };
-            Ok(json!({"data": file, "brushes": file.brushes.len(), "customShapes": file.custom_shapes.len(), "tools": file.tool_presets.len()}))
+            let (brushes, custom_shapes, tools) = (file.brushes.len(), file.custom_shapes.len(), file.tool_presets.len());
+            if bool_or(p, "container", false) {
+                // `.pcpresets` pack: a ZIP holding presets.json + images/*.png (legacy `data` JSON
+                // stays available for callers that want the inline manifest).
+                let bytes = crate::preset_pack::encode_presets(file).map_err(|e| bad(cmd, e))?;
+                return Ok(json!({
+                    "bytes": photocraft_paint::tile::b64_encode(&bytes),
+                    "brushes": brushes,
+                    "customShapes": custom_shapes,
+                    "tools": tools,
+                }));
+            }
+            Ok(json!({"data": file, "brushes": brushes, "customShapes": custom_shapes, "tools": tools}))
         }
         "import" => {
-            let data = p.get("data").cloned().ok_or_else(|| bad(cmd, "missing `data` (an exported preset file)"))?;
-            let data = match data {
-                Value::String(text) => serde_json::from_str(&text).map_err(|e| bad(cmd, format!("not a preset file: {e}")))?,
-                v => v,
+            let file: PresetFile = if let Some(bytes) = p.get("bytes") {
+                let text = bytes.as_str().ok_or_else(|| bad(cmd, "`bytes` must be a base64 string"))?;
+                if text.len() as u64 > crate::cmd::preset_import_cmds::MAX_ABR_FILE_BYTES / 3 * 4 + 4 {
+                    return Err(bad(cmd, "`bytes` is too large"));
+                }
+                let bytes = photocraft_paint::tile::b64_decode(text).ok_or_else(|| bad(cmd, "`bytes` is not valid base64"))?;
+                if bytes.len() as u64 > crate::cmd::preset_import_cmds::MAX_ABR_FILE_BYTES {
+                    return Err(bad(cmd, "`bytes` is too large"));
+                }
+                crate::preset_pack::decode_presets(&bytes).map_err(|e| bad(cmd, e))?
+            } else {
+                let data = p.get("data").cloned().ok_or_else(|| bad(cmd, "missing `data` (an exported preset file) or `bytes` (a base64 `.pcpresets` pack)"))?;
+                let data = match data {
+                    Value::String(text) => serde_json::from_str(&text).map_err(|e| bad(cmd, format!("not a preset file: {e}")))?,
+                    v => v,
+                };
+                let file: PresetFile = serde_json::from_value(data).map_err(|e| bad(cmd, format!("not a preset file: {e}")))?;
+                if file.format != PRESET_FORMAT {
+                    return Err(bad(cmd, format!("not a preset file (format `{}`)", file.format)));
+                }
+                file
             };
-            let file: PresetFile = serde_json::from_value(data).map_err(|e| bad(cmd, format!("not a preset file: {e}")))?;
-            if file.format != PRESET_FORMAT {
-                return Err(bad(cmd, format!("not a preset file (format `{}`)", file.format)));
-            }
             // Validate the whole tool import before changing any preset library.
             let mut tools = s.presets.tool_presets.clone();
             let nt = if want("tools") { file.tool_presets.len() } else { 0 };
@@ -268,17 +293,15 @@ fn export_import(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let (mut nb, mut ns) = (0, 0);
             if want("brushes") {
-                for mut b in file.brushes {
-                    // Nested folders as the commands bound them (a hand-edited file can't build an
-                    // absurd tree).
+                let mut incoming = file.brushes;
+                // Nested folders as the commands bound them (a hand-edited file can't build an
+                // absurd tree).
+                for b in &mut incoming {
                     b.folder.retain(|f| !f.trim().is_empty());
                     b.folder.truncate(crate::brush_preset_cmds::MAX_FOLDER_DEPTH);
-                    match s.tools.presets.iter_mut().find(|x| x.name == b.name) {
-                        Some(x) => *x = b,
-                        None => s.tools.presets.push(b),
-                    }
-                    nb += 1;
                 }
+                // Direct overwrite by internal id; an edited copy with the same name is kept.
+                nb = crate::preset_import_cmds::merge_shared_presets(s, incoming, None).0.len();
                 s.brush_presets_changed();
             }
             if want("customShapes") {
@@ -407,7 +430,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export/Import Presets…",
             ["Edit", "Presets"],
             None,
-            r##"{"action":"export|import","kinds":["brushes","customShapes","tools"]?,"data":json (import),"includeBuiltins":bool=false}"##,
+            r##"{"action":"export|import","kinds":["brushes","customShapes","tools"]?,"includeBuiltins":bool=false,"container":bool=false (export: return `bytes`, a base64 ZIP `.pcpresets` pack with presets.json + images/*.png, instead of the inline `data` manifest),"data":json|string (import: a preset manifest),"bytes":base64 string? (import: a `.pcpresets` ZIP pack or legacy JSON file)} → export {data|bytes, brushes, customShapes, tools}; import {brushes, customShapes, tools}"##,
             always,
             export_import
         ),

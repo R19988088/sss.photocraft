@@ -275,13 +275,20 @@ pub fn confirm(app: &mut PhotocraftApp, f: &Map<String, Value>) -> Result<Value,
                 return Err(tl!("Select at least one preset to export").to_string());
             }
             let count = names.len() as u64;
-            let r = app.run("edit.presets.exportImportPresets", json!({"action": "export", "kinds": ["brushes"], "includeBuiltins": true, "names": names}))?;
-            let data = r.get("data").cloned().unwrap_or(Value::Null);
-            let text = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
+            let r = app.run(
+                "edit.presets.exportImportPresets",
+                json!({"action": "export", "kinds": ["brushes"], "includeBuiltins": true, "names": names, "container": true}),
+            )?;
+            // The `.pcpresets` pack is a ZIP (presets.json + images/*.png), passed back as base64.
+            let bytes = r
+                .get("bytes")
+                .and_then(Value::as_str)
+                .and_then(photocraft_engine::paint::tile::b64_decode)
+                .ok_or_else(|| tl!("Could not encode the brush preset pack").to_string())?;
             let label = f.get("groupLabel").and_then(Value::as_str).unwrap_or("Brushes");
             let suggested = format!("{}.pcpresets", safe_stem(label));
             app.pick_save(&suggested, move |app, path| {
-                std::fs::write(&path, text.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
+                std::fs::write(&path, &bytes).map_err(|e| format!("{path}: {e}"))?;
                 let one = "Exported {n} brush to {file}";
                 let other = "Exported {n} brushes to {file}";
                 let message = crate::i18n::fmt(&crate::i18n::trn(crate::i18n::current(), count, one, other), &[("file", &path)]);

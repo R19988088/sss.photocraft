@@ -136,7 +136,8 @@ pub(super) fn preset_manager(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({kind.clone(): preset_names(s, &kind)}))
 }
 
-/// Exported preset file (`.pcpresets`, JSON).
+/// Exported preset manifest (`.pcpresets`): a ZIP pack (`presets.json` + `images/*.png`, see
+/// [`crate::preset_pack`]) or the legacy single JSON object with inline bitmaps.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PresetFile {

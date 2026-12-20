@@ -372,6 +372,7 @@ fn drop_targets_and_actions_reorder_presets() {
     let mut app = app();
     for (n, g) in [("A1", "Alpha"), ("A2", "Alpha"), ("A3", "Alpha"), ("B1", "Beta")] {
         app.session.tools.presets.push(paint::BrushPreset {
+            id: paint::BrushPreset::new_id(),
             name: n.into(),
             brush: Default::default(),
             builtin: false,
@@ -686,6 +687,7 @@ fn brushes_panel_reuses_its_previews_across_pages_and_filters() {
 
 fn kit(name: &str, folder: &[&str]) -> paint::BrushPreset {
     paint::BrushPreset {
+        id: paint::BrushPreset::new_id(),
         name: name.into(),
         brush: Default::default(),
         builtin: false,

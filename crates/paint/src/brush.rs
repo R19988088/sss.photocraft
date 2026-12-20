@@ -76,8 +76,29 @@ impl Control {
 pub const REFERENCE_BASE_CONTROLS: &[Control] = &[Control::Off, Control::PenPressure, Control::Direction, Control::PenTilt, Control::Rotation];
 pub const REFERENCE_SHAPE_CONTROLS: &[Control] =
     &[Control::Off, Control::DistanceFade, Control::PenPressure, Control::Direction, Control::PenTilt, Control::Rotation];
-pub const REFERENCE_SIZE_CONTROLS: &[Control] =
-    &[Control::Off, Control::DistanceFade, Control::PenPressure, Control::Direction, Control::PenTilt, Control::Rotation, Control::InitialDirection];
+/// Transfer's opacity and flow keep the step-based `Fade` (only shape/size use a distance fade),
+/// and take the reference's opacity/flow control set (built-up `Initial Direction` included).
+pub const REFERENCE_TRANSFER_CONTROLS: &[Control] = &[
+    Control::Off,
+    Control::Fade,
+    Control::PenPressure,
+    Control::Direction,
+    Control::PenTilt,
+    Control::Rotation,
+    Control::InitialDirection,
+];
+pub const REFERENCE_SIZE_CONTROLS: &[Control] = &[
+    Control::Off,
+    Control::DistanceFade,
+    Control::PenPressure,
+    Control::PenPressureInverse,
+    Control::Speed,
+    Control::PressureRelease,
+    Control::Direction,
+    Control::PenTilt,
+    Control::Rotation,
+    Control::InitialDirection,
+];
 pub const REFERENCE_SPACING_CONTROLS: &[Control] =
     &[Control::Off, Control::DistanceFade, Control::PenPressure, Control::PenPressureInverse, Control::Direction, Control::PenTilt, Control::Rotation];
 pub const REFERENCE_TEXTURE_CONTROLS: &[Control] = &[
@@ -829,7 +850,6 @@ impl BrushSettings {
             || self.hardness_dynamic.control.uses_pressure()
             || self.wet_edge.as_ref().is_some_and(|w| w.control.uses_pressure())
             || self.grain.as_ref().is_some_and(|g| g.control.uses_pressure())
-            || self.mix_settings.blur_dynamic.control.uses_pressure()
     }
 
     /// [`Self::uses_pressure_control`] for the active Dual Brush (its own channels when it brings a
@@ -864,21 +884,16 @@ impl BrushSettings {
         // Hidden legacy options must not affect strokes loaded from older presets.
         brush.pose.enabled = false;
         brush.canvas_material = None;
-        brush.color_dynamics.fg_bg = Dynamic::default();
         brush.saturation_record_strength = 0.0;
         brush.saturation_preserve_output = 0.0;
         brush.flip_x = false;
         brush.flip_y = false;
-        brush.shape_dynamics.flip_x_jitter = false;
-        brush.shape_dynamics.flip_y_jitter = false;
+        // Tilt Scale and Brush Projection are this fork's own legacy options, with no counterpart
+        // in ProCraft: the render copy pins them off so older presets cannot change a stroke.
         brush.shape_dynamics.brush_projection = false;
         brush.contour = None;
-        brush.noise = brush.grain.is_some();
         brush.shape_dynamics.tilt_scale = 0.0;
-        brush.scattering.both_axes = false;
-        brush.dual_brush.both_axes = false;
-        brush.transfer.wetness = Dynamic::default();
-        brush.transfer.mix = Dynamic::default();
+        brush.noise = brush.grain.is_some();
         brush.spacing_enabled = true;
         brush.build_up = false;
         // Pulled string is an explicit Motion control; legacy exponential settings stay inert.
@@ -886,15 +901,11 @@ impl BrushSettings {
         // The brush's own blend mode (options-bar Mode) is a real painting control: never pin it
         // to Normal. Pencil (aliased) and the Eraser (erase) keep their own mode as before.
         reference_control(&mut brush.dual_brush.hardness_dynamic.control, REFERENCE_SIZE_CONTROLS);
-        for control in [
-            &mut brush.shape_dynamics.size.control,
-            &mut brush.hardness_dynamic.control,
-            &mut brush.transfer.opacity.control,
-            &mut brush.transfer.flow.control,
-            &mut brush.shape_dynamics.angle.control,
-        ] {
+        for control in [&mut brush.shape_dynamics.size.control, &mut brush.hardness_dynamic.control, &mut brush.shape_dynamics.angle.control] {
             reference_control(control, REFERENCE_SIZE_CONTROLS);
         }
+        reference_control(&mut brush.transfer.opacity.control, REFERENCE_TRANSFER_CONTROLS);
+        reference_control(&mut brush.transfer.flow.control, REFERENCE_TRANSFER_CONTROLS);
         for control in [
             &mut brush.shape_dynamics.roundness.control,
             &mut brush.shape_dynamics.stroke_jitter.control,
@@ -1033,6 +1044,12 @@ fn finite_unit(value: f32) -> f32 {
 /// A named brush preset (session tool state; serde round-trips).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrushPreset {
+    /// Internal identity, carried by shared `.pcpresets` packs: importing matches by it to
+    /// overwrite a preset in place. Editing a preset's brush settings gives it a new id, so a
+    /// re-import of the shared original keeps the edited copy instead of replacing it or adding
+    /// a second one. Empty in data saved before ids existed (a stable one is derived on load).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub name: String,
     pub brush: BrushSettings,
     /// Shipped with PhotoCraft (built-ins can be deleted from a session but are regenerated on reset).
@@ -1079,6 +1096,36 @@ impl PresetCaptures {
 }
 
 impl BrushPreset {
+    /// A new internal preset id: 32 hex digits from the wall clock, a process-wide counter and
+    /// the standard library's per-process random hasher keys, so two presets never share one.
+    pub fn new_id() -> String {
+        use std::hash::{BuildHasher, Hasher};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        let mut a = std::collections::hash_map::RandomState::new().build_hasher();
+        a.write_u64(nanos);
+        a.write_u64(seq);
+        let hi = a.finish();
+        let mut b = std::collections::hash_map::RandomState::new().build_hasher();
+        b.write_u64(hi);
+        b.write_u64(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let lo = b.finish();
+        format!("{hi:016x}{lo:016x}")
+    }
+
+    /// `id` for a preset saved before ids existed: derived from its group and name (FNV-1a, so
+    /// the same preset gets the same id on every launch without rewriting its store file).
+    pub fn legacy_id(group: &str, name: &str) -> String {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in group.to_ascii_lowercase().bytes().chain(std::iter::once(0u8)).chain(name.to_ascii_lowercase().bytes()) {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+        format!("legacy-{h:016x}")
+    }
+
     /// The tool's brush once this preset is picked while `current` is the tool's brush: the
     /// preset's brush ([`BrushSettings::picked_over`]), with the size and tool settings it didn't
     /// capture left as they were.

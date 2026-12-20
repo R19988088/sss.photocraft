@@ -181,6 +181,90 @@ fn import_brush_file(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// Make the first of `names` the current brush when the request asked for it (`select`).
+fn select_imported(s: &mut Session, p: &Value, names: &[String], cmd: &str) -> Result<()> {
+    if p.get("select").and_then(Value::as_bool).unwrap_or(false)
+        && let Some(first) = names.first()
+        && let Some(pr) = photocraft_paint::presets::find(&s.tools.presets, first)
+    {
+        let mut b = pr.brush.clone().picked_over(&s.tools.brush);
+        b.opacity = b.opacity.max(0.01);
+        s.load_brush_tips(&mut b).map_err(|e| bad(cmd, e))?;
+        s.tools.brush = b;
+        s.tools.brush_changed();
+    }
+    Ok(())
+}
+
+/// Merge presets from a shared `.pcpresets` pack into the library, directly overwriting:
+///
+/// - a preset whose internal `id` already belongs to one of the user's presets replaces that
+///   preset in place (same slot, so the library order stays): importing a newer share, or the
+///   same pack again, updates it instead of adding a second copy;
+/// - a preset whose name is held by one of the user's presets with a different id is an edited
+///   copy (changing a preset's settings gives it a new id): the edited preset is kept and the
+///   incoming copy is skipped, so it is neither overwritten nor duplicated;
+/// - anything else is added; a name that clashes with a built-in (or another group) is numbered.
+///
+/// `group`: when given, every imported preset lands in that group; `None` keeps each preset's
+/// own group (the Export/Import Presets dialog). Returns the names added or overwritten, and
+/// how many were skipped as edited copies.
+pub(crate) fn merge_shared_presets(s: &mut Session, presets: Vec<photocraft_paint::BrushPreset>, group: Option<&str>) -> (Vec<String>, usize) {
+    let lib = &mut s.tools.presets;
+    let mut taken = UniqueNames::new(lib.iter().map(|x| x.name.as_str()));
+    let mut names = Vec::new();
+    let mut skipped = 0usize;
+    for mut preset in presets {
+        preset.builtin = false;
+        if let Some(g) = group {
+            preset.group = g.to_string();
+        }
+        let had_id = !preset.id.is_empty();
+        if !had_id {
+            preset.id = photocraft_paint::BrushPreset::new_id();
+        }
+        // 1. Same internal id: overwrite in place (keeping the slot's place in the library).
+        if had_id
+            && let Some(i) = lib.iter().position(|x| !x.builtin && x.id == preset.id)
+        {
+            if lib.iter().enumerate().any(|(j, x)| j != i && x.name.eq_ignore_ascii_case(&preset.name)) {
+                let base = preset.name.clone();
+                let mut k = 2;
+                preset.name = loop {
+                    let candidate = format!("{base} {k}");
+                    if !lib.iter().enumerate().any(|(j, x)| j != i && x.name.eq_ignore_ascii_case(&candidate)) {
+                        break candidate;
+                    }
+                    k += 1;
+                };
+            }
+            lib[i] = preset;
+            names.push(lib[i].name.clone());
+            continue;
+        }
+        // 2. Same name under another id.
+        if let Some(i) = lib.iter().position(|x| x.name.eq_ignore_ascii_case(&preset.name)) {
+            if !lib[i].builtin && had_id && lib[i].id != preset.id {
+                // Edited by the user: keep their copy, skip this one.
+                skipped += 1;
+                continue;
+            }
+            if !lib[i].builtin && !had_id {
+                // A pack written before ids existed: overwrite by name, in place.
+                lib[i] = preset;
+                names.push(lib[i].name.clone());
+                continue;
+            }
+            // A built-in keeps its place: the incoming preset is added beside it under a free name.
+        }
+        // 3. New: appended, with a name no other preset uses.
+        preset.name = taken.unique(&preset.name);
+        names.push(preset.name.clone());
+        lib.push(preset);
+    }
+    (names, skipped)
+}
+
 fn add_brush_import(s: &mut Session, p: &Value, group: String, imp: photocraft_io::brush_import::BrushImport) -> Result<Value> {
     let group = if p.get("replace").and_then(Value::as_bool).unwrap_or(false) {
         s.tools.presets.retain(|x| x.builtin || x.group != group);
@@ -198,16 +282,7 @@ fn add_brush_import(s: &mut Session, p: &Value, group: String, imp: photocraft_i
         s.tools.presets.push(preset);
     }
     s.brush_presets_changed();
-    if p.get("select").and_then(Value::as_bool).unwrap_or(false)
-        && let Some(first) = names.first()
-        && let Some(pr) = photocraft_paint::presets::find(&s.tools.presets, first)
-    {
-        let mut b = pr.brush.clone().picked_over(&s.tools.brush);
-        b.opacity = b.opacity.max(0.01);
-        s.load_brush_tips(&mut b).map_err(|e| bad("brush.presets.importBrushFile", e))?;
-        s.tools.brush = b;
-        s.tools.brush_changed();
-    }
+    select_imported(s, p, &names, "brush.presets.importBrushFile")?;
     let folders: std::collections::BTreeSet<&[String]> =
         s.tools.presets.iter().filter(|x| !x.builtin && x.group == group).flat_map(|x| (1..=x.folder.len()).filter_map(|d| x.folder.get(..d))).collect();
     Ok(json!({ "group": group, "imported": names, "count": names.len(), "folders": folders.len(), "format": imp.format, "warnings": imp.warnings }))
@@ -326,6 +401,7 @@ fn import_image(s: &mut Session, p: &Value) -> Result<Value> {
     let (brush, tw, th) = crate::brush_cmds::sampled_brush(cmd, &v, w, h)?;
     let name = UniqueNames::new(s.tools.presets.iter().map(|x| x.name.as_str())).unique(&name);
     s.tools.presets.push(photocraft_paint::BrushPreset {
+        id: photocraft_paint::BrushPreset::new_id(),
         name: name.clone(),
         brush: brush.clone(),
         builtin: false,
@@ -350,15 +426,18 @@ struct BrushPack {
     presets: Vec<photocraft_paint::BrushPreset>,
     warnings: Vec<String>,
     format: &'static str,
+    /// A `.pcpresets` pack: imported by internal id, overwriting edited-by-user copies never.
+    pc_presets: bool,
 }
 
 fn is_pc_presets(file_name: &str, bytes: &[u8]) -> bool {
     file_name.to_ascii_lowercase().ends_with(".pcpresets")
+        || crate::preset_pack::is_pack(bytes)
         || bytes.windows(b"photocraft-presets".len()).any(|w| w == b"photocraft-presets")
 }
 
-/// Parse any brush file PhotoCraft imports (`.abr`, the other brush applications' formats, an
-/// image-less `.pcpresets` preset pack) without changing the session.
+/// Parse any brush file PhotoCraft imports (`.abr`, the other brush applications' formats, a
+/// `.pcpresets` preset pack) without changing the session.
 fn read_brush_pack(p: &Value, cmd: &str) -> Result<BrushPack> {
     let (bytes, stem) = file_bytes_limited(p, cmd, "brush file", MAX_ABR_FILE_BYTES)?;
     let file_name = p.get("fileName").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| stem.clone());
@@ -370,11 +449,8 @@ fn read_brush_pack(p: &Value, cmd: &str) -> Result<BrushPack> {
         None => "Imported Brushes".to_string(),
     };
     if is_pc_presets(&file_name, &bytes) {
-        let file: crate::edit_menu_cmds::PresetFile =
-            serde_json::from_slice(&bytes).map_err(|e| bad(cmd, format!("not a preset file: {e}")))?;
-        if file.format != crate::edit_menu_cmds::PRESET_FORMAT {
-            return Err(bad(cmd, format!("not a preset file (format `{}`)", file.format)));
-        }
+        // A ZIP `.pcpresets` pack (`presets.json` + `images/*.png`) or a legacy inline-JSON file.
+        let file = crate::preset_pack::decode_presets(&bytes).map_err(|e| bad(cmd, e))?;
         let mut presets = file.brushes;
         // A shared preset becomes the receiver's own, even when the sender exported a built-in.
         for preset in &mut presets {
@@ -383,11 +459,11 @@ fn read_brush_pack(p: &Value, cmd: &str) -> Result<BrushPack> {
         if presets.is_empty() {
             return Err(bad(cmd, "the preset file holds no brushes"));
         }
-        return Ok(BrushPack { file_name, group, presets, warnings: Vec::new(), format: "PhotoCraft presets" });
+        return Ok(BrushPack { file_name, group, presets, warnings: Vec::new(), format: "PhotoCraft presets", pc_presets: true });
     }
     let imp = photocraft_io::brush_import::read_any_with(&bytes, &file_name, &group, &photocraft_raster::Interrupt::NONE)
         .map_err(|e| bad(cmd, e))?;
-    Ok(BrushPack { file_name, group, presets: imp.presets, warnings: imp.warnings, format: imp.format })
+    Ok(BrushPack { file_name, group, presets: imp.presets, warnings: imp.warnings, format: imp.format, pc_presets: false })
 }
 
 /// Read a brush file's presets for the Import dialog, without importing anything.
@@ -435,6 +511,28 @@ fn import_brush_selection(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let presets: Vec<_> = pack.presets.into_iter().enumerate().filter(|(i, _)| keep[*i]).map(|(_, p)| p).collect();
     let format = pack.format;
+    if pack.pc_presets {
+        // A shared preset pack: overwrite in place by internal id (see `merge_shared_presets`).
+        let (names, skipped) = merge_shared_presets(s, presets, Some(&pack.group));
+        s.brush_presets_changed();
+        select_imported(s, p, &names, cmd)?;
+        let folders: std::collections::BTreeSet<&[String]> = s
+            .tools
+            .presets
+            .iter()
+            .filter(|x| !x.builtin && x.group == pack.group)
+            .flat_map(|x| (1..=x.folder.len()).filter_map(|d| x.folder.get(..d)))
+            .collect();
+        return Ok(json!({
+            "group": pack.group,
+            "imported": names,
+            "count": names.len(),
+            "skipped": skipped,
+            "folders": folders.len(),
+            "format": format,
+            "warnings": pack.warnings,
+        }));
+    }
     let imp = photocraft_io::brush_import::BrushImport { presets, warnings: pack.warnings, format };
     let params = json!({"replace": p.get("replace"), "select": p.get("select")});
     let mut out = add_brush_import(s, &params, pack.group, imp)?;
@@ -462,7 +560,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Import Brushes…",
             menu: &[],
             shortcut: None,
-            params: r##"{"path":brush file (.abr/.pcpresets/.brush/.brushset/.kpp/.bundle/.gbr/.gih/.myb/.tpl/.sai2/.gobrush/.gobrushes/.mdp/.ini/.sut/Corel Painter library)?,"data":base64 bytes?,"fileName":string?,"group":string?=file name,"selected":[preset indices]?=all,"replace":bool=false,"select":bool=false} → {group, imported, count, folders, format, warnings}"##,
+            params: r##"{"path":brush file (.abr/.pcpresets/.brush/.brushset/.kpp/.bundle/.gbr/.gih/.myb/.tpl/.sai2/.gobrush/.gobrushes/.mdp/.ini/.sut/Corel Painter library)?,"data":base64 bytes?,"fileName":string?,"group":string?=file name,"selected":[preset indices]?=all,"replace":bool=false,"select":bool=false} → {group, imported, count, skipped (.pcpresets: edited copies kept), folders, format, warnings} (.pcpresets packs overwrite in place by internal preset id; a same-name preset the user edited is kept, not overwritten or duplicated)"##,
             enabled: always,
             run: import_brush_selection,
             journal: true,
@@ -1084,6 +1182,7 @@ mod tests {
         let base = s.tools.presets[0].clone();
         for name in ["Pack A", "Pack B"] {
             let mut p = base.clone();
+            p.id = photocraft_paint::BrushPreset::new_id();
             p.name = name.into();
             p.group = "Kit".into();
             p.builtin = false;
@@ -1102,6 +1201,99 @@ mod tests {
         assert_eq!(r["group"], "Shared");
         let p = s.tools.presets.iter().find(|p| p.group == "Shared" && p.name.starts_with("Pack A")).expect("imported into a brush group");
         assert!(!p.builtin);
+    }
+
+    /// A `.pcpresets` export is a ZIP pack (`presets.json` + `images/*.png`) rather than one
+    /// inline-base64 JSON; importing its bytes restores every bitmap unchanged.
+    #[test]
+    fn zipped_pcpresets_pack_externalises_bitmaps_as_images() {
+        use photocraft_paint::brush::{Pattern, TipShape};
+        use photocraft_paint::tile::GrayTile;
+        let mut s = Session::new();
+        let mut p = s.tools.presets[0].clone();
+        p.id = photocraft_paint::BrushPreset::new_id();
+        p.name = "Packed".into();
+        p.group = "Kit".into();
+        p.builtin = false;
+        let tip = GrayTile::from_fn(32, 24, |x, y| ((x * 7 + y * 11) % 23) as f32 / 23.0);
+        let pattern = GrayTile::from_fn(8, 8, |x, y| ((x + y) % 5) as f32 / 4.0);
+        p.brush.tip = TipShape::Sampled(tip.clone());
+        p.brush.texture.enabled = true;
+        p.brush.texture.pattern = Pattern::Tile(pattern.clone());
+        s.tools.presets.push(p);
+        let out = s
+            .execute("edit.presets.exportImportPresets", json!({"action": "export", "kinds": ["brushes"], "names": ["Packed"], "container": true}))
+            .unwrap();
+        let bytes = photocraft_paint::tile::b64_decode(out["bytes"].as_str().unwrap()).unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        assert!(bytes.windows(b"presets.json".len()).any(|w| w == b"presets.json"));
+        assert!(bytes.windows(b"images/".len()).any(|w| w == b"images/"));
+        let legacy = s.execute("edit.presets.exportImportPresets", json!({"action": "export", "kinds": ["brushes"], "names": ["Packed"]})).unwrap();
+        assert!(bytes.len() < serde_json::to_vec(&legacy["data"]).unwrap().len());
+        let data = photocraft_paint::tile::b64_encode(&bytes);
+        let r = s.execute("brush.presets.importSelection", json!({"data": data, "fileName": "Pack.pcpresets", "group": "Pack"})).unwrap();
+        assert_eq!(r["count"], 1);
+        let got = s.tools.presets.iter().find(|p| p.group == "Pack" && p.name == "Packed").unwrap();
+        assert_eq!(got.brush.tip, TipShape::Sampled(tip.clone()));
+        assert_eq!(got.brush.texture.pattern, Pattern::Tile(pattern));
+        let mut t = Session::new();
+        let r = t.execute("edit.presets.exportImportPresets", json!({"action": "import", "kinds": ["brushes"], "bytes": out["bytes"]})).unwrap();
+        assert_eq!(r["brushes"], 1);
+        assert_eq!(t.tools.presets.iter().find(|p| p.name == "Packed").unwrap().brush.tip, TipShape::Sampled(tip));
+    }
+
+    /// Re-importing a shared pack overwrites the presets it brought in place, matched by their
+    /// internal id, so no second copy appears. Editing a preset's settings gives it a new id:
+    /// importing the original pack again keeps the edited brush (neither overwriting it nor
+    /// adding a duplicate of the original).
+    #[test]
+    fn shared_pack_reimport_overwrites_by_id_and_keeps_edited_presets() {
+        let ids = [photocraft_paint::BrushPreset::new_id(), photocraft_paint::BrushPreset::new_id()];
+        let pack = |a_size: f32, b_size: f32| -> String {
+            let mut src = Session::new();
+            for (i, (name, size)) in [("Pack A", a_size), ("Pack B", b_size)].into_iter().enumerate() {
+                let mut p = src.tools.presets[0].clone();
+                p.id = ids[i].clone();
+                p.name = name.into();
+                p.group = "Kit".into();
+                p.builtin = false;
+                p.brush.size = size;
+                src.tools.presets.push(p);
+            }
+            let out = src
+                .execute("edit.presets.exportImportPresets", json!({"action": "export", "kinds": ["brushes"], "names": ["Pack A", "Pack B"]}))
+                .unwrap();
+            photocraft_paint::tile::b64_encode(&serde_json::to_vec(&out["data"]).unwrap())
+        };
+        let mut t = Session::new();
+        let r = t.execute("brush.presets.importSelection", json!({"data": pack(10.0, 10.0), "fileName": "Shared.pcpresets"})).unwrap();
+        assert_eq!((r["count"].as_u64(), r["skipped"].as_u64()), (Some(2), Some(0)));
+        assert_eq!(t.tools.presets.iter().filter(|p| !p.builtin).count(), 2);
+        let pos_b = t.tools.presets.iter().position(|p| p.name == "Pack B").unwrap();
+        let size = |t: &Session, name: &str| t.tools.presets.iter().find(|p| p.name == name).map(|p| p.brush.size);
+        let id_of = |t: &Session, name: &str| t.tools.presets.iter().find(|p| p.name == name).map(|p| p.id.clone());
+
+        // Same pack again: matched by id, overwritten in place, nothing added.
+        let r = t.execute("brush.presets.importSelection", json!({"data": pack(10.0, 10.0), "fileName": "Shared.pcpresets"})).unwrap();
+        assert_eq!((r["count"].as_u64(), r["skipped"].as_u64()), (Some(2), Some(0)));
+        assert_eq!(t.tools.presets.iter().filter(|p| !p.builtin).count(), 2);
+        assert_eq!(t.tools.presets.iter().position(|p| p.name == "Pack B"), Some(pos_b), "overwritten in the same slot");
+
+        // The user edits Pack A's settings: its internal id changes.
+        let id_before = id_of(&t, "Pack A").unwrap();
+        t.tools.brush.size = 42.0;
+        t.execute("brush.presets.update", json!({"name": "Pack A"})).unwrap();
+        assert_ne!(id_of(&t, "Pack A").unwrap(), id_before, "editing the settings gives a new id");
+        assert_eq!(size(&t, "Pack A"), Some(42.0));
+
+        // A newer share: Pack B (not edited) is overwritten, Pack A (edited) is kept and the
+        // original is not added beside it.
+        let r = t.execute("brush.presets.importSelection", json!({"data": pack(20.0, 30.0), "fileName": "Shared.pcpresets"})).unwrap();
+        assert_eq!(r["imported"], json!(["Pack B"]));
+        assert_eq!((r["count"].as_u64(), r["skipped"].as_u64()), (Some(1), Some(1)));
+        assert_eq!(size(&t, "Pack A"), Some(42.0), "the edited preset is kept");
+        assert_eq!(size(&t, "Pack B"), Some(30.0), "the unedited preset is overwritten");
+        assert_eq!(t.tools.presets.iter().filter(|p| p.name == "Pack A" || p.name == "Pack B").count(), 2, "no duplicates");
     }
 
     #[test]

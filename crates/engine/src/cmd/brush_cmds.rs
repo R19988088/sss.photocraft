@@ -199,7 +199,6 @@ pub fn merge_brush(base: &BrushSettings, patch: &Value, cmd: &str) -> Result<Bru
     if touches(&["transfer", "flow", "control"]) || (touches(&["transfer", "enabled"]) && !out.transfer.enabled) {
         out.pressure_flow = false;
     }
-    disable_build_up(&mut out);
     Ok(out)
 }
 
@@ -210,13 +209,6 @@ pub fn merge_brush(base: &BrushSettings, patch: &Value, cmd: &str) -> Result<Bru
 pub(crate) fn clear_stale_pressure_size(b: &mut BrushSettings) {
     if b.pressure_size && b.shape_dynamics.size.control == Control::Off {
         b.pressure_size = false;
-    }
-}
-
-fn disable_build_up(b: &mut BrushSettings) {
-    b.build_up = false;
-    if let Some(second) = b.dual_brush.full_parameters.as_deref_mut() {
-        disable_build_up(second);
     }
 }
 
@@ -394,7 +386,6 @@ pub fn resolve_brush(s: &Session, p: &Value, cmd: &str) -> Result<BrushSettings>
         Some(v) => v,
         None => photocraft_paint::rng::seed_from_bytes(p.get("points").map(|v| v.to_string()).unwrap_or_default().as_bytes()),
     };
-    disable_build_up(&mut b);
     validate_brush(&b, cmd)?;
     Ok(b)
 }
@@ -1009,7 +1000,10 @@ fn name_param(p: &Value, cmd: &str) -> Result<String> {
 }
 
 /// Replace the preset of that name, or append it at the end of the list.
-fn upsert(s: &mut Session, preset: BrushPreset) {
+fn upsert(s: &mut Session, mut preset: BrushPreset) {
+    if preset.id.is_empty() {
+        preset.id = BrushPreset::new_id();
+    }
     match s.tools.presets.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&preset.name)) {
         Some(x) => *x = preset,
         None => s.tools.presets.push(preset),
@@ -1024,7 +1018,6 @@ fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
         Some(patch) => merge_brush(&s.tools.brush, patch, cmd)?,
         None => s.tools.brush.clone(),
     };
-    disable_build_up(&mut brush);
     validate_brush(&brush, cmd)?;
     // The New Brush Preset dialog's boxes; without them the preset captures what it always did.
     let captures = PresetCaptures { size: flag(p, "captureSize", true), tool_settings: flag(p, "toolSettings", true), color: flag(p, "color", false) };
@@ -1033,7 +1026,7 @@ fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The sampled colour pattern is a session bitmap, not a preset field: never embed it.
     drop_sampled_pattern(&mut brush);
-    upsert(s, BrushPreset { name: name.clone(), brush, builtin: false, group: String::new(), folder: Vec::new(), captures });
+    upsert(s, BrushPreset { id: BrushPreset::new_id(), name: name.clone(), brush, builtin: false, group: String::new(), folder: Vec::new(), captures });
     // The saved brush is the current brush now (Photoshop selects the brush it just saved).
     s.tools.current_preset = Some(name.clone());
     s.tools.brush_changed();
@@ -1079,6 +1072,11 @@ fn presets_update(s: &mut Session, p: &Value) -> Result<Value> {
     };
     drop_sampled_pattern(&mut brush);
     let pr = s.tools.presets.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(cmd, format!("no brush preset named `{name}`")))?;
+    // Edited settings make it the user's own copy: a new internal id, so importing the original
+    // again later keeps this edited brush rather than overwriting it (or adding a second one).
+    if pr.builtin || pr.brush != brush {
+        pr.id = BrushPreset::new_id();
+    }
     pr.brush = brush;
     pr.builtin = false;
     let (name, group) = (pr.name.clone(), pr.group.clone());
@@ -1143,7 +1141,7 @@ fn define_from_selection(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let (brush, tw, th) = sampled_brush(cmd, &v, w, h)?;
-    upsert(s, BrushPreset { name: name.clone(), brush: brush.clone(), builtin: false, group: String::new(), folder: Vec::new(), captures: Default::default() });
+    upsert(s, BrushPreset { id: BrushPreset::new_id(), name: name.clone(), brush: brush.clone(), builtin: false, group: String::new(), folder: Vec::new(), captures: Default::default() });
     s.tools.brush = brush;
     s.tools.current_preset = Some(name.clone());
     s.tools.brush_changed();
@@ -1213,7 +1211,6 @@ pub(crate) fn set_brush(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     b = merge_brush(&b, &patch, cmd)?;
-    disable_build_up(&mut b);
     validate_brush(&b, cmd)?;
     // The picked preset stays "the current brush" across later edits, so `brush.presets.update`
     // knows what to overwrite. Only once the brush is accepted: a failed call leaves no state

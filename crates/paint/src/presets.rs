@@ -13,8 +13,15 @@ pub const GROUPS: [&str; 4] = ["General", "Dry Media", "Wet Media", "Special Eff
 fn preset(group: &str, name: &str, mut brush: BrushSettings) -> BrushPreset {
     brush.c3_tip_math = true;
     brush.texture.c3_math = true;
-    brush.build_up = false;
-    BrushPreset { name: name.to_string(), brush, builtin: true, group: group.to_string(), folder: Vec::new(), captures: Default::default() }
+    BrushPreset {
+        id: format!("builtin:{group}/{name}"),
+        name: name.to_string(),
+        brush,
+        builtin: true,
+        group: group.to_string(),
+        folder: Vec::new(),
+        captures: Default::default(),
+    }
 }
 
 fn pressure() -> Dynamic {

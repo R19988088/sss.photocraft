@@ -236,7 +236,7 @@ impl PresetBackend for DirBackend {
 // ------------------------------------------------------------------ tips
 
 /// Content hash of a tip (32 hex digits); the tip file's name.
-fn tip_hash(t: &GrayTile) -> String {
+pub(crate) fn tip_hash(t: &GrayTile) -> String {
     let mut h = blake3::Hasher::new();
     h.update(&t.width.to_le_bytes());
     h.update(&t.height.to_le_bytes());
@@ -341,6 +341,9 @@ impl TipRefs {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredPreset {
+    /// [`BrushPreset::id`]; missing in stores written before ids existed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    id: String,
     name: String,
     brush: BrushSettings,
     #[serde(default)]
@@ -689,6 +692,10 @@ pub fn open(backend: Box<dyn PresetBackend>) -> Opened {
         let mut missing = 0;
         let mut stale = false;
         for sp in g.presets {
+            // A group written before preset ids existed: a stable id derived from the group and
+            // name, kept in memory until the group is next written (so unchanged stores stay
+            // untouched).
+            let id = if sp.id.is_empty() { BrushPreset::legacy_id(&g.group, &sp.name) } else { sp.id };
             match join_tips(sp.brush, &sp.tips, &tiles) {
                 Some(brush) => {
                     for h in sp.tips.hashes() {
@@ -699,6 +706,7 @@ pub fn open(backend: Box<dyn PresetBackend>) -> Opened {
                         }
                     }
                     items.push(BrushPreset {
+                        id,
                         name: sp.name,
                         brush,
                         builtin: false,
@@ -1043,6 +1051,7 @@ impl PresetStore {
             let key = |r: &Option<StoredTile>| r.as_ref().map(|t| t.key.clone());
             let tips = TipRefs { tip: key(&refs[0]), dual_tip: key(&refs[1]), texture: key(&refs[2]) };
             stored.push(StoredPreset {
+                id: p.id.clone(),
                 name: p.name.clone(),
                 brush: settings_only(&mut p.brush),
                 tips,

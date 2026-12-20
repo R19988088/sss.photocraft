@@ -8,6 +8,7 @@ fn with_groups() -> Session {
     let mut s = Session::new();
     for (n, g) in [("A1", "Alpha"), ("A2", "Alpha"), ("A3", "Alpha"), ("B1", "Beta"), ("B2", "Beta")] {
         s.tools.presets.push(BrushPreset {
+            id: BrushPreset::new_id(),
             name: n.into(),
             brush: Default::default(),
             builtin: false,
@@ -120,6 +121,7 @@ fn with_folders() -> Session {
     for (n, f) in [("S0", &[][..]), ("I1", &["Ink"][..]), ("F1", &["Ink", "Fine"][..]), ("I2", &["Ink"][..]), ("D1", &["Dry"][..])] {
         let folder = f.iter().map(|x| x.to_string()).collect();
         s.tools.presets.push(BrushPreset {
+            id: BrushPreset::new_id(),
             name: n.into(),
             brush: Default::default(),
             builtin: false,
@@ -227,6 +229,7 @@ fn with_two_groups() -> Session {
     for (n, f) in [("O1", &[][..]), ("B1", &["Box"][..])] {
         let folder = f.iter().map(|x| x.to_string()).collect();
         s.tools.presets.push(BrushPreset {
+            id: BrushPreset::new_id(),
             name: n.into(),
             brush: Default::default(),
             builtin: false,
@@ -267,6 +270,7 @@ fn bad_moves_into_folders_fail_without_changes() {
     // A chain 31 deep under Set/Deep.
     let deep: Vec<String> = std::iter::once("Deep".to_string()).chain((0..30).map(|i| format!("d{i}"))).collect();
     s.tools.presets.push(BrushPreset {
+        id: BrushPreset::new_id(),
         name: "Z".into(),
         brush: Default::default(),
         builtin: false,
@@ -275,6 +279,7 @@ fn bad_moves_into_folders_fail_without_changes() {
         captures: Default::default(),
     });
     s.tools.presets.push(BrushPreset {
+        id: BrushPreset::new_id(),
         name: "Y".into(),
         brush: Default::default(),
         builtin: false,
@@ -315,6 +320,7 @@ fn bad_moves_into_folders_fail_without_changes() {
     assert_eq!(folder_of(&s, "F1"), ["Fine"]);
     // An ungrouped preset's group can't move.
     s.tools.presets.push(BrushPreset {
+        id: BrushPreset::new_id(),
         name: "U".into(),
         brush: Default::default(),
         builtin: false,

@@ -37,6 +37,7 @@ pub mod new_layer;
 mod param_check;
 mod pixels;
 pub mod prefs;
+pub mod preset_pack;
 pub mod preset_store;
 pub mod presets;
 pub mod proof_sim;
