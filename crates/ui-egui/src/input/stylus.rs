@@ -34,13 +34,15 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// One stylus reading. Tilt is in degrees (-90..90, W3C Pointer Events convention), rotation in
-/// degrees 0..360.
+/// degrees 0..360, wheel (barrel / tangential pressure) in 0..1 with 1 the neutral default.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PenSample {
     pub pressure: f32,
     pub tilt_x: f32,
     pub tilt_y: f32,
     pub rotation: f32,
+    /// Barrel wheel / tangential pressure 0..1; `1` when the device has no wheel (or a mouse).
+    pub wheel: f32,
     /// The pen's eraser end is in use.
     pub eraser: bool,
     /// The pen's own position in virtual-screen pixels (`x` right, `y` down) when the backend
@@ -50,7 +52,7 @@ pub struct PenSample {
 
 impl Default for PenSample {
     fn default() -> Self {
-        Self { pressure: 1.0, tilt_x: 0.0, tilt_y: 0.0, rotation: 0.0, eraser: false, pos: None }
+        Self { pressure: 1.0, tilt_x: 0.0, tilt_y: 0.0, rotation: 0.0, wheel: 1.0, eraser: false, pos: None }
     }
 }
 
@@ -64,6 +66,7 @@ impl PenSample {
             tilt_y: f(self.tilt_y, -90.0, 90.0, 0.0),
             // `rem_euclid` rounds tiny negative angles up to exactly 360.
             rotation: if self.rotation.is_finite() { self.rotation.rem_euclid(360.0) % 360.0 } else { 0.0 },
+            wheel: f(self.wheel, 0.0, 1.0, 1.0),
             eraser: self.eraser,
             pos: self.pos.filter(|p| p[0].is_finite() && p[1].is_finite()),
         }
@@ -191,6 +194,7 @@ fn lerp_sample(a: PenSample, b: PenSample, t: f32) -> PenSample {
         tilt_x: lerp(a.tilt_x, b.tilt_x),
         tilt_y: lerp(a.tilt_y, b.tilt_y),
         rotation: a.rotation + round * t,
+        wheel: lerp(a.wheel, b.wheel),
         eraser: b.eraser,
         pos,
     }
@@ -302,8 +306,9 @@ pub struct Stylus {
     /// The feed's clock read at the last drain, subtracted from [`Self::clock_ms`] so the two
     /// clocks line up (the feed's newest sample is the frame's own).
     feed_offset: Option<f64>,
-    /// Tilt X, tilt Y, rotation of each point of the current drag (parallel to its points).
-    pub(crate) stroke: Vec<[f32; 3]>,
+    /// Tilt X, tilt Y, rotation and wheel (0..1, 1 = neutral) of each point of the current drag
+    /// (parallel to its points).
+    pub(crate) stroke: Vec<[f32; 4]>,
     /// Time in milliseconds of each point of the current drag (parallel to its points), from
     /// [`Stylus::clock_ms`]. Speed spacing, airbrush build-up and smoothing catch-up use it.
     pub(crate) times: Vec<f64>,
@@ -842,10 +847,10 @@ impl Stylus {
         self.record_point();
     }
 
-    /// Record the tilt/rotation and time of a point just added to the drag.
+    /// Record the tilt/rotation/wheel and time of a point just added to the drag.
     pub(crate) fn record_point(&mut self) {
         let s = self.sample().unwrap_or_default();
-        self.stroke.push([s.tilt_x, s.tilt_y, s.rotation]);
+        self.stroke.push([s.tilt_x, s.tilt_y, s.rotation, s.wheel]);
         self.times.push(self.clock_ms);
     }
 
@@ -860,23 +865,24 @@ impl Stylus {
     }
 
     /// Stroke points for `paint.stroke`: `[x, y, pressure]`, extended with
-    /// `tiltX, tiltY, rotation` when the drag carried any tilt or rotation, and with `timeMs`
-    /// (from the drag's first point) when its points carry times. With tilt/rotation the array
-    /// also carries the preview's `isPen` flag (after the wheel slot), because `parse_points`
+    /// `tiltX, tiltY, rotation` (then `timeMs`, `wheel`, `isPen`) when the drag carried any tilt,
+    /// rotation or wheel reading, and with `timeMs` (from the drag's first point) when its points
+    /// carry times. With pose the array also carries the wheel slot (actual barrel-wheel value,
+    /// 1.0 when none) and the preview's `isPen` flag (after the wheel slot), because `parse_points`
     /// otherwise infers a pen from tilt and would turn a full-pressure tilted point into one the
     /// pressure curve drives — not the point the live preview drew.
     pub fn stroke_points(&self, points: &[[f64; 3]]) -> Vec<Vec<f64>> {
-        let has_pose = self.stroke.iter().any(|t| t.iter().any(|v| *v != 0.0));
+        let has_pose = self.stroke.iter().any(|t| t[0] != 0.0 || t[1] != 0.0 || t[2] != 0.0 || (t[3] - 1.0).abs() > 1e-6);
         let t0 = self.point_ms(0);
         let has_time = self.times.iter().any(|t| *t != t0);
         points
             .iter()
             .enumerate()
             .map(|(i, p)| {
+                let t = self.stroke.get(i).or(self.stroke.last()).copied().unwrap_or([0.0, 0.0, 0.0, 1.0]);
                 let mut v = vec![p[0], p[1], p[2]];
                 if has_pose || has_time {
-                    let t = self.stroke.get(i).or(self.stroke.last()).copied().unwrap_or_default();
-                    v.extend(t.map(f64::from));
+                    v.extend([f64::from(t[0]), f64::from(t[1]), f64::from(t[2])]);
                 }
                 if has_time {
                     v.push(self.point_ms(i) - t0);
@@ -885,7 +891,7 @@ impl Stylus {
                     if !has_time {
                         v.push(0.0);
                     }
-                    v.push(1.0);
+                    v.push(f64::from(t[3]));
                     v.push(if photocraft_paint::StrokePoint::new(p[0], p[1], p[2] as f32).is_pen { 1.0 } else { 0.0 });
                 }
                 v
@@ -893,13 +899,13 @@ impl Stylus {
             .collect()
     }
 
-    /// The engine point for drag point `i`, with the tilt/rotation and time the live preview
-    /// feeds. `stroke_points` serializes the same point for the commit, so the live pixels are
-    /// accepted at release instead of the stroke being rendered a second time.
+    /// The engine point for drag point `i`, with the tilt/rotation/wheel and time the live
+    /// preview feeds. `stroke_points` serializes the same point for the commit, so the live
+    /// pixels are accepted at release instead of the stroke being rendered a second time.
     pub(crate) fn stroke_point(&self, i: usize, p: &[f64; 3]) -> photocraft_paint::StrokePoint {
         let mut sp = photocraft_paint::StrokePoint::new(p[0], p[1], p[2] as f32);
-        let t = self.stroke.get(i).or(self.stroke.last()).copied().unwrap_or_default();
-        (sp.tilt_x, sp.tilt_y, sp.rotation) = (t[0], t[1], t[2]);
+        let t = self.stroke.get(i).or(self.stroke.last()).copied().unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        (sp.tilt_x, sp.tilt_y, sp.rotation, sp.wheel) = (t[0], t[1], t[2], t[3]);
         sp.time = self.point_ms(i) - self.point_ms(0);
         sp
     }

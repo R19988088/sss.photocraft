@@ -21,7 +21,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use crate::{Error, Sample};
 
 wintab::packet! {
-    struct PenPacket { status, buttons, x, y, normal_pressure, orientation }
+    struct PenPacket { status, buttons, x, y, normal_pressure, tangent_pressure, orientation }
 }
 
 wintab::packet! {
@@ -38,6 +38,8 @@ enum Backend {
 struct State {
     backend: Backend,
     pressure_axis: wintab::Axis,
+    /// Barrel wheel (tangential pressure) axis, when the device reports one.
+    tangent_axis: Option<wintab::Axis>,
     last_packet: Instant,
     emitted: bool,
     focused: bool,
@@ -86,7 +88,16 @@ pub fn install(hwnd: isize, wake: Box<dyn Fn()>) -> Result<(), Error> {
         }
     };
     STATE.with_borrow_mut(|slot| {
-        *slot = Some(State { backend, pressure_axis, last_packet: Instant::now(), emitted: false, focused: false, proximity_in: true, wake });
+        *slot = Some(State {
+        backend,
+        pressure_axis,
+        tangent_axis: device.tangent_pressure,
+        last_packet: Instant::now(),
+        emitted: false,
+        focused: false,
+        proximity_in: true,
+        wake,
+    });
     });
     Ok(())
 }
@@ -125,7 +136,7 @@ pub fn poll(focused: bool, callback: &dyn Fn(Option<Sample>)) {
             }
         }
         state.focused = focused;
-        let State { backend, pressure_axis, last_packet, emitted, proximity_in, .. } = state;
+        let State { backend, pressure_axis, tangent_axis, last_packet, emitted, proximity_in, .. } = state;
         match backend {
             Backend::Oriented { context, axes } => {
                 let mut packets = Vec::new();
@@ -140,7 +151,7 @@ pub fn poll(focused: bool, callback: &dyn Fn(Option<Sample>)) {
                     }
                     let (px, py) = context.to_screen(packet.x, packet.y);
                     let pos = [px as f32, py as f32];
-                    let sample = sample(&packet, pressure_axis, axes, pos);
+                    let sample = sample(&packet, pressure_axis, tangent_axis.as_ref(), axes, pos);
                     *last_packet = Instant::now();
                     *emitted = true;
                     callback(Some(sample));
@@ -214,7 +225,7 @@ pub fn uninstall() {
 ///
 /// Angles come from the device's own axes (`TU_CIRCLE`), falling back to Wintab's usual tenths
 /// of a degree when an axis does not measure angles.
-fn sample(packet: &PenPacket, pressure: &wintab::Axis, orientation: &[wintab::Axis; 3], pos: [f32; 2]) -> Sample {
+fn sample(packet: &PenPacket, pressure: &wintab::Axis, tangent: Option<&wintab::Axis>, orientation: &[wintab::Axis; 3], pos: [f32; 2]) -> Sample {
     let raw = packet.orientation;
     let degrees = |index: usize, value: i32| orientation[index].degrees(value).map_or(value as f32 / 10.0, |degrees| degrees as f32);
     let azimuth = degrees(0, raw.azimuth).to_radians();
@@ -231,6 +242,9 @@ fn sample(packet: &PenPacket, pressure: &wintab::Axis, orientation: &[wintab::Ax
         tilt_x: in_plane_x.atan2(height).to_degrees(),
         tilt_y: in_plane_y.atan2(height).to_degrees(),
         rotation: degrees(2, raw.twist),
+        // Wintab's barrel/tangential pressure axis normalized to 0..1 (C3 maps the pen's
+        // tangentialPressure to the Stylus Wheel control); no axis means the neutral 1.
+        wheel: tangent.map_or(1.0, |axis| axis.normalize(packet.tangent_pressure as i32)),
         eraser: packet.status.inverted(),
         pos: Some(pos),
     }
@@ -244,6 +258,7 @@ fn sample_pressure(packet: &PressurePacket, pressure: &wintab::Axis, pos: [f32; 
         tilt_x: 0.0,
         tilt_y: 0.0,
         rotation: 0.0,
+        wheel: 1.0,
         eraser: packet.status.inverted(),
         pos: Some(pos),
     }
@@ -268,7 +283,15 @@ mod tests {
     }
 
     fn packet(normal_pressure: u32) -> PenPacket {
-        PenPacket { status: wintab::Status(0), buttons: wintab::Buttons(0), x: 0, y: 0, normal_pressure, orientation: wintab::Orientation::default() }
+        PenPacket {
+            status: wintab::Status(0),
+            buttons: wintab::Buttons(0),
+            x: 0,
+            y: 0,
+            normal_pressure,
+            tangent_pressure: 0,
+            orientation: wintab::Orientation::default(),
+        }
     }
 
     fn pressure_packet(normal_pressure: u32) -> PressurePacket {
@@ -279,9 +302,9 @@ mod tests {
     #[test]
     fn pressure_maps_through_the_device_axis() {
         let axes = axes();
-        let s = sample(&packet(16384), &pressure_axis(), &axes, [0.0, 0.0]);
+        let s = sample(&packet(16384), &pressure_axis(), None, &axes, [0.0, 0.0]);
         assert!((s.pressure - 0.5).abs() < 0.01, "{}", s.pressure);
-        let s = sample(&packet(0), &pressure_axis(), &axes, [0.0, 0.0]);
+        let s = sample(&packet(0), &pressure_axis(), None, &axes, [0.0, 0.0]);
         assert_eq!(s.pressure, 0.0);
     }
 
@@ -290,8 +313,8 @@ mod tests {
     fn eraser_comes_from_the_inverted_status() {
         let axes = axes();
         let inverted = PenPacket { status: wintab::Status(wintab::sys::TPS_INVERT), ..packet(0) };
-        assert!(sample(&inverted, &pressure_axis(), &axes, [0.0, 0.0]).eraser);
-        assert!(!sample(&packet(0), &pressure_axis(), &axes, [0.0, 0.0]).eraser);
+        assert!(sample(&inverted, &pressure_axis(), None, &axes, [0.0, 0.0]).eraser);
+        assert!(!sample(&packet(0), &pressure_axis(), None, &axes, [0.0, 0.0]).eraser);
     }
 
     /// Orientation axes are converted to degrees for the W3C tilt projection.
@@ -299,7 +322,7 @@ mod tests {
     fn orientation_axes_report_degrees() {
         let axes = axes();
         let tilted = PenPacket { orientation: wintab::Orientation { azimuth: 450, altitude: 300, twist: 900 }, ..packet(0) };
-        let sample = sample(&tilted, &pressure_axis(), &axes, [0.0, 0.0]);
+        let sample = sample(&tilted, &pressure_axis(), None, &axes, [0.0, 0.0]);
         assert!((sample.tilt_x - 50.8).abs() < 0.1, "{}", sample.tilt_x);
         assert!((sample.tilt_y + 50.8).abs() < 0.1, "{}", sample.tilt_y);
         assert!((sample.rotation - 90.0).abs() < 0.1, "{}", sample.rotation);
@@ -321,7 +344,7 @@ mod tests {
         let axes = axes();
         let tilt = |azimuth: i32| {
             let p = PenPacket { orientation: wintab::Orientation { azimuth, altitude: 450, twist: 0 }, ..packet(0) };
-            sample(&p, &pressure_axis(), &axes, [0.0, 0.0])
+            sample(&p, &pressure_axis(), None, &axes, [0.0, 0.0])
         };
         let top = tilt(0);
         assert!(top.tilt_x.abs() < 0.1 && (top.tilt_y + 45.0).abs() < 0.1, "{top:?}");
@@ -333,15 +356,30 @@ mod tests {
         assert!((left.tilt_x + 45.0).abs() < 0.1 && left.tilt_y.abs() < 0.1, "{left:?}");
     }
 
+    /// A device with a barrel wheel (tangential pressure axis) normalizes it to 0..1; without the
+    /// axis the sample keeps the neutral 1.
+    #[test]
+    fn tangent_pressure_maps_to_the_stylus_wheel() {
+        let axes = axes();
+        let tangent = wintab::Axis { min: -2048, max: 2047, units: Units::None, resolution: 0.0 };
+        let p = PenPacket { tangent_pressure: 0, ..packet(0) };
+        let s = sample(&p, &pressure_axis(), Some(&tangent), &axes, [0.0, 0.0]);
+        assert!((s.wheel - 0.5).abs() < 0.01, "{}", s.wheel);
+        let low = PenPacket { tangent_pressure: (-2048i32) as u32, ..packet(0) };
+        assert_eq!(sample(&low, &pressure_axis(), Some(&tangent), &axes, [0.0, 0.0]).wheel, 0.0);
+        assert_eq!(sample(&packet(0), &pressure_axis(), None, &axes, [0.0, 0.0]).wheel, 1.0);
+        assert_eq!(sample_pressure(&pressure_packet(0), &pressure_axis(), [0.0, 0.0]).wheel, 1.0);
+    }
+
     /// An upright pen has no tilt; a flat one has the most.
     #[test]
     fn an_upright_pen_has_no_tilt_and_a_flat_one_has_the_most() {
         let axes = axes();
         let upright = PenPacket { orientation: wintab::Orientation { azimuth: 0, altitude: 900, twist: 0 }, ..packet(0) };
-        let s = sample(&upright, &pressure_axis(), &axes, [0.0, 0.0]);
+        let s = sample(&upright, &pressure_axis(), None, &axes, [0.0, 0.0]);
         assert!(s.tilt_x.abs() < 0.1 && s.tilt_y.abs() < 0.1, "{s:?}");
         let flat = PenPacket { orientation: wintab::Orientation { azimuth: 0, altitude: 0, twist: 0 }, ..packet(0) };
-        let s = sample(&flat, &pressure_axis(), &axes, [0.0, 0.0]);
+        let s = sample(&flat, &pressure_axis(), None, &axes, [0.0, 0.0]);
         assert!(s.tilt_x.abs() < 0.1 && (s.tilt_y + 90.0).abs() < 0.1, "{s:?}");
     }
 }

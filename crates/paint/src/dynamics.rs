@@ -329,7 +329,9 @@ impl PathWalker {
             sensor_speed: 0.0,
             sensor_distance: 0.0,
             before: None,
-            release_reference: 1.0,
+            // C3 BrushStrokeDynamics: the latch starts unarmed at 0, so a stroke that begins at a
+            // lighter pressure is not treated as "released" until the pressure actually drops.
+            release_reference: 0.0,
             pressure_released: false,
         }
     }
@@ -522,8 +524,8 @@ fn material_control_value(c: Control, fade_steps: u32, s: &StepInput) -> f32 {
     }
 }
 
-/// A dynamic's control value passed through its own response curve ([`Dynamic::curve`]). Controls
-/// with no 0..1 input (Off, the direction controls) read 1 and skip the curve.
+/// A dynamic's control value passed through its own response curve ([`Dynamic::curve`]). Off
+/// reads 1 and skips the curve; every 0..1 control (direction controls included) is shaped by it.
 pub fn dynamic_value(d: &Dynamic, s: &StepInput) -> f32 {
     let v = control_value(d.control, d.fade_steps, s);
     match d.control {

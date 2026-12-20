@@ -49,7 +49,7 @@ pub mod device {
 pub const TILT_DEGREES: f64 = 60.0;
 
 /// The tablet-related fields of one `NSEvent`, read as plain values.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RawEvent {
     /// `NSEventType`.
     pub kind: usize,
@@ -60,10 +60,18 @@ pub struct RawEvent {
     pub tilt: (f64, f64),
     /// `rotation`, degrees.
     pub rotation: f32,
+    /// Barrel/tangential pressure, already mapped to 0..1 (1 = neutral, no wheel).
+    pub wheel: f32,
     /// `pointingDeviceType` (proximity events only).
     pub device: usize,
     /// `isEnteringProximity` (proximity events only).
     pub entering: bool,
+}
+
+impl Default for RawEvent {
+    fn default() -> Self {
+        Self { kind: 0, subtype: 0, pressure: 0.0, tilt: (0.0, 0.0), rotation: 0.0, wheel: 1.0, device: 0, entering: false }
+    }
 }
 
 /// The mask of event types [`State::handle`] maps (`NSEventMask` bits are `1 << type`).
@@ -142,7 +150,7 @@ impl State {
         }
         self.eraser = e.device == device::ERASER;
         // Hovering: no pressure yet, but the end in use is known (the eraser switch happens now).
-        Update::Set(Some(Sample { pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, rotation: 0.0, eraser: self.eraser, pos: None }))
+        Update::Set(Some(Sample { pressure: 0.0, tilt_x: 0.0, tilt_y: 0.0, rotation: 0.0, wheel: 1.0, eraser: self.eraser, pos: None }))
     }
 
     fn sample(&self, e: &RawEvent) -> Sample {
@@ -153,6 +161,7 @@ impl State {
             // AppKit's +y tilts away from the user; W3C's +y tilts towards the user.
             tilt_y: -tilt(e.tilt.1),
             rotation: e.rotation,
+            wheel: e.wheel,
             eraser: self.eraser,
             pos: None,
         }
@@ -165,7 +174,7 @@ mod tests {
     use super::*;
 
     fn pen(kind: usize, pressure: f32, tilt: (f64, f64), rotation: f32) -> RawEvent {
-        RawEvent { kind, subtype: subtype::TABLET_POINT, pressure, tilt, rotation, ..Default::default() }
+        RawEvent { kind, subtype: subtype::TABLET_POINT, pressure, tilt, rotation, wheel: 1.0, ..Default::default() }
     }
 
     fn set(u: Update) -> Option<Sample> {
@@ -179,9 +188,11 @@ mod tests {
     fn tablet_mouse_events_carry_pressure_tilt_and_rotation() {
         let mut st = State::default();
         let s = set(st.handle(&pen(event_type::LEFT_MOUSE_DRAGGED, 0.5, (0.5, -0.25), 30.0))).unwrap();
-        assert_eq!(s, Sample { pressure: 0.5, tilt_x: 30.0, tilt_y: 15.0, rotation: 30.0, eraser: false, pos: None });
+        assert_eq!(s, Sample { pressure: 0.5, tilt_x: 30.0, tilt_y: 15.0, rotation: 30.0, wheel: 1.0, eraser: false, pos: None });
         let s = set(st.handle(&pen(event_type::TABLET_POINT, 0.8, (-1.0, 1.0), 0.0))).unwrap();
         assert_eq!((s.pressure, s.tilt_x, s.tilt_y), (0.8, -60.0, -60.0));
+        let wheeled = RawEvent { wheel: 0.25, ..pen(event_type::LEFT_MOUSE_DRAGGED, 0.5, (0.0, 0.0), 0.0) };
+        assert_eq!(set(st.handle(&wheeled)).unwrap().wheel, 0.25);
     }
 
     /// The UI paints a frame's moves at the sample current when it runs, after AppKit dispatched
@@ -237,9 +248,9 @@ mod tests {
     fn malformed_values_are_clamped_not_trusted() {
         let mut st = State::default();
         let s = set(st.handle(&pen(event_type::LEFT_MOUSE_DRAGGED, f32::NAN, (f64::NAN, f64::INFINITY), f32::NAN))).unwrap();
-        assert_eq!(s, Sample { pressure: 1.0, tilt_x: 0.0, tilt_y: 0.0, rotation: 0.0, eraser: false, pos: None });
+        assert_eq!(s, Sample { pressure: 1.0, tilt_x: 0.0, tilt_y: 0.0, rotation: 0.0, wheel: 1.0, eraser: false, pos: None });
         let s = set(st.handle(&pen(event_type::LEFT_MOUSE_DRAGGED, 4.0, (7.0, -9.0), -30.0))).unwrap();
-        assert_eq!(s, Sample { pressure: 1.0, tilt_x: 60.0, tilt_y: 60.0, rotation: 330.0, eraser: false, pos: None });
+        assert_eq!(s, Sample { pressure: 1.0, tilt_x: 60.0, tilt_y: 60.0, rotation: 330.0, wheel: 1.0, eraser: false, pos: None });
         let s = set(st.handle(&pen(event_type::LEFT_MOUSE_DRAGGED, -1.0, (f64::MAX, f64::MIN), f32::MAX))).unwrap();
         assert!(s.pressure == 0.0 && s.tilt_x == 60.0 && s.tilt_y == 60.0 && (0.0..360.0).contains(&s.rotation));
     }

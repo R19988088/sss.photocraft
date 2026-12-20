@@ -27,10 +27,11 @@ pub const CONTROLS: [(Control, &str); 11] = [
 fn reference_controls(id: &str) -> Vec<(Control, &'static str)> {
     use paint::brush::{
         REFERENCE_BASE_CONTROLS, REFERENCE_PIGMENT_CONTROLS, REFERENCE_SHAPE_CONTROLS, REFERENCE_SIZE_CONTROLS, REFERENCE_SPACING_CONTROLS,
-        REFERENCE_TEXTURE_CONTROLS,
+        REFERENCE_TEXTURE_CONTROLS, REFERENCE_TRANSFER_CONTROLS,
     };
     let allowed = match id {
-        "brush-size-ctl" | "hardness-control" | "brush-opacity-ctl" | "brush-flow-ctl" | "brush-angle-ctl" => REFERENCE_SIZE_CONTROLS,
+        "brush-size-ctl" | "hardness-control" | "brush-angle-ctl" => REFERENCE_SIZE_CONTROLS,
+        "brush-opacity-ctl" | "brush-flow-ctl" => REFERENCE_TRANSFER_CONTROLS,
         "scatter-spacing-control" => REFERENCE_SPACING_CONTROLS,
         "brush-depth-ctl" => REFERENCE_TEXTURE_CONTROLS,
         "thickness" | "visual-height" => REFERENCE_PIGMENT_CONTROLS,
@@ -186,8 +187,8 @@ fn dim(ui: &mut egui::Ui, s: &str) {
     ui.label(RichText::new(s).color(t.text_dim));
 }
 
-/// Whether a dynamic's control has a 0..1 input its own response curve shapes (not Off, not the
-/// direction controls, not Angle Jitter, whose controls set an angle).
+/// Whether a dynamic's control has a 0..1 input its own response curve shapes (everything except
+/// Off and Angle, whose controls set an angle).
 pub(crate) fn takes_curve(control: Control, angle: bool) -> bool {
     !angle && control != Control::Off
 }

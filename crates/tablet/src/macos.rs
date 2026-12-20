@@ -81,14 +81,16 @@ fn read(e: &NSEvent) -> RawEvent {
     let subtype = if mouse { e.subtype().0 } else { 0 };
     let proximity = kind == crate::appkit::event_type::TABLET_PROXIMITY || (mouse && subtype == crate::appkit::subtype::TABLET_PROXIMITY);
     let point = kind == crate::appkit::event_type::TABLET_POINT || (mouse && subtype == crate::appkit::subtype::TABLET_POINT);
-    let (pressure, tilt, rotation) = if point {
+    let (pressure, tilt, rotation, wheel) = if point {
         let t = e.tilt();
-        (e.pressure(), (t.x, t.y), e.rotation())
+        // C3's AppKit input maps NSEvent.tangentialPressure (-1..1) to the Stylus Wheel's 0..1.
+        let wheel = ((e.tangentialPressure() + 1.0) * 0.5).clamp(0.0, 1.0);
+        (e.pressure(), (t.x, t.y), e.rotation(), wheel)
     } else {
-        (0.0, (0.0, 0.0), 0.0)
+        (0.0, (0.0, 0.0), 0.0, 1.0)
     };
     let (device, entering) = if proximity { (e.pointingDeviceType().0, e.isEnteringProximity()) } else { (0, false) };
-    RawEvent { kind, subtype, pressure, tilt, rotation, device, entering }
+    RawEvent { kind, subtype, pressure, tilt, rotation, wheel, device, entering }
 }
 
 fn is_mouse(kind: usize) -> bool {

@@ -4281,10 +4281,12 @@ mod material_regression {
 
     #[test]
     fn dual_brush_opacity_controls_mask_strength() {
-        let brush = BrushSettings { dual_brush: crate::DualBrush { opacity: 0.25, ..Default::default() }, ..Default::default() };
+        // Secondary Strength scales the dual coverage, Opacity the mask strength: both must be
+        // set for the secondary tip to contribute at all.
+        let brush = BrushSettings { dual_brush: crate::DualBrush { opacity: 0.25, secondary_strength: 1.0, ..Default::default() }, ..Default::default() };
         let ctx = BrushContext::new(&brush);
         let got = ctx.stroke_mask(0.8, Some(0.2), 0, 0);
-        assert!((got - 0.64).abs() < 1e-6);
+        assert!((got - 0.64).abs() < 1e-6, "{got}");
     }
 
     #[test]

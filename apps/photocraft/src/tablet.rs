@@ -32,7 +32,16 @@ use photocraft_ui_egui::stylus::{PenSample, StylusFeed};
 /// A tablet sample as the UI's pen sample.
 #[allow(dead_code)]
 pub fn pen_sample(s: Sample) -> PenSample {
-    PenSample { pressure: s.pressure, tilt_x: s.tilt_x, tilt_y: s.tilt_y, rotation: s.rotation, eraser: s.eraser, pos: s.pos }.sanitized()
+    PenSample {
+        pressure: s.pressure,
+        tilt_x: s.tilt_x,
+        tilt_y: s.tilt_y,
+        rotation: s.rotation,
+        wheel: s.wheel,
+        eraser: s.eraser,
+        pos: s.pos,
+    }
+    .sanitized()
 }
 
 /// Writes tablet samples into `feed` (`None` = a mouse).
@@ -276,10 +285,10 @@ mod tests {
 
     #[test]
     fn samples_map_and_sanitize() {
-        let p = pen_sample(Sample { pressure: 0.25, tilt_x: 30.0, tilt_y: -10.0, rotation: 90.0, eraser: true, pos: None });
-        assert_eq!(p, PenSample { pressure: 0.25, tilt_x: 30.0, tilt_y: -10.0, rotation: 90.0, eraser: true, pos: None });
-        let p = pen_sample(Sample { pressure: f32::NAN, tilt_x: 500.0, tilt_y: f32::NEG_INFINITY, rotation: -45.0, eraser: false, pos: None });
-        assert_eq!(p, PenSample { pressure: 1.0, tilt_x: 90.0, tilt_y: 0.0, rotation: 315.0, eraser: false, pos: None });
+        let p = pen_sample(Sample { pressure: 0.25, tilt_x: 30.0, tilt_y: -10.0, rotation: 90.0, wheel: 0.4, eraser: true, pos: None });
+        assert_eq!(p, PenSample { pressure: 0.25, tilt_x: 30.0, tilt_y: -10.0, rotation: 90.0, wheel: 0.4, eraser: true, pos: None });
+        let p = pen_sample(Sample { pressure: f32::NAN, tilt_x: 500.0, tilt_y: f32::NEG_INFINITY, rotation: -45.0, wheel: 2.0, eraser: false, pos: None });
+        assert_eq!(p, PenSample { pressure: 1.0, tilt_x: 90.0, tilt_y: 0.0, rotation: 315.0, wheel: 1.0, eraser: false, pos: None });
         let feed = StylusFeed::default();
         let f = sink(feed.clone());
         f(Some(Sample { pressure: 0.5, ..Default::default() }));

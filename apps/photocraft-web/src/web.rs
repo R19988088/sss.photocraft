@@ -150,7 +150,11 @@ fn listen_pen(target: &web_sys::HtmlCanvasElement, feed: photocraft_ui_egui::sty
                 tilt_x: e.tilt_x() as f32,
                 tilt_y: e.tilt_y() as f32,
                 rotation: e.twist() as f32,
+                // W3C tangentialPressure is -1..1; the Stylus Wheel control reads 0..1 and a
+                // pointer with no barrier wheel reports the neutral 1.
+                wheel: ((e.tangential_pressure() + 1.0) * 0.5).clamp(0.0, 1.0),
                 eraser,
+                pos: None,
             }));
         });
         if target.add_event_listener_with_callback(kind, cb.as_ref().unchecked_ref()).is_ok() {

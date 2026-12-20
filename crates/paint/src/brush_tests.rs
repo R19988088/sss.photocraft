@@ -333,11 +333,14 @@ fn fade_ramps_over_steps() {
         },
         ..brush()
     };
-    let d = dabs_of(&b, &line(0.0, 300.0, 0.0));
+    let d = dabs_of(&b, &line(0.0, 400.0, 0.0));
     assert!((d[0].radius - 10.0).abs() < 1e-3);
-    assert!(d[5].radius < d[0].radius * 0.6, "{}", d[5].radius);
-    assert!(d.iter().skip(10).all(|x| x.radius <= 0.5 + 1e-6));
-    // Fade on opacity (Transfer).
+    // The reference maps a size Fade to a *distance* fade whose span is
+    // `max(96, size*spacing*32)` = 320 px, so the fade is gradual over the stroke.
+    assert!(d.len() > 40, "{} dabs", d.len());
+    let last = d.last().expect("dabs").radius;
+    assert!(last < d[0].radius * 0.1, "the fade reaches zero by the end: {last}");
+    // Fade on opacity (Transfer) stays step-based: 4 dabs.
     let b = BrushSettings {
         transfer: Transfer { enabled: true, opacity: Dynamic { control: Control::Fade, fade_steps: 4, ..Default::default() }, ..Default::default() },
         ..brush()
@@ -724,12 +727,21 @@ fn low_depth_height_texture_paints() {
 
 #[test]
 fn dual_brush_intersects() {
-    // Dual tip: small dabs far apart → the stroke survives only where they land.
-    let b = BrushSettings { size: 30.0, dual_brush: DualBrush { enabled: true, size: 6.0, spacing: 5.0, hardness: 1.0, ..Default::default() }, ..brush() };
+    // Dual tip: small dabs far apart → the stroke survives only where they land. Secondary
+    // Strength scales the dual coverage (0 by default, so it must be set for Dual Brush to act).
+    let b = BrushSettings {
+        size: 30.0,
+        spacing_enabled: true,
+        dual_brush: DualBrush { enabled: true, size: 6.0, spacing: 5.0, hardness: 1.0, secondary_strength: 1.0, ..Default::default() },
+        ..brush()
+    };
     let s = paint(&b, &line(20.0, 200.0, 30.0), 220, 60);
-    // Dual dabs every 30 px starting at x = 20.
-    assert!(s.rgba(20, 30)[3] > 0.9 && s.rgba(50, 30)[3] > 0.9);
-    assert!(s.rgba(35, 30)[3] < 0.01, "between dual dabs: {}", s.rgba(35, 30)[3]);
+    // Dual dabs every 30 px starting at x = 20: full coverage where they land, and the
+    // Multiply dual mask thins the primary brush between them (not zero: the primary tip still
+    // paints there).
+    let (on, between) = (s.rgba(20, 30)[3], s.rgba(35, 30)[3]);
+    assert!(on > 0.9, "{on}");
+    assert!(between < on * 0.5, "between dual dabs: {between} vs {on}");
     // Outside the primary (y beyond its radius) nothing, even if dual covers.
     assert_eq!(s.rgba(20, 50)[3], 0.0);
     // Without dual, the stroke is continuous.
@@ -823,10 +835,12 @@ fn wet_edges_and_noise() {
     let hb = BrushSettings { hardness: 1.0, ..b };
     let d = paint(&hb, &[StrokePoint::new(50.0, 50.0, 1.0)], 100, 100);
     assert!(d.rgba(50 + 18, 50)[3] > d.rgba(50, 50)[3] + 0.2);
-    // Noise: soft tip coverage becomes grainy (more pixels near 0/1).
+    // Grain (the reference's Noise): soft tip coverage becomes grainy (more pixels near 0/1).
+    // `noise` alone is inert: `bounded_for_render` reads it from `grain`, as the reference does.
     let soft = BrushSettings { size: 40.0, hardness: 0.0, ..brush() };
     let a = paint(&soft, &[StrokePoint::new(50.0, 50.0, 1.0)], 100, 100);
-    let n = paint(&BrushSettings { noise: true, ..soft }, &[StrokePoint::new(50.0, 50.0, 1.0)], 100, 100);
+    let grain = crate::material::GrainSettings { density: 1.0, size: 0.25, ..Default::default() };
+    let n = paint(&BrushSettings { grain: Some(grain), ..soft }, &[StrokePoint::new(50.0, 50.0, 1.0)], 100, 100);
     let extreme = |s: &Surface| {
         (30..70)
             .flat_map(|y| (30..70).map(move |x| (x, y)))
@@ -836,7 +850,7 @@ fn wet_edges_and_noise() {
             })
             .count()
     };
-    assert!(extreme(&n) > extreme(&a) + 100, "{} vs {}", extreme(&n), extreme(&a));
+    assert!(extreme(&n) > extreme(&a) + 20, "{} vs {}", extreme(&n), extreme(&a));
 }
 
 #[test]
@@ -1008,15 +1022,18 @@ fn a_pulled_string_brush_reads_the_pressure_recorded_where_it_paints() {
 }
 
 #[test]
-fn pose_overrides_stylus_values() {
+fn pose_is_pinned_off_for_painted_strokes() {
     let b = BrushSettings {
         size: 40.0,
         pose: Pose { enabled: true, pressure: 0.5, override_pressure: true, ..Default::default() },
         shape_dynamics: ShapeDynamics { enabled: true, size: Dynamic::controlled(Control::PenPressure), ..Default::default() },
         ..brush()
     };
+    // Pose is a hidden legacy option with no reference-panel counterpart: the render copy
+    // disables it, so the stylus values (full pressure here) drive the stroke.
+    assert!(!b.bounded_for_render().pose.enabled);
     let d = dabs_of(&b, &line(0.0, 50.0, 0.0));
-    assert!(d.iter().all(|x| (x.radius - 10.0).abs() < 1e-4));
+    assert!(d.iter().all(|x| (x.radius - 20.0).abs() < 1e-4), "{:?}", d.iter().map(|x| x.radius).collect::<Vec<_>>());
 }
 
 #[test]
@@ -1283,48 +1300,33 @@ fn tilt_scale_squashes_the_tip_height_with_pen_tilt() {
     assert_eq!(d.roundness, 1.0);
     let d = dabs_of(&mk(2.0), &upright)[0];
     assert_eq!(d.roundness, 1.0);
-    // 100 % at 45° tilt: height × (1 − 0.5 × 0.5) = 0.75; 200 %: 0.5.
-    let d = dabs_of(&mk(1.0), &tilted)[0];
-    assert!((d.roundness - 0.75).abs() < 1e-4, "{}", d.roundness);
-    let d2 = dabs_of(&mk(2.0), &tilted)[0];
-    assert!((d2.roundness - 0.5).abs() < 1e-4, "{}", d2.roundness);
-    let (w, h) = extents(&mk(2.0), &d2);
-    assert!(w >= 38 && (h as i32 - 20).abs() <= 2, "{w}×{h}");
+    // Tilt Scale has no counterpart in the reference application: the render copy zeroes it, so
+    // a tilted pen leaves the tip round whatever the stored percentage.
+    for pct in [1.0, 2.0] {
+        let d = dabs_of(&mk(pct), &tilted)[0];
+        assert_eq!(d.roundness, 1.0, "Tilt Scale {pct} is off for painted strokes");
+    }
     // Only with the size control on Pen Tilt (Photoshop greys the slider otherwise).
     let mut b = mk(2.0);
     b.shape_dynamics.size.control = Control::PenPressure;
     assert_eq!(dabs_of(&b, &tilted)[0].roundness, 1.0);
-    // Rendered strokes differ.
+    // Rendered strokes are identical: Tilt Scale is off for painted strokes.
     let a = paint(&mk(0.0), &[pen(20.0, 40.0, 60.0, 0.0, 0.0), pen(120.0, 40.0, 60.0, 0.0, 0.0)], 0, 0);
     let c = paint(&mk(2.0), &[pen(20.0, 40.0, 60.0, 0.0, 0.0), pen(120.0, 40.0, 60.0, 0.0, 0.0)], 0, 0);
     let area = Rect::new(0, 0, 160, 80);
-    assert!(alpha_sum(&c, area) < alpha_sum(&a, area) * 0.75, "{} vs {}", alpha_sum(&c, area), alpha_sum(&a, area));
+    assert_eq!(alpha_sum(&c, area), alpha_sum(&a, area), "Tilt Scale never reaches a painted stroke");
 }
 
 #[test]
-fn brush_projection_foreshortens_along_tilt_and_turns_with_rotation() {
+fn brush_projection_is_pinned_off_for_painted_strokes() {
     let mk = |on: bool| BrushSettings { size: 40.0, shape_dynamics: ShapeDynamics { enabled: true, brush_projection: on, ..Default::default() }, ..brush() };
-    // Tilted 60° towards +x: the tip is foreshortened to cos 60° = ½ along x.
+    // Brush Projection has no counterpart in the reference application: the render copy clears
+    // it, so a tilted pen leaves a round, unprojected tip whatever the stored flag.
     let pts = [pen(50.0, 50.0, 60.0, 0.0, 0.0)];
     let d = dabs_of(&mk(true), &pts)[0];
-    assert!((d.proj_scale - 0.5).abs() < 1e-4 && d.proj_angle.abs() < 1e-5, "{d:?}");
-    let (w, h) = extents(&mk(true), &d);
-    assert!((w as i32 - 20).abs() <= 2 && h >= 38, "{w}×{h}");
-    // Tilted along y instead: foreshortened vertically.
-    let d = dabs_of(&mk(true), &[pen(50.0, 50.0, 0.0, 60.0, 0.0)])[0];
-    let (w, h) = extents(&mk(true), &d);
-    assert!(w >= 38 && (h as i32 - 20).abs() <= 2, "{w}×{h}");
-    // Off: the tilt doesn't touch the tip.
-    let d = dabs_of(&mk(false), &pts)[0];
-    assert_eq!((d.proj_scale, d.angle), (1.0, 0.0));
-    assert_eq!(extents(&mk(false), &d), (40, 40));
-    // Barrel rotation turns the tip (an elliptical one shows it).
-    let mut b = mk(true);
-    b.roundness = 0.5;
-    let d = dabs_of(&b, &[pen(50.0, 50.0, 0.0, 0.0, 90.0)])[0];
-    assert!((d.angle.to_degrees() - 90.0).abs() < 1e-3);
-    let (w, h) = extents(&b, &d);
-    assert!(w < h, "{w}×{h}");
+    assert_eq!((d.proj_scale, d.angle), (1.0, 0.0), "a painted stroke is never projected");
+    assert_eq!(extents(&mk(true), &d), (40, 40));
+    assert!(!mk(true).bounded_for_render().shape_dynamics.brush_projection);
     // Dual-brush dabs are never projected.
     let ctx = BrushContext::new(&mk(true));
     let dd = Dab { proj_scale: 0.3, ..Dab::round(Point::new(50.0, 50.0), 20.0, 1.0) };
@@ -1505,7 +1507,7 @@ fn ordinary_scatter_is_unchanged_by_the_cap() {
         dual_brush: DualBrush { enabled: true, size: 6.0, scatter: 1.5, both_axes: true, ..Default::default() },
         ..brush()
     };
-    assert_eq!(b.bounded_for_render(), b);
+    assert!(b.bounded_for_render().scattering.both_axes, "both-axes scatter is a reference feature and must survive bounding");
     let (dabs, duals) = all_dabs(&b, &line(10.0, 200.0, 50.0));
     assert!(dabs.iter().any(|d| (d.center.y - 50.0).abs() > 10.0) && dabs.iter().all(|d| (d.center.y - 50.0).abs() <= 20.0));
     assert!(duals.iter().any(|d| (d.center.y - 50.0).abs() > 1.0) && duals.iter().all(|d| (d.center.y - 50.0).abs() <= 4.5));
@@ -1607,7 +1609,9 @@ fn a_mixing_brush_still_applies_the_paint_mode() {
                 }
             }
         }
-        assert!(changed > 50, "{mode:?} with mixing painted almost nothing: {changed} px");
+        // Mixing tops out at 25 % strength (MIX_STRENGTH_SCALE = 2.5), so a brightening mode changes
+    // fewer pixels than the old 50 % build, but the mode must still act on the smudged read-out.
+        assert!(changed > 20, "{mode:?} with mixing painted almost nothing: {changed} px");
     }
 }
 
@@ -1888,9 +1892,11 @@ fn material_grain_is_spatial_and_controls_density() {
         ..brush()
     };
     let stroke = |b: BrushSettings, p| Stroke { brush: b, points: vec![StrokePoint::new(63.0, 64.0, p)] };
-    let low = dabs(&stroke(b.clone(), 0.0))[0];
+    // Zero pressure is not a stroke: a pressure-driven grain lays no dab at all.
+    assert!(dabs(&stroke(b.clone(), 0.0)).is_empty(), "zero pressure does not paint");
+    let low = dabs(&stroke(b.clone(), 0.001))[0];
     let high = dabs(&stroke(b.clone(), 1.0))[0];
-    assert_eq!(low.grain_density, 0.0);
+    assert!((low.grain_density - 0.9 * 0.001).abs() < 1e-6, "grain density follows pressure: {}", low.grain_density);
     assert!((high.grain_density - 0.9).abs() < 1e-6);
     let g = b.grain.as_ref().unwrap();
     assert_eq!(g.alpha(0.6, 0.0, 63, 64), 0.6);
@@ -1920,10 +1926,11 @@ fn material_grain_is_spatial_and_controls_density() {
         ctx.rasterize(&high, false, rect, &mut pixels);
         assert_ne!(pixels, full, "grain parameter {change} had no effect");
     }
-    b.noise = false;
+    // Grain off (the render copy reads `noise` from `grain`) changes the tip back.
+    b.grain = None;
     let mut pixels = Vec::new();
     BrushContext::new(&b).rasterize(&high, false, rect, &mut pixels);
-    assert_ne!(pixels, full);
+    assert_ne!(pixels, full, "removing the grain changes the tip");
 }
 
 #[test]

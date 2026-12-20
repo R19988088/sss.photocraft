@@ -54,6 +54,10 @@ pub struct Sample {
     pub tilt_x: f32,
     pub tilt_y: f32,
     pub rotation: f32,
+    /// Barrel wheel / tangential pressure, 0..1 (`1` when the device has no such axis — the
+    /// neutral value a mouse also reports, matching C3's `(tangentialPressure + 1) * 0.5` with
+    /// non-pen events at 1).
+    pub wheel: f32,
     /// The eraser end of the pen is in use.
     pub eraser: bool,
     /// The pen's own position, in virtual-screen pixels (`x` right, `y` down), for the backends
@@ -65,7 +69,7 @@ pub struct Sample {
 
 impl Default for Sample {
     fn default() -> Self {
-        Self { pressure: 1.0, tilt_x: 0.0, tilt_y: 0.0, rotation: 0.0, eraser: false, pos: None }
+        Self { pressure: 1.0, tilt_x: 0.0, tilt_y: 0.0, rotation: 0.0, wheel: 1.0, eraser: false, pos: None }
     }
 }
 
@@ -81,6 +85,7 @@ impl Sample {
             tilt_y: f(self.tilt_y, -90.0, 90.0, 0.0),
             // `rem_euclid` can round up to exactly 360 for tiny negative inputs.
             rotation: if rotation >= 360.0 { 0.0 } else { rotation },
+            wheel: f(self.wheel, 0.0, 1.0, 1.0),
             eraser: self.eraser,
             // A position that is not two finite numbers is no position at all.
             pos: self.pos.filter(|p| p[0].is_finite() && p[1].is_finite()),
@@ -132,10 +137,12 @@ mod tests {
 
     #[test]
     fn sanitized_clamps_and_replaces_non_finite() {
-        let s = Sample { pressure: 1.7, tilt_x: -120.0, tilt_y: f32::NAN, rotation: -90.0, eraser: true, pos: None }.sanitized();
-        assert_eq!(s, Sample { pressure: 1.0, tilt_x: -90.0, tilt_y: 0.0, rotation: 270.0, eraser: true, pos: None });
-        let s = Sample { pressure: f32::NAN, tilt_x: f32::INFINITY, tilt_y: f32::NEG_INFINITY, rotation: f32::INFINITY, eraser: false, pos: None }.sanitized();
+        let s = Sample { pressure: 1.7, tilt_x: -120.0, tilt_y: f32::NAN, rotation: -90.0, wheel: 1.5, eraser: true, pos: None }.sanitized();
+        assert_eq!(s, Sample { pressure: 1.0, tilt_x: -90.0, tilt_y: 0.0, rotation: 270.0, wheel: 1.0, eraser: true, pos: None });
+        let s = Sample { pressure: f32::NAN, tilt_x: f32::INFINITY, tilt_y: f32::NEG_INFINITY, rotation: f32::INFINITY, wheel: f32::NAN, eraser: false, pos: None }.sanitized();
         assert_eq!(s, Sample::default());
+        let s = Sample { wheel: f32::NAN, ..Default::default() }.sanitized();
+        assert_eq!(s.wheel, 1.0, "a non-finite wheel reads as the neutral full value");
         let s = Sample { pressure: -0.5, rotation: -1e-9, ..Default::default() }.sanitized();
         assert_eq!((s.pressure, s.rotation), (0.0, 0.0));
         assert!(Sample { rotation: 725.0, ..Default::default() }.sanitized().rotation == 5.0);
