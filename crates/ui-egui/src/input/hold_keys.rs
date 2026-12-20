@@ -1,9 +1,10 @@
 //! Held keys: Photoshop's temporary tools (#249).
 //!
 //! - Space: the Hand tool while held.
-//! - ⌘Space (Ctrl+Space off the Mac): Zoom In while held; a drag is a scrubby zoom.
-//! - ⌥Space (Alt+Space off the Mac): Zoom Out while held. ⌥ added to a held Zoom In (⌘⌥Space)
-//!   zooms out too, as ⌥ does with the Zoom tool.
+//! - ⌘Space (Ctrl+Space off the Mac) and ⌥Space (Alt+Space off the Mac): the canvas's held-key
+//!   zoom/rotate navigation while held — the same mode a held Escape turns on. Dragging up/down
+//!   zooms and dragging left/right turns the view, about the point the press landed on. ⌥ added
+//!   to ⌘Space (⌘⌥Space) is the same navigation.
 //! - The keys can be pressed in any order. Photoshop users usually hold Space first: on the Mac
 //!   that keeps ⌘Space from opening Spotlight, and many Linux desktops take ⌥Space for the window
 //!   menu when ⌥ comes first.
@@ -171,12 +172,12 @@ fn held(i: &InputState, sc: &KeyboardShortcut) -> bool {
         && (!want.mac_cmd || m.mac_cmd)
 }
 
-/// The temporary tool whose key is held now, the most specific binding first (⌘Space before
+/// The key-bound temporary tool held right now, the most specific binding first (⌘Space before
 /// Space). Never while a text field has the keyboard. While type is being edited on the canvas,
 /// plain Space still types a space (only a key with ⌘/Ctrl passes through, so the Hand key bound
 /// to Ctrl+Space keeps working); once the text has a selection the keys are left to the type
 /// session, as before.
-pub fn held_tool(app: &PhotocraftApp, ctx: &egui::Context) -> Option<Temporary> {
+fn held_bound(app: &PhotocraftApp, ctx: &egui::Context) -> Option<Temporary> {
     if ctx.text_edit_focused() {
         return None;
     }
@@ -189,9 +190,7 @@ pub fn held_tool(app: &PhotocraftApp, ctx: &egui::Context) -> Option<Temporary> 
         m.alt as u8 + m.shift as u8 + (m.command || m.mac_cmd) as u8 + (m.ctrl && !m.command) as u8
     };
     let mut best: Option<(u8, Temporary, KeyboardShortcut)> = None;
-    let mut cmd_move = false;
     let mut alt = false;
-    let mut hand = None;
     ctx.input(|i| {
         for t in Temporary::BOUND {
             if let Some(sc) = binding(app, t)
@@ -202,15 +201,35 @@ pub fn held_tool(app: &PhotocraftApp, ctx: &egui::Context) -> Option<Temporary> 
                 best = Some((count(&sc), t, sc));
             }
         }
-        cmd_move = cmd_move_held(app, i);
         alt = i.modifiers.alt;
-        hand = hand_zoom(app, i);
     });
     // ⌥ turns a held Zoom In around, as it does the Zoom tool: ⌘⌥Space zooms out (and wins the
     // tie with ⌥Space), unless ⌥ is part of the Zoom In key itself.
-    let held = best.map(|(_, t, sc)| if t == Temporary::ZoomIn && alt && !sc.modifiers.alt { Temporary::ZoomOut } else { t });
+    best.map(|(_, t, sc)| if t == Temporary::ZoomIn && alt && !sc.modifiers.alt { Temporary::ZoomOut } else { t })
+}
+
+/// Is a held zoom key (⌘Space / ⌥Space, the Space-bound temporary zoom bindings) down now? It
+/// puts the canvas in the same held-key navigation as a held Escape: dragging up/down zooms and
+/// dragging left/right turns the view, about the point the press landed on.
+pub fn zoom_navigation_held(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+    matches!(held_bound(app, ctx), Some(Temporary::ZoomIn | Temporary::ZoomOut))
+}
+
+/// The temporary tool whose key is held now, the most specific binding first (⌘Space before
+/// Space). Never while a text field has the keyboard.
+pub fn held_tool(app: &PhotocraftApp, ctx: &egui::Context) -> Option<Temporary> {
+    if ctx.text_edit_focused() || app.ui.text_edit.as_ref().is_some_and(|ed| ed.anchor != ed.caret) {
+        return None;
+    }
+    let bound = held_bound(app, ctx);
+    let mut cmd_move = false;
+    let mut hand = None;
+    ctx.input(|i| {
+        cmd_move = cmd_move_held(app, i);
+        hand = hand_zoom(app, i);
+    });
     // A bound key (⌘Space is Zoom In) wins over ⌘ alone.
-    held.or(hand).or(cmd_move.then_some(Temporary::Move))
+    bound.or(hand).or(cmd_move.then_some(Temporary::Move))
 }
 
 /// The binding id of the erase key (Brush, Pencil and Lasso Fill; `prefs::TEMPORARY_TOOLS`).

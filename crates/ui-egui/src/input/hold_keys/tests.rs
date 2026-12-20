@@ -117,6 +117,19 @@ fn click(h: &mut Harness<'static, PhotocraftApp>, x: f32, y: f32, m: Modifiers) 
     h.run_steps(1);
 }
 
+/// Drag from screen point `p` by `d` in four moves, with `m` held throughout.
+fn drag_screen(h: &mut Harness<'static, PhotocraftApp>, p: Pos2, d: egui::Vec2, m: Modifiers) {
+    h.event(Event::PointerMoved(p));
+    h.run_steps(1);
+    button(h, p, true, m);
+    for i in 1..=4 {
+        h.event(Event::PointerMoved(p + d * (i as f32 / 4.0)));
+        h.run_steps(1);
+    }
+    button(h, p + d, false, m);
+    h.run_steps(1);
+}
+
 #[test]
 fn space_repositions_a_marquee_being_drawn_then_sizing_resumes() {
     let mut h = harness(Tool::RectMarquee);
@@ -332,45 +345,62 @@ fn selected_type_text_blocks_the_temporary_hand() {
 }
 
 #[test]
-fn temporary_zoom_in_and_out_restore_the_tool() {
+fn temporary_zoom_gesture_leaves_the_tool_and_selection_alone() {
     let mut h = harness(Tool::RectMarquee);
     let z0 = h.state().ui.views[0].zoom;
     key(&mut h, Key::Space, true, Modifiers::COMMAND);
     assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomIn));
-    click(&mut h, 200.0, 150.0, Modifiers::COMMAND);
+    let p = screen(&h, 200.0, 150.0);
+    drag_screen(&mut h, p, vec2(0.0, -80.0), Modifiers::COMMAND);
     key(&mut h, Key::Space, false, Modifiers::COMMAND);
     h.event(Event::ModifiersChanged(Modifiers::NONE));
     h.run_steps(2);
     let z1 = h.state().ui.views[0].zoom;
-    assert!(z1 > z0, "{z0} -> {z1}");
+    assert!(z1 > z0 * 1.4, "dragging up zooms in: {z0} -> {z1}");
+    assert_eq!(held_tool(h.state(), &h.ctx), None);
     assert_eq!(h.state().ui.tool, Tool::RectMarquee);
-    assert!(h.state().session.active().unwrap().doc.selection.is_none(), "the click didn't reach the marquee");
+    assert!(h.state().session.active().unwrap().doc.selection.is_none(), "the drag didn't reach the marquee");
 
     key(&mut h, Key::Space, true, Modifiers::COMMAND | Modifiers::ALT);
     assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomOut));
-    click(&mut h, 200.0, 150.0, Modifiers::COMMAND | Modifiers::ALT);
+    let p = screen(&h, 200.0, 150.0);
+    drag_screen(&mut h, p, vec2(0.0, 80.0), Modifiers::COMMAND | Modifiers::ALT);
     key(&mut h, Key::Space, false, Modifiers::COMMAND | Modifiers::ALT);
     h.event(Event::ModifiersChanged(Modifiers::NONE));
     h.run_steps(2);
-    assert!(h.state().ui.views[0].zoom < z1);
+    assert!(h.state().ui.views[0].zoom < z1 * 0.75, "⌘⌥Space drags zoom back out: {z1} -> {}", h.state().ui.views[0].zoom);
     assert_eq!(h.state().ui.tool, Tool::RectMarquee);
+    assert!(h.state().session.active().unwrap().doc.selection.is_none(), "the drag didn't reach the marquee");
     assert_eq!(held_tool(h.state(), &h.ctx), None);
 }
 
 #[test]
-fn temporary_zoom_drag_is_a_scrubby_zoom() {
+fn temporary_zoom_drag_turns_sideways_and_ends_when_the_key_goes_up() {
     let mut h = harness(Tool::Brush);
-    let z0 = h.state().ui.views[0].zoom;
+    let (z0, r0) = (h.state().ui.views[0].zoom, h.state().ui.views[0].rotation);
     key(&mut h, Key::Space, true, Modifiers::COMMAND);
-    press_at(&mut h, 200.0, 150.0);
-    move_to(&mut h, 300.0, 150.0);
-    // Releasing Space mid-drag keeps zooming until the button comes up.
+    let p = screen(&h, 200.0, 150.0);
+    h.event(Event::PointerMoved(p));
+    h.run_steps(1);
+    button(&mut h, p, true, Modifiers::COMMAND);
+    for i in 1..=4 {
+        h.event(Event::PointerMoved(p + vec2(20.0 * i as f32, 0.0)));
+        h.run_steps(1);
+    }
+    let turned = h.state().ui.views[0].rotation;
+    // Releasing Space mid-drag ends the navigation: the rest of the drag does nothing.
     key(&mut h, Key::Space, false, Modifiers::COMMAND);
-    move_to(&mut h, 320.0, 150.0);
-    release(&mut h, 320.0, 150.0, Modifiers::COMMAND);
     h.event(Event::ModifiersChanged(Modifiers::NONE));
+    for i in 5..=8 {
+        h.event(Event::PointerMoved(p + vec2(20.0 * i as f32, 0.0)));
+        h.run_steps(1);
+    }
+    button(&mut h, p + vec2(160.0, 0.0), false, Modifiers::NONE);
     h.run_steps(2);
-    assert!(h.state().ui.views[0].zoom > z0 * 1.5);
+    let v = &h.state().ui.views[0];
+    assert!((v.zoom - z0).abs() < 1e-3, "a sideways drag must not zoom: {z0} -> {}", v.zoom);
+    assert!(turned > r0 + 30.0, "the sideways drag turns the view: {r0} -> {turned}");
+    assert!((v.rotation - turned).abs() < 1e-3, "the key going up ends the navigation: {turned} -> {}", v.rotation);
     assert_eq!(h.state().ui.tool, Tool::Brush);
     assert!(!h.state().session.active().unwrap().history.can_undo(), "nothing was painted");
 }
@@ -382,19 +412,20 @@ fn hold_mods(h: &mut Harness<'static, PhotocraftApp>, m: Modifiers) {
 }
 
 #[test]
-fn space_then_alt_zooms_out_as_in_photoshop() {
-    // Photoshop users hold Space first, then add ⌥ and click.
+fn space_then_alt_enters_navigation_as_in_photoshop() {
+    // Photoshop users hold Space first, then add ⌥.
     let mut h = harness(Tool::Brush);
     h.state_mut().run("tools.setColors", json!({"foreground": "#ff0000", "background": "#00ff00"})).unwrap();
     let colors = fg_bg(&h);
     let z0 = h.state().ui.views[0].zoom;
+    let p = screen(&h, 200.0, 150.0);
     key(&mut h, Key::Space, true, Modifiers::NONE);
     assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::Hand));
     hold_mods(&mut h, Modifiers::ALT);
     assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomOut));
-    click(&mut h, 200.0, 150.0, Modifiers::ALT);
+    drag_screen(&mut h, p, vec2(0.0, 80.0), Modifiers::ALT);
     let z1 = h.state().ui.views[0].zoom;
-    assert!(z1 < z0, "{z0} -> {z1}");
+    assert!(z1 < z0 * 0.75, "dragging down zooms out: {z0} -> {z1}");
     // Letting go of ⌥ with Space still down is the Hand again.
     hold_mods(&mut h, Modifiers::NONE);
     assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::Hand));
@@ -402,50 +433,55 @@ fn space_then_alt_zooms_out_as_in_photoshop() {
     h.run_steps(2);
     assert_eq!(held_tool(h.state(), &h.ctx), None);
     assert_eq!(h.state().ui.tool, Tool::Brush, "the brush is back");
-    assert_eq!(fg_bg(&h), colors, "the ⌥-click didn't reach the brush's eyedropper");
+    assert_eq!(fg_bg(&h), colors, "the ⌥-drag didn't reach the brush's eyedropper");
     assert!(!h.state().session.active().unwrap().history.can_undo(), "nothing was painted");
 }
 
 #[test]
-fn space_then_cmd_zooms_in_and_adding_alt_zooms_out() {
+fn space_then_cmd_navigates_and_adding_alt_keeps_the_marquee_out() {
     let mut h = harness(Tool::RectMarquee);
     let z0 = h.state().ui.views[0].zoom;
     key(&mut h, Key::Space, true, Modifiers::NONE);
     hold_mods(&mut h, Modifiers::COMMAND);
     assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomIn));
-    click(&mut h, 200.0, 150.0, Modifiers::COMMAND);
+    let p = screen(&h, 200.0, 150.0);
+    drag_screen(&mut h, p, vec2(0.0, -80.0), Modifiers::COMMAND);
     let z1 = h.state().ui.views[0].zoom;
-    assert!(z1 > z0, "{z0} -> {z1}");
+    assert!(z1 > z0 * 1.4, "dragging up zooms in: {z0} -> {z1}");
     hold_mods(&mut h, Modifiers::COMMAND | Modifiers::ALT);
     assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomOut));
-    click(&mut h, 200.0, 150.0, Modifiers::COMMAND | Modifiers::ALT);
-    assert!(h.state().ui.views[0].zoom < z1);
+    let p = screen(&h, 200.0, 150.0);
+    drag_screen(&mut h, p, vec2(0.0, 80.0), Modifiers::COMMAND | Modifiers::ALT);
+    assert!(h.state().ui.views[0].zoom < z1 * 0.75, "adding ⌥ keeps navigating: dragging down zooms out");
     hold_mods(&mut h, Modifiers::NONE);
     key(&mut h, Key::Space, false, Modifiers::NONE);
     h.run_steps(2);
     assert_eq!(h.state().ui.tool, Tool::RectMarquee);
-    assert!(h.state().session.active().unwrap().doc.selection.is_none(), "no click reached the marquee");
+    assert!(h.state().session.active().unwrap().doc.selection.is_none(), "no drag reached the marquee");
 }
 
 #[test]
-fn alt_turns_a_held_zoom_in_around_unless_the_key_includes_alt() {
+fn alt_turns_a_held_zoom_in_around_and_a_rebound_key_still_navigates() {
     let mut h = harness(Tool::Brush);
-    // With Zoom Out unbound, ⌘⌥Space still zooms out: ⌥ turns the held Zoom In around, as it
-    // does the Zoom tool.
+    // With Zoom Out unbound, ⌘⌥Space is still held as Zoom Out: ⌥ turns the held Zoom In
+    // around, as it does the Zoom tool.
     h.state_mut().run("edit.keyboardShortcuts", json!({"set": {"tools.temporary.zoomOut": ""}})).unwrap();
     key(&mut h, Key::Space, true, Modifiers::COMMAND | Modifiers::ALT);
     assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomOut));
     key(&mut h, Key::Space, false, Modifiers::COMMAND | Modifiers::ALT);
     hold_mods(&mut h, Modifiers::NONE);
-    // An ⌥ that is part of the Zoom In key doesn't.
+    // A rebound zoom key drives the same navigation.
     h.state_mut().run("edit.keyboardShortcuts", json!({"set": {"tools.temporary.zoomIn": "Alt+Z"}})).unwrap();
-    let z0 = h.state().ui.views[0].zoom;
+    let (z0, r0) = (h.state().ui.views[0].zoom, h.state().ui.views[0].rotation);
     key(&mut h, Key::Z, true, Modifiers::ALT);
     assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomIn));
-    click(&mut h, 200.0, 150.0, Modifiers::ALT);
+    let p = screen(&h, 200.0, 150.0);
+    drag_screen(&mut h, p, vec2(80.0, 0.0), Modifiers::ALT);
     key(&mut h, Key::Z, false, Modifiers::ALT);
     hold_mods(&mut h, Modifiers::NONE);
-    assert!(h.state().ui.views[0].zoom > z0);
+    let v = &h.state().ui.views[0];
+    assert!((v.zoom - z0).abs() < 1e-3, "a sideways drag must not zoom: {z0} -> {}", v.zoom);
+    assert!(v.rotation > r0 + 30.0, "the rebound zoom key turns the view: {r0} -> {}", v.rotation);
 }
 
 #[test]

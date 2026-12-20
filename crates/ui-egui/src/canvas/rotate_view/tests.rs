@@ -420,6 +420,145 @@ fn lift(mut h: Harness<'static, PhotocraftApp>, p: Pos2) -> Harness<'static, Pho
     h
 }
 
+/// The platform's modifiers for `Cmd` (⌘ on the Mac, Ctrl elsewhere), as egui-winit reports them.
+fn platform_mods(m: egui::Modifiers) -> egui::Modifiers {
+    let mut out = egui::Modifiers { alt: m.alt, shift: m.shift, ctrl: m.ctrl, ..Default::default() };
+    if m.command {
+        out.command = true;
+        if cfg!(target_os = "macos") {
+            out.mac_cmd = true;
+        } else {
+            out.ctrl = true;
+        }
+    }
+    out
+}
+
+fn hold_zoom_nav(h: &mut Harness<'static, PhotocraftApp>, m: egui::Modifiers) -> egui::Modifiers {
+    let m = platform_mods(m);
+    h.event(Event::ModifiersChanged(m));
+    h.event(Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: m });
+    h.step();
+    m
+}
+
+/// Hold the zoom key, then press at `p0`: the press's document point is what the gesture must
+/// keep under the pen.
+fn begin_zoom_at(h: &mut Harness<'static, PhotocraftApp>, p0: Pos2, m: egui::Modifiers) -> [f64; 2] {
+    h.event(Event::PointerMoved(p0));
+    h.step();
+    let m = hold_zoom_nav(h, m);
+    let doc = testing_xf(h).to_doc(p0);
+    h.event(Event::PointerButton { pos: p0, button: PointerButton::Primary, pressed: true, modifiers: m });
+    h.step();
+    doc
+}
+
+/// Let the pen up, then the zoom key: the gesture ends with the view where the drag left it, and
+/// nothing was painted.
+fn lift_zoom(mut h: Harness<'static, PhotocraftApp>, p: Pos2, m: egui::Modifiers) -> Harness<'static, PhotocraftApp> {
+    let m = platform_mods(m);
+    h.event(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: m });
+    h.step();
+    h.event(Event::Key { key: egui::Key::Space, physical_key: None, pressed: false, repeat: false, modifiers: m });
+    h.event(Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.run_steps(2);
+    h
+}
+
+#[test]
+fn cmd_space_drag_up_zooms_about_the_press_point() {
+    let mut h = brush_harness();
+    let p0 = h.state().last_canvas_rect.center() + vec2(80.0, 60.0);
+    let doc = begin_zoom_at(&mut h, p0, egui::Modifiers::COMMAND);
+    let mut p = p0;
+    for _ in 0..8 {
+        drag_by(&mut h, &mut p, vec2(0.0, -15.0));
+    }
+    let st = h.state();
+    let v = &st.ui.views[0];
+    assert!(v.rotation.abs() < 0.01, "a vertical drag must not turn the view: {}", v.rotation);
+    assert!(v.zoom > 1.5, "120 points up nearly doubles the zoom, got {}", v.zoom);
+    let s = testing_xf(&h).to_screen(doc[0] as f32, doc[1] as f32);
+    assert!((s - p0).length() < 0.5, "the press point moved to {s:?} from {p0:?}");
+    let h = lift_zoom(h, p, egui::Modifiers::COMMAND);
+    assert_eq!(h.state().session.documents()[0].history.past_len(), 0, "the gesture must not paint");
+    assert!(h.state().drag.is_none(), "the press left no tool drag behind");
+    assert!(h.state().ui.views[0].zoom > 1.5, "the release keeps the zoom");
+}
+
+#[test]
+fn alt_space_drag_sideways_turns_about_the_press_point() {
+    let mut h = brush_harness();
+    let p0 = h.state().last_canvas_rect.center() + vec2(80.0, 60.0);
+    let doc = begin_zoom_at(&mut h, p0, egui::Modifiers::ALT);
+    let mut p = p0;
+    for _ in 0..6 {
+        drag_by(&mut h, &mut p, vec2(20.0, 0.0));
+    }
+    let st = h.state();
+    let v = &st.ui.views[0];
+    assert!((v.zoom - 1.0).abs() < 1e-3, "a sideways drag must not zoom: {}", v.zoom);
+    assert!(v.rotation > 30.0, "120 points right turn the view clockwise, got {}", v.rotation);
+    let s = testing_xf(&h).to_screen(doc[0] as f32, doc[1] as f32);
+    assert!((s - p0).length() < 0.5, "the view turned about something else: {s:?} vs {p0:?}");
+    let h = lift_zoom(h, p, egui::Modifiers::ALT);
+    assert_eq!(h.state().session.documents()[0].history.past_len(), 0, "the gesture must not paint");
+    assert!(h.state().drag.is_none(), "the press left no tool drag behind");
+    assert!(h.state().ui.views[0].rotation > 30.0, "the release keeps the angle");
+}
+
+#[test]
+fn zoom_key_press_without_travel_does_nothing() {
+    let mut h = brush_harness();
+    let p0 = h.state().last_canvas_rect.center() + vec2(40.0, 20.0);
+    h.event(Event::PointerMoved(p0));
+    h.step();
+    let m = hold_zoom_nav(&mut h, egui::Modifiers::COMMAND);
+    h.event(Event::PointerButton { pos: p0, button: PointerButton::Primary, pressed: true, modifiers: m });
+    h.step();
+    let h = lift_zoom(h, p0, egui::Modifiers::COMMAND);
+    let v = &h.state().ui.views[0];
+    assert!((v.zoom - 1.0).abs() < 1e-3, "a press without travel must not zoom: {}", v.zoom);
+    assert!(v.rotation.abs() < 0.01, "nor turn: {}", v.rotation);
+    assert_eq!(h.state().session.documents()[0].history.past_len(), 0, "nor paint");
+}
+
+#[test]
+fn releasing_the_zoom_key_ends_the_navigation() {
+    let mut h = brush_harness();
+    let p0 = h.state().last_canvas_rect.center() + vec2(60.0, 40.0);
+    let _ = begin_zoom_at(&mut h, p0, egui::Modifiers::COMMAND);
+    let mut p = p0;
+    for _ in 0..4 {
+        drag_by(&mut h, &mut p, vec2(0.0, -15.0));
+    }
+    let zoom = h.state().ui.views[0].zoom;
+    assert!(zoom > 1.2, "the drag zooms: {zoom}");
+    // Let go of Ctrl/Cmd with the button still down: the navigation ends at once.
+    let m = platform_mods(egui::Modifiers::COMMAND);
+    h.event(Event::Key { key: egui::Key::Space, physical_key: None, pressed: false, repeat: false, modifiers: m });
+    h.event(Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.step();
+    for _ in 0..4 {
+        drag_by(&mut h, &mut p, vec2(0.0, -15.0));
+    }
+    h.event(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+    let st = h.state();
+    assert!((st.ui.views[0].zoom - zoom).abs() < 1e-4, "no more zooming after the key went up: {zoom} -> {}", st.ui.views[0].zoom);
+    assert!(st.ui.views[0].rotation.abs() < 0.01, "nor turning: {}", st.ui.views[0].rotation);
+    assert_eq!(st.session.documents()[0].history.past_len(), 0, "nothing was painted");
+    assert!(st.drag.is_none(), "no tool drag started");
+    // With the key up the canvas is the tool's again.
+    let c = h.state().last_canvas_rect.center();
+    h.event(Event::PointerMoved(c));
+    h.step();
+    h.event(Event::PointerButton { pos: c, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    assert!(h.state().drag.is_some(), "without the key the brush owns the press");
+}
+
 #[test]
 fn esc_drag_up_zooms_about_the_press_point() {
     let mut h = brush_harness();

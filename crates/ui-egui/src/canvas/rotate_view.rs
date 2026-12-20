@@ -152,7 +152,9 @@ pub(crate) fn held_key_navigation(
             }
             let anchor = ctx.input(|i| i.pointer.press_origin()).unwrap_or(p);
             mark_used(ctx, id);
-            let s = HeldKeyNav { anchor, doc: xf.to_doc(anchor), xf: *xf, last: anchor, axis: None };
+            // The travel starts where the pointer is now: a press that began before the key
+            // went down must not jump the view by the distance it had already moved.
+            let s = HeldKeyNav { anchor, doc: xf.to_doc(anchor), xf: *xf, last: p, axis: None };
             ctx.data_mut(|d| d.insert_temp(id, s));
             s
         }

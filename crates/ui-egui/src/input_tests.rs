@@ -200,44 +200,91 @@ fn clicking_outside_a_dialog_keeps_it_open_and_the_canvas_pans_and_zooms() {
     assert!(h.state().ui.dialogs.is_empty());
 }
 
-/// ⌘Space (Ctrl+Space off the Mac) and ⌥Space are the temporary Zoom under an open dialog too, as
-/// in Photoshop: a drag on the free canvas is a scrubby zoom about the press point, not a pan, and
-/// a click steps the zoom (#6460).
+/// ⌘Space (Ctrl+Space off the Mac) and ⌥Space are the held-key navigation under an open dialog
+/// too, as they are without one: dragging up/down zooms and dragging sideways turns the view
+/// about the press point, not a scrubby zoom or a click step (#6460).
 #[test]
-fn temporary_zoom_works_under_a_dialog() {
+fn held_zoom_keys_navigate_under_a_dialog() {
     let mut h = harness();
     h.state_mut().ui.extras.rulers = false;
     open_dialog(&mut h);
     let p = free_canvas(&h);
     h.hover_at(p);
     h.run_steps(1);
-    let (z0, doc0) = (zoom(&h), doc_at(&h, p));
+    let xf = |h: &Harness<'static, PhotocraftApp>| {
+        let st = h.state();
+        let v = &st.ui.views[0];
+        crate::canvas::ViewXform {
+            rect: st.last_canvas_rect,
+            zoom: v.zoom,
+            center: v.center,
+            flip: st.ui.view.flip_horizontal,
+            rotation: v.rotation,
+            aspect: 1.0,
+        }
+    };
+    let (z0, doc0) = (zoom(&h), xf(&h).to_doc(p));
+    // The platform's modifiers for `Cmd` (⌘ on the Mac, Ctrl elsewhere), as egui-winit reports them.
+    let platform = |m: Modifiers| {
+        let mut out = Modifiers { alt: m.alt, shift: m.shift, ctrl: m.ctrl, ..Default::default() };
+        if m.command {
+            out.command = true;
+            if cfg!(target_os = "macos") {
+                out.mac_cmd = true;
+            } else {
+                out.ctrl = true;
+            }
+        }
+        out
+    };
     let held = |h: &mut Harness<'static, PhotocraftApp>, pressed: bool, m: Modifiers| {
+        let m = platform(m);
         h.event(egui::Event::ModifiersChanged(m));
         h.event(egui::Event::Key { key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: m });
         h.run_steps(1);
     };
     let button = |h: &mut Harness<'static, PhotocraftApp>, pos: Pos2, pressed: bool, m: Modifiers| {
-        h.event_modifiers(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m }, m);
+        let m = platform(m);
+        // `h.event`, not `h.event_modifiers`: the latter releases every modifier after the
+        // button event, while the held key's modifiers stay down across the whole drag.
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m });
         h.run_steps(1);
     };
+    // ⌘Space-drag up zooms in, about the press point.
     held(&mut h, true, Modifiers::COMMAND);
     button(&mut h, p, true, Modifiers::COMMAND);
     for i in 1..=6 {
-        h.hover_at(p + vec2(10.0 * i as f32, 0.0));
+        h.hover_at(p + vec2(0.0, -10.0 * i as f32));
         h.run_steps(1);
     }
-    button(&mut h, p + vec2(60.0, 0.0), false, Modifiers::COMMAND);
+    button(&mut h, p + vec2(0.0, -60.0), false, Modifiers::COMMAND);
     held(&mut h, false, Modifiers::COMMAND);
     h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
     h.run_steps(2);
     let z1 = zoom(&h);
-    let size = h.state().ui.views[0].doc_size;
-    assert!((z1 - crate::zoom_tool::scrub_zoom(z0, 60.0, size)).abs() < 1e-4, "⌘Space-drag zooms in: {z0} -> {z1}");
-    let doc1 = doc_at(&h, p);
+    assert!(z1 > z0 * 1.4, "⌘Space-drag up zooms in: {z0} -> {z1}");
+    let doc1 = xf(&h).to_doc(p);
     assert!((doc1[0] - doc0[0]).abs() < 0.5 && (doc1[1] - doc0[1]).abs() < 0.5, "the pressed point stays put: {doc0:?} -> {doc1:?}");
+    assert!(h.state().ui.views[0].rotation.abs() < 0.01, "a vertical drag does not turn the view");
 
-    // ⌥Space-click steps out.
+    // ⌥Space-drag sideways turns the view, keeping the zoom.
+    held(&mut h, true, Modifiers::ALT);
+    button(&mut h, p, true, Modifiers::ALT);
+    for i in 1..=6 {
+        h.hover_at(p + vec2(10.0 * i as f32, 0.0));
+        h.run_steps(1);
+    }
+    button(&mut h, p + vec2(60.0, 0.0), false, Modifiers::ALT);
+    held(&mut h, false, Modifiers::ALT);
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+    let r1 = h.state().ui.views[0].rotation;
+    assert!(r1 > 20.0, "⌥Space-drag sideways turns the view: {r1}");
+    assert!((zoom(&h) - z1).abs() < 1e-4, "a sideways drag keeps the zoom: {z1} -> {}", zoom(&h));
+    let doc2 = xf(&h).to_doc(p);
+    assert!((doc2[0] - doc0[0]).abs() < 0.5 && (doc2[1] - doc0[1]).abs() < 0.5, "the pressed point stays put: {doc0:?} -> {doc2:?}");
+
+    // A press without travel does not step the zoom like the old temporary Zoom click did.
     h.hover_at(p);
     h.run_steps(1);
     held(&mut h, true, Modifiers::ALT);
@@ -246,7 +293,7 @@ fn temporary_zoom_works_under_a_dialog() {
     held(&mut h, false, Modifiers::ALT);
     h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
     h.run_steps(2);
-    assert_eq!(zoom(&h), crate::zoom_levels::step(z1, -1, size));
+    assert!((zoom(&h) - z1).abs() < 1e-4, "an ⌥Space click does not zoom: {z1} -> {}", zoom(&h));
     assert_eq!(h.state().ui.dialogs.len(), 1);
 }
 

@@ -638,20 +638,22 @@ struct CanvasNavigationInput<'a> {
 }
 
 fn update_canvas_navigation(app: &mut PhotocraftApp, view: &mut View, input: CanvasNavigationInput<'_>) {
-    // Holding Escape puts the canvas in navigation, and that is a mode rather than a press:
-    // while it holds, every press the pen makes on the canvas — however often it leaves the
-    // tablet and comes back, and whichever tool is picked — only zooms (up/down) or turns
-    // (left/right), about the point that press landed on. No tool sees any of it.
+    // Holding Escape or a zoom key (⌘Space / ⌥Space) puts the canvas in navigation, and that is
+    // a mode rather than a press: while it holds, every press the pen makes on the canvas —
+    // however often it leaves the tablet and comes back, and whichever tool is picked — only
+    // zooms (up/down) or turns (left/right), about the point that press landed on. No tool sees
+    // any of it.
     // It runs on every frame, hovered or not: between two presses the pen is often off the
     // tablet, and a mode that only refreshed while hovering would keep a stale gesture alive.
     // Editing text or an open transform dialog still owns the key.
     {
         let nav_id = input.response.id.with("escape-navigation");
         let escape_down = input.ctx.input(|i| i.key_down(egui::Key::Escape));
+        let zoom_down = crate::hold_keys::zoom_navigation_held(app, input.ctx);
         let primary_down = input.ctx.input(|i| i.pointer.primary_down());
         let modal_ok = !input.ctx.text_edit_focused() && app.ui.transform.is_none();
         let was = crate::rotate_view::nav_state(input.ctx, nav_id);
-        let nav_on = modal_ok && escape_down;
+        let nav_on = modal_ok && (escape_down || zoom_down);
         crate::rotate_view::set_nav_on(input.ctx, nav_id, nav_on);
         let press_here = input.ctx.input(|i| i.pointer.press_origin()).is_some_and(|p| input.xf.rect.contains(p));
         if nav_on && primary_down {
@@ -820,25 +822,31 @@ fn handle_dialog_canvas_input(app: &mut PhotocraftApp, input: DialogCanvasInput<
         && !shadow_drag
         && !gradient_drag
         && curve_point_press.is_none();
-    // ⌘Space / ⌥Space zoom under the dialog as they do without one, before Space pans (#6460).
+    // ⌘Space / ⌥Space navigate under the dialog as they do without one, before Space pans (#6460):
+    // the held zoom keys turn or zoom the view about the press point (update_canvas_navigation),
+    // so the temporary Zoom tool does not also scrub or step.
     // With the Hand tool, ⌘ alone is Zoom In (#6434); under Curves that press is the dialog's
     // point (#7325), not a zoom.
     let curve_point_with_hand = curve_point_press.is_some() && app.ui.tool == Tool::Hand;
     let held_zoom =
         !input.middle && !curve_point_with_hand && matches!(input.temporary, Some(crate::hold_keys::Temporary::ZoomIn | crate::hold_keys::Temporary::ZoomOut));
     if held_zoom {
-        let alt = input.ctx.input(|i| i.modifiers.alt);
-        if input.free_hover {
-            input.ctx.set_cursor_icon(crate::tool_cursor::zoom(input.ctx, zoom_out(alt)));
-        }
-        let b = crate::dialogs::free_buttons(input.ctx, input.rect);
-        let pointer = input.ctx.input(|i| i.pointer.latest_pos());
-        crate::zoom_tool::drag(app, input.ctx, input.view, input.xf, &b, pointer);
-        if b.clicked
-            && let Some(p) = pointer
-        {
-            let nz = crate::zoom_levels::step(input.view.zoom, if zoom_out(alt) { -1 } else { 1 }, input.view.doc_size);
-            zoom_about(input.view, input.xf, p, nz, app.session.prefs().tools.zoom_clicked_point_to_center, input.ppp);
+        // The held zoom keys are the canvas's held-key navigation (update_canvas_navigation):
+        // it owns the drag, so the temporary Zoom tool does not also scrub or step.
+        if !crate::hold_keys::zoom_navigation_held(app, input.ctx) {
+            let alt = input.ctx.input(|i| i.modifiers.alt);
+            if input.free_hover {
+                input.ctx.set_cursor_icon(crate::tool_cursor::zoom(input.ctx, zoom_out(alt)));
+            }
+            let b = crate::dialogs::free_buttons(input.ctx, input.rect);
+            let pointer = input.ctx.input(|i| i.pointer.latest_pos());
+            crate::zoom_tool::drag(app, input.ctx, input.view, input.xf, &b, pointer);
+            if b.clicked
+                && let Some(p) = pointer
+            {
+                let nz = crate::zoom_levels::step(input.view.zoom, if zoom_out(alt) { -1 } else { 1 }, input.view.doc_size);
+                zoom_about(input.view, input.xf, p, nz, app.session.prefs().tools.zoom_clicked_point_to_center, input.ppp);
+            }
         }
     } else if let Some(d) = crate::dialogs::pan_delta(input.ctx, input.rect, dialog_hand) {
         let d = input.xf.unmap_vec(d) / (input.view.zoom / input.ppp);
@@ -1144,7 +1152,8 @@ fn handle_canvas_tool_navigation(
         let out = zoom_out(ui.input(|i| i.modifiers.alt));
         let on_canvas = !input.menu_dismiss_press && !input.under_dialog && !over_compass && response.is_pointer_button_down_on();
         let hold = crate::zoom_hold::hold_id(idx, primary, ctx.viewport_id());
-        if crate::zoom_hold::update(ctx, view, xf, app.session.prefs().general.animated_zoom, out, ppp, on_canvas, hold) {
+        let animated = app.session.prefs().general.animated_zoom && !crate::rotate_view::navigating(ctx, response.id.with("escape-navigation"));
+        if crate::zoom_hold::update(ctx, view, xf, animated, out, ppp, on_canvas, hold) {
             (buttons.started, buttons.dragged, buttons.stopped, buttons.clicked) = (false, false, false, false);
         }
     }
@@ -2304,7 +2313,8 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     // A Properties Levels/Curves eyedropper left behind by a tool or layer switch is dropped.
     crate::layer_picker::prune(app);
     // Held keys (hold_keys.rs): Space repositions a crop frame, marquee, lasso or shape being
-    // drawn; otherwise Space is the Hand and ⌘Space / ⌥Space the Zoom tool while held.
+    // drawn; otherwise Space is the Hand and ⌘Space / ⌥Space the held-key zoom/rotate
+    // navigation while held.
     let reposition = crate::hold_keys::reposition_held(app, &ctx);
     crate::crop_ui::set_space(app, reposition);
     // ⌘ (Ctrl) held: a temporary Straighten with the Crop tool.
