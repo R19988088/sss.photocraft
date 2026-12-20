@@ -7,6 +7,48 @@ fn close(a: f32, b: f32) -> bool {
 }
 
 #[test]
+fn sssp_modes_sit_beside_their_photoshop_neighbours_and_stay_out_of_psd() {
+    // Listed in the panel next to the mode each was modelled on, and in `layer_modes()`.
+    let panel = BlendMode::panel_modes().collect::<Vec<_>>();
+    let after = |m: BlendMode, prev: BlendMode| panel.iter().position(|p| *p == m).unwrap() == panel.iter().position(|p| *p == prev).unwrap() + 1;
+    assert!(after(BlendMode::WatercolorBurn, BlendMode::ColorBurn));
+    assert!(after(BlendMode::Spectral, BlendMode::Screen));
+    assert!(after(BlendMode::InvertColor, BlendMode::Divide));
+    assert_eq!(panel.len(), BlendMode::layer_modes().count());
+    for m in BlendMode::SSSP_MODES {
+        assert!(!m.has_psd_equivalent(), "{m:?}");
+        assert_eq!(m.psd_key(), *b"norm");
+        assert!(!m.is_separable());
+        assert!(BlendMode::layer_modes().any(|l| l == m));
+    }
+    // Invert Color ignores the source: it is the backdrop inverted.
+    for b in [0.0f32, 0.25, 0.5, 1.0] {
+        for s in [0.0f32, 0.5, 1.0] {
+            assert_eq!(super::blend_rgb(BlendMode::InvertColor, [b, b * 0.5, b], [s; 3]), [1.0 - b, 1.0 - b * 0.5, 1.0 - b]);
+        }
+    }
+    // Spectral is a screen of the backdrop with C3's rainbow core: never darker than the
+    // backdrop, and a white backdrop stays white.
+    for d in [0.0f32, 0.2, 0.6] {
+        for s in [0.0f32, 0.3, 0.7, 1.0] {
+            let v = super::blend_rgb(BlendMode::Spectral, [d; 3], [s; 3]);
+            assert!(v.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c) && *c >= d - E), "{d} {s} {v:?}");
+            assert_eq!(super::blend_rgb(BlendMode::Spectral, [1.0; 3], [s; 3])[0], 1.0);
+        }
+    }
+    // Watercolor Burn darkens (never above the backdrop) and leaves a white backdrop alone.
+    for s in [0.0f32, 0.4, 1.0] {
+        assert!(close(super::blend_rgb(BlendMode::WatercolorBurn, [1.0; 3], [s; 3])[0], 1.0), "{s}");
+    }
+    for b in [0.2f32, 0.6, 1.0] {
+        for s in [0.0f32, 0.5, 1.0] {
+            let v = super::blend_rgb(BlendMode::WatercolorBurn, [b; 3], [s; 3]);
+            assert!(v.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c) && *c <= b + E), "{b} {s} {v:?}");
+        }
+    }
+}
+
+#[test]
 fn psd_keys_roundtrip_and_unique() {
     let mut seen = std::collections::HashSet::new();
     for m in std::iter::once(BlendMode::PassThrough).chain(BlendMode::LAYER_MODES) {
@@ -42,7 +84,8 @@ fn paint_net_modes_keep_their_math_and_distinct_psd_status() {
             }
         }
     }
-    assert_eq!(BlendMode::layer_modes().count(), 34);
+    // 28 Photoshop modes + 6 Paint.NET's + the 3 SSSP additions (test below).
+    assert_eq!(BlendMode::layer_modes().count(), 37);
 }
 
 #[test]

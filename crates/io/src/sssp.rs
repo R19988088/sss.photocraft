@@ -1,10 +1,14 @@
 //! SSSP import: C3's own project format (see `docs/custom/SSSP.md`) into a document.
 //!
-//! C3 keeps a document as a SQLite container (`crates/sssp` reads it): metadata JSON with one
-//! entry per layer, and pixels as RGBA16Float tiles. This module turns that into a
-//! [`Document`]:
+//! C3 keeps a document either as a SQLite container (`crates/sssp` reads it) or — older builds,
+//! and the JSON files shared between devices — as one JSON document (`formatName: "sssp"`,
+//! `formatVersion: 1`) with each raster layer as a base64 PNG in `imageDataBase64`. Both turn
+//! into a [`Document`]:
 //!
-//! * raster layers come back as `RGBA32F` surfaces assembled from their tiles;
+//! * raster layers come back as `RGBA32F` surfaces assembled from their tiles, or decoded from
+//!   the layer's PNG in a JSON project;
+//! * the JSON project's `canvasTexture` block (C3's canvas material light effect) is ignored:
+//!   nothing here paints it, and the artwork reads the same without it;
 //! * an adjustment layer renders the kinds C3 has switched on (`enabledKinds`, in
 //!   `processingOrder`): 网点 (`halftone`), 色相/饱和度, 渐变映射, CMYK 分色, 线条强化 and
 //!   曲线 (`curves`) map onto the matching adjustment, and a layer whose effects are all off
@@ -13,7 +17,13 @@
 //!   does not lose the stack C3 built (PSD cannot hold those kinds at all);
 //! * groups are imported as a warning-free flat list for now (C3's group nesting is recorded
 //!   separately in its metadata and is not needed to view the artwork).
+//!
+//! A save also embeds a 1024 px PNG preview — the page C3's picker and Home's calendar draw —
+//! and [`preview_png`] reads that page back without decoding a single layer.
 
+use std::path::Path;
+
+use photocraft_codecs::{ChannelLayout, SampleType as CSample};
 use photocraft_color::{BlendMode, ColorMode, PixelFormat, SampleType};
 use photocraft_doc::{Adjustment, Document, Layer, LayerContent};
 use photocraft_geom::{Rect, Size};
@@ -60,10 +70,12 @@ fn blend_mode(name: Option<&str>) -> BlendMode {
         "darken" => BlendMode::Darken,
         "multiply" => BlendMode::Multiply,
         "colorburn" => BlendMode::ColorBurn,
+        "watercolorburn" => BlendMode::WatercolorBurn,
         "linearburn" => BlendMode::LinearBurn,
         "darkercolor" => BlendMode::DarkerColor,
         "lighten" => BlendMode::Lighten,
         "screen" => BlendMode::Screen,
+        "spectral" => BlendMode::Spectral,
         "colordodge" => BlendMode::ColorDodge,
         "lineardodge" | "add" => BlendMode::LinearDodge,
         "lightercolor" => BlendMode::LighterColor,
@@ -78,6 +90,7 @@ fn blend_mode(name: Option<&str>) -> BlendMode {
         "exclusion" => BlendMode::Exclusion,
         "subtract" => BlendMode::Subtract,
         "divide" => BlendMode::Divide,
+        "invert" | "invertcolor" => BlendMode::InvertColor,
         "hue" => BlendMode::Hue,
         "saturation" => BlendMode::Saturation,
         "color" => BlendMode::Color,
@@ -395,9 +408,153 @@ fn adjustment_layer(layer: &Value, warnings: &mut Vec<String>) -> LayerContent {
     })
 }
 
-/// Import an `.sssp` project.
+/// The bytes after an optional UTF-8 BOM and leading whitespace, when the file is a JSON project
+/// rather than a SQLite container.
+fn json_body(bytes: &[u8]) -> Option<&[u8]> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let start = bytes.iter().position(|byte| !byte.is_ascii_whitespace())?;
+    bytes[start..].starts_with(b"{").then_some(&bytes[start..])
+}
+
+fn file_is_json(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 64];
+    match std::fs::File::open(path).and_then(|mut file| file.read(&mut head)) {
+        Ok(read) => json_body(&head[..read]).is_some(),
+        Err(_) => false,
+    }
+}
+
+/// Import an `.sssp` project from its bytes: a SQLite container or the JSON flavour.
 pub fn import(name: &str, bytes: &[u8]) -> Result<ImportResult> {
+    if let Some(json) = json_body(bytes) {
+        return import_json(name, json);
+    }
     let project = photocraft_sssp::read_bytes(bytes).map_err(|e| invalid(format!("{e}")))?;
+    import_project(name, project)
+}
+
+/// Import an `.sssp` project in place. Unlike [`import`] this never copies the file through the
+/// temporary container `read_bytes` needs, which is what Home's thumbnail of a large save uses.
+pub fn import_path(name: &str, path: &Path) -> Result<ImportResult> {
+    if file_is_json(path) {
+        let bytes = std::fs::read(path).map_err(|e| invalid(format!("{e}")))?;
+        let json = json_body(&bytes).ok_or_else(|| invalid("not an SSSP project"))?;
+        return import_json(name, json);
+    }
+    let project = photocraft_sssp::read(path).map_err(|e| invalid(format!("{e}")))?;
+    import_project(name, project)
+}
+
+/// The properties every imported layer shares (visibility, blending, opacity, locks) and the C3
+/// adjustment stack recorded on adjustment layers.
+fn finish_layer(mut layer: Layer, layer_json: &Value) -> Layer {
+    layer.visible = boolean(layer_json, "visible", true);
+    layer.blend = blend_mode(text(layer_json, "blendMode"));
+    layer.opacity = number(layer_json, "opacity").unwrap_or(1.0) as f32;
+    if boolean(layer_json, "locked", false) {
+        layer.locks = photocraft_doc::Locks { all: true, ..Default::default() };
+    }
+    if matches!(layer.content, LayerContent::Adjustment(_)) {
+        record_stack(&mut layer, layer_json);
+    }
+    layer
+}
+
+/// Import the JSON flavour of an `.sssp` project (`formatName: "sssp"`, `formatVersion: 1`).
+///
+/// Raster layers carry a base64 PNG in `imageDataBase64`; adjustment layers carry the same
+/// `adjustment` stack as the SQLite container. `canvasTexture` — C3's canvas material light
+/// effect (preset, texture, light angle / distance, opacity, blend mode) — is ignored on
+/// purpose: it has no equivalent here, and the project's artwork reads the same without it.
+fn import_json(name: &str, bytes: &[u8]) -> Result<ImportResult> {
+    let root: Value = serde_json::from_slice(bytes).map_err(|e| invalid(format!("project JSON: {e}")))?;
+    if text(&root, "formatName") != Some("sssp") {
+        return Err(invalid("not an SSSP container"));
+    }
+    let version = number(&root, "formatVersion").unwrap_or(0.0);
+    if version != 1.0 {
+        return Err(invalid(format!("unsupported SSSP project version {version}")));
+    }
+    let side = |key: &str| -> Result<u32> {
+        let value = number(&root, key).ok_or_else(|| invalid(format!("{key} is missing")))?;
+        if !(1.0..=1_000_000.0).contains(&value) || value.fract() != 0.0 {
+            return Err(invalid(format!("{key} {value} must be a whole number of pixels")));
+        }
+        Ok(value as u32)
+    };
+    let width = side("canvasWidth")?;
+    let height = side("canvasHeight")?;
+    let mut warnings = Vec::new();
+    let mut document = Document::new(name, Size::new(width, height), ColorMode::Rgb, SampleType::F32);
+    document.resolution_dpi = number(&root, "canvasDPI").filter(|v| v.is_finite() && *v > 0.0).unwrap_or(72.0) as f32;
+    let stored: Vec<&Value> = root.get("layers").and_then(Value::as_array).map(|layers| layers.iter().collect()).unwrap_or_default();
+    // `layerOrder` names the layers top to bottom; any layer it does not name follows in its
+    // stored order. A document stores layers bottom to top.
+    let mut layers: Vec<&Value> = Vec::with_capacity(stored.len());
+    if let Some(order) = root.get("layerOrder").and_then(Value::as_array) {
+        for id in order.iter().filter_map(Value::as_str) {
+            if let Some(layer) = stored.iter().copied().find(|layer| text(layer, "id") == Some(id) && !layers.iter().any(|kept| std::ptr::eq(*kept, *layer))) {
+                layers.push(layer);
+            }
+        }
+    }
+    for layer in stored {
+        if !layers.iter().any(|kept| std::ptr::eq(*kept, layer)) {
+            layers.push(layer);
+        }
+    }
+    for layer in layers.into_iter().rev() {
+        let layer_name = text(layer, "name").unwrap_or("Layer").to_string();
+        let content = match text(layer, "type").unwrap_or("raster") {
+            "adjustment" => adjustment_layer(layer, &mut warnings),
+            _ => LayerContent::Raster(json_raster_surface(layer, width, height)?),
+        };
+        document.layers.push(finish_layer(Layer::new(layer_name, content), layer));
+    }
+    Ok(ImportResult { document, warnings, source_read_only: true, preview_only: false })
+}
+
+/// A JSON raster layer's pixels as an `RGBA32F` surface at the canvas size.
+///
+/// `imageDataBase64` holds a PNG of the layer (8-bit RGBA). An empty or missing string is an
+/// empty layer, as C3 draws it. A PNG smaller or larger than the canvas is placed at the origin
+/// and clipped.
+fn json_raster_surface(layer: &Value, width: u32, height: u32) -> Result<Surface> {
+    let name = text(layer, "name").unwrap_or("Layer");
+    let Some(encoded) = text(layer, "imageDataBase64").filter(|text| !text.trim().is_empty()) else {
+        return Ok(Surface::new(PixelFormat::RGBA32F));
+    };
+    let cleaned: String = encoded.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let png = photocraft_sssp::base64_decode(&cleaned).map_err(|e| invalid(format!("{name}: imageDataBase64: {e}")))?;
+    let image = photocraft_codecs::decode(&png).map_err(|e| invalid(format!("{name}: {e}")))?;
+    let (image_width, image_height) = image.dimensions();
+    if image_width == 0 || image_height == 0 {
+        return Ok(Surface::new(PixelFormat::RGBA32F));
+    }
+    if image_width == width && image_height == height {
+        return crate::flat::image_surface(&image, ChannelLayout::Rgba, CSample::F32);
+    }
+    let converted = image.convert(ChannelLayout::Rgba, CSample::F32);
+    let data = converted.data();
+    let stride = image_width as usize * 16;
+    let mut surface = Surface::new(PixelFormat::RGBA32F);
+    let columns = image_width.min(width);
+    let rows = image_height.min(height);
+    for y in 0..rows {
+        let start = y as usize * stride;
+        let row: Vec<f32> = data[start..start + columns as usize * 16]
+            .chunks_exact(4)
+            .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        surface
+            .try_write_region(Rect { x0: 0, y0: y as i32, x1: columns as i32, y1: y as i32 + 1 }, &row)
+            .map_err(|e| invalid(format!("{name}: {e}")))?;
+    }
+    Ok(surface)
+}
+
+fn import_project(name: &str, project: photocraft_sssp::Project) -> Result<ImportResult> {
     let width = project.canvas_width();
     let height = project.canvas_height();
     if width == 0 || height == 0 {
@@ -439,19 +596,87 @@ pub fn import(name: &str, bytes: &[u8]) -> Result<ImportResult> {
                 LayerContent::Raster(surface)
             }
         };
-        let mut out = Layer::new(name, content);
-        out.visible = boolean(layer, "visible", true);
-        out.blend = blend_mode(text(layer, "blendMode"));
-        out.opacity = number(layer, "opacity").unwrap_or(1.0) as f32;
-        if boolean(layer, "locked", false) {
-            out.locks = photocraft_doc::Locks { all: true, ..Default::default() };
-        }
-        if matches!(out.content, LayerContent::Adjustment(_)) {
-            record_stack(&mut out, layer);
-        }
-        document.layers.push(out);
+        document.layers.push(finish_layer(Layer::new(name, content), layer));
     }
     Ok(ImportResult { document, warnings, source_read_only: true, preview_only: false })
+}
+
+/// The PNG preview an `.sssp` container carries, read straight from its `previews` table: no
+/// metadata, no tiles. C3's own picker draws this page, and a project is routinely hundreds of
+/// megabytes, so nothing here touches the layers.
+pub fn preview_png(path: &Path) -> Option<Vec<u8>> {
+    photocraft_sssp::preview(path).ok().flatten().map(|preview| preview.bytes)
+}
+
+/// A preview-sized PNG for whatever an `.sssp` file actually is, for Home's calendar:
+///
+/// * C3's SQLite container answers with its own `previews` page when it has one. A save without
+///   one (this build's exports before previews were written, or a head C3 stored without them) is
+///   composed from its layers when the surfaces that needs stay inside [`COMPOSE_BUDGET_BYTES`];
+/// * an OpenRaster archive answers with its stored `Thumbnails/thumbnail.png` or a downscaled
+///   composite — the iOS build writes ORA under the same `.sssp` suffix;
+/// * the JSON flavour is composed from its layers (its base64 PNGs) when they stay inside
+///   [`COMPOSE_BUDGET_BYTES`].
+///
+/// `None` means "no thumbnail": a foreign file, a project too large to compose, or an archive
+/// that holds neither a preview nor a readable layer.
+pub fn thumbnail_png(path: &Path, max_dim: u32) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    if max_dim == 0 {
+        return None;
+    }
+    let mut magic = [0u8; 1024];
+    let read = std::fs::File::open(path).ok()?.read(&mut magic).ok()?;
+    if magic[..read].starts_with(b"PK\x03\x04") {
+        return crate::ora::thumbnail_file(path, max_dim);
+    }
+    if json_body(&magic[..read]).is_some() {
+        return json_thumbnail_png(path, max_dim);
+    }
+    if let Some(png) = preview_png(path) {
+        return Some(png);
+    }
+    container_thumbnail_png(path, max_dim)
+}
+
+/// Compose a JSON project's thumbnail when its layers stay inside the Home budget.
+fn json_thumbnail_png(path: &Path, max_dim: u32) -> Option<Vec<u8>> {
+    if std::fs::metadata(path).ok()?.len() > 512 << 20 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let root: Value = serde_json::from_slice(&bytes).ok()?;
+    if text(&root, "formatName") != Some("sssp") {
+        return None;
+    }
+    let width = number(&root, "canvasWidth")?;
+    let height = number(&root, "canvasHeight")?;
+    let layers = root.get("layers").and_then(Value::as_array)?;
+    let raster_layers = layers.iter().filter(|layer| text(layer, "type").unwrap_or("raster") != "adjustment").count().max(1) as f64;
+    if width < 1.0 || height < 1.0 || width * height * 24.0 * raster_layers > COMPOSE_BUDGET_BYTES as f64 {
+        return None;
+    }
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("project.sssp");
+    let imported = import_json(name, &bytes).ok()?;
+    composite_png(&imported.document, max_dim)
+}
+
+/// `RGBA32F` surfaces for every raster layer, plus the assembly buffers, for one 8-bit pixel:
+/// the number Home's thumbnail budget counts against, with room for the `f32` peak.
+const COMPOSE_BUDGET_BYTES: u64 = 900 * 1024 * 1024;
+
+/// Compose a container that has no stored preview, when the layers fit the budget.
+fn container_thumbnail_png(path: &Path, max_dim: u32) -> Option<Vec<u8>> {
+    let summary = photocraft_sssp::summary(path).ok()?;
+    let pixels = u64::from(summary.width) * u64::from(summary.height);
+    let cost = pixels.saturating_mul(24).saturating_mul(summary.raster_layers.max(1) as u64);
+    if pixels == 0 || cost > COMPOSE_BUDGET_BYTES {
+        return None;
+    }
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("project.sssp");
+    let imported = import_path(name, path).ok()?;
+    composite_png(&imported.document, max_dim)
 }
 
 /// C3's camelCase name for a blend mode (the inverse of [`blend_mode`]).
@@ -463,10 +688,12 @@ fn blend_text(mode: BlendMode) -> &'static str {
         BlendMode::Darken => "darken",
         BlendMode::Multiply => "multiply",
         BlendMode::ColorBurn => "colorBurn",
+        BlendMode::WatercolorBurn => "watercolorBurn",
         BlendMode::LinearBurn => "linearBurn",
         BlendMode::DarkerColor => "darkerColor",
         BlendMode::Lighten => "lighten",
         BlendMode::Screen => "screen",
+        BlendMode::Spectral => "spectral",
         BlendMode::ColorDodge => "colorDodge",
         BlendMode::LinearDodge => "linearDodge",
         BlendMode::LighterColor => "lighterColor",
@@ -481,6 +708,7 @@ fn blend_text(mode: BlendMode) -> &'static str {
         BlendMode::Exclusion => "exclusion",
         BlendMode::Subtract => "subtract",
         BlendMode::Divide => "divide",
+        BlendMode::InvertColor => "invert",
         BlendMode::Hue => "hue",
         BlendMode::Saturation => "saturation",
         BlendMode::Color => "color",
@@ -660,6 +888,22 @@ fn refresh_curves(
     }
 }
 
+/// Longest side of the PNG preview an `.sssp` save embeds. C3's picker draws it, and Home's
+/// calendar and long-press preview read it without assembling a single layer, so one page serves
+/// every size those views ask for.
+const PREVIEW_SIDE: u32 = 1024;
+
+/// The composite an `.sssp` save stores in the container's `previews` table, or the page Home's
+/// calendar shows for a project without one.
+fn composite_png(doc: &Document, max_dim: u32) -> Option<Vec<u8>> {
+    let rgba = photocraft_compose::thumbnail(doc, max_dim);
+    if rgba.width == 0 || rgba.height == 0 || rgba.pixels.len() != rgba.width as usize * rgba.height as usize * 4 {
+        return None;
+    }
+    let image = photocraft_codecs::Image::from_u8(rgba.width, rgba.height, photocraft_codecs::ChannelLayout::Rgba, rgba.pixels).ok()?;
+    photocraft_codecs::encode(&image, photocraft_codecs::Format::Png, &photocraft_codecs::EncodeOptions::default()).ok()
+}
+
 /// Save a document as an SSSP project C3 can open again.
 pub fn export(doc: &Document, ctl: &photocraft_raster::Interrupt) -> Result<ExportResult> {
     let width = doc.size.width;
@@ -815,6 +1059,9 @@ pub fn export(doc: &Document, ctl: &photocraft_raster::Interrupt) -> Result<Expo
     project.metadata["layerOrder"] = Value::Array(ids);
     project.metadata["canvasDPI"] = Value::from(doc.resolution_dpi);
     project.tiles = tiles;
+    // C3 keeps a preview per save, and Home's calendar draws it instead of decoding the layers.
+    // A project saved without one falls back to a generic icon until it is saved again.
+    project.preview = composite_png(doc, PREVIEW_SIDE).map(|bytes| photocraft_sssp::Preview { generation: project.generation, bytes });
     let bytes = photocraft_sssp::write_bytes(&project).map_err(|e| invalid(format!("{e}")))?;
     ctl.progress(1.0);
     Ok(ExportResult { bytes, warnings })
@@ -1229,5 +1476,129 @@ mod tests {
             }
         }
         println!("warnings: {:?}", saved.warnings);
+    }
+
+    /// Home's calendar (and C3's picker) draw the container's preview instead of assembling the
+    /// layers, so every save has to leave one behind — a project saved without it showed a
+    /// generic icon.
+    #[test]
+    fn a_save_carries_the_preview_the_calendar_draws() {
+        let mut doc = Document::new("art", Size::new(48, 32), ColorMode::Rgb, SampleType::F32);
+        let mut surface = Surface::new(PixelFormat::RGBA32F);
+        let samples: Vec<f32> = (0..48 * 32).flat_map(|_| [1.0, 0.0, 0.0, 1.0]).collect();
+        surface
+            .try_write_region(Rect { x0: 0, y0: 0, x1: 48, y1: 32 }, &samples)
+            .expect("write pixels");
+        doc.layers.push(Layer::new("paint", LayerContent::Raster(surface)));
+
+        let ctl = photocraft_raster::Interrupt::NONE;
+        let saved = export(&doc, &ctl).expect("export");
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("re-read");
+        let preview = project.preview.expect("a saved project carries a preview");
+        assert_eq!(preview.generation, project.generation, "the preview belongs to the written head");
+        assert!(preview.bytes.starts_with(b"\x89PNG"), "the preview is a PNG");
+        let image = photocraft_codecs::decode(&preview.bytes).expect("decode preview");
+        assert_eq!(image.dimensions(), (48, 32), "a small canvas keeps the preview at its own size");
+    }
+
+    /// A 4×3 RGBA PNG of one colour, base64-ready, as a JSON project's raster layer stores it.
+    fn png_base64(width: u32, height: u32, pixel: [u8; 4]) -> String {
+        let rgba: Vec<u8> = (0..width * height).flat_map(|_| pixel).collect();
+        let image = photocraft_codecs::Image::from_u8(width, height, ChannelLayout::Rgba, rgba).expect("image");
+        let png = photocraft_codecs::encode(&image, photocraft_codecs::Format::Png, &photocraft_codecs::EncodeOptions::default()).expect("png");
+        photocraft_sssp::base64_encode(&png)
+    }
+
+    /// The JSON flavour C3's older builds wrote: `formatName: "sssp"`, raster layers as base64
+    /// PNGs, and a `canvasTexture` block that must be ignored rather than warn or fail.
+    #[test]
+    fn a_json_project_reads_its_png_layers_and_ignores_canvas_texture() {
+        let json = serde_json::json!({
+            "formatName": "sssp",
+            "formatVersion": 1,
+            "canvasWidth": 4,
+            "canvasHeight": 3,
+            "activeLayerID": "layer-1",
+            "canvasTexture": {
+                "blendMode": "colorBurn", "lightAngleDegrees": -56.70972, "lightDistance": 0.8500297,
+                "opacity": 0.8328043, "presetID": "canvas_preset_1772192595263_66b734",
+                "textureID": "canvas_1771134688843_473663"
+            },
+            "layerOrder": ["layer-1"],
+            "layers": [{
+                "id": "layer-1", "name": "背景", "type": "raster", "visible": true, "opacity": 1,
+                "blendMode": "normal", "locked": false, "colorHex": "#331E02FF",
+                "imageDataBase64": png_base64(4, 3, [200, 100, 50, 255]),
+                "style": { "stroke": { "blendMode": "normal", "color": "#788000", "enabled": false, "opacity": 1, "position": "outside", "size": 25 } }
+            }],
+            "savedAt": "2026-06-11T09:13:54Z"
+        });
+        let bytes = serde_json::to_vec(&json).unwrap();
+        let result = import("sp__20260611165711.sssp", &bytes).expect("import the JSON project");
+        assert!(result.warnings.is_empty(), "canvasTexture is ignored without a warning: {:?}", result.warnings);
+        assert_eq!((result.document.size.width, result.document.size.height), (4, 3));
+        assert_eq!(result.document.layers.len(), 1);
+        let LayerContent::Raster(surface) = &result.document.layers[0].content else {
+            panic!("expected a raster layer");
+        };
+        let samples = surface.try_read_region(Rect { x0: 0, y0: 0, x1: 4, y1: 3 }).expect("read pixels");
+        assert_eq!(samples.len(), 4 * 3 * 4);
+        for px in samples.chunks_exact(4) {
+            assert!((px[0] - 200.0 / 255.0).abs() < 1e-3, "{px:?}");
+            assert!((px[1] - 100.0 / 255.0).abs() < 1e-3, "{px:?}");
+            assert!((px[2] - 50.0 / 255.0).abs() < 1e-3, "{px:?}");
+            assert!((px[3] - 1.0).abs() < 1e-3, "{px:?}");
+        }
+    }
+
+    #[test]
+    fn a_json_project_follows_layer_order_and_maps_adjustments() {
+        let json = serde_json::json!({
+            "formatName": "sssp",
+            "formatVersion": 1,
+            "canvasWidth": 2,
+            "canvasHeight": 2,
+            // Stored bottom-to-top here, but `layerOrder` puts the adjustment on top.
+            "layers": [
+                { "id": "bg", "name": "背景", "type": "raster", "visible": true, "opacity": 0.5, "blendMode": "screen", "imageDataBase64": "" },
+                {
+                    "id": "tone", "name": "色散 1", "type": "adjustment", "visible": true, "opacity": 1, "blendMode": "normal",
+                    "adjustment": {
+                        "kind": "chromaticAberration", "enabledKinds": ["chromaticAberration"], "strengths": {},
+                        "processingOrder": ["chromaticAberration"],
+                        "payload": { "chromaticAberration": { "strength": 62, "edgeSharpen": 18, "angle": 0, "cornerBoost": 0, "dynamicBlur": 0 } }
+                    }
+                }
+            ],
+            "layerOrder": ["tone", "bg"]
+        });
+        let bytes = serde_json::to_vec(&json).unwrap();
+        let result = import("order.sssp", &bytes).expect("import");
+        let names: Vec<&str> = result.document.layers.iter().map(|layer| layer.name.as_str()).collect();
+        assert_eq!(names, ["背景", "色散 1"], "bottom to top: the background first, the adjustment on top");
+        let LayerContent::Adjustment(Adjustment::ChromaticAberration { strength, edge_sharpen, .. }) = &result.document.layers[1].content else {
+            panic!("expected the chromatic aberration layer: {:?}", result.warnings);
+        };
+        assert_eq!((*strength, *edge_sharpen), (62.0, 18.0));
+        assert_eq!(result.document.layers[0].blend, BlendMode::Screen);
+        assert_eq!(result.document.layers[0].opacity, 0.5);
+    }
+
+    #[test]
+    fn a_json_project_gets_a_thumbnail_like_the_other_flavours() {
+        let json = serde_json::json!({
+            "formatName": "sssp",
+            "formatVersion": 1,
+            "canvasWidth": 4,
+            "canvasHeight": 3,
+            "canvasTexture": { "blendMode": "overlaySp", "opacity": 49.7 },
+            "layers": [{ "id": "l", "name": "背景", "type": "raster", "visible": true, "opacity": 1, "blendMode": "normal", "imageDataBase64": png_base64(4, 3, [10, 20, 30, 255]) }]
+        });
+        let path = std::env::temp_dir().join(format!("photocraft-sssp-json-thumb-{}.sssp", std::process::id()));
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let png = thumbnail_png(&path, 256).expect("a JSON project has a thumbnail");
+        let _ = std::fs::remove_file(&path);
+        let image = photocraft_codecs::decode(&png).expect("decode thumbnail");
+        assert_eq!(image.dimensions(), (4, 3));
     }
 }

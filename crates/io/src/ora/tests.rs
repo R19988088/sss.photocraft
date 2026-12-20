@@ -583,3 +583,30 @@ fn plain_documents_lose_nothing() {
     cmyk.mode = ColorMode::Cmyk;
     assert_eq!(losses(&cmyk).len(), 1, "a document OpenRaster can't hold at all");
 }
+
+/// Home's calendar asks an `.sssp` archive for a page: the stored thumbnail when the writer left
+/// one, otherwise the layers drawn at the requested size.
+#[test]
+fn thumbnail_prefers_the_stored_page_and_composes_without_one() {
+    // Exported archives carry `Thumbnails/thumbnail.png`, so nothing has to be composited.
+    let bytes = export(&doc(SampleType::U8)).unwrap().bytes;
+    let stored = thumbnail(&bytes, 256).expect("the stored thumbnail");
+    let image = codecs::decode(&stored).expect("decode stored");
+    assert!(image.dimensions().0 <= 256 && image.dimensions().1 <= 256);
+
+    // A writer that leaves none (the iOS `.sssp` saves) still gets one from stack.xml.
+    let stack = r#"<image w="800" h="400"><stack composite-op="svg:src-over"><layer name="a" src="a.png" x="0" y="0" opacity="1" visibility="visible"/></stack></image>"#;
+    let bytes = archive(stack, &[("a.png", solid_png(800, 400, [255, 0, 0, 255]))]);
+    let png = thumbnail(&bytes, 256).expect("a composite");
+    let image = codecs::decode(&png).expect("decode composite");
+    assert_eq!(image.dimensions(), (256, 128), "the longest side is 256, aspect kept");
+    assert_eq!(&image.converted(ChannelLayout::Rgba, CSample::U8).data()[..4], &[255, 0, 0, 255], "the layer's colour survives");
+
+    // Home's path reads the archive from disk and recognises it by its mimetype entry, whatever
+    // suffix the file carries.
+    let path = std::env::temp_dir().join(format!("photocraft-ora-thumb-{}.sssp", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    let from_disk = thumbnail_file(&path, 256);
+    let _ = std::fs::remove_file(&path);
+    assert!(from_disk.is_some(), "an OpenRaster archive under the .sssp suffix");
+}

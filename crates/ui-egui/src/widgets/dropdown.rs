@@ -11,13 +11,13 @@ pub fn dropdown<T: PartialEq + Clone>(ui: &mut Ui, id: &str, name: &str, current
 /// [`dropdown`] whose option labels are shown exactly as given: names the user typed (a channel
 /// or layer name) must not be translated, unlike the built-in labels [`dropdown`] translates (#5335).
 pub fn dropdown_literal<T: PartialEq + Clone>(ui: &mut Ui, id: &str, name: &str, current: &mut T, options: &[(T, &str)], width: f32) -> bool {
-    let (chosen, _) = dropdown_with(ui, id, name, current, options, width, false, false, &|_| false);
+    let (chosen, _) = dropdown_with(ui, id, name, current, options, width, false, false, &|_| false, &|_| false);
     !chosen.is_empty()
 }
 
 /// [`dropdown`], also returning the option under the pointer in its open list (live previews).
 pub fn dropdown_hovered<T: PartialEq + Clone>(ui: &mut Ui, id: &str, name: &str, current: &mut T, options: &[(T, &str)], width: f32) -> (bool, Option<T>) {
-    let (chosen, hovered) = dropdown_with(ui, id, name, current, options, width, false, true, &|_| false);
+    let (chosen, hovered) = dropdown_with(ui, id, name, current, options, width, false, true, &|_| false, &|_| false);
     (!chosen.is_empty(), hovered)
 }
 
@@ -35,7 +35,7 @@ pub fn dropdown_wheel_hovered<T: PartialEq + Clone>(
     options: &[(T, &str)],
     width: f32,
 ) -> (Vec<T>, Option<T>) {
-    dropdown_with(ui, id, name, current, options, width, true, true, &|_| false)
+    dropdown_with(ui, id, name, current, options, width, true, true, &|_| false, &|_| false)
 }
 
 /// [`dropdown_wheel_hovered`] whose open list draws a line above each option (but the first) that
@@ -50,7 +50,34 @@ pub fn dropdown_wheel_grouped<T: PartialEq + Clone>(
     width: f32,
     starts_group: impl Fn(&T) -> bool,
 ) -> (Vec<T>, Option<T>) {
-    dropdown_with(ui, id, name, current, options, width, true, true, &starts_group)
+    dropdown_with(ui, id, name, current, options, width, true, true, &starts_group, &|_| false)
+}
+
+/// [`dropdown_wheel_grouped`] whose open list also marks the options `badged` with the small
+/// `SSSP` pill the Layers panel's rows use: the modes C3 adds have no Photoshop equivalent, so the
+/// list has to say where they come from.
+pub fn dropdown_wheel_grouped_badged<T: PartialEq + Clone>(
+    ui: &mut Ui,
+    id: &str,
+    name: &str,
+    current: &mut T,
+    options: &[(T, &str)],
+    width: f32,
+    starts_group: impl Fn(&T) -> bool,
+    badged: impl Fn(&T) -> bool,
+) -> (Vec<T>, Option<T>) {
+    dropdown_with(ui, id, name, current, options, width, true, true, &starts_group, &badged)
+}
+
+/// The `SSSP` pill the Layers panel's rows draw for SSSP-only layers and modes, at the right end
+/// of an open dropdown's row.
+fn sssp_pill(ui: &mut Ui, item: &Response) {
+    let t = Tokens::get(ui.ctx());
+    // The row itself only spans its text: hang the pill off the list's right edge instead.
+    let right = ui.max_rect().right();
+    let pill = Rect::from_min_size(pos2(right - 40.0, item.rect.center().y - 6.5), vec2(32.0, 13.0));
+    ui.painter().rect_filled(pill, t.radius_sm, t.accent_soft);
+    ui.painter().text(pill.center(), Align2::CENTER_CENTER, "SSSP", crate::theme::semibold(8.5), t.accent_text);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -64,6 +91,7 @@ fn dropdown_with<T: PartialEq + Clone>(
     wheel: bool,
     translate: bool,
     starts_group: &dyn Fn(&T) -> bool,
+    badged: &dyn Fn(&T) -> bool,
 ) -> (Vec<T>, Option<T>) {
     let shown = |l: &str| if translate { tl!(l).to_string() } else { l.to_string() };
     let label = options.iter().find(|(v, _)| v == current).map(|(_, l)| shown(l)).unwrap_or_else(|| "—".into());
@@ -78,7 +106,17 @@ fn dropdown_with<T: PartialEq + Clone>(
     let mut reveal = wheel && ui.data_mut(|d| d.remove_temp::<bool>(reveal_id)).unwrap_or(false);
     // The list opens on the press: press, drag onto an option and release to choose it (#2735).
     let (press, close) = crate::press_menu::PressCombo::before(ui, id);
-    let texts: Vec<String> = options.iter().map(|(_, l)| shown(l)).collect();
+    let texts: Vec<String> = options
+        .iter()
+        .map(|(v, l)| {
+            let mut text = shown(l);
+            // The `SSSP` pill is drawn over the row's right end: keep the label clear of it.
+            if badged(v) {
+                text.push_str("      ");
+            }
+            text
+        })
+        .collect();
     let response = combo_list(ui, id, label, width, close, |ui| {
         fit_widest_option(ui, texts.iter().map(|l| l.as_str()));
         // A typed letter jumps to the next option starting with it, ↩ closes the list (#1481).
@@ -106,6 +144,9 @@ fn dropdown_with<T: PartialEq + Clone>(
                 list_separator(ui);
             }
             let item = ui.selectable_label(v == current, text.as_str());
+            if badged(v) {
+                sssp_pill(ui, &item);
+            }
             if reveal && v == current {
                 item.scroll_to_me(None);
             }

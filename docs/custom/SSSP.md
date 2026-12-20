@@ -37,6 +37,26 @@ cargo run -p photocraft-sssp --example dump -- <file.sssp>
 
 回写后逐层比对：`id/name/type/adjustment` 一致，任取一块解码像素逐字节相同。
 
+## 预览（首页日历缩略图）
+
+`.sssp` 这个后缀在真实工程目录里出现了四种容器（`E:\作品\2026` 实测 59 个：58 个 OpenRaster zip + 1 个 SQLite；`Downloads` 另有两份 JSON 版），打开与首页日历缩略图必须四种都认：
+
+| 种类 | 标识 | 缩略图来源 |
+|---|---|---|
+| C3 新版容器 | `SQLite format 3` + `PRAGMA application_id=0x53535350` | `previews` 表里的 PNG（C3 自己、本仓库另存时都会写） |
+| C3 旧版/无预览容器 | 同上但 `previews` 为空 | `metadata` 图层导入后 `photocraft_compose::thumbnail` 合成，按 `canvas像素 × 24 B × 栅格层数` 计预算（900 MB 上限） |
+| iOS 版 OpenRaster | ZIP，首条 `mimetype` = `image/openraster` | `Thumbnails/thumbnail.png`；没有就按 `stack.xml` 逐层解码、按 opacity/visibility 叠到 256 px（不建文档、不铺 RGBA32F 面） |
+| C3 JSON 工程（旧格式） | 文本 JSON，`formatName:"sssp"`、`formatVersion:1`、`canvasWidth/canvasHeight/layers/layerOrder` | 栅格层 `imageDataBase64` 是整张 PNG（如 3508×2480）；`import_json` 后同预算（900 MB 上限）合成。`canvasTexture`（画布纹理/打光）**忽略不读也不告警**；无预览容器，文件 > 512 MB 不合成 |
+
+- `crates/sssp`：`preview(path)` 只读 `previews`（manual 优先，缺了取 automatic），`summary(path)` 只读 canvas 尺寸与层数；两者都不解码 tile，2 GB 工程也是一次页读取。
+- `crates/io/src/sssp.rs`：`thumbnail_png(path, max_dim)` 是唯一入口，按文件头分派（`PK` → ORA；首非空白字符 `{` → JSON）；`preview_png` / `import_path`（不再经临时文件）/ `json_thumbnail_png` / `composite_png` 是它的部件。**另存 `.sssp` 时写入 1024 px PNG 预览**，所以本仓库保存的文件永远命中第一条。JSON 版 `import` / `import_path` 共用 `import_json`：`layers` 按 `layerOrder` 排（顶到底，入文档反转为底到顶），调整层沿用 SQLite 版的 `adjustment_layer` 映射；尺寸不符画布的 PNG 放原点裁剪。
+- `crates/io/src/ora.rs`：`thumbnail_file` / `thumbnail` 读 zip 版 `.sssp`；合成时忽略混合模式（iOS 版只写 `svg:src-over`），单层最大按画布尺寸解码，一次只留一层。sutu 的 `stack.xml` 有两处不合规，缩略图这边单独兜住：`sutu:*` 属性没声明前缀（解析前在根元素补 `xmlns:sutu`，不改文件）、层被删后 `src` 指向 zip 里已不存在的条目（跳过该层，不让整张缩略图失败）。
+- 实测（`E:\作品\2026` 全量 59 个 `.sssp`，debug 构建）：59/59 都出图，zip 版 0.15–0.7 s、132 MB 的 SQLite 版 2.5 s；SQLite `previews` 为空的那份也靠图层合成拿到了图。JSON 实测：`sp__20260611165711.sssp`（8.75 MB，3508×2480，1 层「背景」）导入 0.34 s、无警告，缩略图 1024×724 用 0.48 s；`sp__20260616000340.sssp`（含 `lut` 调整层「调色 1」）导入 0.28 s，仅一条「lut 无对应调整」提示。
+- `ui-egui/src/home_recent_ui.rs`：`load_scaled_image_bounded` 在 PSD 分支后识别 `sssp`，走 `read_sssp_thumbnail_bounded`（解码 + 缩到 `max_dim`），日历格、日条、长按 1024 预览共用。
+- 打开/保存时的导入警告只进右下角通知卡（`notices::io_warnings`），状态栏只保留「已打开 x / 已保存 x」本身，同一条警告不会在通知卡和状态栏各出现一次。
+
+验证：`cargo test -p photocraft-sssp preview`、`cargo test -p photocraft-io --lib sssp::`、`cargo test -p photocraft-io --lib ora::tests::thumbnail`、`cargo test -p photocraft-ui-egui --lib home_recent_ui::tests::recent_thumbnail`。
+
 ## UI 标记
 
 - `panels/layer_row_ui.rs`：新增 `Indicator::Sssp`，网点调整层右侧画 `SSSP` pill，悬停说明「PSD 无此层类型」

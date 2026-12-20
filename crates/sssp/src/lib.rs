@@ -422,6 +422,78 @@ pub fn heads(path: impl AsRef<Path>) -> Result<Vec<(Head, u64)>> {
     Ok(heads.into_iter().map(|(head, generation, _)| (head, generation)).collect())
 }
 
+/// The PNG preview a container stores, read without touching the metadata or a single tile.
+///
+/// C3 writes one preview per head, and its picker draws that page; Home's calendar and its
+/// long-press preview do the same, so a multi-gigabyte project costs one page read instead of
+/// assembling every `RGBA16Float` layer. The manual save is preferred and the autosave's
+/// preview is used when the manual one is missing — the order [`read`] picks its head in.
+pub fn preview(path: impl AsRef<Path>) -> Result<Option<Preview>> {
+    let connection = open_read_only(path.as_ref())?;
+    if let Some(preview) = read_preview(&connection, Head::Manual)? {
+        return Ok(Some(preview));
+    }
+    read_preview(&connection, Head::Automatic)
+}
+
+/// What the metadata alone says about a container: enough for Home's calendar to decide whether a
+/// project without a stored preview may be composed, without decoding a layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Summary {
+    /// Canvas width in pixels.
+    pub width: u32,
+    /// Canvas height in pixels.
+    pub height: u32,
+    /// Layers in the head, including adjustment layers.
+    pub layers: usize,
+    /// Layers that carry pixels (`type: "raster"`); the ones a composite allocates surfaces for.
+    pub raster_layers: usize,
+}
+
+/// Read a container's canvas and layer counts without decoding a layer.
+pub fn summary(path: impl AsRef<Path>) -> Result<Summary> {
+    let connection = open_read_only(path.as_ref())?;
+    let heads = read_heads(&connection)?;
+    let head = heads
+        .iter()
+        .find(|(kind, ..)| *kind == Head::Manual)
+        .or_else(|| heads.first())
+        .map(|(kind, ..)| *kind)
+        .ok_or_else(|| Error::Metadata("container has no heads".into()))?;
+    let mut width = 0;
+    let mut height = 0;
+    let mut statement = connection.prepare(
+        "SELECT entity_id, json FROM metadata \
+         WHERE head=? AND scope='root' AND entity_id IN ('canvasWidth','canvasHeight')",
+    )?;
+    let mut rows = statement.query(params![head.as_str()])?;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let json: Vec<u8> = row.get(1)?;
+        let value: Value = serde_json::from_slice(&json)?;
+        let number = value.as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+        match key.as_str() {
+            "canvasWidth" => width = number,
+            "canvasHeight" => height = number,
+            _ => {}
+        }
+    }
+    let mut layers = 0;
+    let mut raster_layers = 0;
+    let mut statement = connection.prepare("SELECT json FROM metadata WHERE head=? AND scope='layer'")?;
+    let mut rows = statement.query(params![head.as_str()])?;
+    while let Some(row) = rows.next()? {
+        let json: Vec<u8> = row.get(0)?;
+        let value: Value = serde_json::from_slice(&json)?;
+        layers += 1;
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("raster");
+        if kind == "raster" {
+            raster_layers += 1;
+        }
+    }
+    Ok(Summary { width, height, layers, raster_layers })
+}
+
 /// Write `project` as a fresh container at `path`, replacing whatever is there.
 ///
 /// The file is written to a temporary neighbour and renamed into place, so a failed write never
@@ -1065,5 +1137,29 @@ mod tests {
         assert_eq!(project.canvas_width(), 64);
         assert_eq!(project.tile_size(), 256);
         assert!(project.tiles_of("nope").is_empty());
+    }
+
+    #[test]
+    fn preview_and_canvas_are_read_without_the_layers() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("art.sssp");
+        let mut project = Project::new_document(96, 64, 256);
+        project.preview = Some(Preview { generation: project.generation, bytes: b"\x89PNG-preview".to_vec() });
+        write(&path, &project).expect("write");
+
+        let stored = preview(&path).expect("read preview").expect("the preview written above");
+        assert_eq!(stored.bytes, b"\x89PNG-preview");
+        let summary = summary(&path).expect("read summary");
+        assert_eq!((summary.width, summary.height), (96, 64));
+        assert_eq!((summary.layers, summary.raster_layers), (0, 0));
+    }
+
+    #[test]
+    fn a_project_without_a_preview_reports_none() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("bare.sssp");
+        write(&path, &Project::new_document(32, 32, 256)).expect("write");
+
+        assert!(preview(&path).expect("read preview").is_none());
     }
 }

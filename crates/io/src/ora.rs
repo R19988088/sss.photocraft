@@ -142,6 +142,8 @@ pub(crate) fn krita_id(mode: BlendMode) -> Option<&'static str> {
         B::Glow => "glow",
         B::Negation => "negation",
         B::Xor | B::PaintNetColorBurn | B::PaintNetColorDodge | B::Shade => return None,
+        // SSSP-only modes: OpenRaster and Krita have no counterpart.
+        B::WatercolorBurn | B::Spectral | B::InvertColor => return None,
     })
 }
 
@@ -459,6 +461,212 @@ pub(crate) fn import(name: &str, bytes: &[u8], ctl: &Interrupt<'_>) -> Result<Im
         reader.warnings.note("the OpenRaster file has no layers");
     }
     Ok(ImportResult { document, warnings: reader.warnings.finish(), source_read_only: false, preview_only: false })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Home's calendar thumbnail
+
+/// Read an `.sssp`-suffixed OpenRaster archive from disk for Home's calendar.
+pub(crate) fn thumbnail_file(path: &std::path::Path, max_dim: u32) -> Option<Vec<u8>> {
+    // A whole archive has to sit in memory for `ZipReader`; the iOS build's `.sssp` saves are
+    // 5–45 MB, so anything at this size is not one of them.
+    const MAX_ARCHIVE: u64 = 256 * 1024 * 1024;
+    if std::fs::metadata(path).ok()?.len() > MAX_ARCHIVE {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    is_ora(&bytes).then(|| thumbnail(&bytes, max_dim)).flatten()
+}
+
+/// A downscaled composite of an OpenRaster archive: the stored `Thumbnails/thumbnail.png` when the
+/// writer left one, otherwise the visible layers drawn at `max_dim`.
+///
+/// The iOS build writes `.sssp` archives with a flat stack of `svg:src-over` layers, so opacity and
+/// visibility are enough; other composite operations fall back to source-over. Nothing here builds
+/// a document, so an 8000 × 5000 painting costs one decoded layer rather than four `RGBA32F`
+/// surfaces — which is what lets a 58-file folder produce thumbnails at all.
+pub(crate) fn thumbnail(bytes: &[u8], max_dim: u32) -> Option<Vec<u8>> {
+    let zip = ZipReader::new(bytes).ok()?;
+    // Writers store this one at 256 px, which serves Home's cells but would look soft stretched
+    // into the long-press preview; that view asks for 1024 and gets the composite below.
+    if max_dim <= 256
+        && let Ok(png) = zip.read_by_name("Thumbnails/thumbnail.png", 16 << 20)
+        && png.starts_with(b"\x89PNG")
+    {
+        return Some(png);
+    }
+    let xml = zip.read_by_name("stack.xml", MAX_STACK_XML).ok()?;
+    let xml = std::str::from_utf8(&xml).ok()?;
+    let xml = declare_sutu_namespace(xml);
+    let tree = crate::xml::parse(&xml, roxmltree::ParsingOptions::default()).ok()?;
+    let image = tree.root_element();
+    let width = image_side(image, "w")?;
+    let height = image_side(image, "h")?;
+    let (width_px, height_px) = fit_thumbnail(width, height, max_dim);
+    if width_px == 0 || height_px == 0 {
+        return None;
+    }
+    let mut canvas = Thumbnail {
+        width: width_px,
+        height: height_px,
+        canvas_width: width,
+        canvas_height: height,
+        pixels: vec![[0.0; 4]; width_px as usize * height_px as usize],
+    };
+    let stack = image.children().find(|node| node.has_tag_name("stack"))?;
+    canvas.draw(&zip, stack, 1.0, true)?;
+    let pixels: Vec<u8> = canvas
+        .pixels
+        .iter()
+        .flat_map(|pixel| pixel.map(|channel| (channel * 255.0).round().clamp(0.0, 255.0) as u8))
+        .collect();
+    let image = Image::from_u8(width_px, height_px, ChannelLayout::Rgba, pixels).ok()?;
+    codecs::encode(&image, Format::Png, &codecs::EncodeOptions::default()).ok()
+}
+
+/// The iOS build writes `sutu:*` attributes without declaring the prefix, which the XML parser
+/// refuses. Declaring it on the root element makes the stack parse and changes nothing else.
+fn declare_sutu_namespace(xml: &str) -> std::borrow::Cow<'_, str> {
+    if !xml.contains("sutu:") || xml.contains("xmlns:sutu") {
+        return std::borrow::Cow::Borrowed(xml);
+    }
+    const DECLARATION: &str = " xmlns:sutu=\"urn:sutu\"";
+    let Some(start) = xml.find("<image") else {
+        return std::borrow::Cow::Borrowed(xml);
+    };
+    // `<image` must be the whole element name, not a prefix of a longer one.
+    if !matches!(xml[start + 6..].chars().next(), Some(' ' | '\t' | '\r' | '\n' | '>' | '/')) {
+        return std::borrow::Cow::Borrowed(xml);
+    }
+    let Some(close) = xml[start..].find('>').map(|offset| start + offset) else {
+        return std::borrow::Cow::Borrowed(xml);
+    };
+    // Insert before the tag's `>`, keeping a self-closing tag's `/` last.
+    let mut at = close;
+    while at > start && xml.as_bytes()[at - 1].is_ascii_whitespace() {
+        at -= 1;
+    }
+    if at > start && xml.as_bytes()[at - 1] == b'/' {
+        at -= 1;
+    }
+    let mut out = String::with_capacity(xml.len() + DECLARATION.len());
+    out.push_str(&xml[..at]);
+    out.push_str(DECLARATION);
+    out.push_str(&xml[at..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// An `<image>` side: a whole number of pixels inside Photoshop's PSB limit, like [`import`].
+fn image_side(node: roxmltree::Node<'_, '_>, attr: &str) -> Option<u32> {
+    let value = num(node, attr, 0.0).ok()?;
+    ((1.0..=f64::from(MAX_SIDE)).contains(&value) && value.fract() == 0.0).then_some(value as u32)
+}
+
+/// The thumbnail size for a canvas: never upscaled, longest side `max_dim`.
+fn fit_thumbnail(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    if width <= max_dim && height <= max_dim {
+        return (width, height);
+    }
+    let long = width.max(height);
+    let scale = |side: u32| ((u64::from(side) * u64::from(max_dim)) / u64::from(long)).max(1) as u32;
+    if width >= height { (max_dim, scale(height)) } else { (scale(width), max_dim) }
+}
+
+/// The decode limits for one layer PNG: the canvas is already bounded, so a layer never needs more
+/// than its own pixels, and the allocation cap keeps a malformed header from reserving gigabytes.
+fn thumbnail_decode_options() -> codecs::DecodeOptions {
+    codecs::DecodeOptions {
+        limits: codecs::Limits {
+            max_width: MAX_SIDE,
+            max_height: MAX_SIDE,
+            max_pixels: 120_000_000,
+            max_alloc: 640 * 1024 * 1024,
+        },
+        ..Default::default()
+    }
+}
+
+/// A straight-alpha `f32` canvas at thumbnail size, with the canvas→thumbnail scale.
+struct Thumbnail {
+    width: u32,
+    height: u32,
+    canvas_width: u32,
+    canvas_height: u32,
+    pixels: Vec<[f32; 4]>,
+}
+
+impl Thumbnail {
+    /// Draw a stack's children bottom-to-top; `stack.xml` lists the topmost node first.
+    ///
+    /// A layer the archive no longer carries (the iOS build leaves entries behind after a layer is
+    /// deleted) or one that fails to decode is skipped: a thumbnail is worth drawing without it.
+    fn draw(&mut self, zip: &ZipReader<'_>, stack: roxmltree::Node<'_, '_>, opacity: f32, visible: bool) -> Option<()> {
+        for child in stack.children().rev() {
+            let child_visible = visible && !matches!(child.attribute("visibility"), Some("hidden") | Some("invisible"));
+            let child_opacity = opacity * num(child, "opacity", 1.0).unwrap_or(1.0) as f32;
+            if child.has_tag_name("stack") {
+                self.draw(zip, child, child_opacity, child_visible)?;
+            } else if child.has_tag_name("layer") && child_visible && child_opacity > 0.0 {
+                let Some(src) = child.attribute("src").filter(|src| !src.is_empty()) else {
+                    continue;
+                };
+                let Ok(png) = zip.read_by_name(src, MAX_ENTRY) else {
+                    continue;
+                };
+                let Ok(image) = codecs::decode_with(&png, &thumbnail_decode_options()) else {
+                    continue;
+                };
+                let (width, height) = image.dimensions();
+                if width == 0 || height == 0 {
+                    continue;
+                }
+                let x = int(child, "x").unwrap_or(0);
+                let y = int(child, "y").unwrap_or(0);
+                let rgba = image.converted(ChannelLayout::Rgba, CSample::U8);
+                self.blend(rgba.data(), width, height, x, y, child_opacity);
+            }
+        }
+        Some(())
+    }
+
+    /// Source-over one decoded layer into the thumbnail, nearest-sampling where the layer's pixels
+    /// fall on the canvas. Layers are normally canvas-sized; a smaller one keeps its position.
+    fn blend(&mut self, src: &[u8], source_width: u32, source_height: u32, x: i32, y: i32, opacity: f32) {
+        if src.len() != source_width as usize * source_height as usize * 4 {
+            return;
+        }
+        let scale_x = self.width as f32 / self.canvas_width as f32;
+        let scale_y = self.height as f32 / self.canvas_height as f32;
+        let left = ((x as f32) * scale_x).floor().max(0.0) as u32;
+        let top = ((y as f32) * scale_y).floor().max(0.0) as u32;
+        let right = (((x as f32) + source_width as f32) * scale_x).ceil().clamp(0.0, self.width as f32) as u32;
+        let bottom = (((y as f32) + source_height as f32) * scale_y).ceil().clamp(0.0, self.height as f32) as u32;
+        for ty in top..bottom {
+            let local_y = ((ty as f32 + 0.5) / scale_y) - y as f32;
+            if !(0.0..source_height as f32).contains(&local_y) {
+                continue;
+            }
+            let source_y = local_y as usize;
+            for tx in left..right {
+                let local_x = ((tx as f32 + 0.5) / scale_x) - x as f32;
+                if !(0.0..source_width as f32).contains(&local_x) {
+                    continue;
+                }
+                let source_x = local_x as usize;
+                let index = (source_y * source_width as usize + source_x) * 4;
+                let alpha = f32::from(src[index + 3]) / 255.0 * opacity;
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let inverse = 1.0 - alpha;
+                let out = &mut self.pixels[ty as usize * self.width as usize + tx as usize];
+                for channel in 0..3 {
+                    out[channel] = f32::from(src[index + channel]) / 255.0 * alpha + out[channel] * inverse;
+                }
+                out[3] = alpha + out[3] * inverse;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

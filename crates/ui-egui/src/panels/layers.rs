@@ -28,11 +28,22 @@ pub(super) fn simple_lock_toggle(background: bool, l: &Layer, targets: &Value) -
     ("layer.setProps".into(), p)
 }
 
-/// The Layers panel's blend modes: Photoshop's, plus the layer's own Paint.NET mode when it has one
-/// (an imported `.pdn`), so the menu matches Photoshop's for every other layer.
+/// The Layers panel's blend modes: Photoshop's, the three the C3 / SSSP side adds, plus the layer's
+/// own Paint.NET mode when it has one (an imported `.pdn`), so the menu matches Photoshop's for
+/// every other layer.
 pub(crate) fn blend_options(groups: bool, current: BlendMode) -> Vec<(BlendMode, &'static str)> {
-    let own = Some(current).filter(|m| !m.has_psd_equivalent());
-    std::iter::once(BlendMode::PassThrough).filter(|_| groups).chain(BlendMode::LAYER_MODES).chain(own).map(|m| (m, m.label())).collect()
+    let own = Some(current).filter(|m| !m.has_psd_equivalent() && !BlendMode::SSSP_MODES.contains(m));
+    std::iter::once(BlendMode::PassThrough)
+        .filter(|_| groups)
+        .chain(BlendMode::panel_modes())
+        .chain(own)
+        .map(|m| (m, m.label()))
+        .collect()
+}
+
+/// Whether a blend mode is one of the SSSP additions (the list marks those with the `SSSP` pill).
+pub(crate) fn is_sssp_mode(m: &BlendMode) -> bool {
+    BlendMode::SSSP_MODES.contains(m)
 }
 
 /// Fit blend mode + Opacity into the available Layers-panel width (#2309).
@@ -60,7 +71,7 @@ fn inactive_blend_rows(ui: &mut egui::Ui, pro: bool) {
         let (blend_width, show_opacity_label) = opacity_row_layout(ui.available_width(), body_text_width(ui, opacity_label), ui.spacing().item_spacing.x);
         let mut m = BlendMode::Normal;
         let options = blend_options(false, m);
-        widgets::dropdown_wheel_grouped(ui, "blend", tl!("Blend Mode"), &mut m, &options, blend_width, |m| starts_blend_group(*m));
+        widgets::dropdown_wheel_grouped_badged(ui, "blend", tl!("Blend Mode"), &mut m, &options, blend_width, |m| starts_blend_group(*m), is_sssp_mode);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let mut o = 100.0;
             widgets::popup_value_field(ui, opacity_label, &mut o, 0.0..=100.0, "%", LAYER_PCT_W);
@@ -155,10 +166,16 @@ pub(super) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 let opacity_label = if t.pro { tl!("Opacity:") } else { tl!("Opacity") };
                 let (blend_width, show_opacity_label) =
                     opacity_row_layout(ui.available_width(), body_text_width(ui, opacity_label), ui.spacing().item_spacing.x);
-                let (chosen, hovered) =
-                    widgets::dropdown_wheel_grouped(ui, "blend", tl!("Blend Mode"), &mut m, &blend_options(all_groups, l.blend), blend_width, |m| {
-                        starts_blend_group(*m)
-                    });
+                let (chosen, hovered) = widgets::dropdown_wheel_grouped_badged(
+                    ui,
+                    "blend",
+                    tl!("Blend Mode"),
+                    &mut m,
+                    &blend_options(all_groups, l.blend),
+                    blend_width,
+                    |m| starts_blend_group(*m),
+                    is_sssp_mode,
+                );
                 // One step per choice: a click, an arrow key or each wheel notch (#1747).
                 for m in &chosen {
                     let mut p = targets.clone();

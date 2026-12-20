@@ -271,6 +271,28 @@ fn blend_rgb(mode: i32, cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
         case 27: { return set_lum(cb, lum(cs), top); }                  // Luminosity
         case 7: { return select(cb, cs, lum(cs) < lum(cb)); }      // DarkerColor
         case 12: { return select(cb, cs, lum(cs) > lum(cb)); }     // LighterColor
+        case 35: { return vec3(1.0) - cb; }                        // Invert Color (C3 invert:
+                                                                   // the backdrop alone inverts)
+        case 36: {                                                 // Spectral (C3 光晕)
+            let intensity = 1.0 - (1.0 - lum(cb)) * (1.0 - lum(cs));
+            let rainbow = hsl_to_rgb(fract(intensity * 4.0), 1.0, 0.5);
+            let tint = clamp((1.0 - min(min(cs.r, cs.g), cs.b)) * 0.8, 0.0, 1.0);
+            let core = mix(rainbow, cs, vec3(tint));
+            return vec3(1.0) - (vec3(1.0) - cb) * (vec3(1.0) - core);
+        }
+        case 37: {                                                 // Watercolor Burn (C3 水彩加深)
+            let burned = vec3(color_burn(cb.r, cs.r), color_burn(cb.g, cs.g), color_burn(cb.b, cs.b));
+            let a = rgb_to_hsl(cb);
+            let b = rgb_to_hsl(cs);
+            let lb = rgb_to_hsl(burned).z;
+            let gate = clamp((1.0 - smoothstep(0.72, 1.0, a.z)) * (0.35 + 0.65 * smoothstep(0.015, 0.16, a.y)), 0.0, 1.0);
+            let target_rgb = hsl_to_rgb(a.x, a.y, clamp(a.z - max(a.z - lb, 0.0) * gate, 0.0, 1.0));
+            let t = gate * gate * (3.0 - 2.0 * gate);
+            let mid = rgb_to_hsl(mix(cb, target_rgb, vec3(t)));
+            let bias = gate * smoothstep(0.08, 0.65, b.y);
+            let dh = fract(b.x - a.x + 0.5) - 0.5;
+            return hsl_to_rgb(fract(a.x + dh * 0.42 * bias), clamp(a.y + (b.y - a.y) * 0.3 * bias, 0.0, 1.0), min(mid.z, a.z));
+        }
         default: {
             return vec3(blend_channel(mode, cb.r, cs.r), blend_channel(mode, cb.g, cs.g), blend_channel(mode, cb.b, cs.b));
         }

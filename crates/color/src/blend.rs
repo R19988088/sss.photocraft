@@ -47,20 +47,45 @@ pub enum BlendMode {
     Xor,
     PaintNetColorBurn,
     PaintNetColorDodge,
+    /// C3 / SSSP modes: no Photoshop equivalent, marked SSSP in the panels.
+    WatercolorBurn,
+    Spectral,
+    InvertColor,
 }
 
 impl BlendMode {
     /// Paint.NET modes without an exact Photoshop equivalent.
     pub const PAINT_NET_MODES: [BlendMode; 6] = [Self::Reflect, Self::Glow, Self::Negation, Self::Xor, Self::PaintNetColorBurn, Self::PaintNetColorDodge];
 
+    /// The C3 colour modes SSSP adds: watercolour burn, spectral (the C3 「光晕」) and invert
+    /// colour. Kept apart from [`Self::LAYER_MODES`] so PSD export and `from_psd_key` stay exact.
+    pub const SSSP_MODES: [BlendMode; 3] = [Self::WatercolorBurn, Self::Spectral, Self::InvertColor];
+
+    /// Every layer mode the panels offer, in the layers panel's menu order ([`BlendMode::layer_modes`])
+    /// with the SSSP ones in their C3 positions (watercolour burn after Colour Burn, spectral after
+    /// Screen, invert colour after Divide).
+    pub fn panel_modes() -> impl Iterator<Item = BlendMode> {
+        Self::layer_modes()
+            .filter(|m| !Self::SSSP_MODES.contains(m))
+            .flat_map(|m| {
+            let after: &[BlendMode] = match m {
+                BlendMode::ColorBurn => &[BlendMode::WatercolorBurn],
+                BlendMode::Screen => &[BlendMode::Spectral],
+                BlendMode::Divide => &[BlendMode::InvertColor],
+                _ => &[],
+            };
+            std::iter::once(m).chain(after.iter().copied())
+        })
+    }
+
     /// All editable layer modes, in the layers panel's menu order: the menu adds Shade to
     /// Photoshop's darken group, then the Paint.NET modes.
     pub fn layer_modes() -> impl Iterator<Item = Self> {
-        Self::MENU_MODES.into_iter().chain(Self::PAINT_NET_MODES)
+        Self::MENU_MODES.into_iter().chain(Self::PAINT_NET_MODES).chain(Self::SSSP_MODES)
     }
 
     pub fn has_psd_equivalent(self) -> bool {
-        !Self::PAINT_NET_MODES.contains(&self) && self != BlendMode::Shade
+        !Self::PAINT_NET_MODES.contains(&self) && !Self::SSSP_MODES.contains(&self) && self != BlendMode::Shade
     }
 
     /// The layers panel's menu order: Photoshop's modes with [`BlendMode::Shade`] after Darken.
@@ -163,6 +188,9 @@ impl BlendMode {
             BlendMode::Xor => "XOR",
             BlendMode::PaintNetColorBurn => "Color Burn (Paint.NET)",
             BlendMode::PaintNetColorDodge => "Color Dodge (Paint.NET)",
+            BlendMode::WatercolorBurn => "Watercolor Burn",
+            BlendMode::Spectral => "Spectral",
+            BlendMode::InvertColor => "Invert Color",
         }
     }
 
@@ -202,6 +230,7 @@ impl BlendMode {
             BlendMode::Reflect | BlendMode::Glow | BlendMode::Negation | BlendMode::Xor | BlendMode::PaintNetColorBurn | BlendMode::PaintNetColorDodge => {
                 b"norm"
             }
+            BlendMode::WatercolorBurn | BlendMode::Spectral | BlendMode::InvertColor => b"norm",
         }
     }
 
@@ -210,7 +239,18 @@ impl BlendMode {
     }
 
     pub fn is_separable(self) -> bool {
-        !matches!(self, BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity | BlendMode::DarkerColor | BlendMode::LighterColor)
+        !matches!(
+            self,
+            BlendMode::Hue
+                | BlendMode::Saturation
+                | BlendMode::Color
+                | BlendMode::Luminosity
+                | BlendMode::DarkerColor
+                | BlendMode::LighterColor
+                | BlendMode::WatercolorBurn
+                | BlendMode::Spectral
+                | BlendMode::InvertColor
+        )
     }
 }
 
@@ -305,7 +345,15 @@ fn channel(mode: BlendMode, cb: f32, cs: f32, hi: f32) -> f32 {
             }
         }
         // Non-separable modes are handled by `blend_rgb`; fall back to source.
-        BlendMode::DarkerColor | BlendMode::LighterColor | BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity => cs,
+        BlendMode::DarkerColor
+        | BlendMode::LighterColor
+        | BlendMode::Hue
+        | BlendMode::Saturation
+        | BlendMode::Color
+        | BlendMode::Luminosity
+        | BlendMode::WatercolorBurn
+        | BlendMode::Spectral
+        | BlendMode::InvertColor => cs,
     }
 }
 
@@ -433,6 +481,54 @@ fn sat(c: [f32; 3]) -> f32 {
     c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
 }
 
+/// Smooth Hermite step, the `smoothstep(a, b, x)` the C3 shaders use.
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// HSL of an RGB triple (`h` in turns), as the C3 layer shaders compute it.
+fn rgb_to_hsl([r, g, b]: [f32; 3]) -> [f32; 3] {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d < 0.000_001 {
+        return [0.0, 0.0, l];
+    }
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let h = if max == r {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    [h / 6.0, s, l]
+}
+
+/// [`rgb_to_hsl`]'s inverse.
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
+    if s < 0.000_001 {
+        return [l; 3];
+    }
+    let q = if l >= 0.5 { l + s - l * s } else { l * (1.0 + s) };
+    let p = 2.0 * l - q;
+    let hue = |t: f32| {
+        let t = t.rem_euclid(1.0);
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    [hue(h + 1.0 / 3.0), hue(h), hue(h - 1.0 / 3.0)]
+}
+
 fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
     let mut idx = [0usize, 1, 2];
     idx.sort_by(|&a, &b| c[a].partial_cmp(&c[b]).unwrap_or(std::cmp::Ordering::Equal));
@@ -472,6 +568,35 @@ pub fn blend_rgb_within(mode: BlendMode, cb: [f32; 3], cs: [f32; 3], top: f32) -
             } else {
                 cb
             }
+        }
+        // C3's invert is defined on the backdrop alone: the layer only adds coverage.
+        BlendMode::InvertColor => [1.0 - cb[0], 1.0 - cb[1], 1.0 - cb[2]],
+        // C3 `CanvasTextureBlendMode.spectral` (shown as 「光晕」): a rainbow hue placed by the
+        // combined luminosity, tinted towards the source's own colour by how far it is from white,
+        // then screened over the backdrop.
+        BlendMode::Spectral => {
+            let intensity = 1.0 - (1.0 - lum(cb)) * (1.0 - lum(cs));
+            let rainbow = hsl_to_rgb((intensity * 4.0).fract(), 1.0, 0.5);
+            let tint = ((1.0 - cs[0].min(cs[1]).min(cs[2])) * 0.8).clamp(0.0, 1.0);
+            std::array::from_fn(|i| {
+                let core = rainbow[i] + (cs[i] - rainbow[i]) * tint;
+                1.0 - (1.0 - cb[i]) * (1.0 - core)
+            })
+        }
+        // C3 `CanvasTextureBlendMode.watercolorBurn` (「水彩加深」): a colour burn that only bites in
+        // the mid-lights and pulls a little of the source's hue and saturation along.
+        BlendMode::WatercolorBurn => {
+            let burned = [color_burn(cb[0], cs[0]), color_burn(cb[1], cs[1]), color_burn(cb[2], cs[2])];
+            let a = rgb_to_hsl(cb);
+            let b = rgb_to_hsl(cs);
+            let l_burned = rgb_to_hsl(burned)[2];
+            let gate = ((1.0 - smoothstep(0.72, 1.0, a[2])) * (0.35 + 0.65 * smoothstep(0.015, 0.16, a[1]))).clamp(0.0, 1.0);
+            let target = hsl_to_rgb(a[0], a[1], (a[2] - (a[2] - l_burned).max(0.0) * gate).clamp(0.0, 1.0));
+            let blended = std::array::from_fn(|i| cb[i] + (target[i] - cb[i]) * (gate * gate * (3.0 - 2.0 * gate)));
+            let mid = rgb_to_hsl(blended);
+            let bias = gate * smoothstep(0.08, 0.65, b[1]);
+            let dh = (b[0] - a[0] + 0.5).rem_euclid(1.0) - 0.5;
+            hsl_to_rgb((a[0] + dh * 0.42 * bias).rem_euclid(1.0), (a[1] + (b[1] - a[1]) * 0.3 * bias).clamp(0.0, 1.0), mid[2].min(a[2]))
         }
         m => [blend_channel(m, cb[0], cs[0]), blend_channel(m, cb[1], cs[1]), blend_channel(m, cb[2], cs[2])],
     }

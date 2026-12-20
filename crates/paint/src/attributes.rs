@@ -114,7 +114,7 @@ impl AttributeMode {
             Self::OverlaySp => "Overlay SP",
             Self::Shine => "Shine",
             Self::LumiShade => "Lumi Shade",
-            Self::Invert => "Invert",
+            Self::Invert => "Invert Color",
         }
     }
     /// Per-channel monotone brightening modes: `B(dst, src) >= dst` for every channel
@@ -177,13 +177,10 @@ impl AttributeMode {
                     s
                 }
             }
-            Self::Invert => d.map(|x| 1.0 - x),
-            Self::Spectral => {
-                let intensity = 1.0 - (1.0 - lum(d)) * (1.0 - lum(s));
-                let rainbow = rgb([(intensity * 4.0).fract(), 1.0, 0.5]);
-                let t = ((1.0 - s.into_iter().fold(f32::INFINITY, f32::min)) * 0.8).clamp(0.0, 1.0);
-                std::array::from_fn(|i| 1.0 - (1.0 - d[i]) * (1.0 - (rainbow[i] + (s[i] - rainbow[i]) * t)))
-            }
+            // The three C3 modes live in `photocraft_color::blend` so the layer modes and these
+            // brush attributes are literally the same maths.
+            Self::Invert => photocraft_color::blend::blend_rgb(BlendMode::InvertColor, d, s),
+            Self::Spectral => photocraft_color::blend::blend_rgb(BlendMode::Spectral, d, s),
             Self::OverlaySp => {
                 let a = lum(d);
                 let b = lum(s);
@@ -210,18 +207,7 @@ impl AttributeMode {
                     }
                 })
             }
-            Self::WatercolorBurn => {
-                let burned = std::array::from_fn(|i| burn(d[i], s[i]));
-                let a = hsl(d);
-                let b = hsl(s);
-                let c = hsl(burned);
-                let gate = ((1.0 - smooth(0.72, 1.0, a[2])) * (0.35 + 0.65 * smooth(0.015, 0.16, a[1]))).clamp(0.0, 1.0);
-                let target = rgb([a[0], a[1], (a[2] - (a[2] - c[2]).max(0.0) * gate).clamp(0.0, 1.0)]);
-                let mixed = hsl(lerp(d, target, gate * gate * (3.0 - 2.0 * gate)));
-                let bias = gate * smooth(0.08, 0.65, b[1]);
-                let dh = (b[0] - a[0] + 0.5).rem_euclid(1.0) - 0.5;
-                rgb([(a[0] + dh * 0.42 * bias).rem_euclid(1.0), (a[1] + (b[1] - a[1]) * 0.3 * bias).clamp(0.0, 1.0), mixed[2].min(a[2])])
-            }
+            Self::WatercolorBurn => photocraft_color::blend::blend_rgb(BlendMode::WatercolorBurn, d, s),
             _ => s,
         }
     }
