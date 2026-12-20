@@ -264,18 +264,20 @@ fn templates_open_as_new_untitled_documents() {
 }
 
 #[test]
-fn import_warnings_reach_status_notice_and_control_response() {
+fn import_warnings_reach_the_notice_once_and_the_control_response() {
     let (dir, paths) = files("warn", &["warn.psd"], b"x");
     let p = paths[0].clone();
     let (mut app, _) = app_with(Vec::new());
     let ctx = egui::Context::default();
     let r = menus::invoke(&mut app, &ctx, "file.open", json!({ "path": p })).unwrap();
     assert_eq!(r["warnings"][0], "Adjustment layer \"Curves 1\" was flattened");
-    assert!(app.ui.status.contains("was flattened"), "{}", app.ui.status);
-    assert!(app.ui.status_error);
+    // The warning lives in the notice card only: the status bar keeps "Opened warn.psd".
+    assert_eq!(app.ui.status, "Opened warn.psd");
+    assert!(!app.ui.status_error);
     assert_eq!(app.ui.notices.len(), 1);
     assert!(!app.ui.notices[0].error);
     assert_eq!(app.ui.notices[0].lines.len(), 1);
+    assert!(app.ui.notices[0].title.contains("1 warning"), "{}", app.ui.notices[0].title);
     // The document still opened, with its path.
     assert_eq!(app.session.active().and_then(|s| s.path.clone()), Some(p));
     let _ = std::fs::remove_dir_all(&dir);

@@ -464,7 +464,8 @@ fn saves_run_in_the_background_and_are_recorded_when_they_end() {
     assert!(!st.is_dirty());
     assert_eq!(st.path.as_deref(), Some("/tmp/photocraft-test/big.psd"));
     assert_eq!(st.doc.name, "big.psd", "the document takes the saved file's name, as a synchronous Save As does");
-    assert_eq!(h.state().ui.status, "Saved big.psd: a warning");
+    assert_eq!(h.state().ui.status, "Saved /tmp/photocraft-test/big.psd", "the status bar keeps the saved path and does not repeat the warning");
+    assert!(!h.state().ui.status_error);
     assert!(noticed(h.state(), "a warning"), "the export warnings are shown");
     assert!(h.state_mut().run("layer.new.layer", json!({})).is_ok(), "unlocked again");
 }

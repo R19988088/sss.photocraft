@@ -146,14 +146,18 @@ fn dismiss(app: &mut PhotocraftApp, id: u64) {
     }
 }
 
-/// Report import/export `warnings` for the file operation `what` (e.g. "Opened a.psd"): the status
-/// bar says how many there were, and a notice lists them. Nothing happens when there are none.
+/// Report import/export `warnings` for the file operation `what` (e.g. "Opened a.psd"): a notice
+/// lists them. Nothing happens when there are none.
+///
+/// The status bar keeps the operation's own message ("Opened a.psd", "Saved a.psd"): repeating the
+/// first warning there showed the same warning twice, once in the status bar and again in the
+/// notice card.
 pub fn io_warnings(app: &mut PhotocraftApp, what: &str, warnings: &[String]) {
-    let Some(first) = warnings.first() else { return };
+    if warnings.is_empty() {
+        return;
+    }
     let n = warnings.len();
     let title = crate::i18n::fmt(&crate::i18n::trn(crate::i18n::current(), n as u64, "{what} with {n} warning", "{what} with {n} warnings"), &[("what", what)]);
-    app.ui.status = if n == 1 { format!("{what}: {first}") } else { format!("{title}: {first} …") };
-    app.ui.status_error = true;
     post(app, title, warnings.to_vec(), false, None);
 }
 
@@ -386,15 +390,18 @@ mod tests {
             crate::i18n::with_language(lang, || {
                 let what = crate::i18n::fmt(tl!("Opened {name}"), &[("name", "x.psd")]);
                 let warnings = vec!["first warning".into(), "second warning".into(), "third warning".into()];
+                app.ui.status = what.clone();
+                app.ui.status_error = false;
                 io_warnings(&mut app, &what, &warnings);
-                if lang == crate::i18n::Lang::EN {
-                    assert_eq!(app.ui.status, "Opened x.psd with 3 warnings: first warning …");
-                }
                 let title = crate::i18n::fmt(&crate::i18n::trn(lang, 3, "{what} with {n} warning", "{what} with {n} warnings"), &[("what", &what)]);
-                assert_eq!(app.ui.status, format!("{title}: first warning …"));
+                assert_eq!(app.ui.notices.last().unwrap().title, title);
                 assert_eq!(app.ui.notices.last().unwrap().lines, warnings);
+                assert_eq!(app.ui.status, what, "the status bar does not repeat the warning");
+                assert!(!app.ui.status_error);
                 io_warnings(&mut app, &what, &warnings[..1]);
-                assert_eq!(app.ui.status, format!("{what}: first warning"));
+                let one = crate::i18n::fmt(&crate::i18n::trn(lang, 1, "{what} with {n} warning", "{what} with {n} warnings"), &[("what", &what)]);
+                assert_eq!(app.ui.notices.last().unwrap().title, one);
+                assert_eq!(app.ui.status, what, "still not repeated");
             });
         }
     }

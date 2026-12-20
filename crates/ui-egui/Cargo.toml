@@ -82,6 +82,9 @@ photocraft-testkit = { workspace = true }
 photocraft-psd = { workspace = true, features = ["testgen"] }
 # Isolated, self-cleaning folders for filesystem tests (the LUT folder, #6558).
 tempfile = "3"
+# A project written without a preview, so Home's fallback composition for old `.sssp` saves is
+# covered end to end.
+photocraft-sssp = { workspace = true }
 
 [build-dependencies]
 # Deflates the translation catalogs and egui's default fonts (build.rs); already linked at run time to inflate them.

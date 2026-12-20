@@ -392,7 +392,13 @@ fn load_scaled_image_bounded(path: &str, file_len: u64, max_dim: u32) -> Option<
         return read_psd_thumbnail_bounded(std_path, file_len, max_dim);
     }
 
-    // 2. TIFF / BigTIFF: use an embedded pyramid page or decode in bands, not a full image.
+    // 2. SSSP: C3 stores one PNG preview per save head. Reading that page beats assembling
+    //    RGBA16Float tiles, and a project is routinely far past the generic file budget.
+    if ext.eq_ignore_ascii_case("sssp") {
+        return read_sssp_thumbnail_bounded(std_path, max_dim);
+    }
+
+    // 3. TIFF / BigTIFF: use an embedded pyramid page or decode in bands, not a full image.
     //    A file merely named `.tif` falls through to the generic detector when this fails.
     if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") {
         if let Some(thumb) = load_tiff_scaled_bounded(std_path, file_len, max_dim) {
@@ -412,7 +418,7 @@ fn load_scaled_image_bounded(path: &str, file_len: u64, max_dim: u32) -> Option<
         ..Default::default()
     };
 
-    // 2. If .pcraft, read the embedded thumbnail PNG
+    // 3. If .pcraft, read the embedded thumbnail PNG
     if ext.eq_ignore_ascii_case("pcraft") {
         if std_path.is_dir() {
             let thumb_path = std_path.join("thumb.png");
@@ -438,7 +444,7 @@ fn load_scaled_image_bounded(path: &str, file_len: u64, max_dim: u32) -> Option<
         return None;
     }
 
-    // 3. Flat raster formats (PNG, JPG, WebP, TIFF, GIF, BMP, etc.)
+    // 4. Flat raster formats (PNG, JPG, WebP, TIFF, GIF, BMP, etc.)
     if let Ok(bytes) = std::fs::read(std_path)
         && let Ok(img) = photocraft_codecs::decode_with(&bytes, &decode_opts)
     {
@@ -451,6 +457,35 @@ fn load_scaled_image_bounded(path: &str, file_len: u64, max_dim: u32) -> Option<
     }
 
     None
+}
+
+/// An `.sssp` file's thumbnail, whatever wrote it. `photocraft_io::sssp::thumbnail_png` answers
+/// with C3's SQLite container preview, a composite of that container's layers when it has none, or
+/// the OpenRaster composite the iOS build's `.sssp` archives need — none of which is a flat image
+/// the generic decoders below could open.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_sssp_thumbnail_bounded(path: &Path, max_dim: u32) -> Option<ColorImage> {
+    const MAX_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
+    let bytes = photocraft_io::sssp::thumbnail_png(path, max_dim)?;
+    if bytes.len() > MAX_PREVIEW_BYTES {
+        return None;
+    }
+    let decode_opts = photocraft_codecs::DecodeOptions {
+        limits: photocraft_codecs::Limits {
+            max_width: 8192,
+            max_height: 8192,
+            max_pixels: 8192 * 8192,
+            max_alloc: 256 * 1024 * 1024,
+        },
+        ..Default::default()
+    };
+    let img = photocraft_codecs::decode_with(&bytes, &decode_opts).ok()?;
+    let (w, h) = img.dimensions();
+    let rgba = img.convert(photocraft_codecs::ChannelLayout::Rgba, photocraft_codecs::SampleType::U8);
+    if w == 0 || h == 0 || rgba.data().len() != w as usize * h as usize * 4 {
+        return None;
+    }
+    downsample_rgba(w, h, rgba.data(), max_dim)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1882,5 +1917,66 @@ mod tests {
         assert!(thumb.is_none(), "oversized thumb.png in .pcraft directory must be rejected before reading");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// A saved `.sssp` carries the PNG page C3's picker draws, so the calendar must read that
+    /// instead of trying the flat decoders (which never open a SQLite container). The canvas here
+    /// is past the compose bound on purpose: only the embedded preview can answer it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn recent_thumbnail_reads_an_sssp_projects_embedded_preview() {
+        let temp_dir = std::env::temp_dir().join(format!("photocraft_sssp_preview_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let file_path = temp_dir.join("art.sssp");
+
+        let mut doc = photocraft_doc::Document::new(
+            "art",
+            photocraft_geom::Size::new(700, 500),
+            photocraft_color::ColorMode::Rgb,
+            photocraft_color::SampleType::F32,
+        );
+        let mut surface = photocraft_raster::Surface::new(photocraft_color::PixelFormat::RGBA32F);
+        let samples: Vec<f32> = (0..700 * 500).flat_map(|_| [0.2, 0.6, 0.3, 1.0]).collect();
+        surface
+            .try_write_region(photocraft_geom::Rect { x0: 0, y0: 0, x1: 700, y1: 500 }, &samples)
+            .unwrap();
+        doc.layers.push(photocraft_doc::Layer::new("paint", photocraft_doc::LayerContent::Raster(surface)));
+
+        let exported = photocraft_io::sssp::export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+        std::fs::write(&file_path, &exported.bytes).unwrap();
+
+        let thumb = load_thumbnail_image_bounded(file_path.to_str().unwrap(), exported.bytes.len() as u64);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let thumb = thumb.expect("an SSSP save must give the calendar a thumbnail");
+        assert_eq!(thumb.size[0], 256);
+        assert!((182..=183).contains(&thumb.size[1]), "unexpected height {:?}", thumb.size);
+    }
+
+    /// A project saved before previews were written still gets a thumbnail while its layers fit the
+/// compose budget; past it the calendar keeps the generic icon instead of allocating gigabytes.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn recent_thumbnail_composes_a_small_sssp_and_skips_one_past_the_budget() {
+        let temp_dir = std::env::temp_dir().join(format!("photocraft_sssp_no_preview_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let small_path = temp_dir.join("legacy.sssp");
+        let huge_path = temp_dir.join("huge.sssp");
+
+        photocraft_sssp::write(&small_path, &photocraft_sssp::Project::new_document(64, 48, 256)).unwrap();
+        let mut huge = photocraft_sssp::Project::new_document(8000, 5000, 256);
+        huge.metadata["layers"] = serde_json::json!([
+            { "id": "paint", "name": "paint", "type": "raster", "visible": true, "opacity": 1.0 }
+        ]);
+        photocraft_sssp::write(&huge_path, &huge).unwrap();
+
+        let thumb = load_thumbnail_image_bounded(small_path.to_str().unwrap(), std::fs::metadata(&small_path).unwrap().len());
+        let huge_thumb = load_thumbnail_image_bounded(huge_path.to_str().unwrap(), std::fs::metadata(&huge_path).unwrap().len());
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let thumb = thumb.expect("a small project without a preview is composed from its layers");
+        assert_eq!(thumb.size, [64, 48]);
+        assert!(huge_thumb.is_none(), "8000 × 5000 with a raster layer must stay inside the budget");
     }
 }
