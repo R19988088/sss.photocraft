@@ -167,12 +167,14 @@ fn load_thumbnail_catching_panic(load: impl FnOnce() -> Option<ColorImage>) -> O
 
 impl ThumbnailCache {
     /// Invalidate the cached thumbnail for a single path (e.g. after save, open, or remove).
+    /// Matches slash direction and Windows letter case too, so a save under a differently
+    /// spelled path cannot leave the calendar showing the old cover.
     pub(crate) fn invalidate(&mut self, path: &str) {
-        self.entries.remove(path);
+        self.entries.retain(|key, _| !paths_match(key, path));
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.in_flight.remove(path);
-            self.pending.retain(|(p, ..)| p != path);
+            self.in_flight.retain(|key, _| !paths_match(key, path));
+            self.pending.retain(|(p, ..)| !paths_match(p, path));
         }
     }
 
@@ -745,6 +747,9 @@ pub(crate) fn get_or_load_thumbnail(app: &PhotocraftApp, ctx: &egui::Context, pa
             && let Some(entry) = &cached_entry
             && entry.last_checked.elapsed() < RECHECK_INTERVAL
         {
+            // Wake up when the recheck interval ends, so a file edited outside the app (or
+            // before an in-app save hook ran) gets its new cover without waiting for input.
+            ctx.request_repaint_after(RECHECK_INTERVAL.saturating_sub(entry.last_checked.elapsed()));
             return entry.texture.clone();
         }
 

@@ -43,6 +43,9 @@ const CELL_RADIUS: f32 = 10.0;
 const LONG_PRESS_SECONDS: f64 = 0.45;
 const CLICK_GUARD_SECONDS: f64 = 0.6;
 const DATA_REFRESH: Duration = Duration::from_secs(60);
+/// How often a visible Home checks whether an indexed file's size or modification time changed.
+/// Saving in this app marks the index dirty immediately; this catches edits made elsewhere.
+const FILES_RECHECK: Duration = Duration::from_secs(2);
 const PREVIEW_MAX_DIM: u32 = 1024;
 const PREVIEW_TEXTURE_CACHE: usize = 8;
 
@@ -86,6 +89,9 @@ pub(crate) struct State {
     signature: Option<u64>,
     built_at: Option<Instant>,
     built_today: Option<NaiveDate>,
+    /// File metadata fingerprint of the indexed paths when they were last checked.
+    files_stamp: Option<u64>,
+    files_checked_at: Option<Instant>,
     /// The folder the calendar currently indexes; `None` means Recent files.
     folder: Option<String>,
     /// The Home search field: title, date, or format text.
@@ -118,18 +124,44 @@ impl State {
         self.strip = None;
     }
 
+    /// Mark the day/cover index stale after a file was written, so the next Home frame re-reads
+    /// modification times and promotes the edited artwork to its day's cover.
+    pub(crate) fn invalidate_files(&mut self) {
+        self.built_at = None;
+        self.files_checked_at = None;
+    }
+
     fn refresh(&mut self, folder: &str, recent: &[String]) -> Arc<CalendarData> {
         let today = Local::now().date_naive();
         let folder = (!folder.trim().is_empty()).then(|| folder.to_owned());
         let source_changed = self.folder != folder;
         let signature = folder.is_none().then(|| recent_signature(recent));
+        // Files edited outside the app (or by a save path that did not call invalidate_files)
+        // still change the cover order: check the indexed paths' size + mtime every couple of
+        // seconds while Home is visible instead of waiting for the one-minute folder rescan.
+        let files_changed = !source_changed
+            && self.data.is_some()
+            && self.files_checked_at.is_none_or(|t| t.elapsed() >= FILES_RECHECK)
+            && {
+                let paths = self.data.as_ref().map(|d| d.paths.as_slice()).unwrap_or(&[]);
+                let stamp = files_stamp(paths, folder.as_deref());
+                if self.files_stamp == Some(stamp) {
+                    self.files_checked_at = Some(Instant::now());
+                    false
+                } else {
+                    true
+                }
+            };
         let stale = self.data.is_none()
             || source_changed
+            || files_changed
             || self.signature != signature
             || self.built_today != Some(today)
             || self.built_at.is_none_or(|t| t.elapsed() >= DATA_REFRESH);
         if stale {
             let paths = folder.as_deref().map(scan_folder).unwrap_or_else(|| recent.to_vec());
+            self.files_stamp = Some(files_stamp(&paths, folder.as_deref()));
+            self.files_checked_at = Some(Instant::now());
             self.data = Some(Arc::new(CalendarData::build(&paths, today, folder.clone())));
             self.signature = signature;
             self.built_at = Some(Instant::now());
@@ -281,6 +313,31 @@ fn recent_signature(recent: &[String]) -> u64 {
     recent.len().hash(&mut h);
     for path in recent {
         path.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Cheap fingerprint of the indexed files: path, length and modification time. A save that
+/// changes a cover's pixels or pulls it ahead of its day's siblings changes this stamp.
+fn files_stamp(paths: &[String], folder: Option<&str>) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    paths.len().hash(&mut h);
+    for path in paths {
+        path.hash(&mut h);
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                meta.len().hash(&mut h);
+                let modified = meta.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+                modified.map(|d| (d.as_secs(), d.subsec_nanos())).hash(&mut h);
+            }
+            Err(_) => 0u8.hash(&mut h),
+        }
+    }
+    if let Some(folder) = folder
+        && let Ok(meta) = std::fs::metadata(folder)
+    {
+        let modified = meta.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+        modified.map(|d| (d.as_secs(), d.subsec_nanos())).hash(&mut h);
     }
     h.finish()
 }
@@ -617,12 +674,17 @@ fn draw_day(
     let has_files = files.is_some_and(|f| !f.is_empty());
 
     if let Some(files) = files.filter(|f| !f.is_empty()) {
+        let visible = ui.is_rect_visible(rect.expand2(vec2(0.0, rect.height())));
         let cover = &files[0];
-        let thumb = if ui.is_rect_visible(rect.expand2(vec2(0.0, rect.height()))) { home_recent_ui::get_or_load_thumbnail(app, ui.ctx(), cover) } else { None };
+        let thumb = if visible { home_recent_ui::get_or_load_thumbnail(app, ui.ctx(), cover) } else { None };
         paint_cover(ui, rect, thumb.as_ref(), t);
         paint_day_number(&painter, rect, &day, has_files, t);
-        if files.len() > 1 {
-            paint_stack(ui, rect, thumb.as_ref(), files.len());
+        if files.len() > 1 && visible {
+            // Each stacked sliver reads its own file's cover; never reuse the day cover's
+            // texture as a stand-in for the other artworks.
+            let stack: Vec<Option<TextureHandle>> =
+                files.iter().skip(1).take(2).map(|path| home_recent_ui::get_or_load_thumbnail(app, ui.ctx(), path)).collect();
+            paint_stack(ui, rect, &stack, files.len(), t);
         }
 
         let resp = ui.interact(rect, ui.scope_id().with(("home_day", date)), Sense::click());
@@ -853,16 +915,14 @@ fn paint_day_number(painter: &egui::Painter, rect: Rect, day: &str, on_image: bo
     }
 }
 
-/// Right-hand slivers for a day with several files: the cover plus up to two stacked bands,
-/// all cut from the same thumbnail so no extra images are decoded.
-fn paint_stack(ui: &mut Ui, rect: Rect, thumb: Option<&TextureHandle>, count: usize) {
-    let Some(tex) = thumb else { return };
-    let size = tex.size_vec2();
-    if size.x <= 0.0 || size.y <= 0.0 {
+/// Right-hand slivers for a day with several files: the cover plus up to two stacked bands.
+/// Each band draws the thumbnail of its own file (files[1], files[2]); the day cover is never
+/// repeated in place of the other artworks. A missing thumbnail leaves a neutral placeholder.
+fn paint_stack(ui: &mut Ui, rect: Rect, thumbs: &[Option<TextureHandle>], count: usize, t: &Tokens) {
+    if count <= 1 {
         return;
     }
     let painter = ui.painter().clone();
-    let uv = cover_uv(size, rect);
     let bands = (count - 1).min(2);
     let band_w = rect.width() * 0.30;
     let weights: &[f32] = if bands == 1 { &[1.0] } else { &[0.56, 0.44] };
@@ -870,30 +930,42 @@ fn paint_stack(ui: &mut Ui, rect: Rect, thumb: Option<&TextureHandle>, count: us
     for (i, weight) in weights.iter().enumerate().take(bands) {
         let w = band_w * weight;
         let band = Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height()));
-        let tint = if i == 0 { Color32::from_gray(198) } else { Color32::from_gray(176) };
-        if i + 1 == bands {
-            // The last band reaches the cell's right edge, so it must carry the cell's rounded corners
-            // itself: a square band painted over the rounded cover leaves a square notch in the
-            // top-right and bottom-right of a multi-file day.
-            let corners = CornerRadius { nw: 0, ne: CELL_RADIUS as u8, sw: 0, se: CELL_RADIUS as u8 };
-            painter.add(egui::epaint::RectShape::filled(band, corners, tint).with_texture(tex.id(), uv));
-        } else {
-            painter.image(tex.id(), band, uv, tint);
+        let last = i + 1 == bands;
+        // The last band reaches the cell's right edge, so it must carry the cell's rounded corners
+        // itself: a square band painted over the rounded cover leaves a square notch in the
+        // top-right and bottom-right of a multi-file day.
+        let corners = if last { CornerRadius { nw: 0, ne: CELL_RADIUS as u8, sw: 0, se: CELL_RADIUS as u8 } } else { CornerRadius::ZERO };
+        let painted = thumbs.get(i).and_then(|thumb| thumb.as_ref()).and_then(|tex| {
+            let size = tex.size_vec2();
+            (size.x > 0.0 && size.y > 0.0).then(|| {
+                let uv = cover_uv(size, band);
+                if last {
+                    painter.add(egui::epaint::RectShape::filled(band, corners, Color32::WHITE).with_texture(tex.id(), uv));
+                } else {
+                    painter.image(tex.id(), band, uv, Color32::WHITE);
+                }
+            })
+        });
+        if painted.is_none() {
+            let fallback = Color32::from_rgba_unmultiplied(t.text.r(), t.text.g(), t.text.b(), 24);
+            if last {
+                painter.add(egui::epaint::RectShape::filled(band, corners, fallback));
+            } else {
+                painter.rect_filled(band, 0.0, fallback);
+            }
         }
         painter.line_segment([pos2(band.left(), rect.top()), pos2(band.left(), rect.bottom())], Stroke::new(1.0, Color32::from_black_alpha(70)));
         x += w;
     }
-    if count > 1 {
-        // C3's day stack carries an explicit expand affordance: the count plus a chevron.
-        let label = count.to_string();
-        let galley = painter.layout_no_wrap(label.clone(), crate::theme::semibold(10.0), Color32::WHITE);
-        let pill_w = galley.size().x + 24.0;
-        let bg = Rect::from_min_size(pos2(rect.right() - pill_w - 5.0, rect.bottom() - galley.size().y - 9.0), vec2(pill_w, galley.size().y + 6.0));
-        painter.rect_filled(bg, bg.height() / 2.0, Color32::from_black_alpha(180));
-        painter.galley(pos2(bg.left() + 5.0, bg.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
-        let chevron = Rect::from_center_size(pos2(bg.right() - 8.0, bg.center().y), vec2(10.0, 10.0));
-        icons::paint(ui, chevron, "chevron-down", 8.0, Color32::WHITE);
-    }
+    // C3's day stack carries an explicit expand affordance: the count plus a chevron.
+    let label = count.to_string();
+    let galley = painter.layout_no_wrap(label.clone(), crate::theme::semibold(10.0), Color32::WHITE);
+    let pill_w = galley.size().x + 24.0;
+    let bg = Rect::from_min_size(pos2(rect.right() - pill_w - 5.0, rect.bottom() - galley.size().y - 9.0), vec2(pill_w, galley.size().y + 6.0));
+    painter.rect_filled(bg, bg.height() / 2.0, Color32::from_black_alpha(180));
+    painter.galley(pos2(bg.left() + 5.0, bg.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
+    let chevron = Rect::from_center_size(pos2(bg.right() - 8.0, bg.center().y), vec2(10.0, 10.0));
+    icons::paint(ui, chevron, "chevron-down", 8.0, Color32::WHITE);
 }
 
 fn cover_uv(size: Vec2, rect: Rect) -> Rect {
@@ -1867,6 +1939,97 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// A day with three files draws three distinct covers: the main cover plus each stacked
+    /// sliver loads its own file instead of repeating the day cover's texture.
+    #[test]
+    fn multi_file_day_loads_each_files_own_cover() {
+        fn write_png(path: &std::path::Path, rgb: [u8; 3], modified: SystemTime) {
+            let rgba = [rgb[0], rgb[1], rgb[2], 255].repeat(16);
+            let img = photocraft_codecs::Image::from_raw(4, 4, photocraft_codecs::ChannelLayout::Rgba, photocraft_codecs::SampleType::U8, rgba).unwrap();
+            let bytes = photocraft_codecs::encode(&img, photocraft_codecs::Format::Png, &photocraft_codecs::EncodeOptions::default()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!("photocraft-home-calendar-stack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = SystemTime::now();
+        let paths: Vec<String> = [(0u8, [255u8, 0, 0]), (1, [0, 255, 0]), (2, [0, 0, 255])]
+            .into_iter()
+            .map(|(i, rgb)| {
+                let path = dir.join(format!("cover-{i}.png"));
+                write_png(&path, rgb, now - Duration::from_millis(100 - i as u64 * 20));
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+
+        let folder = dir.to_string_lossy().into_owned();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.edit_prefs(|prefs| prefs.interface.home_calendar_folder = folder.clone());
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(900.0, 760.0)).build_ui_state(
+            |ui, (app, ready): &mut (PhotocraftApp, bool)| {
+                if *ready {
+                    let recent: Vec<String> = app.ui.recent_files.clone();
+                    let data = crate::home_recent_calendar::refresh(app);
+                    crate::home_recent_ui::show_home_recent(app, ui, &recent, 600.0, data.as_ref());
+                }
+            },
+            (app, false),
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::default());
+        h.state_mut().1 = true;
+        h.run_steps(2);
+
+        let cache = h.state().0.thumbnail_cache.lock().unwrap();
+        let loaded: Vec<&str> = paths.iter().filter(|p| cache.entries.get(*p).is_some_and(|e| e.texture.is_some())).map(String::as_str).collect();
+        assert_eq!(loaded.len(), 3, "all three files of the day must have their own thumbnail; loaded: {loaded:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After a file is saved its modification time changes; invalidating the calendar index
+    /// reorders the day so the freshly edited artwork becomes the day's cover.
+    #[test]
+    fn saving_a_file_promotes_it_to_its_day_cover() {
+        let dir = std::env::temp_dir().join(format!("photocraft-home-calendar-cover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.png");
+        let b = dir.join("b.png");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let now = SystemTime::now();
+        let set_mtime = |path: &std::path::Path, modified: SystemTime| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        };
+        set_mtime(&a, now - Duration::from_millis(200));
+        set_mtime(&b, now - Duration::from_millis(100));
+
+        let folder = dir.to_string_lossy().into_owned();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.edit_prefs(|prefs| prefs.interface.home_calendar_folder = folder.clone());
+        let cover_of_shared_day = |app: &mut PhotocraftApp| -> String {
+            let data = refresh(app);
+            data.days
+                .values()
+                .find(|files| files.len() == 2)
+                .and_then(|files| files.first().cloned())
+                .expect("both files are grouped into one day")
+        };
+        assert!(cover_of_shared_day(&mut app).ends_with("b.png"), "the newer file is the cover at first");
+
+        // Save rewrites a.png with a newer modification time and invalidates the index.
+        std::fs::write(&a, b"updated a").unwrap();
+        set_mtime(&a, now + Duration::from_millis(50));
+        app.home_calendar.invalidate_files();
+        assert!(cover_of_shared_day(&mut app).ends_with("a.png"), "the saved file becomes the cover immediately");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The home calendar shows a "+" on today's cell; clicking it opens New Document.

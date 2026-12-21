@@ -704,6 +704,10 @@ impl PhotocraftApp {
             self.remember_stamp(doc, path);
         }
         self.thumbnail_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).invalidate(path);
+        // The saved file's modification time changed: rebuild the day order on the next Home
+        // frame so the edited artwork becomes its day's cover instead of staying behind an
+        // older file cached in the calendar index.
+        self.home_calendar.invalidate_files();
         self.ui.status_error = false;
         let what = crate::i18n::fmt(tl!("Saved {name}"), &[("name", file_open::display_name(path).as_str())]);
         notices::io_warnings(self, &what, warnings);
