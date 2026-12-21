@@ -248,6 +248,7 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
                 // Eraser's says so when a typed value was past that (#11938).
                 if brush {
                     tip(whole_percent_field(ui, tl!("Opacity"), &mut b.opacity, 1.0..=100.0, 62.0), tl!("Set opacity for stroke"));
+                    blend_field(ui, b, 62.0);
                 } else if eraser_percent(ui, tl!("Opacity"), &mut b.opacity) {
                     range_alert(&mut app.ui, ONE_TO_100);
                 }
@@ -306,6 +307,9 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
             ui.add_enabled_ui(!fixed, |ui| percent_field(ui, tl!("Hardness"), &mut b.hardness, 0.0..=100.0, 66.0));
             let opacity = ui.add_enabled_ui(!block, |ui| whole_percent_field(ui, tl!("Opacity"), &mut b.opacity, 1.0..=100.0, 66.0)).inner;
             tip(opacity, tl!("Set opacity for stroke"));
+            if brush {
+                ui.add_enabled_ui(!block, |ui| blend_field(ui, b, 66.0));
+            }
             // Flow and Smoothing are hidden in this build (the owner's trimmed bars), and so are the
             // pressure switches.
         }
@@ -324,6 +328,7 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
             {
                 percent_field(ui, label, value, 0.0..=100.0, 62.0);
             }
+            blend_field(ui, b, 62.0);
             widgets::vline(ui, 22.0);
             widgets::checkbox(ui, &mut b.mixer.sample_all_layers, tl!("Sample All Layers"));
         }
@@ -350,6 +355,7 @@ fn retouch_brush_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool)
         let mut clear = false;
         paint_mode_dropdown(ui, "smudge-mode", b, &mut clear, held);
         whole_percent_field(ui, tl!("Opacity"), &mut b.opacity, 1.0..=100.0, 62.0);
+        blend_field(ui, b, 62.0);
         widgets::vline(ui, 22.0);
     } else {
         percent_field(ui, tl!("Hardness"), &mut b.hardness, 0.0..=100.0, 60.0);
@@ -984,6 +990,22 @@ fn whole_percent_field(ui: &mut egui::Ui, label: &str, value: &mut f32, range: s
     let r = widgets::value_field_named(ui, label, &mut percent, range.clone(), "%", width);
     if r.changed() {
         *value = percent.round().max(*range.start()).min(*range.end()) / 100.0;
+    }
+    r
+}
+
+/// The options bar's 混合 field (Brush, Smudge and Mixer Brush): one percentage that scales both
+/// the mixing (混色) and blur (模糊) curve strengths together, proportionally. A brush saved
+/// without a 混合 parameter of its own first takes the reference screenshot's state.
+fn blend_field(ui: &mut egui::Ui, b: &mut BrushSettings, width: f32) -> egui::Response {
+    if !b.mix_settings.has_blend_parameter() {
+        b.mix_settings.apply_screenshot_blend_fallback();
+    }
+    opt_label(ui, tl!("Blend"));
+    let mut percent = (b.mix_settings.blend_amount() * 100.0).round();
+    let r = widgets::value_field_named(ui, "Blend", &mut percent, 0.0..=100.0, "%", width);
+    if r.changed() {
+        b.mix_settings.blend = percent.round().clamp(0.0, 100.0) / 100.0;
     }
     r
 }

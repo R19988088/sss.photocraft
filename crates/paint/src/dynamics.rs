@@ -907,7 +907,8 @@ impl DabBuilder {
                     b.mix_settings.mix_pressure_curve.as_ref(),
                     s.point.pressure,
                     s.point.is_pen,
-                ) * crate::transport::MIX_STRENGTH_SCALE
+                ) * b.mix_settings.blend_amount()
+                    * crate::transport::MIX_STRENGTH_SCALE
                     * scalar(&b.mix_settings.strength_dynamic, s, r(27)),
                 mix_length: b.mix_settings.length
                     * scalar(
@@ -925,7 +926,8 @@ impl DabBuilder {
                     b.mix_settings.blur_pressure_curve.as_ref(),
                     s.point.pressure,
                     s.point.is_pen,
-                ) * scalar(
+                ) * b.mix_settings.blend_amount()
+                    * scalar(
                     &b.mix_settings.blur_dynamic,
                     &StepInput {
                         point: StrokePoint {

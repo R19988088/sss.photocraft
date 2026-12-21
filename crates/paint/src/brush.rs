@@ -946,6 +946,7 @@ impl BrushSettings {
         brush.mix_settings.length_pressure_inverted = false;
         brush.mix_settings.blur_dynamic = Dynamic::default();
         brush.mix_settings.blur_pressure_inverted = false;
+        brush.mix_settings.blend = brush.mix_settings.blend_amount();
         brush.mix_settings.length = 0.5;
         brush.mix_settings.concentration = 1.0;
         brush.mix_settings.water = 0.0;

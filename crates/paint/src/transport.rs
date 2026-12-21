@@ -20,6 +20,15 @@ pub enum MixAlgorithm {
     V3,
 }
 
+/// The 混合 master amount shown in the options bar: 0..1 scales the mixing and blur curves
+/// together, proportionally (1 = 100 %, both curves act at their own full strength).
+pub const MIX_BLEND_MAX: f32 = 1.0;
+
+/// The 混合 section state of the reference screenshot, used temporarily for brushes that have no
+/// mix configuration of their own: v1, Mixing ticked with this four-point curve, Blur unticked
+/// on a flat zero curve. Points measured from the screenshot's graph (pressure 0..1 × strength).
+pub const MIX_FALLBACK_CURVE: [[f32; 2]; 4] = [[0.0, 0.15], [0.17, 0.57], [0.55, 0.44], [1.0, 0.0]];
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BrushMixSettings {
@@ -29,6 +38,9 @@ pub struct BrushMixSettings {
     pub blur_enabled: bool,
     pub color_output: bool,
     pub strength: f32,
+    /// 混合 master strength (0..1): scales both the mixing (`mix_pressure_curve`) and blur
+    /// (`blur_pressure_curve`) values together, so the bar's one number moves both effects.
+    pub blend: f32,
     pub strength_dynamic: Dynamic,
     pub mix_pressure_curve: Option<crate::pigment_material::SignedCurve>,
     pub algorithm: MixAlgorithm,
@@ -56,6 +68,7 @@ impl Default for BrushMixSettings {
             blur_enabled: true,
             color_output: true,
             strength: 0.0,
+            blend: MIX_BLEND_MAX,
             strength_dynamic: Dynamic::default(),
             mix_pressure_curve: None,
             algorithm: MixAlgorithm::V1,
@@ -73,6 +86,42 @@ impl Default for BrushMixSettings {
             blur_pressure_inverted: false,
             blur_color_target: None,
         }
+    }
+}
+
+impl BrushMixSettings {
+    /// The 混合 amount clamped to 0..1 (non-finite values mean 100 %).
+    pub fn blend_amount(&self) -> f32 {
+        if self.blend.is_finite() { self.blend.clamp(0.0, MIX_BLEND_MAX) } else { MIX_BLEND_MAX }
+    }
+
+    /// Whether this brush carries a 混合 parameter of its own (the section on, or a saved mixing
+    /// or blur curve).
+    pub fn has_blend_parameter(&self) -> bool {
+        self.enabled || self.mix_pressure_curve.is_some() || self.blur_pressure_curve.is_some()
+    }
+
+    /// Temporarily applies the reference screenshot's 混合 strength state to a brush that has no
+    /// mix parameter yet: the section on, v1, Mixing ticked with [`MIX_FALLBACK_CURVE`], Blur
+    /// unticked on a flat zero curve, and the 混合 master at 100 %. Returns whether it changed.
+    pub fn apply_screenshot_blend_fallback(&mut self) -> bool {
+        if self.has_blend_parameter() {
+            return false;
+        }
+        self.enabled = true;
+        self.algorithm = MixAlgorithm::V1;
+        self.mix_pressure_curve = Some(crate::pigment_material::SignedCurve {
+            points: MIX_FALLBACK_CURVE,
+            enabled: true,
+            absolute: false,
+        });
+        self.blur_pressure_curve = Some(crate::pigment_material::SignedCurve {
+            points: [[0.0, 0.0], [1.0 / 3.0, 0.0], [2.0 / 3.0, 0.0], [1.0, 0.0]],
+            enabled: false,
+            absolute: false,
+        });
+        self.blend = MIX_BLEND_MAX;
+        true
     }
 }
 

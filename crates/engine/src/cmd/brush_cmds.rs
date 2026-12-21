@@ -241,7 +241,7 @@ pub(crate) fn validate_brush(brush: &BrushSettings, cmd: &str) -> Result<()> {
         return Err(bad(cmd, "invalid stroke motion settings"));
     }
     let m = &brush.mix_settings;
-    if ![m.strength, m.length, m.concentration, m.water, m.smooth, m.output_strength, m.blur_strength].into_iter().all(unit)
+    if ![m.strength, m.blend, m.length, m.concentration, m.water, m.smooth, m.output_strength, m.blur_strength].into_iter().all(unit)
         || !m.quality.is_finite()
         || !(1.0..=16.0).contains(&m.quality)
         || [m.mix_pressure_curve.as_ref(), m.blur_pressure_curve.as_ref()].into_iter().flatten().any(|c| !c.is_valid())

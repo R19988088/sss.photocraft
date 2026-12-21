@@ -343,6 +343,25 @@ fn unsupported_brush_options_and_smoothing_are_hidden_and_symmetry_works() {
 }
 
 #[test]
+fn blend_field_is_on_brush_smudge_and_mixer_brush_bars() {
+    use egui_kittest::kittest::Queryable;
+    for tool in [crate::state::Tool::Brush, crate::state::Tool::Smudge, crate::state::Tool::MixerBrush] {
+        let mut h = options_bar_harness(tool);
+        assert_eq!(h.query_all_by_label("Blend").count(), 1, "{tool:?} bar must show the 混合 field once");
+        assert!(h.get_by_label("Blend").rect().is_positive(), "{tool:?} bar is missing 混合");
+        // A brush without its own 混合 parameter takes the screenshot state: Mixing enabled on its
+        // curve, Blur disabled flat, v1, master 100 %.
+        let m = &h.state().session.tools.brush.mix_settings;
+        assert!(m.enabled && m.has_blend_parameter(), "{tool:?}");
+        assert_eq!(m.blend_amount(), 1.0);
+        let mix = m.mix_pressure_curve.as_ref().expect("Mixing curve");
+        assert!(mix.enabled);
+        let blur = m.blur_pressure_curve.as_ref().expect("Blur curve");
+        assert!(!blur.enabled && blur.points.iter().all(|p| p[1] == 0.0));
+    }
+}
+
+#[test]
 fn mixer_brush_options_update_the_persisted_mixer_settings() {
     use egui_kittest::kittest::Queryable;
     let mut h = options_bar_harness(crate::state::Tool::MixerBrush);

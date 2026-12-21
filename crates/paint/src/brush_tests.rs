@@ -2135,6 +2135,72 @@ fn mix_strength_follows_the_pressure_curve_directly() {
 }
 
 #[test]
+fn blend_scales_mixing_and_blur_together_proportionally() {
+    use crate::transport::{BrushMixSettings, MIX_STRENGTH_SCALE};
+    let line = crate::pigment_material::SignedCurve::line();
+    let brush_with = |blend: f32| BrushSettings {
+        mix_settings: BrushMixSettings {
+            enabled: true,
+            mix_pressure_curve: Some(line.clone()),
+            blur_pressure_curve: Some(line.clone()),
+            blend,
+            ..Default::default()
+        },
+        ..brush()
+    };
+    let mut p0 = StrokePoint::new(0.0, 0.0, 0.5);
+    let mut p1 = StrokePoint::new(20.0, 0.0, 0.5);
+    p0.is_pen = true;
+    p1.is_pen = true;
+    let pts = [p0, p1];
+    let full = dabs_of(&brush_with(1.0), &pts);
+    assert!(full.iter().all(|d| (d.mix_strength - MIX_STRENGTH_SCALE * 0.5).abs() < 1e-3));
+    assert!(full.iter().all(|d| (d.blur_strength - 0.5).abs() < 1e-3));
+    for blend in [0.5f32, 0.25, 0.0] {
+        let d = dabs_of(&brush_with(blend), &pts);
+        assert!(
+            d.iter().all(|d| (d.mix_strength - MIX_STRENGTH_SCALE * 0.5 * blend).abs() < 1e-3),
+            "blend {blend} must scale the mixing curve: {:?}",
+            d.first().map(|d| d.mix_strength)
+        );
+        assert!(
+            d.iter().all(|d| (d.blur_strength - 0.5 * blend).abs() < 1e-3),
+            "blend {blend} must scale the blur curve: {:?}",
+            d.first().map(|d| d.blur_strength)
+        );
+    }
+    // Halving the one field halves both properties at once, not only a single one of them.
+    let half = dabs_of(&brush_with(0.5), &pts);
+    for (f, h) in full.iter().zip(&half) {
+        assert!((h.mix_strength - f.mix_strength * 0.5).abs() < 1e-3);
+        assert!((h.blur_strength - f.blur_strength * 0.5).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn brushes_without_mix_settings_get_the_screenshot_blend_fallback() {
+    use crate::transport::{BrushMixSettings, MIX_BLEND_MAX, MIX_FALLBACK_CURVE};
+    let mut m = BrushMixSettings::default();
+    assert!(!m.has_blend_parameter());
+    assert_eq!(m.blend_amount(), MIX_BLEND_MAX);
+    assert!(m.apply_screenshot_blend_fallback());
+    assert!(m.enabled);
+    assert_eq!(m.algorithm, crate::transport::MixAlgorithm::V1);
+    let mix = m.mix_pressure_curve.as_ref().unwrap();
+    assert!(mix.enabled);
+    assert_eq!(mix.points, MIX_FALLBACK_CURVE);
+    let blur = m.blur_pressure_curve.as_ref().unwrap();
+    assert!(!blur.enabled);
+    assert!(blur.points.iter().all(|p| p[1] == 0.0));
+    assert_eq!(m.blend_amount(), 1.0);
+    // A brush that already has its own 混合 curves is never overwritten by the fallback.
+    assert!(!m.apply_screenshot_blend_fallback());
+    // Older saved brushes without `blend` read back at 100 %.
+    let old: BrushMixSettings = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+    assert_eq!(old.blend, MIX_BLEND_MAX);
+}
+
+#[test]
 fn blur_switch_is_independent_of_the_mixing_switch() {
     use crate::transport::BrushMixSettings;
     // Mixing curve unticked, blur curve ticked: mixing is off, blur runs, and the brush still
