@@ -25,6 +25,7 @@ pub mod canvas_material;
 pub mod curve;
 pub mod dynamics;
 pub mod material;
+mod mix_simd;
 pub mod mixer;
 pub mod motion;
 pub mod outline;

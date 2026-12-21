@@ -306,6 +306,10 @@ pub struct Stylus {
     /// The feed's clock read at the last drain, subtracted from [`Self::clock_ms`] so the two
     /// clocks line up (the feed's newest sample is the frame's own).
     feed_offset: Option<f64>,
+    /// The current drag was drawn with a pressure pen (as opposed to a mouse / touch): kept for
+    /// the whole stroke, so a full-pressure sample (pressure 1.0, the mouse default) is still a
+    /// pen point and the pressure curves (mixing, blur) follow it instead of flattening to 1.0.
+    pub(crate) stroke_pen: bool,
     /// Tilt X, tilt Y, rotation and wheel (0..1, 1 = neutral) of each point of the current drag
     /// (parallel to its points).
     pub(crate) stroke: Vec<[f32; 4]>,
@@ -350,6 +354,7 @@ impl Default for Stylus {
             filter_open: false,
             last_filtered_raw: None,
             feed_offset: None,
+            stroke_pen: false,
             stroke: Vec::new(),
             times: Vec::new(),
             clock_ms: 0.0,
@@ -841,6 +846,8 @@ impl Stylus {
         self.prev = None;
         self.held = None;
         self.stroke_active = true;
+        // Use Tablet Pressure off makes a pen paint like a mouse: `sample()` is then `None`.
+        self.stroke_pen = self.sample().is_some();
         self.peak = self.frame.iter().fold(0.0, |m, s| m.max(s.sample.pressure));
         self.stroke.clear();
         self.times.clear();
@@ -850,6 +857,9 @@ impl Stylus {
     /// Record the tilt/rotation/wheel and time of a point just added to the drag.
     pub(crate) fn record_point(&mut self) {
         let s = self.sample().unwrap_or_default();
+        if self.sample().is_some() {
+            self.stroke_pen = true;
+        }
         self.stroke.push([s.tilt_x, s.tilt_y, s.rotation, s.wheel]);
         self.times.push(self.clock_ms);
     }
@@ -872,7 +882,8 @@ impl Stylus {
     /// otherwise infers a pen from tilt and would turn a full-pressure tilted point into one the
     /// pressure curve drives — not the point the live preview drew.
     pub fn stroke_points(&self, points: &[[f64; 3]]) -> Vec<Vec<f64>> {
-        let has_pose = self.stroke.iter().any(|t| t[0] != 0.0 || t[1] != 0.0 || t[2] != 0.0 || (t[3] - 1.0).abs() > 1e-6);
+        let pen = self.stroke_pen;
+        let has_pose = pen || self.stroke.iter().any(|t| t[0] != 0.0 || t[1] != 0.0 || t[2] != 0.0 || (t[3] - 1.0).abs() > 1e-6);
         let t0 = self.point_ms(0);
         let has_time = self.times.iter().any(|t| *t != t0);
         points
@@ -892,7 +903,10 @@ impl Stylus {
                         v.push(0.0);
                     }
                     v.push(f64::from(t[3]));
-                    v.push(if photocraft_paint::StrokePoint::new(p[0], p[1], p[2] as f32).is_pen { 1.0 } else { 0.0 });
+                    // A pen point keeps its pen-ness even at full pressure (pressure 1.0 is also
+                    // the mouse default, which `StrokePoint::new` cannot tell apart).
+                    let is_pen = pen || photocraft_paint::StrokePoint::new(p[0], p[1], p[2] as f32).is_pen;
+                    v.push(if is_pen { 1.0 } else { 0.0 });
                 }
                 v
             })
@@ -904,6 +918,9 @@ impl Stylus {
     /// pixels are accepted at release instead of the stroke being rendered a second time.
     pub(crate) fn stroke_point(&self, i: usize, p: &[f64; 3]) -> photocraft_paint::StrokePoint {
         let mut sp = photocraft_paint::StrokePoint::new(p[0], p[1], p[2] as f32);
+        if self.stroke_pen {
+            sp.is_pen = true;
+        }
         let t = self.stroke.get(i).or(self.stroke.last()).copied().unwrap_or([0.0, 0.0, 0.0, 1.0]);
         (sp.tilt_x, sp.tilt_y, sp.rotation, sp.wheel) = (t[0], t[1], t[2], t[3]);
         sp.time = self.point_ms(i) - self.point_ms(0);

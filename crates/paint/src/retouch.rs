@@ -361,13 +361,28 @@ pub struct Smudge {
     /// Alpha channel index: when set, the carried colour is premultiplied, so smudging into or out
     /// of transparency never drags in the (meaningless) colour of transparent pixels.
     alpha: Option<usize>,
-    /// Carried colour (premultiplied when `alpha` is set).
+    /// Carried colour (premultiplied when `alpha` is set). For RGBA with alpha it is stored as
+    /// per-row channel planes in SIMD lane order so the hot loop needs no deinterleave/interleave.
     carry: Option<Vec<f32>>,
+    carry_planar: bool,
+    lanes: usize,
+    perm: [usize; 16],
+    inv: [usize; 16],
 }
 
 impl Smudge {
     pub fn new(strength: f32, finger: Option<Vec<f32>>, max_brush_size: f32) -> Self {
-        Self { strength: strength.clamp(0.0, 1.0), finger, radius: (max_brush_size / 2.0).ceil() as i32 + 2, alpha: None, carry: None }
+        Self {
+            strength: strength.clamp(0.0, 1.0),
+            finger,
+            radius: (max_brush_size / 2.0).ceil() as i32 + 2,
+            alpha: None,
+            carry: None,
+            carry_planar: false,
+            lanes: 0,
+            perm: [0; 16],
+            inv: [0; 16],
+        }
     }
 
     /// Mix in premultiplied space using alpha channel `a` (the format's [`alpha_index`]).
@@ -390,13 +405,55 @@ impl Smudge {
         let wr = work.rect;
         let dest = dest.intersect(&wr);
         let alpha = self.alpha.filter(|a| *a < n);
+        let planar = n == 4 && alpha == Some(3);
+        if planar && self.lanes == 0 {
+            let (lanes, perm, inv) = crate::mix_simd::lane_layout();
+            self.lanes = lanes;
+            self.perm = perm;
+            self.inv = inv;
+        }
+        let pside = if planar {
+            (side + self.lanes - 1) / self.lanes * self.lanes
+        } else {
+            side
+        };
+        if self.carry_planar != planar && self.carry.is_some() && n == 4 && self.lanes > 0 {
+            let old = self.carry.take().unwrap();
+            let old_pside = (side + self.lanes - 1) / self.lanes * self.lanes;
+            let mut new = vec![0.0f32; side * pside * 4 + (if planar { 0 } else { 0 })];
+            if !planar {
+                new.resize(side * side * 4, 0.0);
+            }
+            let (lanes, inv) = (self.lanes, self.inv);
+            if planar {
+                for row in 0..side {
+                    for qx in 0..side {
+                        let slot = (qx / lanes) * lanes + inv[qx % lanes];
+                        for c in 0..4 {
+                            new[row * pside * 4 + c * pside + slot] = old[(row * side + qx) * 4 + c];
+                        }
+                    }
+                }
+            } else if self.carry_planar {
+                for row in 0..side {
+                    for qx in 0..side {
+                        let slot = (qx / lanes) * lanes + inv[qx % lanes];
+                        for c in 0..4 {
+                            new[(row * side + qx) * 4 + c] = old[row * old_pside * 4 + c * old_pside + slot];
+                        }
+                    }
+                }
+            }
+            self.carry = Some(new);
+        }
+        self.carry_planar = planar;
         if self.carry.is_none() {
-            let mut c = vec![0.0f32; side * side * n];
+            let mut c = vec![0.0f32; side * pside * n];
             let mut buf = [0.0f32; 16];
+            let (lanes, inv) = (self.lanes, self.inv);
             for qy in 0..side {
                 for qx in 0..side {
                     let (x, y) = (cx + qx as i32 - r, cy + qy as i32 - r);
-                    let q = (qy * side + qx) * n;
                     if let Some(f) = &self.finger {
                         let m = n.min(buf.len());
                         buf[..m].copy_from_slice(&f[..m.min(f.len())]);
@@ -404,13 +461,20 @@ impl Smudge {
                             buf[f.len()..n].fill(1.0);
                         }
                         premultiply(&mut buf[..n], alpha);
-                        c[q..q + n].copy_from_slice(&buf[..n]);
                     } else {
                         let px = work.px(x.clamp(wr.x0, wr.x1 - 1), y.clamp(wr.y0, wr.y1 - 1));
                         let m = n.min(buf.len());
                         buf[..m].copy_from_slice(&px[..m]);
                         premultiply(&mut buf[..m], alpha);
-                        c[q..q + n].copy_from_slice(&buf[..m]);
+                    }
+                    if planar {
+                        let slot = (qx / lanes) * lanes + inv[qx % lanes];
+                        for ch in 0..4 {
+                            c[qy * pside * 4 + ch * pside + slot] = buf[ch];
+                        }
+                    } else {
+                        let q = (qy * side + qx) * n;
+                        c[q..q + n].copy_from_slice(&buf[..n]);
                     }
                 }
             }
@@ -430,8 +494,43 @@ impl Smudge {
         let w = work.width();
         let row_len = w * n;
         let work_row0 = (y0 + qy0 as i32 - wr.y0) as usize;
-        let carry_slice = &mut carry[qy0 * side * n..qy1 * side * n];
+        let carry_slice = &mut carry[qy0 * pside * n..qy1 * pside * n];
         let work_slice = &mut work.data[work_row0 * row_len..work_row0 * row_len + (qy1 - qy0) * row_len];
+        if n == 4 && alpha == Some(3) {
+            let arch = pulp::Arch::new();
+            let ik = 1.0 - keep;
+            let (fp_x0, fp_x1, fp_y0, fp_y1, fw) = (fp.rect.x0, fp.rect.x1, fp.rect.y0, fp.rect.y1, fp.rect.width() as usize);
+            let row_band = crate::mix_simd::row_band(qy1 - qy0);
+            carry_slice
+                .par_chunks_mut(pside * 4 * row_band)
+                .zip(work_slice.par_chunks_mut(row_len * row_band))
+                .enumerate()
+                .for_each(|(band, (cr_band, wr_band))| {
+                    for (j, (cr, wr_row)) in cr_band.chunks_mut(pside * 4).zip(wr_band.chunks_mut(row_len)).enumerate() {
+                        let row = band * row_band + j;
+                        let y = y0 + (qy0 + row) as i32;
+                        let cov_row = (y >= fp_y0 && y < fp_y1).then(|| &fp.cov[(y - fp_y0) as usize * fw..]);
+                        arch.dispatch(SmudgeRowPlanar {
+                            wr_row,
+                            cr_row: cr,
+                            side: pside,
+                            cov_row,
+                            cx,
+                            r,
+                            dest_x0: dest.x0,
+                            dest_x1: dest.x1,
+                            wr_x0: wr.x0,
+                            fp_x0,
+                            fp_x1,
+                            strength,
+                            keep,
+                            ik,
+                            inv: self.inv,
+                        });
+                    }
+                });
+            return;
+        }
         carry_slice.par_chunks_mut(side * n).zip(work_slice.par_chunks_mut(row_len)).enumerate().for_each(|(row, (cr, wr_row))| {
             let y = y0 + (qy0 + row) as i32;
             let mut buf = [0.0f32; 16];
@@ -477,6 +576,322 @@ impl Smudge {
                 }
             }
         });
+    }
+}
+
+/// One row of V1 RGBA smudge, rendered with the runtime SIMD width (`S::F32_LANES` pixels per
+/// iteration); the few pixels outside the coverage row stay on the scalar path.
+#[cfg(test)]
+struct SmudgeRow<'a> {
+    wr_row: &'a mut [f32],
+    cr: &'a mut [f32],
+    cov_row: Option<&'a [f32]>,
+    cx: i32,
+    r: i32,
+    dest_x0: i32,
+    dest_x1: i32,
+    wr_x0: i32,
+    fp_x0: i32,
+    fp_x1: i32,
+    strength: f32,
+    keep: f32,
+    ik: f32,
+}
+
+/// One RGBA pixel of V1 smudge with the plain alpha (index 3) path, expression order preserved.
+#[inline(always)]
+fn smudge_rgba_pixel(px: &mut [f32; 4], cr: &mut [f32; 4], cov: f32, strength: f32, keep: f32, ik: f32) {
+    let k = (cov * strength).clamp(0.0, 1.0);
+    let pa;
+    if k > 0.0 {
+        let ca = cr[3];
+        let mut src = [cr[0], cr[1], cr[2], ca];
+        if ca > 1e-6 {
+            src[0] /= ca;
+            src[1] /= ca;
+            src[2] /= ca;
+        }
+        let da = px[3];
+        let oa = da + (ca - da) * k;
+        for c in 0..3 {
+            px[c] = if oa > 1e-6 { (px[c] * da + (src[c] * ca - px[c] * da) * k) / oa } else { px[c] + (src[c] - px[c]) * k };
+        }
+        px[3] = oa;
+        pa = oa;
+    } else {
+        pa = px[3];
+    }
+    for c in 0..3 {
+        cr[c] = cr[c] * keep + px[c] * pa * ik;
+    }
+    cr[3] = cr[3] * keep + pa * ik;
+}
+
+#[cfg(test)]
+impl pulp::WithSimd for SmudgeRow<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, simd: S) {
+        use crate::mix_simd::{lane_perm, load_lanes, load_planes, store_planes};
+        let lanes = S::F32_LANES;
+        let perm = lane_perm(simd);
+        let x_lo = self.dest_x0.max(self.cx - self.r);
+        let x_hi = self.dest_x1.min(self.cx + self.r + 1);
+        if x_lo >= x_hi {
+            return;
+        }
+        let x_base = self.cx - self.r;
+        let mut x = x_lo;
+        let mut q = ((x_lo - x_base) * 4) as usize;
+        let mut xx = ((x_lo - self.wr_x0) * 4) as usize;
+        let Some(cov_row) = self.cov_row else {
+            while x < x_hi {
+                let px: &mut [f32; 4] = (&mut self.wr_row[xx..xx + 4]).try_into().unwrap();
+                let cr: &mut [f32; 4] = (&mut self.cr[q..q + 4]).try_into().unwrap();
+                smudge_rgba_pixel(px, cr, 0.0, self.strength, self.keep, self.ik);
+                x += 1;
+                q += 4;
+                xx += 4;
+            }
+            return;
+        };
+        let raw_c0 = x_lo.max(self.dest_x0.max(self.fp_x0));
+        let raw_c1 = x_hi.min(self.dest_x1.min(self.fp_x1));
+        let (c0, c1) = if raw_c0 < raw_c1 { (raw_c0, raw_c1) } else { (x_hi, x_hi) };
+        // Scalar prefix where there is no coverage row (k = 0: carry feedback only).
+        while x < c0 {
+            let px: &mut [f32; 4] = (&mut self.wr_row[xx..xx + 4]).try_into().unwrap();
+            let cr: &mut [f32; 4] = (&mut self.cr[q..q + 4]).try_into().unwrap();
+            smudge_rgba_pixel(px, cr, 0.0, self.strength, self.keep, self.ik);
+            x += 1;
+            q += 4;
+            xx += 4;
+        }
+        let zero = simd.splat_f32s(0.0);
+        let one = simd.splat_f32s(1.0);
+        let eps = simd.splat_f32s(1e-6);
+        let s_strength = simd.splat_f32s(self.strength);
+        let s_keep = simd.splat_f32s(self.keep);
+        let s_ik = simd.splat_f32s(self.ik);
+        let mut cov_off = (x - self.fp_x0) as usize;
+        macro_rules! simd_block {
+            ($xx:expr, $q:expr, $co:expr) => {{
+                let xx = $xx;
+                let q = $q;
+                let cov_v = load_lanes::<S>(&cov_row[$co..], &perm);
+                let px = load_planes(simd, &self.wr_row[xx..]);
+                let cr = load_planes(simd, &self.cr[q..]);
+                let k = simd.min_f32s(simd.max_f32s(simd.mul_f32s(cov_v, s_strength), zero), one);
+                let active = simd.greater_than_f32s(k, zero);
+                let ca = cr[3];
+                let ca_ok = simd.greater_than_f32s(ca, eps);
+                let ca_safe = simd.select_f32s(ca_ok, ca, one);
+                let src_r = simd.select_f32s(ca_ok, simd.div_f32s(cr[0], ca_safe), cr[0]);
+                let src_g = simd.select_f32s(ca_ok, simd.div_f32s(cr[1], ca_safe), cr[1]);
+                let src_b = simd.select_f32s(ca_ok, simd.div_f32s(cr[2], ca_safe), cr[2]);
+                let da = px[3];
+                let oa = simd.add_f32s(da, simd.mul_f32s(simd.sub_f32s(ca, da), k));
+                let oa_ok = simd.greater_than_f32s(oa, eps);
+                let oa_safe = simd.select_f32s(oa_ok, oa, one);
+                macro_rules! mix {
+                    ($d:expr, $s:expr) => {{
+                        let ssa = simd.mul_f32s($s, ca);
+                        let dda = simd.mul_f32s($d, da);
+                        let prem = simd.div_f32s(simd.add_f32s(dda, simd.mul_f32s(simd.sub_f32s(ssa, dda), k)), oa_safe);
+                        let straight = simd.add_f32s($d, simd.mul_f32s(simd.sub_f32s($s, $d), k));
+                        simd.select_f32s(oa_ok, prem, straight)
+                    }};
+                }
+                let nr = simd.select_f32s(active, mix!(px[0], src_r), px[0]);
+                let ng = simd.select_f32s(active, mix!(px[1], src_g), px[1]);
+                let nb = simd.select_f32s(active, mix!(px[2], src_b), px[2]);
+                let na = simd.select_f32s(active, oa, px[3]);
+                store_planes(simd, &mut self.wr_row[xx..], [nr, ng, nb, na]);
+                let crr = simd.add_f32s(simd.mul_f32s(cr[0], s_keep), simd.mul_f32s(simd.mul_f32s(nr, na), s_ik));
+                let crg = simd.add_f32s(simd.mul_f32s(cr[1], s_keep), simd.mul_f32s(simd.mul_f32s(ng, na), s_ik));
+                let crb = simd.add_f32s(simd.mul_f32s(cr[2], s_keep), simd.mul_f32s(simd.mul_f32s(nb, na), s_ik));
+                let cra = simd.add_f32s(simd.mul_f32s(cr[3], s_keep), simd.mul_f32s(na, s_ik));
+                store_planes(simd, &mut self.cr[q..], [crr, crg, crb, cra]);
+            }};
+        }
+        while x + 2 * lanes as i32 <= c1 {
+            simd_block!(xx, q, cov_off);
+            let step = lanes * 4;
+            simd_block!(xx + step, q + step, cov_off + lanes);
+            x += 2 * lanes as i32;
+            q += 2 * step;
+            xx += 2 * step;
+            cov_off += 2 * lanes;
+        }
+        if x + lanes as i32 <= c1 {
+            simd_block!(xx, q, cov_off);
+            x += lanes as i32;
+            q += lanes * 4;
+            xx += lanes * 4;
+            cov_off += lanes;
+        }
+        while x < c1 {
+            let cov = cov_row[cov_off];
+            let px: &mut [f32; 4] = (&mut self.wr_row[xx..xx + 4]).try_into().unwrap();
+            let cr: &mut [f32; 4] = (&mut self.cr[q..q + 4]).try_into().unwrap();
+            smudge_rgba_pixel(px, cr, cov, self.strength, self.keep, self.ik);
+            x += 1;
+            q += 4;
+            xx += 4;
+            cov_off += 1;
+        }
+        while x < x_hi {
+            let px: &mut [f32; 4] = (&mut self.wr_row[xx..xx + 4]).try_into().unwrap();
+            let cr: &mut [f32; 4] = (&mut self.cr[q..q + 4]).try_into().unwrap();
+            smudge_rgba_pixel(px, cr, 0.0, self.strength, self.keep, self.ik);
+            x += 1;
+            q += 4;
+            xx += 4;
+        }
+    }
+}
+
+/// Planar-row variant of [`SmudgeRow`]: the carried colour is stored per row as four channel
+/// planes in SIMD lane order, matching `load_planes` lane-for-lane.
+struct SmudgeRowPlanar<'a> {
+    wr_row: &'a mut [f32],
+    cr_row: &'a mut [f32],
+    side: usize,
+    cov_row: Option<&'a [f32]>,
+    cx: i32,
+    r: i32,
+    dest_x0: i32,
+    dest_x1: i32,
+    wr_x0: i32,
+    fp_x0: i32,
+    fp_x1: i32,
+    strength: f32,
+    keep: f32,
+    ik: f32,
+    inv: [usize; 16],
+}
+
+impl pulp::WithSimd for SmudgeRowPlanar<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, simd: S) {
+        use crate::mix_simd::{load_lanes, load_plane_reg, load_planes, store_plane_reg, store_planes};
+        let lanes = S::F32_LANES;
+        let side = self.side;
+        let perm = crate::mix_simd::lane_perm(simd);
+        let inv = self.inv;
+        let (cr0, rest) = self.cr_row.split_at_mut(side);
+        let (cr1, rest) = rest.split_at_mut(side);
+        let (cr2, cr3) = rest.split_at_mut(side);
+        let x_lo = self.dest_x0.max(self.cx - self.r);
+        let x_hi = self.dest_x1.min(self.cx + self.r + 1);
+        if x_lo >= x_hi {
+            return;
+        }
+        let x_base = self.cx - self.r;
+        macro_rules! scalar_at {
+            ($x:expr, $cov:expr) => {{
+                let x = $x;
+                let qx = (x - x_base) as usize;
+                let slot = (qx / lanes) * lanes + inv[qx % lanes];
+                let xx = (x - self.wr_x0) as usize * 4;
+                let mut cbuf = [cr0[slot], cr1[slot], cr2[slot], cr3[slot]];
+                let px: &mut [f32; 4] = (&mut self.wr_row[xx..xx + 4]).try_into().unwrap();
+                smudge_rgba_pixel(px, &mut cbuf, $cov, self.strength, self.keep, self.ik);
+                cr0[slot] = cbuf[0];
+                cr1[slot] = cbuf[1];
+                cr2[slot] = cbuf[2];
+                cr3[slot] = cbuf[3];
+            }};
+        }
+        let Some(cov_row) = self.cov_row else {
+            for x in x_lo..x_hi {
+                scalar_at!(x, 0.0);
+            }
+            return;
+        };
+        let raw_c0 = x_lo.max(self.dest_x0.max(self.fp_x0));
+        let raw_c1 = x_hi.min(self.dest_x1.min(self.fp_x1));
+        let (c0, c1) = if raw_c0 < raw_c1 { (raw_c0, raw_c1) } else { (x_hi, x_hi) };
+        for x in x_lo..c0 {
+            scalar_at!(x, 0.0);
+        }
+        let zero = simd.splat_f32s(0.0);
+        let one = simd.splat_f32s(1.0);
+        let eps = simd.splat_f32s(1e-6);
+        let s_strength = simd.splat_f32s(self.strength);
+        let s_keep = simd.splat_f32s(self.keep);
+        let s_ik = simd.splat_f32s(self.ik);
+        let mut x = c0;
+        while x < c1 {
+            let qx = (x - x_base) as usize;
+            let rem = qx % lanes;
+            if rem != 0 {
+                let adv = ((lanes - rem) as i32).min(c1 - x);
+                for i in 0..adv {
+                    let xi = x + i;
+                    scalar_at!(xi, cov_row[(xi - self.fp_x0) as usize]);
+                }
+                x += adv;
+                continue;
+            }
+            if x + lanes as i32 > c1 {
+                break;
+            }
+            let xx = (x - self.wr_x0) as usize * 4;
+            let cov_off = (x - self.fp_x0) as usize;
+            let cov_v = load_lanes::<S>(&cov_row[cov_off..], &perm);
+            let px = load_planes(simd, &self.wr_row[xx..]);
+            let cr = [
+                load_plane_reg::<S>(&cr0[qx..qx + lanes]),
+                load_plane_reg::<S>(&cr1[qx..qx + lanes]),
+                load_plane_reg::<S>(&cr2[qx..qx + lanes]),
+                load_plane_reg::<S>(&cr3[qx..qx + lanes]),
+            ];
+            let k = simd.min_f32s(simd.max_f32s(simd.mul_f32s(cov_v, s_strength), zero), one);
+            let active = simd.greater_than_f32s(k, zero);
+            let ca = cr[3];
+            let ca_ok = simd.greater_than_f32s(ca, eps);
+            let ca_safe = simd.select_f32s(ca_ok, ca, one);
+            let src_r = simd.select_f32s(ca_ok, simd.div_f32s(cr[0], ca_safe), cr[0]);
+            let src_g = simd.select_f32s(ca_ok, simd.div_f32s(cr[1], ca_safe), cr[1]);
+            let src_b = simd.select_f32s(ca_ok, simd.div_f32s(cr[2], ca_safe), cr[2]);
+            let da = px[3];
+            let oa = simd.add_f32s(da, simd.mul_f32s(simd.sub_f32s(ca, da), k));
+            let oa_ok = simd.greater_than_f32s(oa, eps);
+            let oa_safe = simd.select_f32s(oa_ok, oa, one);
+            macro_rules! mix {
+                ($d:expr, $s:expr) => {{
+                    let ssa = simd.mul_f32s($s, ca);
+                    let dda = simd.mul_f32s($d, da);
+                    let prem = simd.div_f32s(simd.add_f32s(dda, simd.mul_f32s(simd.sub_f32s(ssa, dda), k)), oa_safe);
+                    let straight = simd.add_f32s($d, simd.mul_f32s(simd.sub_f32s($s, $d), k));
+                    simd.select_f32s(oa_ok, prem, straight)
+                }};
+            }
+            let nr = simd.select_f32s(active, mix!(px[0], src_r), px[0]);
+            let ng = simd.select_f32s(active, mix!(px[1], src_g), px[1]);
+            let nb = simd.select_f32s(active, mix!(px[2], src_b), px[2]);
+            let na = simd.select_f32s(active, oa, px[3]);
+            store_planes(simd, &mut self.wr_row[xx..], [nr, ng, nb, na]);
+            let crr = simd.add_f32s(simd.mul_f32s(cr[0], s_keep), simd.mul_f32s(simd.mul_f32s(nr, na), s_ik));
+            let crg = simd.add_f32s(simd.mul_f32s(cr[1], s_keep), simd.mul_f32s(simd.mul_f32s(ng, na), s_ik));
+            let crb = simd.add_f32s(simd.mul_f32s(cr[2], s_keep), simd.mul_f32s(simd.mul_f32s(nb, na), s_ik));
+            let cra = simd.add_f32s(simd.mul_f32s(cr[3], s_keep), simd.mul_f32s(na, s_ik));
+            store_plane_reg::<S>(&mut cr0[qx..qx + lanes], crr);
+            store_plane_reg::<S>(&mut cr1[qx..qx + lanes], crg);
+            store_plane_reg::<S>(&mut cr2[qx..qx + lanes], crb);
+            store_plane_reg::<S>(&mut cr3[qx..qx + lanes], cra);
+            x += lanes as i32;
+        }
+        for xi in x..c1 {
+            scalar_at!(xi, cov_row[(xi - self.fp_x0) as usize]);
+        }
+        for xi in c1..x_hi {
+            scalar_at!(xi, 0.0);
+        }
     }
 }
 
@@ -656,6 +1071,69 @@ mod tests {
                     "a hard tip painted only {farthest} px out, so the Full \
                      Size ring at {radius} px is never reached"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn smudge_row_simd_matches_scalar_pixels() {
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0
+        };
+        for &(strength, keep, low_alpha) in &[(2.5f32, 0.3f32, false), (0.0, 1.0, false), (1.0, 0.0, true), (0.7, 0.5, true)] {
+            let r = 6i32;
+            let cx = 20i32;
+            let wr_x0 = 10i32;
+            let width = 20usize;
+            let dest_x0 = 14i32;
+            let dest_x1 = 27i32;
+            let fp_x0 = 14i32;
+            let fp_x1 = 27i32;
+            let ik = 1.0 - keep;
+            let mut wr = vec![0.0f32; width * 4];
+            for (i, v) in wr.iter_mut().enumerate() {
+                *v = if i % 4 == 3 { 0.2 + rnd() * 0.8 } else { rnd() };
+            }
+            let mut cr = vec![0.0f32; (2 * r as usize + 1) * 4];
+            for (i, v) in cr.iter_mut().enumerate() {
+                *v = if i % 4 == 3 { if low_alpha && i % 8 == 3 { 0.0 } else { 0.2 + rnd() * 0.8 } } else { rnd() };
+            }
+            let cov: Vec<f32> = (0..(fp_x1 - fp_x0)).map(|_| rnd()).collect();
+            let mut scalar_wr = wr.clone();
+            let mut scalar_cr = cr.clone();
+            let mut simd_wr = wr.clone();
+            let mut simd_cr = cr.clone();
+            for x in dest_x0..dest_x1 {
+                let xx = ((x - wr_x0) * 4) as usize;
+                let q = ((x - (cx - r)) * 4) as usize;
+                let px: &mut [f32; 4] = (&mut scalar_wr[xx..xx + 4]).try_into().unwrap();
+                let c: &mut [f32; 4] = (&mut scalar_cr[q..q + 4]).try_into().unwrap();
+                smudge_rgba_pixel(px, c, cov[(x - fp_x0) as usize], strength, keep, ik);
+            }
+            pulp::Arch::new().dispatch(SmudgeRow {
+                wr_row: &mut simd_wr,
+                cr: &mut simd_cr,
+                cov_row: Some(&cov),
+                cx,
+                r,
+                dest_x0,
+                dest_x1,
+                wr_x0,
+                fp_x0,
+                fp_x1,
+                strength,
+                keep,
+                ik,
+            });
+            for x in dest_x0..dest_x1 {
+                let xx = ((x - wr_x0) * 4) as usize;
+                let q = ((x - (cx - r)) * 4) as usize;
+                let k = (cov[(x - fp_x0) as usize] * strength).clamp(0.0, 1.0);
+                let _ = k;
+                assert_eq!(&scalar_wr[xx..xx + 4], &simd_wr[xx..xx + 4], "wr x={x} strength={strength} keep={keep}");
+                assert_eq!(&scalar_cr[q..q + 4], &simd_cr[q..q + 4], "cr x={x} strength={strength} keep={keep}");
             }
         }
     }

@@ -434,6 +434,26 @@ fn stroke_points_carry_tilt_only_when_present() {
 }
 
 #[test]
+fn a_full_pressure_pen_stays_a_pen_point() {
+    // Pressure 1.0 is also the mouse default; a pen pressed to its maximum must still be a pen
+    // point so the mixing / blur pressure curves are read at full pressure (and a curve whose
+    // right end is at the bottom turns the effect off there) instead of flattening to 1.0.
+    let mut s = Stylus::default();
+    s.feed.set(Some(PenSample { pressure: 1.0, ..Default::default() }));
+    s.begin_stroke();
+    s.record_point();
+    let pts = [[1.0, 2.0, 1.0]];
+    assert!(s.stroke_point(0, &pts[0]).is_pen);
+    let out = s.stroke_points(&pts);
+    assert_eq!(out[0], vec![1.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0], "serialized with isPen=1");
+    // A mouse stroke is still no pen.
+    s.feed.set(None);
+    s.begin_stroke();
+    assert!(!s.stroke_point(0, &pts[0]).is_pen);
+    assert_eq!(s.stroke_points(&pts)[0], vec![1.0, 2.0, 1.0], "a mouse stays [x, y, p]");
+}
+
+#[test]
 fn stroke_points_carry_the_stylus_wheel() {
     let mut s = Stylus::default();
     s.feed.set(Some(PenSample { pressure: 0.5, wheel: 0.25, ..Default::default() }));

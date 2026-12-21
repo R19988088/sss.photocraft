@@ -4,6 +4,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::brush::{BrushSettings, Dynamic};
+use crate::mix_simd::{bilinear_regs, lane_perm, linear_x_run, load_lanes, load_planes, load_regs, store_planes};
 use crate::retouch::{Footprint, Region, Smudge};
 
 /// Scale from the panel's 0..1 mixing strength (shown as 0..100 %) to [`crate::Dab::mix_strength`].
@@ -90,13 +91,1209 @@ pub struct Transport {
     blur_out: Option<Region>,
     /// V3 pickup: pre-dab copy of the dab footprint plus the carry reach, reused across dabs.
     pickup_snapshot: Option<Region>,
+    /// Reusable halo rows for the in-place moving V3 pickup path.
+    pickup_halo: Vec<f32>,
 }
 
 /// Native channels in a paint surface are at most 4; the stack buffers cover 8 for safety.
 const MAX_CHANNELS: usize = 8;
 
+/// One RGBA pixel of SAI pass 1 with the plain alpha (index 3) layout, expression order preserved.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sai_p1_scalar_px(
+    work_a: &[f32],
+    work_b: &[f32],
+    carrier_data: Option<&[f32]>,
+    work_cols: &[(usize, usize, f32)],
+    carrier_cols: Option<&[(usize, usize, f32)]>,
+    x: usize,
+    fy: f32,
+    cya: usize,
+    cyb: usize,
+    cfy: f32,
+    effective_strength: f32,
+    effective_water: f32,
+    out: &mut [f32],
+) {
+    let (xa, xb, fx) = work_cols[x];
+    let gy = 1.0 - fy;
+    let raw = [
+        (work_a[xa] + (work_a[xb] - work_a[xa]) * fx) * gy + (work_b[xa] + (work_b[xb] - work_b[xa]) * fx) * fy,
+        (work_a[xa + 1] + (work_a[xb + 1] - work_a[xa + 1]) * fx) * gy + (work_b[xa + 1] + (work_b[xb + 1] - work_b[xa + 1]) * fx) * fy,
+        (work_a[xa + 2] + (work_a[xb + 2] - work_a[xa + 2]) * fx) * gy + (work_b[xa + 2] + (work_b[xb + 2] - work_b[xa + 2]) * fx) * fy,
+        (work_a[xa + 3] + (work_a[xb + 3] - work_a[xa + 3]) * fx) * gy + (work_b[xa + 3] + (work_b[xb + 3] - work_b[xa + 3]) * fx) * fy,
+    ];
+    let mut prem = [raw[0] * raw[3], raw[1] * raw[3], raw[2] * raw[3], raw[3]];
+    let retained = match (carrier_data, carrier_cols) {
+        (Some(cdata), Some(cols)) => {
+            let (cxa, cxb, cfx) = cols[x];
+            bilinear4(cdata, cya + cxa, cya + cxb, cyb + cxa, cyb + cxb, cfx, 1.0 - cfy, cfy)
+        }
+        _ => raw,
+    };
+    let a = prem[3];
+    let sample_alpha16 = (a.clamp(0.0, 1.0) * 65535.0).floor();
+    if sample_alpha16 == 0.0 {
+        let old_a = retained[3];
+        for c in 0..3 {
+            prem[c] = if old_a > 0.0 { retained[c] / old_a * a } else { 0.0 };
+        }
+    }
+    let effective = if sample_alpha16 > 0.0 { effective_strength } else { effective_water };
+    for c in 0..4 {
+        out[c] = (retained[c] + (prem[c] - retained[c]) * effective).clamp(0.0, 1.0);
+    }
+}
+
+/// One row of SAI pass 1 (rebuilding the carrier from the surface under the dab): the interior
+/// columns are sampled as contiguous SIMD loads; clamped borders stay scalar.
+struct SaiPass1Row<'a> {
+    work_a: &'a [f32],
+    work_b: &'a [f32],
+    carrier_data: Option<&'a [f32]>,
+    work_cols: &'a [(usize, usize, f32)],
+    carrier_cols: Option<&'a [(usize, usize, f32)]>,
+    fy: f32,
+    cya: usize,
+    cyb: usize,
+    cfy: f32,
+    effective_strength: f32,
+    effective_water: f32,
+    work_run: (usize, usize),
+    carrier_run: (usize, usize),
+    side: usize,
+    next_row: &'a mut [f32],
+}
+
+impl pulp::WithSimd for SaiPass1Row<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, simd: S) {
+        use crate::mix_simd::{bilinear_slices, load_planes, store_planes};
+        let lanes = S::F32_LANES;
+        let block = lanes * 4;
+        let (rx0, rx1) = if self.carrier_cols.is_some() {
+            (self.work_run.0.max(self.carrier_run.0), self.work_run.1.min(self.carrier_run.1))
+        } else {
+            self.work_run
+        };
+        let (rx0, rx1) = if rx0 < rx1 { (rx0, rx1) } else { (0, 0) };
+        let SaiPass1Row {
+            work_a,
+            work_b,
+            carrier_data,
+            work_cols,
+            carrier_cols,
+            fy,
+            cya,
+            cyb,
+            cfy,
+            effective_strength,
+            effective_water,
+            side,
+            next_row,
+            ..
+        } = self;
+        let zero = simd.splat_f32s(0.0);
+        let one = simd.splat_f32s(1.0);
+        let alpha16 = simd.splat_f32s(65535.0);
+        let eff_s = simd.splat_f32s(effective_strength);
+        let eff_w = simd.splat_f32s(effective_water);
+        let work_identity_row = fy == 0.0;
+        let gy = simd.splat_f32s(1.0 - fy);
+        let fy_v = simd.splat_f32s(fy);
+        let carrier_identity_row = cfy == 0.0;
+        let cyg = simd.splat_f32s(1.0 - cfy);
+        let cfy_v = simd.splat_f32s(cfy);
+        let has_carrier = carrier_data.is_some() && carrier_cols.is_some();
+        let (cdata, ccols, cya_v, cyb_v) = match (carrier_data, carrier_cols) {
+            (Some(d), Some(c)) => (d, c, cya, cyb),
+            _ => (work_a, work_cols, 0, 0),
+        };
+        let scalar = |x: usize, out: &mut [f32]| {
+            sai_p1_scalar_px(
+                work_a,
+                work_b,
+                carrier_data,
+                work_cols,
+                carrier_cols,
+                x,
+                fy,
+                cya,
+                cyb,
+                cfy,
+                effective_strength,
+                effective_water,
+                out,
+            );
+        };
+        macro_rules! out_ch {
+            ($r:expr, $p:expr, $eff:expr) => {{
+                let v = simd.add_f32s($r, simd.mul_f32s(simd.sub_f32s($p, $r), $eff));
+                simd.min_f32s(simd.max_f32s(v, zero), one)
+            }};
+        }
+        macro_rules! store_block {
+            ($out:expr, $raw:expr, $retained:expr) => {{
+                let out_chunk: &mut [f32] = $out;
+                let raw: [S::f32s; 4] = $raw;
+                let retained: [S::f32s; 4] = $retained;
+                let av = raw[3];
+                let av_clamped = simd.min_f32s(simd.max_f32s(av, zero), one);
+                // Most blocks are fully opaque; that path needs no un-premultiply divide at all.
+                let min_a = simd.reduce_min_f32s(av_clamped);
+                let out: [S::f32s; 4] = if min_a * 65535.0 >= 1.0 {
+                    let prem0 = simd.mul_f32s(raw[0], av);
+                    let prem1 = simd.mul_f32s(raw[1], av);
+                    let prem2 = simd.mul_f32s(raw[2], av);
+                    [
+                        out_ch!(retained[0], prem0, eff_s),
+                        out_ch!(retained[1], prem1, eff_s),
+                        out_ch!(retained[2], prem2, eff_s),
+                        out_ch!(retained[3], av, eff_s),
+                    ]
+                } else {
+                    let opaque = simd.greater_than_or_equal_f32s(simd.mul_f32s(av_clamped, alpha16), one);
+                    let old_a = retained[3];
+                    let old_ok = simd.greater_than_f32s(old_a, zero);
+                    let old_safe = simd.select_f32s(old_ok, old_a, one);
+                    let fixed0 = simd.select_f32s(old_ok, simd.mul_f32s(simd.div_f32s(retained[0], old_safe), av), zero);
+                    let fixed1 = simd.select_f32s(old_ok, simd.mul_f32s(simd.div_f32s(retained[1], old_safe), av), zero);
+                    let fixed2 = simd.select_f32s(old_ok, simd.mul_f32s(simd.div_f32s(retained[2], old_safe), av), zero);
+                    let prem0 = simd.select_f32s(opaque, simd.mul_f32s(raw[0], av), fixed0);
+                    let prem1 = simd.select_f32s(opaque, simd.mul_f32s(raw[1], av), fixed1);
+                    let prem2 = simd.select_f32s(opaque, simd.mul_f32s(raw[2], av), fixed2);
+                    let effective = simd.select_f32s(opaque, eff_s, eff_w);
+                    [
+                        out_ch!(retained[0], prem0, effective),
+                        out_ch!(retained[1], prem1, effective),
+                        out_ch!(retained[2], prem2, effective),
+                        out_ch!(retained[3], av, effective),
+                    ]
+                };
+                store_planes(simd, out_chunk, out);
+            }};
+        }
+        let mut x = 0usize;
+        while x < rx0 && x < side {
+            scalar(x, &mut next_row[x * 4..(x + 1) * 4]);
+            x += 1;
+        }
+        if rx0 < rx1 && x < side {
+            let start = x;
+            let end = rx1.min(side);
+            let len = end - start;
+            if len >= lanes {
+                let n = len / lanes;
+                let rem = len % lanes;
+                let span = n * lanes * 4;
+                let xa0 = work_cols[start].0;
+                let wfx0 = work_cols[start].2;
+                let w_ident = work_identity_row && wfx0 == 0.0;
+                let cxa0 = ccols[start].0;
+                let cfx0 = ccols[start].2;
+                let c_ident = carrier_identity_row && cfx0 == 0.0;
+                let wfx = simd.splat_f32s(wfx0);
+                let cfx = simd.splat_f32s(cfx0);
+                let out_span = &mut next_row[start * 4..start * 4 + span];
+                if w_ident && c_ident {
+                    let wa = &work_a[xa0..xa0 + span];
+                    let ca = &cdata[cya_v + cxa0..cya_v + cxa0 + span];
+                    for ((o, w), c) in out_span.chunks_exact_mut(block).zip(wa.chunks_exact(block)).zip(ca.chunks_exact(block)) {
+                        let raw = load_planes(simd, w);
+                        let retained = load_planes(simd, c);
+                        store_block!(o, raw, retained);
+                    }
+                    if rem > 0 {
+                        let tail = end - lanes;
+                        let delta = (tail - start) * 4;
+                        let wa_t = &work_a[xa0 + delta..xa0 + delta + block];
+                        let ca_t = &cdata[cya_v + cxa0 + delta..cya_v + cxa0 + delta + block];
+                        let raw = load_planes(simd, wa_t);
+                        let retained = load_planes(simd, ca_t);
+                        store_block!(&mut next_row[tail * 4..tail * 4 + block], raw, retained);
+                    }
+                } else if w_ident {
+                    let wa = &work_a[xa0..xa0 + span];
+                    let ca = &cdata[cya_v + cxa0..cya_v + cxa0 + span];
+                    let cb = &cdata[cya_v + cxa0 + 4..cya_v + cxa0 + 4 + span];
+                    let cc = &cdata[cyb_v + cxa0..cyb_v + cxa0 + span];
+                    let cd = &cdata[cyb_v + cxa0 + 4..cyb_v + cxa0 + 4 + span];
+                    for (((((o, w), a), b), c), d) in out_span
+                        .chunks_exact_mut(block)
+                        .zip(wa.chunks_exact(block))
+                        .zip(ca.chunks_exact(block))
+                        .zip(cb.chunks_exact(block))
+                        .zip(cc.chunks_exact(block))
+                        .zip(cd.chunks_exact(block))
+                    {
+                        let raw = load_planes(simd, w);
+                        let retained_i = bilinear_slices(simd, a, b, c, d, cfx, cyg, cfy_v);
+                        let retained = simd.deinterleave_shfl_f32s(retained_i);
+                        store_block!(o, raw, retained);
+                    }
+                    if rem > 0 {
+                        let tail = end - lanes;
+                        let delta = (tail - start) * 4;
+                        let wo = xa0 + delta;
+                        let co = cya_v + cxa0 + delta;
+                        let co2 = cyb_v + cxa0 + delta;
+                        let raw = load_planes(simd, &work_a[wo..wo + block]);
+                        let retained_i = bilinear_slices(
+                            simd,
+                            &cdata[co..co + block],
+                            &cdata[co + 4..co + 4 + block],
+                            &cdata[co2..co2 + block],
+                            &cdata[co2 + 4..co2 + 4 + block],
+                            cfx,
+                            cyg,
+                            cfy_v,
+                        );
+                        let retained = simd.deinterleave_shfl_f32s(retained_i);
+                        store_block!(&mut next_row[tail * 4..tail * 4 + block], raw, retained);
+                    }
+                } else if c_ident {
+                    let wa = &work_a[xa0..xa0 + span];
+                    let wb = &work_a[xa0 + 4..xa0 + 4 + span];
+                    let wc = &work_b[xa0..xa0 + span];
+                    let wd = &work_b[xa0 + 4..xa0 + 4 + span];
+                    let ca = &cdata[cya_v + cxa0..cya_v + cxa0 + span];
+                    for (((((o, a), b), c), d), cr) in out_span
+                        .chunks_exact_mut(block)
+                        .zip(wa.chunks_exact(block))
+                        .zip(wb.chunks_exact(block))
+                        .zip(wc.chunks_exact(block))
+                        .zip(wd.chunks_exact(block))
+                        .zip(ca.chunks_exact(block))
+                    {
+                        let raw_i = bilinear_slices(simd, a, b, c, d, wfx, gy, fy_v);
+                        let raw = simd.deinterleave_shfl_f32s(raw_i);
+                        let retained = load_planes(simd, cr);
+                        store_block!(o, raw, retained);
+                    }
+                    if rem > 0 {
+                        let tail = end - lanes;
+                        let delta = (tail - start) * 4;
+                        let wo = xa0 + delta;
+
+                        let co = cya_v + cxa0 + delta;
+                        let raw_i = bilinear_slices(
+                            simd,
+                            &work_a[wo..wo + block],
+                            &work_a[wo + 4..wo + 4 + block],
+                            &work_b[wo..wo + block],
+                            &work_b[wo + 4..wo + 4 + block],
+                            wfx,
+                            gy,
+                            fy_v,
+                        );
+                        let raw = simd.deinterleave_shfl_f32s(raw_i);
+                        let retained = load_planes(simd, &cdata[co..co + block]);
+                        store_block!(&mut next_row[tail * 4..tail * 4 + block], raw, retained);
+                    }
+                } else {
+                    let wa = &work_a[xa0..xa0 + span];
+                    let wb = &work_a[xa0 + 4..xa0 + 4 + span];
+                    let wc = &work_b[xa0..xa0 + span];
+                    let wd = &work_b[xa0 + 4..xa0 + 4 + span];
+                    let ca = &cdata[cya_v + cxa0..cya_v + cxa0 + span];
+                    let cb = &cdata[cya_v + cxa0 + 4..cya_v + cxa0 + 4 + span];
+                    let cc = &cdata[cyb_v + cxa0..cyb_v + cxa0 + span];
+                    let cd = &cdata[cyb_v + cxa0 + 4..cyb_v + cxa0 + 4 + span];
+                    for ((((((((o, a), b), c), d), e), f), g), h) in out_span
+                        .chunks_exact_mut(block)
+                        .zip(wa.chunks_exact(block))
+                        .zip(wb.chunks_exact(block))
+                        .zip(wc.chunks_exact(block))
+                        .zip(wd.chunks_exact(block))
+                        .zip(ca.chunks_exact(block))
+                        .zip(cb.chunks_exact(block))
+                        .zip(cc.chunks_exact(block))
+                        .zip(cd.chunks_exact(block))
+                    {
+                        let raw_i = bilinear_slices(simd, a, b, c, d, wfx, gy, fy_v);
+                        let raw = simd.deinterleave_shfl_f32s(raw_i);
+                        let retained = if has_carrier {
+                            let ret_i = bilinear_slices(simd, e, f, g, h, cfx, cyg, cfy_v);
+                            simd.deinterleave_shfl_f32s(ret_i)
+                        } else {
+                            raw
+                        };
+                        store_block!(o, raw, retained);
+                    }
+                    if rem > 0 {
+                        let tail = end - lanes;
+                        let delta = (tail - start) * 4;
+                        let wo = xa0 + delta;
+
+                        let co = cya_v + cxa0 + delta;
+                        let co2 = cyb_v + cxa0 + delta;
+                        let raw_i = bilinear_slices(
+                            simd,
+                            &work_a[wo..wo + block],
+                            &work_a[wo + 4..wo + 4 + block],
+                            &work_b[wo..wo + block],
+                            &work_b[wo + 4..wo + 4 + block],
+                            wfx,
+                            gy,
+                            fy_v,
+                        );
+                        let raw = simd.deinterleave_shfl_f32s(raw_i);
+                        let retained = if has_carrier {
+                            let ret_i = bilinear_slices(
+                                simd,
+                                &cdata[co..co + block],
+                                &cdata[co + 4..co + 4 + block],
+                                &cdata[co2..co2 + block],
+                                &cdata[co2 + 4..co2 + 4 + block],
+                                cfx,
+                                cyg,
+                                cfy_v,
+                            );
+                            simd.deinterleave_shfl_f32s(ret_i)
+                        } else {
+                            raw
+                        };
+                        store_block!(&mut next_row[tail * 4..tail * 4 + block], raw, retained);
+                    }
+                }
+                x = end;
+            }
+        }
+        while x < side {
+            scalar(x, &mut next_row[x * 4..(x + 1) * 4]);
+            x += 1;
+        }
+    }
+}
+/// One RGBA pixel of the V3 pickup path (plain alpha 3, no pigment), expression order preserved.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn pickup_scalar_px(
+    snap: &[f32],
+    r0: usize,
+    r1: usize,
+    xa: usize,
+    xb: usize,
+    fx: f32,
+    gy: f32,
+    fy: f32,
+    cov: f32,
+    strength: f32,
+    dest: &mut [f32],
+) {
+    if cov <= 0.0 {
+        return;
+    }
+    let coverage = (cov * strength).clamp(0.0, 1.0);
+    if coverage <= 0.0 {
+        return;
+    }
+    let mut s = [0.0f32; 4];
+    for i in 0..4 {
+        let a = snap[r0 + xa + i];
+        let b = snap[r0 + xb + i];
+        let c = snap[r1 + xa + i];
+        let d = snap[r1 + xb + i];
+        s[i] = (a + (b - a) * fx) * gy + (c + (d - c) * fx) * fy;
+    }
+    let source_alpha = s[3];
+    let old_alpha = dest[3];
+    let carried_alpha = coverage.min(source_alpha);
+    let result_alpha = old_alpha.max(carried_alpha + old_alpha * (1.0 - carried_alpha));
+    let weight = (coverage * source_alpha).clamp(0.0, 1.0);
+    for c in 0..3 {
+        dest[c] += (s[c] - dest[c]) * weight;
+    }
+    dest[3] = result_alpha;
+}
+
+/// One row of a stationary V3 pickup dab: the carried sample is the destination pixel itself, so
+/// the colour channels are unchanged and only the alpha composite needs updating.
+struct PickupAlphaRow<'a> {
+    cov_row: &'a [f32],
+    out_row: &'a mut [f32],
+    width: usize,
+    strength: f32,
+}
+
+impl pulp::WithSimd for PickupAlphaRow<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, simd: S) {
+        use crate::mix_simd::{lane_perm, load_lanes, load_planes, store_planes};
+        let lanes = S::F32_LANES;
+        let block = lanes * 4;
+        let perm = lane_perm(simd);
+        let PickupAlphaRow { cov_row, out_row, width, strength } = self;
+        let zero = simd.splat_f32s(0.0);
+        let one = simd.splat_f32s(1.0);
+        let s_strength = simd.splat_f32s(strength);
+        let n = width / lanes;
+        if n > 0 {
+            let cov_len = n * lanes;
+            let out_span = &mut out_row[..cov_len * 4];
+            let cov_span = &cov_row[..cov_len];
+            for (o, c) in out_span.chunks_exact_mut(block).zip(cov_span.chunks_exact(lanes)) {
+                let cov = load_lanes::<S>(c, &perm);
+                let coverage = simd.min_f32s(simd.max_f32s(simd.mul_f32s(cov, s_strength), zero), one);
+                let active = simd.greater_than_f32s(coverage, zero);
+                let px = load_planes(simd, o);
+                let old_alpha = px[3];
+                let carried_alpha = simd.min_f32s(coverage, old_alpha);
+                let result_alpha = simd.max_f32s(
+                    old_alpha,
+                    simd.add_f32s(carried_alpha, simd.mul_f32s(old_alpha, simd.sub_f32s(one, carried_alpha))),
+                );
+                let out = [px[0], px[1], px[2], simd.select_f32s(active, result_alpha, old_alpha)];
+                store_planes(simd, o, out);
+            }
+        }
+        for x in n * lanes..width {
+            let coverage = (cov_row[x] * strength).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                let a = out_row[x * 4 + 3];
+                let carried = coverage.min(a);
+                out_row[x * 4 + 3] = a.max(carried + a * (1.0 - carried));
+            }
+        }
+    }
+}
+
+/// One row of V3 pickup: the interior columns sample the snapshot as contiguous SIMD loads.
+struct PickupRow<'a> {
+    snap: &'a [f32],
+    flip: &'a [(usize, usize, f32)],
+    flip_run: (usize, usize),
+    r0: usize,
+    r1: usize,
+    fy: f32,
+    gy: f32,
+    cov_row: &'a [f32],
+    row_data: &'a mut [f32],
+    width: usize,
+    sw_ch: usize,
+    strength: f32,
+}
+
+impl pulp::WithSimd for PickupRow<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, simd: S) {
+        let lanes = S::F32_LANES;
+        let block = lanes * 4;
+        let perm = lane_perm(simd);
+        let PickupRow { snap, flip, flip_run, r0, r1, fy, gy, cov_row, row_data, width, sw_ch, strength } = self;
+        let (rx0, rx1) = if flip_run.0 < flip_run.1 { flip_run } else { (0, 0) };
+        let scalar = |k: usize, dest: &mut [f32]| {
+            let (xa, xb, fx) = flip[k];
+            pickup_scalar_px(snap, r0, r1, xa, xb, fx, gy, fy, cov_row[k], strength, dest);
+        };
+        let zero = simd.splat_f32s(0.0);
+        let one = simd.splat_f32s(1.0);
+        let s_strength = simd.splat_f32s(strength);
+        let s_gy = simd.splat_f32s(gy);
+        let s_fy = simd.splat_f32s(fy);
+        let fy_zero = fy == 0.0;
+        macro_rules! blend_out {
+            ($out:expr, $cov_chunk:expr, $s:expr) => {{
+                let out_chunk: &mut [f32] = $out;
+                let s: [S::f32s; 4] = $s;
+                let cov = load_lanes::<S>($cov_chunk, &perm);
+                let coverage = simd.min_f32s(simd.max_f32s(simd.mul_f32s(cov, s_strength), zero), one);
+                let active = simd.greater_than_f32s(coverage, zero);
+                let px = load_planes(simd, out_chunk);
+                let source_alpha = s[3];
+                let old_alpha = px[3];
+                let carried_alpha = simd.min_f32s(coverage, source_alpha);
+                let result_alpha = simd.max_f32s(
+                    old_alpha,
+                    simd.add_f32s(carried_alpha, simd.mul_f32s(old_alpha, simd.sub_f32s(one, carried_alpha))),
+                );
+                let weight = simd.min_f32s(simd.max_f32s(simd.mul_f32s(coverage, source_alpha), zero), one);
+                let ch0 = simd.add_f32s(px[0], simd.mul_f32s(simd.sub_f32s(s[0], px[0]), weight));
+                let ch1 = simd.add_f32s(px[1], simd.mul_f32s(simd.sub_f32s(s[1], px[1]), weight));
+                let ch2 = simd.add_f32s(px[2], simd.mul_f32s(simd.sub_f32s(s[2], px[2]), weight));
+                let out = [
+                    simd.select_f32s(active, ch0, px[0]),
+                    simd.select_f32s(active, ch1, px[1]),
+                    simd.select_f32s(active, ch2, px[2]),
+                    simd.select_f32s(active, result_alpha, px[3]),
+                ];
+                store_planes(simd, out_chunk, out);
+            }};
+        }
+        let mut x = 0usize;
+        while x < rx0 && x < width {
+            scalar(x, &mut row_data[x * 4..(x + 1) * 4]);
+            x += 1;
+        }
+        if rx0 < rx1 && x < width {
+            let start = x;
+            let end = rx1.min(width);
+            let len = end - start;
+            if len >= lanes {
+                let fx0 = flip[start].2;
+                let fx_zero = fx0 == 0.0;
+                let fx = simd.splat_f32s(fx0);
+                let mut n = len / lanes;
+                while n > 0 && flip[start + (n - 1) * lanes].1 + block > sw_ch {
+                    n -= 1;
+                }
+                if n > 0 {
+                    let cov_len = n * lanes;
+                    let span = cov_len * 4;
+                    let xa0 = flip[start].0;
+                    let out_span = &mut row_data[start * 4..start * 4 + span];
+                    let cov_span = &cov_row[start..start + cov_len];
+                    if fy_zero && fx_zero {
+                        let a_span = &snap[r0 + xa0..r0 + xa0 + span];
+                        for ((o, c), a) in out_span
+                            .chunks_exact_mut(block)
+                            .zip(cov_span.chunks_exact(lanes))
+                            .zip(a_span.chunks_exact(block))
+                        {
+                            let s = load_planes(simd, a);
+                            blend_out!(o, c, s);
+                        }
+                    } else if fx_zero {
+                        let a_span = &snap[r0 + xa0..r0 + xa0 + span];
+                        let c_span = &snap[r1 + xa0..r1 + xa0 + span];
+                        for ((o, c), (a, cc)) in out_span
+                            .chunks_exact_mut(block)
+                            .zip(cov_span.chunks_exact(lanes))
+                            .zip(a_span.chunks_exact(block).zip(c_span.chunks_exact(block)))
+                        {
+                            let a = load_regs::<S>(a);
+                            let cc = load_regs::<S>(cc);
+                            let si = [
+                                simd.add_f32s(simd.mul_f32s(a[0], s_gy), simd.mul_f32s(cc[0], s_fy)),
+                                simd.add_f32s(simd.mul_f32s(a[1], s_gy), simd.mul_f32s(cc[1], s_fy)),
+                                simd.add_f32s(simd.mul_f32s(a[2], s_gy), simd.mul_f32s(cc[2], s_fy)),
+                                simd.add_f32s(simd.mul_f32s(a[3], s_gy), simd.mul_f32s(cc[3], s_fy)),
+                            ];
+                            let s = simd.deinterleave_shfl_f32s(si);
+                            blend_out!(o, c, s);
+                        }
+                    } else if fy_zero {
+                        let a_span = &snap[r0 + xa0..r0 + xa0 + span];
+                        let b_span = &snap[r0 + xa0 + 4..r0 + xa0 + 4 + span];
+                        for ((o, c), (a, b)) in out_span
+                            .chunks_exact_mut(block)
+                            .zip(cov_span.chunks_exact(lanes))
+                            .zip(a_span.chunks_exact(block).zip(b_span.chunks_exact(block)))
+                        {
+                            let a = load_regs::<S>(a);
+                            let b = load_regs::<S>(b);
+                            let si = [
+                                simd.add_f32s(a[0], simd.mul_f32s(simd.sub_f32s(b[0], a[0]), fx)),
+                                simd.add_f32s(a[1], simd.mul_f32s(simd.sub_f32s(b[1], a[1]), fx)),
+                                simd.add_f32s(a[2], simd.mul_f32s(simd.sub_f32s(b[2], a[2]), fx)),
+                                simd.add_f32s(a[3], simd.mul_f32s(simd.sub_f32s(b[3], a[3]), fx)),
+                            ];
+                            let s = simd.deinterleave_shfl_f32s(si);
+                            blend_out!(o, c, s);
+                        }
+                    } else {
+                        let a_span = &snap[r0 + xa0..r0 + xa0 + span];
+                        let b_span = &snap[r0 + xa0 + 4..r0 + xa0 + 4 + span];
+                        let c_span = &snap[r1 + xa0..r1 + xa0 + span];
+                        let d_span = &snap[r1 + xa0 + 4..r1 + xa0 + 4 + span];
+                        for ((((o, c), a), b), (cc, d)) in out_span
+                            .chunks_exact_mut(block)
+                            .zip(cov_span.chunks_exact(lanes))
+                            .zip(a_span.chunks_exact(block))
+                            .zip(b_span.chunks_exact(block))
+                            .zip(c_span.chunks_exact(block).zip(d_span.chunks_exact(block)))
+                        {
+                            let si = bilinear_regs(
+                                simd,
+                                load_regs::<S>(a),
+                                load_regs::<S>(b),
+                                load_regs::<S>(cc),
+                                load_regs::<S>(d),
+                                fx,
+                                s_gy,
+                                s_fy,
+                            );
+                            let s = simd.deinterleave_shfl_f32s(si);
+                            blend_out!(o, c, s);
+                        }
+                    }
+                }
+                x = start + n * lanes;
+            }
+        }
+        while x < width {
+            scalar(x, &mut row_data[x * 4..(x + 1) * 4]);
+            x += 1;
+        }
+    }
+}
+
+/// One scalar boundary pixel of the in-place V3 pickup row (same expression order as the
+/// snapshot scalar path; zero-weight corners are not read so overwritten neighbours stay unused).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn pickup_inplace_scalar_px(
+    row: &mut [f32],
+    a_other: Option<&[f32]>,
+    b_other: Option<&[f32]>,
+    k: usize,
+    xa: usize,
+    xb: usize,
+    fx: f32,
+    gy: f32,
+    fy: f32,
+    cov: f32,
+    strength: f32,
+) {
+    let dst = k * 4;
+    let (s, old) = {
+        let cur: &[f32] = row;
+        let mut s = [0.0f32; 4];
+        for i in 0..4 {
+            let a = match a_other {
+                Some(z) => z[xa + i],
+                None => cur[xa + i],
+            };
+            let b = if fx == 0.0 {
+                a
+            } else {
+                match a_other {
+                    Some(z) => z[xb + i],
+                    None => cur[xb + i],
+                }
+            };
+            let cc = if fy == 0.0 {
+                a
+            } else {
+                match b_other {
+                    Some(z) => z[xa + i],
+                    None => cur[xa + i],
+                }
+            };
+            let d = if fy == 0.0 {
+                b
+            } else if fx == 0.0 {
+                cc
+            } else {
+                match b_other {
+                    Some(z) => z[xb + i],
+                    None => cur[xb + i],
+                }
+            };
+            s[i] = (a + (b - a) * fx) * gy + (cc + (d - cc) * fx) * fy;
+        }
+        let old = [cur[dst], cur[dst + 1], cur[dst + 2], cur[dst + 3]];
+        (s, old)
+    };
+    if cov > 0.0 {
+        let coverage = (cov * strength).clamp(0.0, 1.0);
+        if coverage > 0.0 {
+            let source_alpha = s[3];
+            let old_alpha = old[3];
+            let carried_alpha = coverage.min(source_alpha);
+            let result_alpha = old_alpha.max(carried_alpha + old_alpha * (1.0 - carried_alpha));
+            let weight = (coverage * source_alpha).clamp(0.0, 1.0);
+            let out = [
+                old[0] + (s[0] - old[0]) * weight,
+                old[1] + (s[1] - old[1]) * weight,
+                old[2] + (s[2] - old[2]) * weight,
+                result_alpha,
+            ];
+            row[dst..dst + 4].copy_from_slice(&out);
+        }
+    }
+}
+
+struct PickupInPlaceRowV2<'a> {
+    row: &'a mut [f32],
+    row_a: Option<&'a [f32]>,
+    row_b: Option<&'a [f32]>,
+    flip: &'a [(usize, usize, f32)],
+    flip_run: (usize, usize),
+    fy: f32,
+    gy: f32,
+    cov_row: &'a [f32],
+    width: usize,
+    active_lo: usize,
+    active_hi: usize,
+    strength: f32,
+    reverse: bool,
+}
+
+impl pulp::WithSimd for PickupInPlaceRowV2<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, simd: S) {
+        use crate::mix_simd::{bilinear_slices, lane_perm, load_lanes, load_planes, load_regs, store_planes};
+        let lanes = S::F32_LANES;
+        let block = lanes * 4;
+        let perm = lane_perm(simd);
+        let PickupInPlaceRowV2 { row, row_a, row_b, flip, flip_run, fy, gy, cov_row, width, active_lo, active_hi, strength, reverse } = self;
+        let row_len = row.len();
+        let zero = simd.splat_f32s(0.0);
+        let one = simd.splat_f32s(1.0);
+        let s_strength = simd.splat_f32s(strength);
+        let s_gy = simd.splat_f32s(gy);
+        let s_fy = simd.splat_f32s(fy);
+        let (rx0, rx1) = if flip_run.0 < flip_run.1 { flip_run } else { (0, 0) };
+        let start = rx0.min(width);
+        let end = if rx0 < rx1 { rx1.min(width) } else { start };
+        let fx0 = if start < end { flip[start].2 } else { 0.0 };
+        let fx_v = simd.splat_f32s(fx0);
+        let fx_zero = fx0 == 0.0;
+        let fy_zero = fy == 0.0;
+        let mut n = 0usize;
+        if end > start && end - start >= lanes {
+            n = (end - start) / lanes;
+            while n > 0 && flip[start + (n - 1) * lanes].1 + block > row_len {
+                n -= 1;
+            }
+        }
+        let alo = active_lo.min(width);
+        let ahi = active_hi.min(width);
+        let (block_first, block_end) = if n > 0 && alo < end && ahi > start {
+            let first = (alo.saturating_sub(start) / lanes).min(n);
+            let last = ((ahi - start + lanes - 1) / lanes).min(n);
+            if last > first { (first, last) } else { (0, 0) }
+        } else {
+            (0, 0)
+        };
+        macro_rules! blend_store {
+            ($dst:expr, $cov_off:expr, $s:expr) => {{
+                let dst: usize = $dst;
+                let s: [S::f32s; 4] = $s;
+                let cov = load_lanes::<S>(&cov_row[$cov_off..$cov_off + lanes], &perm);
+                let coverage = simd.min_f32s(simd.max_f32s(simd.mul_f32s(cov, s_strength), zero), one);
+                let active = simd.greater_than_f32s(coverage, zero);
+                let px = load_planes(simd, &row[dst..dst + block]);
+                let source_alpha = s[3];
+                let old_alpha = px[3];
+                let carried_alpha = simd.min_f32s(coverage, source_alpha);
+                let result_alpha = simd.max_f32s(
+                    old_alpha,
+                    simd.add_f32s(carried_alpha, simd.mul_f32s(old_alpha, simd.sub_f32s(one, carried_alpha))),
+                );
+                let weight = simd.min_f32s(simd.max_f32s(simd.mul_f32s(coverage, source_alpha), zero), one);
+                let ch0 = simd.add_f32s(px[0], simd.mul_f32s(simd.sub_f32s(s[0], px[0]), weight));
+                let ch1 = simd.add_f32s(px[1], simd.mul_f32s(simd.sub_f32s(s[1], px[1]), weight));
+                let ch2 = simd.add_f32s(px[2], simd.mul_f32s(simd.sub_f32s(s[2], px[2]), weight));
+                let out = [
+                    simd.select_f32s(active, ch0, px[0]),
+                    simd.select_f32s(active, ch1, px[1]),
+                    simd.select_f32s(active, ch2, px[2]),
+                    simd.select_f32s(active, result_alpha, px[3]),
+                ];
+                store_planes(simd, &mut row[dst..dst + block], out);
+            }};
+        }
+        macro_rules! for_blocks {
+            (|$bx:ident| $body:block) => {
+                if reverse {
+                    for bi in (block_first..block_end).rev() {
+                        let $bx = start + bi * lanes;
+                        $body
+                    }
+                } else {
+                    for bi in block_first..block_end {
+                        let $bx = start + bi * lanes;
+                        $body
+                    }
+                }
+            };
+        }
+        if block_first < block_end {
+            if fy_zero && fx_zero {
+                for_blocks!(|bx| {
+                    let dst = bx * 4;
+                    let xa0 = flip[bx].0;
+                    let s = {
+                        let cur: &[f32] = &row[..];
+                        let src = match row_a {
+                            Some(z) => z,
+                            None => cur,
+                        };
+                        load_planes(simd, &src[xa0..xa0 + block])
+                    };
+                    blend_store!(dst, bx, s);
+                });
+            } else if fx_zero {
+                for_blocks!(|bx| {
+                    let dst = bx * 4;
+                    let xa0 = flip[bx].0;
+                    let s = {
+                        let cur: &[f32] = &row[..];
+                        let src_a = match row_a {
+                            Some(z) => z,
+                            None => cur,
+                        };
+                        let src_c = match row_b {
+                            Some(z) => z,
+                            None => cur,
+                        };
+                        let a = load_regs::<S>(&src_a[xa0..xa0 + block]);
+                        let cc = load_regs::<S>(&src_c[xa0..xa0 + block]);
+                        let si = [
+                            simd.add_f32s(simd.mul_f32s(a[0], s_gy), simd.mul_f32s(cc[0], s_fy)),
+                            simd.add_f32s(simd.mul_f32s(a[1], s_gy), simd.mul_f32s(cc[1], s_fy)),
+                            simd.add_f32s(simd.mul_f32s(a[2], s_gy), simd.mul_f32s(cc[2], s_fy)),
+                            simd.add_f32s(simd.mul_f32s(a[3], s_gy), simd.mul_f32s(cc[3], s_fy)),
+                        ];
+                        simd.deinterleave_shfl_f32s(si)
+                    };
+                    blend_store!(dst, bx, s);
+                });
+            } else if fy_zero {
+                for_blocks!(|bx| {
+                    let dst = bx * 4;
+                    let (xa0, xb0, _) = flip[bx];
+                    let s = {
+                        let cur: &[f32] = &row[..];
+                        let src_a = match row_a {
+                            Some(z) => z,
+                            None => cur,
+                        };
+                        let a = load_regs::<S>(&src_a[xa0..xa0 + block]);
+                        let b = load_regs::<S>(&src_a[xb0..xb0 + block]);
+                        let si = [
+                            simd.add_f32s(a[0], simd.mul_f32s(simd.sub_f32s(b[0], a[0]), fx_v)),
+                            simd.add_f32s(a[1], simd.mul_f32s(simd.sub_f32s(b[1], a[1]), fx_v)),
+                            simd.add_f32s(a[2], simd.mul_f32s(simd.sub_f32s(b[2], a[2]), fx_v)),
+                            simd.add_f32s(a[3], simd.mul_f32s(simd.sub_f32s(b[3], a[3]), fx_v)),
+                        ];
+                        simd.deinterleave_shfl_f32s(si)
+                    };
+                    blend_store!(dst, bx, s);
+                });
+            } else {
+                for_blocks!(|bx| {
+                    let dst = bx * 4;
+                    let (xa0, xb0, _) = flip[bx];
+                    let s = {
+                        let cur: &[f32] = &row[..];
+                        let src_a = match row_a {
+                            Some(z) => z,
+                            None => cur,
+                        };
+                        let src_c = match row_b {
+                            Some(z) => z,
+                            None => cur,
+                        };
+                        let si = bilinear_slices(
+                            simd,
+                            &src_a[xa0..xa0 + block],
+                            &src_a[xb0..xb0 + block],
+                            &src_c[xa0..xa0 + block],
+                            &src_c[xb0..xb0 + block],
+                            fx_v,
+                            s_gy,
+                            s_fy,
+                        );
+                        simd.deinterleave_shfl_f32s(si)
+                    };
+                    blend_store!(dst, bx, s);
+                });
+            }
+        }
+        let scalar_asc = |lo: usize, hi: usize, out_row: &mut [f32]| {
+            let mut x = lo.max(alo);
+            let stop = hi.min(ahi);
+            while x < stop {
+                let (xa, xb, fx) = flip[x];
+                pickup_inplace_scalar_px(out_row, row_a, row_b, x, xa, xb, fx, gy, fy, cov_row[x], strength);
+                x += 1;
+            }
+        };
+        let scalar_desc = |lo: usize, hi: usize, out_row: &mut [f32]| {
+            let mut x = hi.min(ahi);
+            let stop = lo.max(alo);
+            while x > stop {
+                x -= 1;
+                let (xa, xb, fx) = flip[x];
+                pickup_inplace_scalar_px(out_row, row_a, row_b, x, xa, xb, fx, gy, fy, cov_row[x], strength);
+            }
+        };
+        if reverse {
+            let simd_start = start + n * lanes;
+            scalar_desc(end, width, row);
+            scalar_desc(simd_start, end, row);
+            scalar_desc(0, start, row);
+        } else {
+            scalar_asc(0, start, row);
+            scalar_asc(start + n * lanes, width, row);
+        }
+    }
+}
+/// One RGBA pixel of SAI pass 2 (laying the carrier down over the dab footprint), expression
+/// order preserved.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sai_p2_scalar_px(
+    next_data: &[f32],
+    cols: &[(usize, usize, f32)],
+    ya: usize,
+    yb: usize,
+    fy: f32,
+    cov: f32,
+    x: usize,
+    pixel: &mut [f32],
+    mix_strength: f32,
+    concentration: f32,
+    output_strength: f32,
+) {
+    if cov <= 0.0 {
+        return;
+    }
+    let coverage = (cov * mix_strength * concentration * output_strength).clamp(0.0, 1.0);
+    if coverage <= 0.0 {
+        return;
+    }
+    let (xa, xb, fx) = cols[x];
+    let carried = bilinear4(next_data, ya + xa, ya + xb, yb + xa, yb + xb, fx, 1.0 - fy, fy);
+    let sa = carried[3] * coverage;
+    if sa <= 0.0 {
+        return;
+    }
+    let da = pixel[3];
+    let omsa = 1.0 - sa;
+    let result_a = sa + da * omsa;
+    let denom = result_a.max(1e-6);
+    pixel[0] = (carried[0] * coverage + pixel[0] * da * omsa) / denom;
+    pixel[1] = (carried[1] * coverage + pixel[1] * da * omsa) / denom;
+    pixel[2] = (carried[2] * coverage + pixel[2] * da * omsa) / denom;
+    pixel[3] = result_a;
+}
+
+/// One row of SAI pass 2: the interior columns run as contiguous SIMD bilinear samples.
+struct SaiPass2Row<'a> {
+    next_data: &'a [f32],
+    cols: &'a [(usize, usize, f32)],
+    cols_run: (usize, usize),
+    /// Clamped border runs with a constant source column and `fx == 0`: `(start, end, source offset)`.
+    pre: (usize, usize, usize),
+    suf: (usize, usize, usize),
+    ya: usize,
+    yb: usize,
+    fy: f32,
+    cov_row: &'a [f32],
+    row_data: &'a mut [f32],
+    width: usize,
+    mix_strength: f32,
+    concentration: f32,
+    output_strength: f32,
+}
+
+impl pulp::WithSimd for SaiPass2Row<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, simd: S) {
+        use crate::mix_simd::{bilinear_slices, lane_perm, load_lanes, load_planes, load_regs, store_planes};
+        let lanes = S::F32_LANES;
+        let perm = lane_perm(simd);
+        let (rx0, rx1) = self.cols_run;
+        let SaiPass2Row {
+            next_data,
+            cols,
+            ya,
+            yb,
+            fy,
+            cov_row,
+            row_data,
+            width,
+            mix_strength,
+            concentration,
+            output_strength,
+            pre,
+            suf,
+            ..
+        } = self;
+        let scalar = |x: usize, out: &mut [f32]| {
+            sai_p2_scalar_px(next_data, cols, ya, yb, fy, cov_row[x], x, out, mix_strength, concentration, output_strength);
+        };
+        let zero = simd.splat_f32s(0.0);
+        let one = simd.splat_f32s(1.0);
+        let eps = simd.splat_f32s(1e-6);
+        let mix = simd.splat_f32s(mix_strength);
+        let conc = simd.splat_f32s(concentration);
+        let out_s = simd.splat_f32s(output_strength);
+        let gy_s = 1.0 - fy;
+        let gy = simd.splat_f32s(gy_s);
+        let fy_v = simd.splat_f32s(fy);
+        let identity_row = fy == 0.0;
+        // Clamped border columns all sample the same carrier column with `fx == 0`, so the
+        // carried pixel is a constant vector for the whole run; splat it instead of falling back
+        // to scalar pixels.
+        macro_rules! const_carried {
+            ($off:expr) => {{
+                let o = $off;
+                [
+                    simd.splat_f32s(next_data[ya + o] * gy_s + next_data[yb + o] * fy),
+                    simd.splat_f32s(next_data[ya + o + 1] * gy_s + next_data[yb + o + 1] * fy),
+                    simd.splat_f32s(next_data[ya + o + 2] * gy_s + next_data[yb + o + 2] * fy),
+                    simd.splat_f32s(next_data[ya + o + 3] * gy_s + next_data[yb + o + 3] * fy),
+                ]
+            }};
+        }
+        macro_rules! blend_block {
+            ($out_chunk:expr, $cov_chunk:expr, $carried:expr) => {{
+                let out_chunk: &mut [f32] = $out_chunk;
+                let carried: [S::f32s; 4] = $carried;
+                let cov = load_lanes::<S>($cov_chunk, &perm);
+                let coverage = simd.min_f32s(
+                    simd.max_f32s(simd.mul_f32s(simd.mul_f32s(simd.mul_f32s(cov, mix), conc), out_s), zero),
+                    one,
+                );
+                let px = load_planes(simd, out_chunk);
+                let da = px[3];
+                let sa = simd.mul_f32s(carried[3], coverage);
+                let active = simd.greater_than_f32s(sa, zero);
+                let omsa = simd.sub_f32s(one, sa);
+                let result_a = simd.add_f32s(sa, simd.mul_f32s(da, omsa));
+                let denom = simd.max_f32s(result_a, eps);
+                let num0 = simd.add_f32s(
+                    simd.mul_f32s(carried[0], coverage),
+                    simd.mul_f32s(simd.mul_f32s(px[0], da), omsa),
+                );
+                let num1 = simd.add_f32s(
+                    simd.mul_f32s(carried[1], coverage),
+                    simd.mul_f32s(simd.mul_f32s(px[1], da), omsa),
+                );
+                let num2 = simd.add_f32s(
+                    simd.mul_f32s(carried[2], coverage),
+                    simd.mul_f32s(simd.mul_f32s(px[2], da), omsa),
+                );
+                let out = [
+                    simd.select_f32s(active, simd.div_f32s(num0, denom), px[0]),
+                    simd.select_f32s(active, simd.div_f32s(num1, denom), px[1]),
+                    simd.select_f32s(active, simd.div_f32s(num2, denom), px[2]),
+                    simd.select_f32s(active, result_a, px[3]),
+                ];
+                store_planes(simd, out_chunk, out);
+            }};
+        }
+        let block = lanes * 4;
+        let mut x = 0usize;
+        if pre.0 < pre.1 && pre.0 == 0 {
+            let carried = const_carried!(pre.2);
+            let end = pre.1.min(width);
+            let n = end / lanes;
+            if n > 0 {
+                let cov_len = n * lanes;
+                let out_span = &mut row_data[..cov_len * 4];
+                let cov_span = &cov_row[..cov_len];
+                for (o, c) in out_span.chunks_exact_mut(block).zip(cov_span.chunks_exact(lanes)) {
+                    blend_block!(o, c, carried);
+                }
+                x = cov_len;
+            }
+        }
+        while x < rx0 && x < width {
+            scalar(x, &mut row_data[x * 4..(x + 1) * 4]);
+            x += 1;
+        }
+        if rx0 < rx1 && x < width {
+            let end = rx1.min(width);
+            let n = if end > x { (end - x) / lanes } else { 0 };
+            if n > 0 {
+                let cov_len = n * lanes;
+                let span = cov_len * 4;
+                let xa0 = cols[x].0;
+                let out_span = &mut row_data[x * 4..x * 4 + span];
+                let cov_span = &cov_row[x..x + cov_len];
+                if identity_row {
+                    let a_span = &next_data[ya + xa0..ya + xa0 + span];
+                    if cols[x].2 == 0.0 {
+                        for ((o, c), car) in out_span
+                            .chunks_exact_mut(block)
+                            .zip(cov_span.chunks_exact(lanes))
+                            .zip(a_span.chunks_exact(block))
+                        {
+                            let carried = load_planes(simd, car);
+                            blend_block!(o, c, carried);
+                        }
+                    } else {
+                        // `fy == 0`: the lower row is multiplied by zero, so only the two top taps
+                        // contribute. Keep the separate mul/add order of `bilinear_channel`.
+                        let fx = simd.splat_f32s(cols[x].2);
+                        let b_span = &next_data[ya + xa0 + 4..ya + xa0 + 4 + span];
+                        for ((o, c), (a, b)) in out_span
+                            .chunks_exact_mut(block)
+                            .zip(cov_span.chunks_exact(lanes))
+                            .zip(a_span.chunks_exact(block).zip(b_span.chunks_exact(block)))
+                        {
+                            let a = load_regs::<S>(a);
+                            let b = load_regs::<S>(b);
+                            let si = [
+                                simd.add_f32s(a[0], simd.mul_f32s(simd.sub_f32s(b[0], a[0]), fx)),
+                                simd.add_f32s(a[1], simd.mul_f32s(simd.sub_f32s(b[1], a[1]), fx)),
+                                simd.add_f32s(a[2], simd.mul_f32s(simd.sub_f32s(b[2], a[2]), fx)),
+                                simd.add_f32s(a[3], simd.mul_f32s(simd.sub_f32s(b[3], a[3]), fx)),
+                            ];
+                            let carried = simd.deinterleave_shfl_f32s(si);
+                            blend_block!(o, c, carried);
+                        }
+                    }
+                } else {
+                    let fx = simd.splat_f32s(cols[x].2);
+                    let a_span = &next_data[ya + xa0..ya + xa0 + span];
+                    let b_span = &next_data[ya + xa0 + 4..ya + xa0 + 4 + span];
+                    let c_span = &next_data[yb + xa0..yb + xa0 + span];
+                    let d_span = &next_data[yb + xa0 + 4..yb + xa0 + 4 + span];
+                    for (((((o, c), a), b), cc), dd) in out_span
+                        .chunks_exact_mut(block)
+                        .zip(cov_span.chunks_exact(lanes))
+                        .zip(a_span.chunks_exact(block))
+                        .zip(b_span.chunks_exact(block))
+                        .zip(c_span.chunks_exact(block))
+                        .zip(d_span.chunks_exact(block))
+                    {
+                        let carried_i = bilinear_slices(simd, a, b, cc, dd, fx, gy, fy_v);
+                        let carried = simd.deinterleave_shfl_f32s(carried_i);
+                        blend_block!(o, c, carried);
+                    }
+                }
+                x += cov_len;
+            }
+        }
+        if suf.0 < suf.1 {
+            while x < suf.0 && x < width {
+                scalar(x, &mut row_data[x * 4..(x + 1) * 4]);
+                x += 1;
+            }
+            if x == suf.0 && x < width {
+                let carried = const_carried!(suf.2);
+                let end = suf.1.min(width);
+                let n = if end > x { (end - x) / lanes } else { 0 };
+                if n > 0 {
+                    let cov_len = n * lanes;
+                    let out_span = &mut row_data[x * 4..x * 4 + cov_len * 4];
+                    let cov_span = &cov_row[x..x + cov_len];
+                    for (o, c) in out_span.chunks_exact_mut(block).zip(cov_span.chunks_exact(lanes)) {
+                        blend_block!(o, c, carried);
+                    }
+                    x += cov_len;
+                }
+            }
+        }
+        while x < width {
+            scalar(x, &mut row_data[x * 4..(x + 1) * 4]);
+            x += 1;
+        }
+    }
+}
 impl Transport {
     pub fn new(brush: &BrushSettings, alpha: Option<usize>) -> Self {
+        // Warm the Rayon worker pool once here so the first mixed dab doesn't pay thread-startup
+        // latency inside a stroke's frame budget.
+        let _ = rayon::join(|| (), || ());
         Self {
             settings: brush.mix_settings.clone(),
             alpha,
@@ -109,6 +1306,7 @@ impl Transport {
             scratch: None,
             blur_out: None,
             pickup_snapshot: None,
+            pickup_halo: Vec::new(),
         }
     }
 
@@ -148,7 +1346,201 @@ impl Transport {
         }
     }
 
+    /// V3 pickup for a moving RGBA dab without copying the whole footprint: rows and columns are
+    /// visited in dependency order and only cross-band source rows are preserved as a halo.
+    fn pickup_in_place(&mut self, work: &mut Region, fp: &Footprint, rect: Rect, ox: f64, oy: f64) {
+        let arch = pulp::Arch::new();
+        let width = rect.width() as usize;
+        let height = rect.height() as usize;
+        let row_len = width * 4;
+        let wstride = work.width() as usize * 4;
+        let base_off = (rect.x0 - work.rect.x0) as usize * 4;
+        let row0 = (rect.y0 - work.rect.y0) as usize;
+        let strength = fp.dab.mix_strength;
+        let flip: Vec<(usize, usize, f32)> = (0..width)
+            .map(|i| {
+                let x = rect.x0 + i as i32;
+                let c = (f64::from(x) + ox).clamp(f64::from(rect.x0), f64::from(rect.x1 - 1));
+                let fl = c.floor();
+                let ix = fl as i32;
+                let jx = (ix + 1).min(rect.x1 - 1);
+                ((ix - rect.x0) as usize * 4, (jx - rect.x0) as usize * 4, (c - fl) as f32)
+            })
+            .collect();
+        let rows: Vec<(usize, usize, f32)> = (0..height)
+            .map(|i| {
+                let y = rect.y0 + i as i32;
+                let c = (f64::from(y) + oy).clamp(f64::from(rect.y0), f64::from(rect.y1 - 1));
+                let fl = c.floor();
+                let iy = fl as i32;
+                let jy = (iy + 1).min(rect.y1 - 1);
+                ((iy - rect.y0) as usize, (jy - rect.y0) as usize, (c - fl) as f32)
+            })
+            .collect();
+        let flip_run = linear_x_run(&flip);
+        let reverse = ox < 0.0;
+        let descending = oy < 0.0;
+        let fw = fp.rect.width() as usize;
+        let cov_base = (rect.x0 - fp.rect.x0) as usize;
+        let cov_y0 = (rect.y0 - fp.rect.y0) as usize;
+        let nbands = if height == 0 {
+            0
+        } else {
+            rayon::current_num_threads().max(1).min(height)
+        };
+        let mut specs: Vec<(usize, usize, usize)> = Vec::with_capacity(nbands);
+        let mut total = 0usize;
+        for bi in 0..nbands {
+            let b0 = bi * height / nbands;
+            let b1 = (bi + 1) * height / nbands;
+            if descending {
+                let min_src = rows[b0].0;
+                if min_src < b0 {
+                    let count = b0 - min_src;
+                    specs.push((min_src, count, total));
+                    total += count;
+                } else {
+                    specs.push((0, 0, total));
+                }
+            } else {
+                let (a, b, fy) = rows[b1 - 1];
+                let max_src = if fy == 0.0 { a } else { b };
+                if max_src >= b1 {
+                    let count = max_src - b1 + 1;
+                    specs.push((b1, count, total));
+                    total += count;
+                } else {
+                    specs.push((0, 0, total));
+                }
+            }
+        }
+        let mut halo = std::mem::take(&mut self.pickup_halo);
+        halo.resize(total * row_len, 0.0);
+        if total > 0 {
+            let src = work.data.as_slice();
+            for &(start_row, count, hoff) in &specs {
+                for k in 0..count {
+                    let lr = start_row + k;
+                    let s = (row0 + lr) * wstride + base_off;
+                    let d = (hoff + k) * row_len;
+                    halo[d..d + row_len].copy_from_slice(&src[s..s + row_len]);
+                }
+            }
+        }
+        let halo_ref = &halo;
+        let specs_ref = &specs;
+        let rows_ref = &rows;
+        let flip_ref = &flip;
+        let mut bands: Vec<(usize, usize, &mut [f32])> = Vec::with_capacity(nbands);
+        {
+            let mut rest = &mut work.data[row0 * wstride..(row0 + height) * wstride];
+            for bi in 0..nbands {
+                let b0 = bi * height / nbands;
+                let b1 = (bi + 1) * height / nbands;
+                let (band, tail) = rest.split_at_mut((b1 - b0) * wstride);
+                bands.push((b0, b1, band));
+                rest = tail;
+            }
+        }
+        bands.into_par_iter().enumerate().for_each(|(bi, (b0, b1, band))| {
+            let rows_in_band = b1 - b0;
+            let (hstart, hcount, hoff) = specs_ref[bi];
+            let run_row = |r: usize, cur_local: &mut [f32], a_other: Option<&[f32]>, b_other: Option<&[f32]>| {
+                let cov_full = &fp.cov[(cov_y0 + r) * fw + cov_base..][..width];
+                let (lo, hi) = active_cov_span(cov_full);
+                if lo >= hi {
+                    return;
+                }
+                let (_, _, fy) = rows_ref[r];
+                let gy = 1.0 - fy;
+                let b_other = if fy == 0.0 { None } else { b_other };
+                arch.dispatch(PickupInPlaceRowV2 {
+                    row: cur_local,
+                    row_a: a_other,
+                    row_b: b_other,
+                    flip: flip_ref,
+                    flip_run,
+                    fy,
+                    gy,
+                    cov_row: cov_full,
+                    width,
+                    active_lo: lo,
+                    active_hi: hi,
+                    strength,
+                    reverse,
+                });
+            };
+            if !descending {
+                let mut rest = band;
+                for j in 0..rows_in_band {
+                    let r = b0 + j;
+                    let (cur_full, after) = rest.split_at_mut(wstride);
+                    let cur_local = &mut cur_full[base_off..base_off + row_len];
+                    let (lya, lyb, fy) = rows_ref[r];
+                    debug_assert!(lya >= r && lyb >= lya);
+                    let a_other: Option<&[f32]> = if lya == r {
+                        None
+                    } else if lya < b1 {
+                        let off = (lya - (r + 1)) * wstride + base_off;
+                        Some(&after[off..off + row_len])
+                    } else {
+                        let k = hoff + (lya - hstart);
+                        debug_assert!(lya >= hstart && k < hoff + hcount);
+                        Some(&halo_ref[k * row_len..k * row_len + row_len])
+                    };
+                    let b_other: Option<&[f32]> = if fy == 0.0 {
+                        None
+                    } else if lyb == r {
+                        None
+                    } else if lyb < b1 {
+                        let off = (lyb - (r + 1)) * wstride + base_off;
+                        Some(&after[off..off + row_len])
+                    } else {
+                        let k = hoff + (lyb - hstart);
+                        debug_assert!(lyb >= hstart && k < hoff + hcount);
+                        Some(&halo_ref[k * row_len..k * row_len + row_len])
+                    };
+                    run_row(r, cur_local, a_other, b_other);
+                    rest = after;
+                }
+            } else {
+                for j in (0..rows_in_band).rev() {
+                    let r = b0 + j;
+                    let (before, tail) = band[..(j + 1) * wstride].split_at_mut(j * wstride);
+                    let cur_full = &mut tail[..wstride];
+                    let cur_local = &mut cur_full[base_off..base_off + row_len];
+                    let (lya, lyb, fy) = rows_ref[r];
+                    let a_other: Option<&[f32]> = if lya == r {
+                        None
+                    } else if lya >= b0 {
+                        let off = (lya - b0) * wstride + base_off;
+                        Some(&before[off..off + row_len])
+                    } else {
+                        let k = hoff + (lya - hstart);
+                        debug_assert!(lya >= hstart && k < hoff + hcount);
+                        Some(&halo_ref[k * row_len..k * row_len + row_len])
+                    };
+                    let b_other: Option<&[f32]> = if fy == 0.0 {
+                        None
+                    } else if lyb == r {
+                        None
+                    } else if lyb >= b0 && lyb < r {
+                        let off = (lyb - b0) * wstride + base_off;
+                        Some(&before[off..off + row_len])
+                    } else {
+                        let k = hoff + lyb.saturating_sub(hstart);
+                        debug_assert!(lyb < b0 && k < hoff + hcount);
+                        Some(&halo_ref[k * row_len..k * row_len + row_len])
+                    };
+                    run_row(r, cur_local, a_other, b_other);
+                }
+            }
+        });
+        self.pickup_halo = halo;
+    }
+
     fn pickup_dab(&mut self, work: &mut Region, fp: &Footprint) {
+        let arch = pulp::Arch::new();
         let center = fp.dab.center;
         let previous = self.previous.unwrap_or(center);
         let (dx, dy) = (center.x - previous.x, center.y - previous.y);
@@ -159,22 +1551,62 @@ impl Transport {
         if rect.is_empty() {
             return;
         }
-        let alpha = self.alpha.filter(|a| *a < work.ch);
-        // Only the dab rectangle, shifted by the carry, is sampled. Clamping against the same
-        // `work.rect` at the borders keeps this identical to a full snapshot. The snapshot region is
-        // reused from dab to dab, so a stroke no longer allocates and copies a fresh crop per dab.
-        let pad = push.abs().ceil() as i32 + 2;
-        let bounds = fp.rect.inflate(pad).intersect(&work.rect);
-        let mut snapshot = self.pickup_snapshot.take().unwrap_or_else(|| Region::new(bounds, work.ch));
-        copy_region(&mut snapshot, work, bounds);
         let ch = work.ch;
         let w = work.width();
         let pigment = self.pigment;
         let strength = fp.dab.mix_strength;
+        let alpha = self.alpha.filter(|a| *a < work.ch);
+        let fast = ch == 4 && alpha == Some(3) && pigment <= 0.0;
+        // A stationary dab samples every pixel from itself: the colour channels stay untouched
+        // and only the alpha composite changes, so no snapshot copy is needed.
+        if fast && ox == 0.0 && oy == 0.0 {
+            let fw = fp.rect.width() as usize;
+            let cov_base = (rect.x0 - fp.rect.x0) as usize;
+            let row0 = (rect.y0 - work.rect.y0) as usize;
+            let row1 = (rect.y1 - work.rect.y0) as usize;
+            let base_x = (rect.x0 - work.rect.x0) as usize;
+            let width = rect.width() as usize;
+            let stride = w * 4;
+            let cov_y0 = (rect.y0 - fp.rect.y0) as usize;
+            let process = |xi_row: usize, row_data: &mut [f32]| {
+                let cov_full = &fp.cov[(cov_y0 + xi_row) * fw + cov_base..][..width];
+                let (lo, hi) = active_cov_span(cov_full);
+                if lo >= hi {
+                    return;
+                }
+                let cov_row = &cov_full[lo..hi];
+                let out_row = &mut row_data[(base_x + lo) * 4..(base_x + hi) * 4];
+                arch.dispatch(PickupAlphaRow { cov_row, out_row, width: hi - lo, strength });
+            };
+            let data = &mut work.data[row0 * stride..row1 * stride];
+            if (row1 - row0) * width >= 16384 {
+                let band_rows = crate::mix_simd::row_band(row1 - row0);
+                data.par_chunks_mut(stride * band_rows).enumerate().for_each(|(band, rows)| {
+                    for (j, row) in rows.chunks_mut(stride).enumerate() {
+                        process(band * band_rows + j, row);
+                    }
+                });
+            } else {
+                for (i, row) in data.chunks_mut(stride).enumerate() {
+                    process(i, row);
+                }
+            }
+            return;
+        }
+        if fast {
+            self.pickup_in_place(work, fp, rect, ox, oy);
+            return;
+        }
+        // Only the dab rectangle, shifted by the carry, is sampled; clamping against the same
+        // `work.rect` at the borders keeps this identical to a full snapshot. Single-dab calls
+        // pass `work.rect == rect`, so the snapshot is just the dab rectangle, which also lets a
+        // dense batch window run every dab in the queue without changing any sampled coordinate.
+        let bounds = rect;
+        let mut snapshot = self.pickup_snapshot.take().unwrap_or_else(|| Region::new(bounds, work.ch));
+        copy_region(&mut snapshot, work, bounds);
         let sr = snapshot.rect;
         let sw = snapshot.width();
         let sw_ch = sw * ch;
-        let fast = ch == 4 && alpha == Some(3) && pigment <= 0.0;
         if fast {
             // Bilinear geometry only depends on the column / row: for the interior the fractions
             // are constant and both indices advance by one pixel, so tabulate them once per dab.
@@ -201,50 +1633,41 @@ impl Transport {
             let cov_base = (rect.x0 - fp.rect.x0) as usize;
             let row0 = (rect.y0 - work.rect.y0) as usize;
             let row1 = (rect.y1 - work.rect.y0) as usize;
+            let base_x = (rect.x0 - work.rect.x0) as usize;
+            let width = rect.width() as usize;
             let snap = snapshot.data.as_slice();
             let stride = w * 4;
+            let flip_run = linear_x_run(&flip);
             let process = |xi_row: usize, row_data: &mut [f32]| {
-                let y = rect.y0 + xi_row as i32;
                 let (ya, yb, fy) = rows[xi_row];
                 let gy = 1.0 - fy;
                 let r0 = (ya - sr.y0 as usize) * sw_ch;
                 let r1 = (yb - sr.y0 as usize) * sw_ch;
-                let cov_row = &fp.cov[(y - fp.rect.y0) as usize * fw + cov_base..][..cols.len()];
-                let mut out = 0usize;
-                for (k, &(xa, xb, fx)) in flip.iter().enumerate() {
-                    let cov = cov_row[k];
-                    let off = out;
-                    out += 4;
-                    if cov <= 0.0 {
-                        continue;
-                    }
-                    let coverage = (cov * strength).clamp(0.0, 1.0);
-                    if coverage <= 0.0 {
-                        continue;
-                    }
-                    let mut s = [0.0f32; 4];
-                    for i in 0..4 {
-                        let a = snap[r0 + xa + i];
-                        let b = snap[r0 + xb + i];
-                        let c = snap[r1 + xa + i];
-                        let d = snap[r1 + xb + i];
-                        s[i] = (a + (b - a) * fx) * gy + (c + (d - c) * fx) * fy;
-                    }
-                    let dest = &mut row_data[off..off + 4];
-                    let source_alpha = s[3];
-                    let old_alpha = dest[3];
-                    let carried_alpha = coverage.min(source_alpha);
-                    let result_alpha = old_alpha.max(carried_alpha + old_alpha * (1.0 - carried_alpha));
-                    let weight = (coverage * source_alpha).clamp(0.0, 1.0);
-                    for c in 0..3 {
-                        dest[c] += (s[c] - dest[c]) * weight;
-                    }
-                    dest[3] = result_alpha;
-                }
+                let cov_row = &fp.cov[(rect.y0 + xi_row as i32 - fp.rect.y0) as usize * fw + cov_base..][..width];
+                let out_row = &mut row_data[base_x * 4..(base_x + width) * 4];
+                arch.dispatch(PickupRow {
+                    snap,
+                    flip: &flip,
+                    flip_run,
+                    r0,
+                    r1,
+                    fy,
+                    gy,
+                    cov_row,
+                    row_data: out_row,
+                    width,
+                    sw_ch,
+                    strength,
+                });
             };
             let data = &mut work.data[row0 * stride..row1 * stride];
-            if (row1 - row0) * cols.len() >= 16384 {
-                data.par_chunks_mut(stride).enumerate().for_each(|(i, row)| process(i, row));
+            if (row1 - row0) * width >= 16384 {
+                let band_rows = crate::mix_simd::row_band(row1 - row0);
+                data.par_chunks_mut(stride * band_rows).enumerate().for_each(|(band, rows)| {
+                    for (j, row) in rows.chunks_mut(stride).enumerate() {
+                        process(band * band_rows + j, row);
+                    }
+                });
             } else {
                 for (i, row) in data.chunks_mut(stride).enumerate() {
                     process(i, row);
@@ -300,6 +1723,12 @@ impl Transport {
     }
 
     fn sai_dab(&mut self, work: &mut Region, fp: &Footprint) {
+        let arch = pulp::Arch::new();
+        let wr = work.rect;
+        let dab_rect = fp.rect.intersect(&wr);
+        if dab_rect.is_empty() {
+            return;
+        }
         let radius = fp.dab.radius.max(0.5);
         let side = ((radius * 2.0).ceil() as i32).max(1);
         let local = photocraft_geom::Rect::new(0, 0, side, side);
@@ -330,17 +1759,32 @@ impl Transport {
         // both neighbour offsets) are tabulated once per dab with the same coordinate expressions
         // the per-pixel sampler used. The inner loops then do four reads and three arithmetic ops
         // per channel instead of a clamp + floor + division each.
-        let wr = work.rect;
         let ww = work.width() as usize;
         let wstride = ww * ch;
-        let work_cols = axis_table(side, wr.x0, wr.x1 - 1, ch, |x| {
+        // Clamp the sampled coordinates to the dab rect exactly like a standalone dab does,
+        // even when `work` is a larger dense window shared by a batch of dabs.
+        let mut work_cols = axis_table(side, dab_rect.x0, dab_rect.x1 - 1, ch, |x| {
             let dx = f64::from(x) + 0.5 - half;
             center.x + dx - 0.5
         });
-        let work_rows = axis_table(side, wr.y0, wr.y1 - 1, wstride, |y| {
+        let col_shift = (dab_rect.x0 - wr.x0) as usize * ch;
+        if col_shift > 0 {
+            for c in &mut work_cols {
+                c.0 += col_shift;
+                c.1 += col_shift;
+            }
+        }
+        let mut work_rows = axis_table(side, dab_rect.y0, dab_rect.y1 - 1, wstride, |y| {
             let dy = f64::from(y) + 0.5 - half;
             center.y + dy - 0.5
         });
+        let row_shift = (dab_rect.y0 - wr.y0) as usize * wstride;
+        if row_shift > 0 {
+            for r in &mut work_rows {
+                r.0 += row_shift;
+                r.1 += row_shift;
+            }
+        }
         let carrier_tables = self.carrier.as_ref().map(|c| {
             let scale = self.carrier_radius / radius;
             let cr = c.rect;
@@ -357,10 +1801,55 @@ impl Transport {
             });
             (&c.data, cols, rows)
         });
-        let work_data = work.data.as_slice();
         let parallel_p1 = (side as usize) * (side as usize) >= 16384;
         let fast4 = ch == 4;
-        if fast4 {
+        if fast4 && alpha == Some(3) {
+            let work_run = linear_x_run(&work_cols);
+            let carrier_run = carrier_tables.as_ref().map_or((0, 0), |(_, cols, _)| linear_x_run(cols));
+            let carrier_data = carrier_tables.as_ref().map(|(data, _, _)| data.as_slice());
+            let carrier_cols = carrier_tables.as_ref().map(|(_, cols, _)| cols.as_slice());
+            let work_data = work.data.as_slice();
+            let build_row = |row: usize, next_row: &mut [f32]| {
+                let (ya, yb, fy) = work_rows[row];
+                let work_a = &work_data[ya..ya + wstride];
+                let work_b = &work_data[yb..yb + wstride];
+                let (cya, cyb, cfy) = match &carrier_tables {
+                    Some((_, _, crows)) => crows[row],
+                    None => (0, 0, 0.0),
+                };
+                arch.dispatch(SaiPass1Row {
+                    work_a,
+                    work_b,
+                    carrier_data,
+                    work_cols: &work_cols,
+                    carrier_cols,
+                    fy,
+                    cya,
+                    cyb,
+                    cfy,
+                    effective_strength,
+                    effective_water,
+                    work_run,
+                    carrier_run,
+                    side: side as usize,
+                    next_row,
+                });
+            };
+            if parallel_p1 {
+                let band_rows = crate::mix_simd::row_band(side as usize);
+                let row_len = side as usize * 4;
+                next.data.par_chunks_mut(row_len * band_rows).enumerate().for_each(|(band, rows)| {
+                    for (j, next_row) in rows.chunks_mut(row_len).enumerate() {
+                        build_row(band * band_rows + j, next_row);
+                    }
+                });
+            } else {
+                for (row, next_row) in next.data.chunks_mut(side as usize * 4).enumerate() {
+                    build_row(row, next_row);
+                }
+            }
+        } else if fast4 {
+            let work_data = work.data.as_slice();
             let build_row = |row: usize, next_row: &mut [f32]| {
                 let (ya, yb, fy) = work_rows[row];
                 let gy = 1.0 - fy;
@@ -405,13 +1894,20 @@ impl Transport {
                 }
             };
             if parallel_p1 {
-                next.data.par_chunks_mut(side as usize * 4).enumerate().for_each(|(row, next_row)| build_row(row, next_row));
+                let band_rows = crate::mix_simd::row_band(side as usize);
+                let row_len = side as usize * 4;
+                next.data.par_chunks_mut(row_len * band_rows).enumerate().for_each(|(band, rows)| {
+                    for (j, next_row) in rows.chunks_mut(row_len).enumerate() {
+                        build_row(band * band_rows + j, next_row);
+                    }
+                });
             } else {
                 for (row, next_row) in next.data.chunks_mut(side as usize * 4).enumerate() {
                     build_row(row, next_row);
                 }
             }
         } else {
+            let work_data = work.data.as_slice();
             let build_row = |row: usize, next_row: &mut [f32]| {
                 let (ya, yb, fy) = work_rows[row];
                 let gy = 1.0 - fy;
@@ -462,7 +1958,7 @@ impl Transport {
             }
         }
         // ---- Pass 2: lay the new carrier down over the dab footprint. ----
-        let rect = fp.rect.intersect(&work.rect);
+        let rect = dab_rect;
         let pigment = self.pigment;
         let concentration = self.settings.concentration;
         let output_strength = self.settings.output_strength;
@@ -486,44 +1982,62 @@ impl Transport {
         let row1 = (rect.y1 - work.rect.y0) as usize;
         let data = &mut work.data[row0 * wstride..row1 * wstride];
         if fast {
+            let cols_run = linear_x_run(&cols);
+            let pre = if cols_run.0 > 0 && cols_run.0 < cols_run.1 {
+                let a = cols[0].0;
+                if cols[..cols_run.0].iter().all(|c| c.2 == 0.0 && c.0 == a) { (0, cols_run.0, a) } else { (0, 0, 0) }
+            } else {
+                (0, 0, 0)
+            };
+            let suf_start = if cols_run.1 > cols_run.0 { cols_run.1 } else { 0 };
+            let suf = if suf_start < cols.len() {
+                let a = cols[suf_start].0;
+                if cols[suf_start..].iter().all(|c| c.2 == 0.0 && c.0 == a) { (suf_start, cols.len(), a) } else { (0, 0, 0) }
+            } else {
+                (0, 0, 0)
+            };
+            let base_x = (rect.x0 - work.rect.x0) as usize * 4;
             let process = |row: usize, row_data: &mut [f32]| {
                 let (ya, yb, fy) = rows[row];
-                let gy = 1.0 - fy;
-                let cov_row = &fp.cov[(cov_y0 + row) * fw + cov_base..][..width];
-                for x in 0..width {
-                    let cov = cov_row[x];
-                    if cov <= 0.0 {
-                        continue;
-                    }
-                    let coverage = (cov * mix_strength * concentration * output_strength).clamp(0.0, 1.0);
-                    if coverage <= 0.0 {
-                        continue;
-                    }
-                    let (xa, xb, fx) = cols[x];
-                    let carried = bilinear4(next_data, ya + xa, ya + xb, yb + xa, yb + xb, fx, gy, fy);
-                    let sa = carried[3] * coverage;
-                    if sa <= 0.0 {
-                        continue;
-                    }
-                    let pixel = &mut row_data[x * 4..(x + 1) * 4];
-                    let da = pixel[3];
-                    let omsa = 1.0 - sa;
-                    let result_a = sa + da * omsa;
-                    let denom = result_a.max(1e-6);
-                    pixel[0] = (carried[0] * coverage + pixel[0] * da * omsa) / denom;
-                    pixel[1] = (carried[1] * coverage + pixel[1] * da * omsa) / denom;
-                    pixel[2] = (carried[2] * coverage + pixel[2] * da * omsa) / denom;
-                    pixel[3] = result_a;
+                let cov_full = &fp.cov[(cov_y0 + row) * fw + cov_base..][..width];
+                let (lo, hi) = active_cov_span(cov_full);
+                if lo >= hi {
+                    return;
                 }
+                let active = hi - lo;
+                let cov_row = &cov_full[lo..hi];
+                let out_row = &mut row_data[base_x + lo * 4..base_x + hi * 4];
+                arch.dispatch(SaiPass2Row {
+                    next_data,
+                    cols: &cols[lo..hi],
+                    cols_run: clip_run(cols_run, lo, hi),
+                    pre: clip_const_span(pre, lo, hi),
+                    suf: clip_const_span(suf, lo, hi),
+                    ya,
+                    yb,
+                    fy,
+                    cov_row,
+                    row_data: out_row,
+                    width: active,
+                    mix_strength,
+                    concentration,
+                    output_strength,
+                });
             };
             if (row1 - row0) * width >= 16384 {
-                data.par_chunks_mut(wstride).enumerate().for_each(|(i, row_data)| process(i, row_data));
+                let band_rows = crate::mix_simd::row_band(row1 - row0);
+                data.par_chunks_mut(wstride * band_rows).enumerate().for_each(|(band, rows_data)| {
+                    for (j, row_data) in rows_data.chunks_mut(wstride).enumerate() {
+                        process(band * band_rows + j, row_data);
+                    }
+                });
             } else {
                 for (i, row_data) in data.chunks_mut(wstride).enumerate() {
                     process(i, row_data);
                 }
             }
         } else {
+            let base_x = (rect.x0 - work.rect.x0) as usize * ch;
             let process = |row: usize, row_data: &mut [f32]| {
                 let (ya, yb, fy) = rows[row];
                 let gy = 1.0 - fy;
@@ -540,12 +2054,17 @@ impl Transport {
                     let (xa, xb, fx) = cols[x];
                     let mut carried = [0.0f32; MAX_CHANNELS];
                     bilinear_taps(next_data, ya, yb, xa, xb, fx, gy, fy, &mut carried[..ch]);
-                    let pixel = &mut row_data[x * ch..(x + 1) * ch];
+                    let pixel = &mut row_data[base_x + x * ch..base_x + (x + 1) * ch];
                     over_carried(pixel, &carried[..ch], alpha, coverage, pigment);
                 }
             };
             if (row1 - row0) * width >= 16384 {
-                data.par_chunks_mut(wstride).enumerate().for_each(|(i, row_data)| process(i, row_data));
+                let band_rows = crate::mix_simd::row_band(row1 - row0);
+                data.par_chunks_mut(wstride * band_rows).enumerate().for_each(|(band, rows)| {
+                    for (j, row_data) in rows.chunks_mut(wstride).enumerate() {
+                        process(band * band_rows + j, row_data);
+                    }
+                });
             } else {
                 for (i, row_data) in data.chunks_mut(wstride).enumerate() {
                     process(i, row_data);
@@ -888,7 +2407,17 @@ fn blur_rgba_run_simd<S: pulp::Simd>(
     let one = simd.splat_f32s(1.0);
     let inv_total = simd.splat_f32s(BLUR_INV_TOTAL);
     let eps = simd.splat_f32s(1e-6);
-    let weights: [S::f32s; 9] = core::array::from_fn(|k| simd.splat_f32s(BLUR_OFFSETS[k].2));
+    let weights: [S::f32s; 9] = [
+        simd.splat_f32s(BLUR_OFFSETS[0].2),
+        simd.splat_f32s(BLUR_OFFSETS[1].2),
+        simd.splat_f32s(BLUR_OFFSETS[2].2),
+        simd.splat_f32s(BLUR_OFFSETS[3].2),
+        simd.splat_f32s(BLUR_OFFSETS[4].2),
+        simd.splat_f32s(BLUR_OFFSETS[5].2),
+        simd.splat_f32s(BLUR_OFFSETS[6].2),
+        simd.splat_f32s(BLUR_OFFSETS[7].2),
+        simd.splat_f32s(BLUR_OFFSETS[8].2),
+    ];
     for b in 0..blocks {
         let start = b * lanes;
         let cov_regs = S::as_simd_f32s(&cov4[start * 4..start * 4 + lanes * 4]).0;
@@ -1096,6 +2625,40 @@ pub fn sai_stretch_retention(stretch: f32, quality: f32, spatial_step: f32) -> f
     (1.0 - (1.0 - stretch.clamp(0.0, 1.0)).powi(2)).powf(32.0 * spatial_step / quality.max(1.0))
 }
 
+/// Bounding column span of positive coverage values in one footprint row. Pixels outside it
+/// are untouched by SAI pass 2 / pickup (the scalar paths return early on `cov <= 0`).
+#[inline]
+fn active_cov_span(cov: &[f32]) -> (usize, usize) {
+    let len = cov.len();
+    let mut lo = 0usize;
+    while lo < len && cov[lo] <= 0.0 {
+        lo += 1;
+    }
+    if lo == len {
+        return (0, 0);
+    }
+    let mut hi = len;
+    while hi > lo && cov[hi - 1] <= 0.0 {
+        hi -= 1;
+    }
+    (lo, hi)
+}
+
+/// Intersect a half-open span with `lo..hi` and shift it to start at zero.
+#[inline]
+fn clip_run(span: (usize, usize), lo: usize, hi: usize) -> (usize, usize) {
+    let s = span.0.max(lo);
+    let e = span.1.min(hi);
+    if s < e { (s - lo, e - lo) } else { (0, 0) }
+}
+
+#[inline]
+fn clip_const_span(span: (usize, usize, usize), lo: usize, hi: usize) -> (usize, usize, usize) {
+    let s = span.0.max(lo);
+    let e = span.1.min(hi);
+    if s < e { (s - lo, e - lo, span.2) } else { (0, 0, 0) }
+}
+
 /// Per-column (or per-row) bilinear geometry for one dab: `(first, second, fraction)` offsets into
 /// the sampled region's flat buffer, clamped to `lo..=hi` exactly like [`sample_into`]. Offsets are
 /// in floats and already include the axis stride (1 pixel for columns, a row for rows).
@@ -1152,6 +2715,12 @@ fn sample_into(region: &Region, x: f64, y: f64, out: &mut [f32]) {
     }
 }
 
+/// Recursive parallel memcpy: splits a contiguous copy into cache-sized pieces across Rayon
+/// workers without the per-chunk iterator setup overhead.
+fn par_copy(dst: &mut [f32], src: &[f32]) {
+    dst.copy_from_slice(src);
+}
+
 /// Copy `bounds` from `src` into `dst`, reusing `dst`'s allocation.
 fn copy_region(dst: &mut Region, src: &Region, bounds: Rect) {
     let n = src.ch;
@@ -1162,10 +2731,29 @@ fn copy_region(dst: &mut Region, src: &Region, bounds: Rect) {
     if dst.data.len() != len {
         dst.data.resize(len, 0.0);
     }
-    for y in bounds.y0..bounds.y1 {
-        let d = (y - bounds.y0) as usize * w * n;
-        let s = ((y - src.rect.y0) as usize * src.width() + (bounds.x0 - src.rect.x0) as usize) * n;
-        dst.data[d..d + w * n].copy_from_slice(&src.data[s..s + w * n]);
+    if bounds == src.rect && src.data.len() == len {
+        par_copy(&mut dst.data, &src.data);
+        return;
+    }
+    let row_len = w * n;
+    let src_data = &src.data;
+    let sstride = src.width() * n;
+    let dx0 = (bounds.x0 - src.rect.x0) as usize * n;
+    let sy0 = bounds.y0 - src.rect.y0;
+    if len >= 1 << 17 {
+        let band_rows = crate::mix_simd::row_band(bounds.height() as usize);
+        dst.data.par_chunks_mut(row_len * band_rows).enumerate().for_each(|(band, rows)| {
+            for (j, drow) in rows.chunks_mut(row_len).enumerate() {
+                let i = band * band_rows + j;
+                let s = (sy0 as usize + i) * sstride + dx0;
+                drow.copy_from_slice(&src_data[s..s + row_len]);
+            }
+        });
+    } else {
+        for (i, drow) in dst.data.chunks_mut(row_len).enumerate() {
+            let s = (sy0 as usize + i) * sstride + dx0;
+            drow.copy_from_slice(&src_data[s..s + row_len]);
+        }
     }
 }
 
@@ -1270,6 +2858,55 @@ mod tests {
         assert_eq!(a.px(2, 2)[3], 1.);
         assert!(a.px(4, 2)[2] > 0.99);
     }
+    #[test]
+    fn stationary_v3_pickup_only_updates_semi_transparent_alpha() {
+        // A dab that stays on the same centre samples each pixel from itself: channels stay put,
+        // but the alpha "over" result still grows for semi-transparent pixels (full alpha is a
+        // no-op). The stationary SIMD fast path must keep that exact behaviour.
+        let b = BrushSettings {
+            mix_settings: BrushMixSettings { enabled: true, strength: 0.9, length: 0.8, algorithm: MixAlgorithm::V3, ..Default::default() },
+            ..Default::default()
+        };
+        let mut work = Region::new(Rect::new(0, 0, 48, 32), 4);
+        for y in 0..32 {
+            for x in 0..48 {
+                let a = match (x + y) % 3 {
+                    0 => 1.0,
+                    1 => 0.5,
+                    _ => 0.25,
+                };
+                work.px_mut(x, y).copy_from_slice(&[x as f32 / 48.0, y as f32 / 32.0, 0.3, a]);
+            }
+        }
+        let expected = work.clone();
+        let mut dab = Dab::round(Point::new(24.0, 16.0), 8.0, 0.5);
+        dab.mix_strength = 0.9;
+        dab.mix_length = 0.8;
+        let fp = crate::retouch::footprint(&dab, 0, 1.0);
+        Transport::new(&b, Some(3)).dab(&mut work, &fp);
+        let mut changed = 0;
+        for y in 0..32 {
+            for x in 0..48 {
+                let old = expected.px(x, y);
+                let got = work.px(x, y);
+                assert_eq!(got[..3], old[..3], "channels unchanged at ({x},{y})");
+                let cov = if fp.rect.contains(x, y) { fp.at(x, y) } else { 0.0 };
+                let coverage = (cov * 0.9f32).clamp(0.0, 1.0);
+                let mut want = old[3];
+                if coverage > 0.0 {
+                    let carried = coverage.min(old[3]);
+                    want = old[3].max(carried + old[3] * (1.0 - carried));
+                }
+                assert_eq!(got[3], want, "alpha at ({x},{y})");
+                if got[3] != old[3] {
+                    changed += 1;
+                }
+            }
+        }
+        assert!(changed > 0, "semi-transparent pixels are touched");
+        assert_eq!(expected.px(0, 0)[3], 1.0);
+    }
+
     #[test]
     fn mixing_master_and_internal_switches_gate_effects_without_resetting_strengths() {
         let mut b = BrushSettings { mix_settings: BrushMixSettings { strength: 0.8, blur_strength: 1.0, ..Default::default() }, ..Default::default() };

@@ -1791,10 +1791,10 @@ struct LaneTransport {
     blur_region: crate::retouch::Region,
     /// V1 dense window over a chunk's queued dabs, reused across chunks.
     window: crate::retouch::Region,
-    /// V1 batches the chunk's dabs onto one dense window: overlapping dabs then share a single
-    /// read/write of the working layer instead of copying each dab rectangle in and out.
+    /// Every mixing algorithm batches the chunk's dabs onto one dense window: overlapping dabs
+    /// then share a single read/write of the working layer instead of copying each dab rectangle
+    /// in and out.
     pending: Vec<(Dab, Rect, Vec<f32>)>,
-    batch_v1: bool,
     blur_enabled: bool,
     deposit_color: bool,
     /// Reused footprint coverage buffer so a dab does not allocate its mask copy every time.
@@ -1979,7 +1979,6 @@ impl LaneTransport {
                 blur_region: crate::retouch::Region::new(Rect::EMPTY, 0),
                 window: crate::retouch::Region::new(Rect::EMPTY, 0),
                 pending: Vec::new(),
-                batch_v1: matches!(m.algorithm, crate::transport::MixAlgorithm::V1),
                 blur_enabled: m.blur_enabled,
                 deposit_color: m.color_output,
                 mask_buf: Vec::new(),
@@ -1993,10 +1992,10 @@ impl LaneTransport {
     fn visible_mut(&mut self) -> &mut MixTiles {
         &mut self.mix
     }
-    /// Blurring dabs read the pre-blur picture in a halo around the dab and blur it in place,
-    /// which the dense window supports directly; non-V1 algorithms still run dab by dab.
+    /// Every algorithm (and blurring dabs) runs on the dense window: each dab's pixel work is
+    /// confined to its own rectangle and reads the same pre-dab pixels it would see standalone.
     fn queueable(&self, _d: &Dab) -> bool {
-        self.batch_v1
+        true
     }
     fn queue(&mut self, d: &Dab, rect: Rect, mask: &[f32]) {
         self.pending.push((*d, rect, mask.to_vec()));
@@ -2308,6 +2307,88 @@ fn fill_pattern_colors(
     true
 }
 
+/// One row of colour deposit onto an RGBA (alpha last) working layer, SIMD over the dab's
+/// columns with the scalar `over_native` expression order.
+struct DepositRow<'a> {
+    row: &'a mut [f32],
+    cov_row: &'a [f32],
+    col0: usize,
+    width: usize,
+    src: [f32; 4],
+    opacity: f32,
+}
+
+impl pulp::WithSimd for DepositRow<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, simd: S) {
+        use crate::mix_simd::{lane_perm, load_lanes, load_planes, store_planes};
+        let lanes = S::F32_LANES;
+        let perm = lane_perm(simd);
+        let DepositRow { row, cov_row, col0, width, src, opacity } = self;
+        let scalar = |x: usize, px: &mut [f32]| {
+            let k = cov_row[x] * opacity;
+            if k <= 0.0 {
+                return;
+            }
+            let (da, sa) = (px[3], src[3] * k);
+            let oa = sa + da * (1.0 - sa);
+            if oa > 0.0 {
+                for c in 0..3 {
+                    px[c] = (src[c] * sa + px[c] * da * (1.0 - sa)) / oa;
+                }
+            }
+            px[3] = oa;
+        };
+        let zero = simd.splat_f32s(0.0);
+        let one = simd.splat_f32s(1.0);
+        let s_opacity = simd.splat_f32s(opacity);
+        let src_a = simd.splat_f32s(src[3]);
+        let src_r = simd.splat_f32s(src[0]);
+        let src_g = simd.splat_f32s(src[1]);
+        let src_b = simd.splat_f32s(src[2]);
+        let mut x = 0usize;
+        while x + lanes <= width {
+            let col = col0 + x;
+            let dst = &mut row[col * 4..(col + lanes) * 4];
+            let cov = load_lanes::<S>(&cov_row[x..], &perm);
+            let k = simd.mul_f32s(cov, s_opacity);
+            let active = simd.greater_than_f32s(k, zero);
+            let px = load_planes(simd, dst);
+            let da = px[3];
+            let sa = simd.mul_f32s(src_a, k);
+            let omsa = simd.sub_f32s(one, sa);
+            let oa = simd.add_f32s(sa, simd.mul_f32s(da, omsa));
+            let oa_ok = simd.greater_than_f32s(oa, zero);
+            let denom = simd.select_f32s(oa_ok, oa, one);
+            macro_rules! blend {
+                ($src_c:expr, $dst_c:expr) => {{
+                    let num = simd.add_f32s(
+                        simd.mul_f32s($src_c, sa),
+                        simd.mul_f32s(simd.mul_f32s($dst_c, da), omsa),
+                    );
+                    let v = simd.select_f32s(oa_ok, simd.div_f32s(num, denom), $dst_c);
+                    simd.select_f32s(active, v, $dst_c)
+                }};
+            }
+            let out = [
+                blend!(src_r, px[0]),
+                blend!(src_g, px[1]),
+                blend!(src_b, px[2]),
+                simd.select_f32s(active, oa, px[3]),
+            ];
+            store_planes(simd, dst, out);
+            x += lanes;
+        }
+        while x < width {
+            let col = col0 + x;
+            scalar(x, &mut row[col * 4..(col + 1) * 4]);
+            x += 1;
+        }
+    }
+}
+
 /// Deposit the dab's colour into `region` over its coverage mask, rows in parallel.
 fn deposit_mask(region: &mut crate::retouch::Region, rect: Rect, cov: &[f32], d: &Dab, fmt: PixelFormat) {
     let n = fmt.channels();
@@ -2319,11 +2400,36 @@ fn deposit_mask(region: &mut crate::retouch::Region, rect: Rect, cov: &[f32], d:
     let (x0, y0) = (region.rect.x0, region.rect.y0);
     let row_start = (rect.y0 - y0) as usize;
     let cov_w = rect.width() as usize;
+    let rows = rect.height() as usize;
+    if fmt.mode == ColorMode::Rgb && fmt.alpha && n == 4 && alpha_index(&fmt) == Some(3) {
+        let src4 = [native[0], native[1], native[2], native[3]];
+        let col0 = (rect.x0 - x0) as usize;
+        let opacity = d.opacity;
+        let arch = pulp::Arch::new();
+        let process = |r: usize, row: &mut [f32]| {
+            let cov_row = &cov[r * cov_w..(r + 1) * cov_w];
+            arch.dispatch(DepositRow { row, cov_row, col0, width: cov_w, src: src4, opacity });
+        };
+        if rows * cov_w >= 16384 {
+            region
+                .data
+                .par_chunks_mut(row_len)
+                .skip(row_start)
+                .take(rows)
+                .enumerate()
+                .for_each(|(r, row)| process(r, row));
+        } else {
+            for (r, row) in region.data.chunks_mut(row_len).skip(row_start).take(rows).enumerate() {
+                process(r, row);
+            }
+        }
+        return;
+    }
     region
         .data
         .par_chunks_mut(row_len)
         .skip(row_start)
-        .take(rect.height() as usize)
+        .take(rows)
         .enumerate()
         .for_each(|(r, row)| {
             let y = rect.y0 + r as i32;
