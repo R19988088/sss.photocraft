@@ -176,31 +176,29 @@ mod title_tests {
     }
 
     #[test]
-    fn window_title_follows_the_active_file() {
+    fn window_title_stays_the_app_name_with_a_document_open() {
         let mut app = app(true);
         open_named(&mut app, "foo.psd");
-        assert_eq!(window_title(&app), "foo.psd \u{2014} PhotoCraft");
-        // Unsaved changes gain a `*` prefix, like the `•` in the app-drawn title.
-        if let Some(st) = app.session.active_mut() {
-            st.revision += 1;
-        }
-        assert_eq!(window_title(&app), "*foo.psd \u{2014} PhotoCraft");
-    }
-
-    #[test]
-    fn hiding_the_file_name_keeps_the_app_name_and_the_dirty_mark() {
-        let mut app = app(true);
-        open_named(&mut app, "foo.psd");
-        app.session.prefs.edit(|p| p.interface.show_file_name_in_title = false);
         assert_eq!(window_title(&app), "PhotoCraft");
+        // Unsaved changes do not change the title either: the file name is never shown.
         if let Some(st) = app.session.active_mut() {
             st.revision += 1;
         }
-        assert_eq!(window_title(&app), "*PhotoCraft");
+        assert_eq!(window_title(&app), "PhotoCraft");
     }
 
     #[test]
-    fn hidden_file_name_leaves_the_app_name_in_the_drawn_title() {
+    fn file_name_preference_does_not_change_the_title() {
+        let mut app = app(true);
+        open_named(&mut app, "foo.psd");
+        for show in [false, true] {
+            app.session.prefs.edit(|p| p.interface.show_file_name_in_title = show);
+            assert_eq!(window_title(&app), "PhotoCraft");
+        }
+    }
+
+    #[test]
+    fn drawn_title_shows_the_app_name_not_the_file_name() {
         let mut app = app(true);
         open_named(&mut app, "foo.psd");
         let texts = |app: &mut crate::PhotocraftApp| {
@@ -214,11 +212,12 @@ mod title_tests {
             }
             texts
         };
-        assert!(texts(&mut app).iter().any(|t| t.contains("foo.psd")), "shown by default");
-        app.session.prefs.edit(|p| p.interface.show_file_name_in_title = false);
-        let hidden = texts(&mut app);
-        assert!(!hidden.iter().any(|t| t.contains("foo.psd")), "file name hidden: {hidden:?}");
-        assert!(hidden.iter().any(|t| t.contains("PhotoCraft")), "app name kept: {hidden:?}");
+        for show in [true, false] {
+            app.session.prefs.edit(|p| p.interface.show_file_name_in_title = show);
+            let texts = texts(&mut app);
+            assert!(!texts.iter().any(|t| t.contains("foo.psd")), "file name hidden: {texts:?}");
+            assert!(texts.iter().any(|t| t == "PhotoCraft"), "app name shown: {texts:?}");
+        }
     }
 
     #[test]
@@ -238,7 +237,8 @@ mod title_tests {
             let system = system_title_bar(&app);
             assert_eq!(system, !custom && !cfg!(target_os = "macos"));
             assert_eq!(crate::brand::mark_rect(&ctx).is_some(), !system, "mark in system mode (custom={custom})");
-            assert_eq!(texts.iter().any(|t| t.contains("foo.psd")), !system, "centred title in system mode (custom={custom}): {texts:?}");
+            assert!(!texts.iter().any(|t| t.contains("foo.psd")), "file name never drawn (custom={custom}): {texts:?}");
+            assert_eq!(texts.iter().any(|t| t == "PhotoCraft"), !system, "centred title in system mode (custom={custom}): {texts:?}");
         }
     }
 
@@ -267,9 +267,14 @@ mod title_tests {
         out.textures_delta.clear();
         let cmds = out.viewport_output.remove(&egui::ViewportId::ROOT).map(|v| v.commands).unwrap_or_default();
         assert!(!cmds.iter().any(|c| matches!(c, egui::ViewportCommand::Title(_))), "repeat Title: {cmds:?}");
+        // Opening a document leaves the title at the app name: no new Title command either.
         open_named(&mut app, "foo.psd");
         super::sync_window_title(&mut app, &ctx);
-        assert_eq!(app.last_window_title, "foo.psd \u{2014} PhotoCraft");
+        assert_eq!(app.last_window_title, "PhotoCraft");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+        let cmds = out.viewport_output.remove(&egui::ViewportId::ROOT).map(|v| v.commands).unwrap_or_default();
+        assert!(!cmds.iter().any(|c| matches!(c, egui::ViewportCommand::Title(_))), "title changed with a document: {cmds:?}");
     }
 }
 

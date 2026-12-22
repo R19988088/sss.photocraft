@@ -827,3 +827,11 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
 - `crates/ui-egui/src/tools/bg_eraser_popup.rs`：`size_control` / `set_size_control` 改为在 Shape Dynamics 启用时读写其 `size.control`（PenPressure / StylusWheel / Off），未启用时才回落到 `pressure_size`；选 Off 会清 `pressure_size` 并关闭受支持的 Size 控件。
 - 测试：paint `size_pressure_tests` 3/3 通过、原有 `brush_tests::pressure_flow_is_independent` 通过；新增 engine `brush_pressure_size_default_tests::naming_a_control_clears_the_hidden_pressure_shortcut`、ui-egui `picking_a_different_control_clears_the_hidden_pressure_shortcut` 与 background eraser 弹窗断言。注意：本分支 0.23.5 引擎替换后 `photocraft-engine` / `photocraft-ui-egui` 的 `--lib` 测试目标本身有既有编译错误（`behind` / `spatial` / `live_background_eraser` 等旧 API），`photocraft-paint` 全量测试有 16 个既有的混合/动态回归失败（都在未改动的 `brush_tests`，helper 已显式 `pressure_size: false`），与本次改动无关；`cargo check --release -p photocraft` 通过。
 - 交付：release 构建包含 `c986444265`（TIF 保存简化：保存/另存不弹窗，默认 LZW 并保留完整图层与调整图层）。
+
+## 17. 自研改动：顶部标题与系统窗口标题固定显示 PhotoCraft（2026-12-22）
+
+用户口径：app 顶部显示为 PhotoCraft，不再显示当前文档名。
+
+- `crates/ui-egui/src/panels/title_bar.rs`：`title_bar()` 一律绘制 `PhotoCraft`（去掉文档名与未保存圆点）；`window_title()` 一律返回 `PhotoCraft`（去掉 `name — PhotoCraft` / `*name — PhotoCraft` 与 `*PhotoCraft`）。
+- `crates/engine/src/prefs.rs`：`interface.show_file_name_in_title` 保留字段兼容旧 preferences（默认改 `false`），但已不再影响标题。
+- 测试：`crates/ui-egui/src/panels.rs` 的 title 测试改为断言文档打开/未保存/偏好开关下标题始终是 `PhotoCraft`、不再出现文档名。

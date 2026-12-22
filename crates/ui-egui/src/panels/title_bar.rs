@@ -42,14 +42,9 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
             }
-            // Preferences › Interface › Show File Name In Title: with it off the bar keeps the
-            // app name and the unsaved dot, since the tabs already name the file (#5037).
-            let show_name = app.session.prefs().interface.show_file_name_in_title;
-            let title = app
-                .session
-                .active()
-                .map(|d| format!("{}{}", if show_name { d.doc.name.as_str() } else { "PhotoCraft" }, if d.is_dirty() { "  •" } else { "" }))
-                .unwrap_or_else(|| "PhotoCraft".into());
+            // The bar always shows the app name, never the document's file name: the tabs
+            // already name the file.
+            let title = "PhotoCraft".to_owned();
             // The menus and the far-end controls are laid out first; the title is centred in
             // whatever room is left between them (`free`, left to right: menus then controls, or
             // controls then menus in a right-to-left UI), shortened or dropped rather than drawn
@@ -196,18 +191,13 @@ pub fn system_title_bar(app: &PhotocraftApp) -> bool {
     !app.custom_titlebar && app.session.prefs().interface.system_title_bar && !cfg!(any(target_os = "macos", target_arch = "wasm32"))
 }
 
-/// The OS window title: the active document's name suffixed with the app name (a `*` prefix
-/// marks unsaved changes, like the `•` in the app-drawn title), or just the app name with no
-/// document open. With Preferences › Interface › Show File Name In Title off, the file name
-/// drops out and only the app name (and the `*`) remains (#5037).
-pub fn window_title(app: &PhotocraftApp) -> String {
-    if !app.session.prefs().interface.show_file_name_in_title {
-        return format!("{}PhotoCraft", if app.session.active().is_some_and(|d| d.is_dirty()) { "*" } else { "" });
-    }
-    app.session.active().map(|d| format!("{}{} \u{2014} PhotoCraft", if d.is_dirty() { "*" } else { "" }, d.doc.name)).unwrap_or_else(|| "PhotoCraft".into())
+/// The OS window title: always the app name; the active document's file name is never shown
+/// here either (the tabs already name the file).
+pub fn window_title(_app: &PhotocraftApp) -> String {
+    "PhotoCraft".into()
 }
 
-/// Keep the OS window title (and the taskbar / Alt-Tab entry) on the active file. Sends
+/// Keep the OS window title (and the taskbar / Alt-Tab entry) on the app name. Sends
 /// `ViewportCommand::Title` only when the title changed since the last frame.
 pub fn sync_window_title(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let want = window_title(app);
@@ -217,8 +207,8 @@ pub fn sync_window_title(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
-/// The in-app title line. It reads left to right as a whole, so a right-to-left document name keeps
-/// "— PhotoCraft" after it, at the right; egui orders the name's own words.
+/// The in-app title line. It reads left to right as a whole, so a right-to-left title keeps its
+/// words in reading order; egui orders the words inside the string.
 pub(crate) fn title_job(title: &str, font: egui::FontId, color: egui::Color32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::simple_singleline(title.to_owned(), font, color);
     job.direction = egui::epaint::text::TextDirection::LeftToRight;

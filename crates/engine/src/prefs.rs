@@ -412,9 +412,8 @@ pub struct Interface {
     /// #1271, #1316). The integrated title bar remains the default on Linux and Windows;
     /// the system frame is opt-in. Read when the app starts. macOS always uses the system's.
     pub system_title_bar: bool,
-    /// Show the active document's file name in the title bar and the OS window title. The tabs
-    /// already name the file, so this can be turned off for a plain "PhotoCraft" title (#5037).
-    /// The unsaved-changes mark stays either way.
+    /// Kept for preference-file compatibility; the title bar and the OS window title always
+    /// show "PhotoCraft" (the tabs name the document), so this no longer has any effect.
     pub show_file_name_in_title: bool,
     /// Notices (the lower-right cards) hide themselves after
     /// [`Interface::notification_duration_seconds`] unless the pointer rests on them (#2022).
@@ -447,7 +446,7 @@ impl Default for Interface {
             show_tooltips: true,
             show_bounding_box_when_dragging_layer: false,
             system_title_bar: false,
-            show_file_name_in_title: true,
+            show_file_name_in_title: false,
             notification_auto_hide: true,
             notification_duration_seconds: 6,
         }
