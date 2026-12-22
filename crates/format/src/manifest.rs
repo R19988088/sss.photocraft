@@ -288,6 +288,9 @@ pub enum ContentM {
         /// Older PhotoCraft versions ignore this optional field.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         arrow_live: Option<LiveShape>,
+        /// Per-subpath live parameters of a compound shape (Shape tool add).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        component_live: Vec<Option<LiveShape>>,
         /// The path's density as the fill's mask; older files have none (100 %).
         #[serde(default = "full_density")]
         density: f32,

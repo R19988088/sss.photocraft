@@ -293,8 +293,11 @@ fn handle_move_pointer(app: &mut PhotocraftApp, ev: ToolEvent, tool: Tool, mods:
                     return true;
                 }
                 // Select Across Layers off: ⌘ only picks and moves components of the active
-                // layer's shapes; a press off them does nothing at all and never switches layers.
+                // layer's shapes; a press on blank space starts a marquee over that layer's
+                // components (never switches layers, moves the layer, or draws a new shape).
                 if !app.ui.tool_options.cross_layer_select {
+                    crate::path_components::shape_command_marquee(app, [x, y], mods.shift);
+                    note_move_pick(app, active_before);
                     return true;
                 }
             }

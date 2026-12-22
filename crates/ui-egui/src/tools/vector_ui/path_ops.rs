@@ -361,6 +361,28 @@ pub(crate) enum MovedPath {
     Saved,
 }
 
+/// The active shape layer's path during a Path Selection drag, moved where the release puts it
+/// (whole pixel offset, or only the selected components when some but not all are), so the
+/// outline and anchors follow the pointer smoothly instead of staying frozen until release.
+pub(crate) fn path_selection_shape_preview(app: &PhotocraftApp, doc: &Document, layer: u64) -> Option<Path> {
+    let d = app.drag.as_ref().filter(|d| d.tool == Tool::PathSelection && d.vector_owner_valid(app))?;
+    if app.session.active().is_none_or(|st| st.doc.id != doc.id) {
+        return None;
+    }
+    let end = d.points.last().map_or(d.start, |p| [p[0], p[1]]);
+    let [dx, dy] = path_selection_offset(d.start, end).filter(|o| o.iter().all(|v| v.is_finite()))?;
+    if let Some((r, path)) = crate::path_components::moved_selected(app, [dx, dy]) {
+        if r == crate::direct_select::PathRef::Layer(layer) {
+            return Some(path);
+        }
+    }
+    let (target, path) = target_path(app)?;
+    match target {
+        PathTarget::Shape(id) if id == layer => Some(path.transform(&Affine::translate(dx, dy))),
+        _ => None,
+    }
+}
+
 /// The work path or selected saved path of a Path Selection drag in progress, moved where its
 /// release puts it ([`path_selection_finish`]: the same offset, only the selected components when
 /// some but not all are), so the outline follows the pointer instead of jumping on release.

@@ -450,6 +450,27 @@ fn shape_tool_cross_layer_selection_switches_layers_only_when_on() {
     assert_eq!(app.ui.tool, Tool::Rectangle);
 }
 
+/// Select Across Layers off with a Shape tool: ⌘/Ctrl-dragging a marquee on blank canvas selects
+/// the active layer's components inside it (never drawing a new shape), and dragging one of them
+/// moves every selected component.
+#[test]
+fn shape_tool_marquee_with_cross_layer_off_selects_components_on_active_layer() {
+    use egui::Modifiers;
+    let mut app = three_components();
+    app.ui.tool_options.cross_layer_select = false;
+    let (id, _) = shape(&app);
+    shape_drag(&mut app, [5.0, 5.0], [145.0, 55.0], Modifiers::COMMAND);
+    assert_eq!(super::selected(&app).map(|(r, _, h)| (r, h)), Some((PathRef::Layer(id.0), vec![0, 1])), "marquee picked the two components inside");
+    assert_eq!(shape(&app).1.path.subpaths.len(), 3, "the marquee drew no new shape");
+    assert_eq!(app.ui.tool, Tool::Rectangle);
+    let steps = history(&app);
+    shape_drag(&mut app, [30.0, 30.0], [33.0, 36.0], Modifiers::COMMAND);
+    assert_eq!(first_anchor(&app, 0), (13.0, 16.0));
+    assert_eq!(first_anchor(&app, 1), (103.0, 16.0), "the other marquee-selected component moved too");
+    assert_eq!(first_anchor(&app, 2), (100.0, 100.0), "one outside the marquee stays");
+    assert_eq!(history(&app), steps + 1, "one undoable step");
+}
+
 /// Select Across Layers for the Pen's ⌘/Ctrl Direct Selection: on, its press picks anchors on any
 /// visible shape layer and switches to it; off, only the active layer's anchors take part.
 #[test]

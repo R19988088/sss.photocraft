@@ -183,6 +183,25 @@ pub(super) fn selected_shape(session: &photocraft_engine::Session) -> Option<pho
     matches!(st.doc.layer(layer)?.content, LayerContent::Shape(_)).then_some(layer)
 }
 
+/// The live shape the Properties panel and Shape tool bar edit: the layer's own live shape, or
+/// for a compound shape (e.g. shapes added with the Shape tool) the live parameters of its single
+/// component selected with Path Selection or a Shape tool's ⌘/Ctrl-click.
+pub(crate) fn selected_live(
+    app: &PhotocraftApp,
+    id: photocraft_doc::LayerId,
+    sh: &photocraft_doc::ShapeLayer,
+) -> Option<(Option<usize>, photocraft_doc::vector::LiveShape)> {
+    if let Some(live) = &sh.live {
+        return Some((None, live.clone()));
+    }
+    let (r, _, heads) = crate::path_components::selected(app)?;
+    if r != crate::direct_select::PathRef::Layer(id.0) {
+        return None;
+    }
+    let [idx] = heads.as_slice() else { return None };
+    sh.live_at(*idx).map(|live| (Some(*idx), live.clone()))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Properties (shape layers)
 
@@ -235,6 +254,7 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
         return;
     };
     let t = Tokens::get(ui.ctx());
+    let live_target = selected_live(app, id, &sh);
     let mut edit: Option<Value> = None;
     // A swatch picked in a Fill/Stroke popover joins the Recently Used Colors once the edit took it.
     let mut recent: Option<[f32; 3]> = None;
@@ -327,7 +347,7 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
             }
         }
     }
-    if let Some(live) = &sh.live
+    if let Some((_, live)) = &live_target
         // An ellipse has nothing of its own to set once width and height move to Transform only.
         && !matches!(live, photocraft_doc::vector::LiveShape::Ellipse { .. })
         && crate::props_layout::section(ui, "liveShape", tl!("Shape"))
@@ -434,9 +454,14 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
     }
     if let Some(mut p) = edit {
         p["layer"] = json!(id.0);
+        if let Some(component) = live_target.as_ref().and_then(|(component, _)| *component) {
+            p["component"] = json!(component);
+        }
 
+        let selection = app.ui.direct_selection.clone();
         match app.run("shape.edit", p) {
             Ok(_) => {
+                crate::path_components::rebind_shape_selection(app, selection);
                 // Remember recently used colors after a successful edit.
                 if let Some(rgb) = recent {
                     crate::paint_picker::remember(app, rgb);

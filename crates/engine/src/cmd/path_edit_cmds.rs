@@ -10,7 +10,7 @@
 //! type layer also has a vector mask). Knots are addressed by `subpath` and `knot` index, as
 //! listed by `path.info`, and the result is `{name, path}` in the compact JSON form.
 
-use photocraft_doc::vector::LiveShape;
+use photocraft_doc::vector::{LiveShape, Subpath};
 use photocraft_doc::{LayerContent, Path, PathOp};
 use photocraft_geom::Point;
 use photocraft_vector::edit::{self, Handle};
@@ -47,75 +47,142 @@ fn knot(cmd: &str, p: &Value) -> Result<[usize; 2]> {
     Ok([index(cmd, p, "subpath")?, index(cmd, p, "knot")?])
 }
 
-/// The offset every knot (and its handles) of `after` was moved by from `before`, when both
-/// paths have the same knots and `after` is `before` translated by that one offset.
-fn uniform_translation(before: &Path, after: &Path) -> Option<[f64; 2]> {
-    if before.subpaths.len() != after.subpaths.len() {
+/// The offset every knot (and its handles) of `b` was moved by from `a`, when both subpaths
+/// have the same knots and `b` is `a` translated by that one offset.
+fn subpath_translation(a: &Subpath, b: &Subpath) -> Option<[f64; 2]> {
+    if a.knots.len() != b.knots.len() || a.closed != b.closed {
         return None;
     }
     let mut d: Option<[f64; 2]> = None;
-    for (a, b) in before.subpaths.iter().zip(&after.subpaths) {
-        if a.knots.len() != b.knots.len() || a.closed != b.closed || a.op != b.op {
+    for (ka, kb) in a.knots.iter().zip(&b.knots) {
+        if ka.smooth != kb.smooth {
             return None;
         }
-        for (ka, kb) in a.knots.iter().zip(&b.knots) {
-            if ka.smooth != kb.smooth {
+        let delta = [kb.anchor.x - ka.anchor.x, kb.anchor.y - ka.anchor.y];
+        match d {
+            Some(d) if (delta[0] - d[0]).abs() > 1e-9 || (delta[1] - d[1]).abs() > 1e-9 => return None,
+            Some(_) => {}
+            None => d = Some(delta),
+        }
+        for (ca, cb) in [(ka.in_ctrl, kb.in_ctrl), (ka.out_ctrl, kb.out_ctrl)] {
+            if (cb.x - ca.x - delta[0]).abs() > 1e-9 || (cb.y - ca.y - delta[1]).abs() > 1e-9 {
                 return None;
-            }
-            let delta = [kb.anchor.x - ka.anchor.x, kb.anchor.y - ka.anchor.y];
-            match d {
-                Some(d) if (delta[0] - d[0]).abs() > 1e-9 || (delta[1] - d[1]).abs() > 1e-9 => return None,
-                Some(_) => {}
-                None => d = Some(delta),
-            }
-            for (ca, cb) in [(ka.in_ctrl, kb.in_ctrl), (ka.out_ctrl, kb.out_ctrl)] {
-                if (cb.x - ca.x - delta[0]).abs() > 1e-9 || (cb.y - ca.y - delta[1]).abs() > 1e-9 {
-                    return None;
-                }
             }
         }
     }
     d
 }
 
-/// `path`'s rectangle when it is one closed subpath of four plain corner knots forming an
-/// axis-aligned rectangle (parallel horizontal and vertical edges): `[x, y, w, h]`, size > 0.
-fn axis_aligned_rect(path: &Path) -> Option<[f64; 4]> {
-    let [sp] = path.subpaths.as_slice() else { return None };
-    if !sp.closed || sp.knots.len() != 4 {
+fn subpaths_match(a: &Subpath, b: &Subpath) -> bool {
+    let close = |p: Point, q: Point| (p.x - q.x).abs() <= 1e-7 && (p.y - q.y).abs() <= 1e-7;
+    a.closed == b.closed
+        && a.knots.len() == b.knots.len()
+        && a.knots.iter().zip(&b.knots).all(|(ka, kb)| {
+            ka.smooth == kb.smooth && close(ka.anchor, kb.anchor) && close(ka.in_ctrl, kb.in_ctrl) && close(ka.out_ctrl, kb.out_ctrl)
+        })
+}
+
+/// The live shape parameters shifted by `d`: a whole component moved with ⌘/Ctrl or ⇧ keeps its
+/// live rectangle/ellipse/polygon/line/arrow parameters.
+fn translate_live(live: &LiveShape, d: [f64; 2]) -> LiveShape {
+    let rect = |r: [f64; 4]| [r[0] + d[0], r[1] + d[1], r[2], r[3]];
+    let pt = |p: [f64; 2]| [p[0] + d[0], p[1] + d[1]];
+    match live.clone() {
+        LiveShape::Rect { rect: r, radii } => LiveShape::Rect { rect: rect(r), radii },
+        LiveShape::Ellipse { rect: r } => LiveShape::Ellipse { rect: rect(r) },
+        LiveShape::Polygon { rect: r, sides, star_ratio, corner_radius } => LiveShape::Polygon { rect: rect(r), sides, star_ratio, corner_radius },
+        LiveShape::ArrowLine { from, to, weight, start, end, width, length, concavity } => {
+            LiveShape::ArrowLine { from: pt(from), to: pt(to), weight, start, end, width, length, concavity }
+        }
+        LiveShape::Line { from, to, weight } => LiveShape::Line { from: pt(from), to: pt(to), weight },
+    }
+}
+
+/// `sp`'s rectangle when it is exactly the rounded rectangle `radii` over its anchor bounds:
+/// parallel edges and corners kept while points moved with ⇧, so the radii can still be set.
+fn fitted_rect(sp: &Subpath, radii: [f64; 4]) -> Option<[f64; 4]> {
+    if !sp.closed || sp.knots.len() < 4 {
         return None;
     }
-    let mut pts = [[0.0; 2]; 4];
-    for (i, k) in sp.knots.iter().enumerate() {
-        let retracted = |c: Point| (c.x - k.anchor.x).abs() <= 1e-9 && (c.y - k.anchor.y).abs() <= 1e-9;
-        if k.smooth || !retracted(k.in_ctrl) || !retracted(k.out_ctrl) {
-            return None;
-        }
-        pts[i] = [k.anchor.x, k.anchor.y];
-        if !pts[i].iter().all(|v| v.is_finite()) {
-            return None;
-        }
-    }
-    for i in 0..4 {
-        let (a, b) = (pts[i], pts[(i + 1) % 4]);
-        let (dx, dy) = ((b[0] - a[0]).abs(), (b[1] - a[1]).abs());
-        if (dx <= 1e-9) == (dy <= 1e-9) {
-            return None;
-        }
-    }
     let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for p in pts {
-        x0 = x0.min(p[0]);
-        y0 = y0.min(p[1]);
-        x1 = x1.max(p[0]);
-        y1 = y1.max(p[1]);
-    }
-    for c in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
-        if !pts.iter().any(|p| (p[0] - c[0]).abs() <= 1e-9 && (p[1] - c[1]).abs() <= 1e-9) {
+    for k in &sp.knots {
+        if !k.anchor.x.is_finite() || !k.anchor.y.is_finite() {
             return None;
         }
+        x0 = x0.min(k.anchor.x);
+        y0 = y0.min(k.anchor.y);
+        x1 = x1.max(k.anchor.x);
+        y1 = y1.max(k.anchor.y);
     }
-    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+    if !(x1 > x0 && y1 > y0) {
+        return None;
+    }
+    let rect = [x0, y0, x1 - x0, y1 - y0];
+    let generated = photocraft_vector::shapes::rounded_rect(x0, y0, x1 - x0, y1 - y0, radii);
+    let [candidate] = generated.subpaths.as_slice() else { return None };
+    subpaths_match(candidate, sp).then_some(rect)
+}
+
+/// Keeps the live parameters of one edited subpath:
+/// - moved as a whole (translated anchors and handles) → the same live shape shifted by that offset;
+/// - a rectangle whose corner/edge points moved keeping horizontal/vertical edges → a live
+///   rectangle with the new bounds and the same radii (regenerated to canonical exact geometry).
+/// Returns the live shape and whether the subpath should be regenerated from it.
+fn preserve_subpath(before: &Subpath, after: &Subpath, live: &LiveShape) -> Option<(LiveShape, bool)> {
+    if let Some(d) = subpath_translation(before, after) {
+        return Some((translate_live(live, d), false));
+    }
+    if let LiveShape::Rect { radii, .. } = live {
+        if let Some(rect) = fitted_rect(after, *radii) {
+            return Some((LiveShape::Rect { rect, radii: *radii }, true));
+        }
+    }
+    None
+}
+
+fn regenerate_subpath(live: &LiveShape, old: &Subpath) -> Option<Subpath> {
+    let mut sp = photocraft_vector::shapes::live_path(live).subpaths.into_iter().next()?;
+    sp.op = old.op;
+    Some(sp)
+}
+
+/// After `f` edited a shape's path: preserves the layer's `live` and per-component live shapes
+/// that still describe their edited subpaths, dropping only the ones the edit broke.
+fn preserve_lives(before: &Path, after: &mut Path, live: Option<LiveShape>, mut components: Vec<Option<LiveShape>>) -> (Option<LiveShape>, Vec<Option<LiveShape>>) {
+    if before.subpaths.len() != after.subpaths.len() {
+        return (None, Vec::new());
+    }
+    let mut new_live = None;
+    if let Some(l) = live.as_ref().filter(|_| before.subpaths.len() == 1) {
+        if let Some((nl, regen)) = preserve_subpath(&before.subpaths[0], &after.subpaths[0], l) {
+            if regen && let Some(sp) = regenerate_subpath(&nl, &after.subpaths[0]) {
+                after.subpaths[0] = sp;
+            }
+            new_live = Some(nl);
+        }
+    }
+    if !components.is_empty() {
+        if components.len() != before.subpaths.len() {
+            components.clear();
+        } else {
+            for i in 0..before.subpaths.len() {
+                let Some(l) = components[i].clone() else { continue };
+                if subpaths_match(&before.subpaths[i], &after.subpaths[i]) {
+                    continue;
+                }
+                match preserve_subpath(&before.subpaths[i], &after.subpaths[i], &l) {
+                    Some((nl, regen)) => {
+                        if regen && let Some(sp) = regenerate_subpath(&nl, &after.subpaths[i]) {
+                            after.subpaths[i] = sp;
+                        }
+                        components[i] = Some(nl);
+                    }
+                    None => components[i] = None,
+                }
+            }
+        }
+    }
+    (new_live, components)
 }
 
 /// Applies `f` to the targeted path in one undoable step labelled `label`.
@@ -151,37 +218,10 @@ fn edit_path(s: &mut Session, cmd: &str, p: &Value, label: &str, f: impl FnOnce(
     let path = match shape {
         Some(id) => with_shape(s, id, label, |sh, _| {
             let before = sh.path.clone();
-            let live = sh.live.clone();
             f(&mut sh.path).map_err(|e| bad(cmd, e))?;
-            // A live rectangle whose anchors still describe an axis-aligned rectangle (moved edge
-            // or corner points with ⇧ keeping the edges parallel, or the whole outline moved)
-            // stays a live rectangle, so its corner radii can still be set: rebuild its path from
-            // the live parameters with the radii kept.
-            let kept = match &live {
-                Some(l @ LiveShape::Rect { rect, radii }) => {
-                    if let Some([dx, dy]) = uniform_translation(&before, &sh.path) {
-                        (photocraft_vector::shapes::live_path(l) == before).then_some(([rect[0] + dx, rect[1] + dy, rect[2], rect[3]], *radii))
-                    } else {
-                        axis_aligned_rect(&sh.path).map(|r| (r, *radii))
-                    }
-                }
-                _ => None,
-            };
-            if let Some((rect, radii)) = kept {
-                let live = LiveShape::Rect { rect, radii };
-                let op = sh.path.subpaths.first().map(|sp| sp.op);
-                let (inverted, fill_rule) = (sh.path.inverted, sh.path.fill_rule);
-                sh.path = photocraft_vector::shapes::live_path(&live);
-                if let (Some(sp), Some(op)) = (sh.path.subpaths.first_mut(), op) {
-                    sp.op = op;
-                }
-                sh.path.inverted = inverted;
-                sh.path.fill_rule = fill_rule;
-                sh.live = Some(live);
-                sh.psd_raw = None;
-                return Ok(path_json(&sh.path));
-            }
-            sh.live = None;
+            let (live, components) = preserve_lives(&before, &mut sh.path, sh.live.clone(), sh.component_live.clone());
+            sh.live = live;
+            sh.component_live = components;
             sh.psd_raw = None;
             Ok(path_json(&sh.path))
         })?,
@@ -556,6 +596,64 @@ mod tests {
         // One anchor off the rectangle drops live: the path is no longer a rectangle.
         s.execute("path.moveAnchors", json!({"name": "layer", "layer": id, "anchors": [[0, 0]], "move": [4, 0]})).unwrap();
         assert!(live(&s).is_none(), "no longer a rectangle: a plain path");
+    }
+
+    #[test]
+    fn compound_shape_components_stay_live_when_added_moved_and_rounded() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 320, "height": 220})).unwrap();
+        let id = s.execute("shape.create", json!({"kind": "rect", "rect": [20, 20, 80, 60], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("shape.edit", json!({"layer": id, "radii": [10, 10, 10, 10]})).unwrap();
+        s.execute("shape.create", json!({"kind": "rect", "rect": [170, 40, 90, 70], "fill": "#00ff00", "addTo": id, "op": "combine"})).unwrap();
+        let shape = |s: &Session| -> ShapeLayer {
+            let st = s.active().unwrap();
+            let photocraft_doc::LayerContent::Shape(sh) = &st.doc.layer(LayerId(id)).unwrap().content else { panic!("shape") };
+            sh.clone()
+        };
+        let sh = shape(&s);
+        assert!(sh.live.is_none(), "a compound shape is edited per component");
+        assert_eq!(sh.path.subpaths.len(), 2);
+        assert_eq!(
+            sh.component_live,
+            vec![
+                Some(photocraft_doc::vector::LiveShape::Rect { rect: [20.0, 20.0, 80.0, 60.0], radii: [10.0; 4] }),
+                Some(photocraft_doc::vector::LiveShape::Rect { rect: [170.0, 40.0, 90.0, 70.0], radii: [0.0; 4] }),
+            ],
+            "both the existing rounded shape and the added shape stay live"
+        );
+        // The selected component's radii alone are edited; the other component keeps its own.
+        s.execute("shape.edit", json!({"layer": id, "component": 1, "radii": [12, 12, 12, 12]})).unwrap();
+        let sh = shape(&s);
+        assert_eq!(sh.path.subpaths[1].knots.len(), 8, "component 1 rounded");
+        assert_eq!(sh.path.subpaths[0].knots.len(), 8, "component 0 unchanged");
+        assert_eq!(
+            sh.component_live,
+            vec![
+                Some(photocraft_doc::vector::LiveShape::Rect { rect: [20.0, 20.0, 80.0, 60.0], radii: [10.0; 4] }),
+                Some(photocraft_doc::vector::LiveShape::Rect { rect: [170.0, 40.0, 90.0, 70.0], radii: [12.0; 4] }),
+            ]
+        );
+        // Dragging the selected rounded component keeps its live rectangle (and radii).
+        let anchors: Vec<[usize; 2]> = (0..8).map(|k| [1, k]).collect();
+        s.execute("path.moveAnchors", json!({"name": "layer", "layer": id, "anchors": anchors, "move": [5, -3]})).unwrap();
+        assert_eq!(
+            shape(&s).component_live[1],
+            Some(photocraft_doc::vector::LiveShape::Rect { rect: [175.0, 37.0, 90.0, 70.0], radii: [12.0; 4] })
+        );
+        // Changing its path operation keeps its live parameters.
+        s.execute("path.setOperation", json!({"name": "layer", "layer": id, "subpaths": [1], "op": "subtract"})).unwrap();
+        assert_eq!(shape(&s).path.subpaths[1].op, PathOp::Subtract);
+        assert!(shape(&s).component_live[1].is_some(), "operation is not geometry");
+        // Moving the whole compound layer shifts every component's live parameters.
+        s.execute("shape.edit", json!({"layer": id, "move": [10, 20]})).unwrap();
+        let sh = shape(&s);
+        assert_eq!(
+            sh.component_live,
+            vec![
+                Some(photocraft_doc::vector::LiveShape::Rect { rect: [30.0, 40.0, 80.0, 60.0], radii: [10.0; 4] }),
+                Some(photocraft_doc::vector::LiveShape::Rect { rect: [185.0, 57.0, 90.0, 70.0], radii: [12.0; 4] }),
+            ]
+        );
     }
 
     fn curve() -> serde_json::Value {

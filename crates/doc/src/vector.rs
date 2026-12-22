@@ -339,6 +339,10 @@ pub struct ShapeLayer {
     pub fill: Option<Fill>,
     pub stroke: Option<ShapeStroke>,
     pub live: Option<LiveShape>,
+    /// Live parameters per subpath for a compound shape (e.g. shapes added to a shape layer with
+    /// the Shape tool): aligned with `path.subpaths`, `None` for a plain subpath. Empty for a
+    /// single-shape layer, whose `live` drives it as before.
+    pub component_live: Vec<Option<LiveShape>>,
     /// Rasterized appearance (from PSD or `photocraft-vector`).
     pub cache: Option<Surface>,
     /// Data of the PSD vector mask block (`vsms`, else `vmsk`). On export it replaces that entry
@@ -353,7 +357,7 @@ pub struct ShapeLayer {
 
 impl Default for ShapeLayer {
     fn default() -> Self {
-        ShapeLayer { path: Path::default(), fill: None, stroke: None, live: None, cache: None, psd_raw: None, density: 1.0, feather: 0.0 }
+        ShapeLayer { path: Path::default(), fill: None, stroke: None, live: None, component_live: Vec::new(), cache: None, psd_raw: None, density: 1.0, feather: 0.0 }
     }
 }
 
@@ -362,6 +366,15 @@ impl ShapeLayer {
     /// values count as the defaults).
     pub fn has_soft_mask(&self) -> bool {
         (self.density.is_finite() && self.density < 1.0) || (self.feather.is_finite() && self.feather > 0.0)
+    }
+
+    /// The live shape of subpath `subpath`: the compound shape's per-component parameters, or the
+    /// layer's own `live` when the whole layer is one live shape.
+    pub fn live_at(&self, subpath: usize) -> Option<&LiveShape> {
+        if !self.component_live.is_empty() {
+            return self.component_live.get(subpath).and_then(Option::as_ref);
+        }
+        (subpath == 0 && self.path.subpaths.len() == 1).then_some(self.live.as_ref()).flatten()
     }
 }
 

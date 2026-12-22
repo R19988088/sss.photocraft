@@ -156,6 +156,18 @@ pub(crate) fn shift_shape(doc: &Document, sh: &mut ShapeLayer, dx: f64, dy: f64)
     }
 }
 
+/// Moves a shape for the Move tool's live preview (`moved_target`): whole-pixel steps always
+/// shift the cached pixels instead of re-rasterizing the vector path each frame when the shape
+/// reaches past the canvas edge; the release commit re-renders where needed.
+pub(crate) fn shift_shape_preview(doc: &Document, sh: &mut ShapeLayer, dx: f64, dy: f64) {
+    transform_shape(sh, &Affine::translate(dx, dy));
+    let whole = |v: f64| (v.fract() == 0.0 && v.abs() <= f64::from(i32::MAX)).then_some(v as i32);
+    match (&mut sh.cache, whole(dx), whole(dy)) {
+        (Some(c), Some(dx), Some(dy)) => *c = crate::layer_multi_cmds::shift_surface(c, dx, dy),
+        _ => refresh_shape(doc, sh),
+    }
+}
+
 /// Returns arrow-local scales when the transformed axes remain perpendicular.
 fn arrow_axis_scales(a: &Affine, from: [f64; 2], to: [f64; 2]) -> Option<(f64, f64)> {
     let [m0, m1, m2, m3, _, _] = a.m;
@@ -211,7 +223,8 @@ pub fn transform_shape(sh: &mut ShapeLayer, a: &Affine) {
     {
         sh.live = None;
     }
-    sh.live = match (sh.live.take(), axis_aligned) {
+    let map_live = |l: LiveShape| -> Option<LiveShape> {
+        match (Some(l), axis_aligned) {
         (Some(l), true) => {
             let r = |r: [f64; 4]| [r[0] * m0 + tx, r[1] * m3 + ty, r[2] * m0, r[3] * m3];
             let pt = |p: [f64; 2]| [p[0] * m0 + tx, p[1] * m3 + ty];
@@ -304,7 +317,14 @@ pub fn transform_shape(sh: &mut ShapeLayer, a: &Affine) {
             })
         }
         _ => None,
+        }
     };
+    sh.live = sh.live.take().and_then(map_live);
+    for live in &mut sh.component_live {
+        if let Some(l) = live.take() {
+            *live = map_live(l);
+        }
+    }
     // Keep the exact transformed outline. Remove live arrow parameters
     // when minimum-size constraints would alter its regenerated geometry.
     if let Some(LiveShape::ArrowLine { from, to, weight, start, end, width, length, .. }) = sh.live.as_ref()
@@ -362,6 +382,7 @@ pub(crate) fn map_path(path: &Path, h: Option<&photocraft_algo::transform::Homog
 pub(crate) fn map_shape(sh: &mut ShapeLayer, h: Option<&photocraft_algo::transform::Homography>, warp: Option<&photocraft_geom::warp::Warp>) -> Result<()> {
     sh.path = map_path(&sh.path, h, warp)?;
     sh.live = None;
+    sh.component_live.clear();
     sh.psd_raw = None;
     Ok(())
 }
@@ -439,13 +460,31 @@ pub(super) fn shape_create(s: &mut Session, p: &Value) -> Result<Value> {
         let op = p.get("op").and_then(Value::as_str).map_or(Some(PathOp::Combine), op_from).ok_or_else(|| bad(CMD, "unknown `op`"))?;
         let id = LayerId(target);
         with_shape(s, id, "Add Shape", |sh, _| {
-            for mut sp in path.subpaths {
+            // The layer turns compound: keep the existing single live shape as component 0 and
+            // record the added shape alongside it, so each component stays live-editable.
+            if sh.component_live.is_empty() {
+                let old_len = sh.path.subpaths.len();
+                let old_live = sh.live.take();
+                if old_live.is_some() {
+                    let mut lives = vec![None; old_len];
+                    if let Some(slot) = lives.first_mut() {
+                        *slot = old_live;
+                    }
+                    sh.component_live = lives;
+                }
+            }
+            if sh.component_live.len() != sh.path.subpaths.len() {
+                sh.component_live.resize(sh.path.subpaths.len(), None);
+            }
+            let single_live = (path.subpaths.len() == 1).then(|| live.clone()).flatten();
+            for (i, mut sp) in path.subpaths.into_iter().enumerate() {
                 // A subpath joined to the one before it (a custom shape's hole, already one
                 // component) keeps its Join; every other subpath takes the path operation.
                 if sp.op != PathOp::Join {
                     sp.op = op;
                 }
                 sh.path.subpaths.push(sp);
+                sh.component_live.push(if i == 0 { single_live.clone() } else { None });
             }
             sh.live = None;
             sh.psd_raw = None;
@@ -538,10 +577,19 @@ pub(super) fn shape_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let fg = s.tools.foreground;
     let fgc = Color::rgba(fg[0], fg[1], fg[2], fg[3]);
     let name = p.get("name").and_then(Value::as_str).map(str::to_string);
+    let component = match p.get("component") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|i| usize::try_from(i).ok())
+                .ok_or_else(|| bad(CMD, "`component` must be a subpath index"))?,
+        ),
+    };
     with_shape(s, id, "Edit Shape", |sh, layer| {
         if let Some(v) = p.get("path") {
             sh.path = parse_path(v).map_err(|e| bad(CMD, e))?;
             sh.live = None;
+            sh.component_live.clear();
             sh.psd_raw = None;
         }
         let geom_keys = [
@@ -562,17 +610,42 @@ pub(super) fn shape_edit(s: &mut Session, p: &Value) -> Result<Value> {
             "arrowConcavity",
         ];
         if geom_keys.iter().any(|k| p.get(*k).is_some()) {
-            let kind = p.get("kind").and_then(Value::as_str).map(str::to_string).or_else(|| sh.live.as_ref().map(|l| live_kind(l).to_string()));
+            if let Some(idx) = component
+                && idx >= sh.path.subpaths.len()
+            {
+                return Err(bad(CMD, "no such component"));
+            }
+            let old_live = match component {
+                Some(idx) => sh.live_at(idx).cloned(),
+                None => sh.live.clone(),
+            };
+            let kind = p.get("kind").and_then(Value::as_str).map(str::to_string).or_else(|| old_live.as_ref().map(|l| live_kind(l).to_string()));
             let kind = kind.ok_or_else(|| bad(CMD, "this shape has no live-shape parameters; pass `kind` or `path`"))?;
             // Explicit radii on a plain rectangle keep it a (now rounded) rectangle.
             let kind = if kind == "rect" && radii(p).is_some_and(|r| r.iter().any(|v| *v > 0.0)) { "roundedRect".to_string() } else { kind };
-            let l = live_from_params(CMD, &kind, p, sh.live.as_ref())?;
-            // A transformed live shape's path may carry nonuniform corner scaling
-            // that its scalar radii cannot represent. Re-entering unchanged values
-            // must not regenerate the outline and silently discard that geometry.
-            if sh.live.as_ref() != Some(&l) {
+            let l = live_from_params(CMD, &kind, p, old_live.as_ref())?;
+            if let Some(idx) = component {
+                let generated = vector::shapes::live_path(&l);
+                let Some(mut new_sp) = generated.subpaths.into_iter().next() else {
+                    return Err(bad(CMD, "the live shape produced no path"));
+                };
+                if sh.component_live.is_empty() {
+                    sh.component_live.resize(sh.path.subpaths.len(), None);
+                } else if sh.component_live.len() != sh.path.subpaths.len() {
+                    sh.component_live.resize(sh.path.subpaths.len(), None);
+                }
+                new_sp.op = sh.path.subpaths[idx].op;
+                sh.path.subpaths[idx] = new_sp;
+                sh.component_live[idx] = Some(l);
+                sh.live = None;
+                sh.psd_raw = None;
+            } else if sh.live.as_ref() != Some(&l) {
+                // A transformed live shape's path may carry nonuniform corner scaling
+                // that its scalar radii cannot represent. Re-entering unchanged values
+                // must not regenerate the outline and silently discard that geometry.
                 sh.path = vector::shapes::live_path(&l);
                 sh.live = Some(l);
+                sh.component_live.clear();
                 sh.psd_raw = None;
             }
         }
@@ -587,9 +660,14 @@ pub(super) fn shape_edit(s: &mut Session, p: &Value) -> Result<Value> {
             let op = op_from(op).ok_or_else(|| bad(CMD, format!("unknown op `{op}`")))?;
             match p.get("subpath").and_then(Value::as_u64) {
                 Some(i) => sh.path.subpaths.get_mut(i as usize).ok_or_else(|| bad(CMD, "no such subpath"))?.op = op,
-                None => sh.path.subpaths.iter_mut().skip(1).for_each(|sp| sp.op = op),
+                None => {
+                    sh.path.subpaths.iter_mut().skip(1).for_each(|sp| sp.op = op);
+                    sh.live = None;
+                    for live in &mut sh.component_live {
+                        *live = None;
+                    }
+                }
             }
-            sh.live = None;
         }
         if let Some(r) = p.get("fillRule").and_then(Value::as_str) {
             sh.path.fill_rule = if r.eq_ignore_ascii_case("evenodd") { FillRule::EvenOdd } else { FillRule::NonZero };
@@ -645,6 +723,7 @@ pub(super) fn merge_components(s: &mut Session, p: &Value) -> Result<Value> {
 fn bake_components(sh: &mut ShapeLayer, tol: f64) -> Result<()> {
     sh.path = bake_path(&sh.path, tol)?;
     sh.live = None;
+    sh.component_live.clear();
     sh.psd_raw = None;
     Ok(())
 }
@@ -730,7 +809,7 @@ fn merge_shape_layers(s: &mut Session, ids: &[LayerId], op: Option<PathOp>, labe
         let LayerContent::Shape(sh) = &mut l.content else {
             return Err(EngineError::Other(format!("layer {} is not a shape layer", keep.0)));
         };
-        let mut merged = ShapeLayer { path, live: None, psd_raw: None, cache: None, ..sh.clone() };
+        let mut merged = ShapeLayer { path, live: None, component_live: Vec::new(), psd_raw: None, cache: None, ..sh.clone() };
         if let Some(tol) = bake {
             bake_components(&mut merged, tol)?;
         }

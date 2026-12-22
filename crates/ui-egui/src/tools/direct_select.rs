@@ -658,7 +658,14 @@ fn release(app: &mut PhotocraftApp, target: PathRef, base: &Path, edit: &Edit, s
 /// A click on empty canvas deselects.
 fn marquee(app: &mut PhotocraftApp, start: [f64; 2], end: [f64; 2], add: bool) {
     let rect = [start[0], start[1], end[0], end[1]];
-    let hits = candidates(app).into_iter().map(|(r, path)| (r, edit::anchors_in(&path, rect))).find(|(_, a)| !a.is_empty());
+    // A Shape tool's ⌘/Ctrl-marquee with Select Across Layers off boxes components of the active
+    // layer's shape only, never the work or a saved path.
+    let active_shape_only = crate::vector_ui::is_shape_tool(app.ui.tool) && !app.ui.tool_options.cross_layer_select;
+    let hits = candidates(app)
+        .into_iter()
+        .filter(|(r, _)| !active_shape_only || matches!(r, PathRef::Layer(_)))
+        .map(|(r, path)| (r, edit::anchors_in(&path, rect)))
+        .find(|(_, a)| !a.is_empty());
     let owner = Owner::current(app);
     let ds = &mut app.ui.direct_selection;
     match hits {

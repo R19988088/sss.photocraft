@@ -58,6 +58,50 @@ pub(crate) fn selected(app: &PhotocraftApp) -> Option<(PathRef, Path, Vec<usize>
     (!heads.is_empty()).then_some((r, path, heads))
 }
 
+/// Keeps a component selection across a `shape.edit` that changed the path (corner radius or
+/// Properties edit): rebinds it to the new revision and refreshes the selected components'
+/// anchors, whose count changes when a sharp rectangle becomes rounded or back.
+pub(crate) fn rebind_shape_selection(app: &mut PhotocraftApp, saved: DirectSelection) {
+    crate::direct_select::keep_after_command(app, saved);
+    let Some((_, path, heads)) = selected(app) else { return };
+    let components = path.components();
+    let mut anchors = Vec::new();
+    for h in heads {
+        if let Some(c) = components.iter().find(|c| c.start == h) {
+            for s in c.clone() {
+                if let Some(sp) = path.subpaths.get(s) {
+                    for k in 0..sp.knots.len() {
+                        anchors.push([s, k]);
+                    }
+                }
+            }
+        }
+    }
+    if !anchors.is_empty() {
+        app.ui.direct_selection.anchors = anchors;
+    }
+}
+
+/// Starts a component marquee on the active shape layer for a Shape tool's ⌘/Ctrl-press on blank
+/// canvas while Select Across Layers is off. The marquee selects the anchors inside the box on
+/// that layer's path only, so whole components within the box are selected; the Shape tool never
+/// falls through to drawing a new shape.
+pub(crate) fn shape_command_marquee(app: &mut PhotocraftApp, at: [f64; 2], add: bool) {
+    let active_shape = app.session.active().and_then(|st| {
+        let id = st.active_layer?;
+        matches!(st.doc.layer(id)?.content, LayerContent::Shape(_)).then_some(id)
+    });
+    app.ui.direct_selection = match active_shape {
+        Some(id) => DirectSelection {
+            target: Some(PathRef::Layer(id.0)),
+            drag: Some(Drag::Marquee { start: at, end: at, add }),
+            owner: crate::direct_select::Owner::current(app),
+            ..Default::default()
+        },
+        None => DirectSelection::default(),
+    };
+}
+
 /// The operation every selected component has, for the menu's icon; `None` when they differ.
 pub(crate) fn selected_op(app: &PhotocraftApp) -> Option<&'static str> {
     let (_, path, heads) = selected(app)?;

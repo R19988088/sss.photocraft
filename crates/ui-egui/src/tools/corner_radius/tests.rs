@@ -98,6 +98,39 @@ fn only_live_rectangles_with_the_right_tools_take_the_press() {
     assert!(!super::pointer(&mut a, ToolEvent::Down { x: 100.0, y: 80.0, pressure: 1.0 }, Modifiers::NONE));
 }
 
+/// A compound shape (two shapes added into one layer): the component selected with a Shape
+/// tool's ⌘/Ctrl-click shows its own corner widget, and dragging it rounds just that component.
+#[test]
+fn a_compound_shapes_selected_component_gets_its_own_corner_widget() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.session.execute("file.new", json!({"width": 320, "height": 220})).unwrap();
+    app.sync_views();
+    let id = app.run("shape.create", json!({"kind": "roundedRect", "rect": [20, 20, 80, 60], "radii": 10})).unwrap()["layer"].as_u64().unwrap();
+    app.run("shape.create", json!({"kind": "rect", "rect": [170, 40, 90, 70], "fill": "#00ff00", "addTo": id, "op": "combine"})).unwrap();
+    app.ui.tool = Tool::Rectangle;
+    // ⌘-click inside the second component selects it alone.
+    drag(&mut app, [210.0, 70.0], [210.0, 70.0], Modifiers::COMMAND);
+    let selected = super::targets(&app);
+    assert_eq!(selected.len(), 1, "only the selected component's widgets show");
+    assert_eq!((selected[0].layer, selected[0].component, selected[0].radii), (id, Some(1), [0.0; 4]));
+    let n = steps(&app);
+    // Its sharp top-left widget sits 10 px inside the corner (180, 50); dragging adds 12 px.
+    drag(&mut app, [180.0, 50.0], [192.0, 62.0], Modifiers::NONE);
+    assert_eq!(steps(&app), n + 1, "one history step");
+    let st = app.session.active().unwrap();
+    let LayerContent::Shape(sh) = &st.doc.layer(photocraft_doc::LayerId(id)).unwrap().content else { panic!("shape") };
+    assert!(sh.live.is_none());
+    assert_eq!(
+        sh.component_live,
+        vec![
+            Some(LiveShape::Rect { rect: [20.0, 20.0, 80.0, 60.0], radii: [10.0; 4] }),
+            Some(LiveShape::Rect { rect: [170.0, 40.0, 90.0, 70.0], radii: [12.0; 4] }),
+        ],
+        "only the selected component's radii changed"
+    );
+    assert_eq!((sh.path.subpaths[0].knots.len(), sh.path.subpaths[1].knots.len()), (8, 8));
+}
+
 fn app_with(shape: serde_json::Value) -> PhotocraftApp {
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
     app.session.execute("file.new", json!({"width": 200, "height": 200})).unwrap();

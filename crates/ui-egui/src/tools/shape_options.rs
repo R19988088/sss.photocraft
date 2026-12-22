@@ -8,7 +8,7 @@ use crate::shape_gradient_ui::GradientChoices;
 use crate::shape_paint_ui::{PaintChange, paint_param, swatch};
 use crate::state::Tool;
 use crate::theme::Tokens;
-use crate::vector_ui::{enabled_stroke_width, paint_gesture};
+use crate::vector_ui::{enabled_stroke_width, paint_gesture, selected_live};
 
 fn solid(color: [f32; 4]) -> photocraft_doc::Fill {
     photocraft_doc::Fill::Solid(photocraft_doc::Color::rgba(color[0], color[1], color[2], color[3]))
@@ -21,13 +21,20 @@ struct SelectedShape {
     fill: Option<photocraft_doc::Fill>,
     stroke: Option<photocraft_doc::ShapeStroke>,
     live: Option<photocraft_doc::LiveShape>,
+    component: Option<usize>,
 }
 
-fn selected_shape(session: &photocraft_engine::Session) -> Option<SelectedShape> {
-    let st = session.active()?;
+fn selected_shape(app: &PhotocraftApp) -> Option<SelectedShape> {
+    let st = app.session.active()?;
     let layer = st.active_layer?;
     match &st.doc.layer(layer)?.content {
-        LayerContent::Shape(sh) => Some(SelectedShape { doc: st.doc.id, layer, fill: sh.fill.clone(), stroke: sh.stroke.clone(), live: sh.live.clone() }),
+        LayerContent::Shape(sh) => {
+            let (component, live) = match selected_live(app, layer, sh) {
+                Some((component, live)) => (component, Some(live)),
+                None => (None, None),
+            };
+            Some(SelectedShape { doc: st.doc.id, layer, fill: sh.fill.clone(), stroke: sh.stroke.clone(), live, component })
+        }
         _ => None,
     }
 }
@@ -41,9 +48,9 @@ pub(crate) fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool
         // The caption scrubs and names the control drawn right after it.
         crate::widgets::scrub_option_label(ui, &label);
     };
-    let o = &mut app.ui.tool_options;
     // Path mode edits only the next outline: an active shape layer is not the target.
-    let target = if paint { selected_shape(&app.session) } else { None };
+    let target = if paint { selected_shape(app) } else { None };
+    let o = &mut app.ui.tool_options;
     // Fill and Stroke edit the selected shape layer too (#3347), and still set the next shape's.
     let (fg, bg) = (app.session.tools.foreground, app.session.tools.background);
     let (fill, stroke) = match &target {
@@ -177,10 +184,17 @@ pub(crate) fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool
     }
     if let (Some(mut p), Some(s)) = (edit, &target) {
         p["layer"] = json!(s.layer.0);
-        if let Err(e) = app.run("shape.edit", p) {
-            app.ui.status = e;
-            app.ui.status_error = true;
-            recent = None;
+        if let Some(component) = s.component {
+            p["component"] = json!(component);
+        }
+        let selection = app.ui.direct_selection.clone();
+        match app.run("shape.edit", p) {
+            Ok(_) => crate::path_components::rebind_shape_selection(app, selection),
+            Err(e) => {
+                app.ui.status = e;
+                app.ui.status_error = true;
+                recent = None;
+            }
         }
         if !ui.input(|i| i.pointer.any_down()) {
             ui.data_mut(|d| {

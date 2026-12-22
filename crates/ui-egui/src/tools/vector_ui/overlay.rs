@@ -1,5 +1,5 @@
 use super::curvature::curvature_refresh;
-use super::path_ops::{MovedPath, active_type_path, path_selection_preview, targeted_vector_mask, work_path_shown_in};
+use super::path_ops::{MovedPath, active_type_path, path_selection_preview, path_selection_shape_preview, targeted_vector_mask, work_path_shown_in};
 use super::pen::{closing, over_first_anchor, shift_45};
 use egui::{Color32, Pos2, Rect, Stroke, pos2, vec2};
 use photocraft_doc::vector::Path;
@@ -170,6 +170,11 @@ pub fn draw_overlay(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform
             draw_path(moved(MovedPath::Saved).unwrap_or(p), anchors);
         }
         let st = app.session.active();
+        // A Path Selection drag on the active shape layer moves its outline and anchors with the
+        // pointer (the release moves the shape itself, with the same whole-pixel offset).
+        let moving_shape = st
+            .and_then(|s| s.active_layer.filter(|id| matches!(s.doc.layer(*id).map(|l| &l.content), Some(LayerContent::Shape(_)))))
+            .and_then(|id| path_selection_shape_preview(app, doc, id.0));
         if let Some(l) = st.and_then(|s| s.active_layer.and_then(|id| s.doc.layer(id)))
             && let LayerContent::Shape(sh) = &l.content
         {
@@ -177,7 +182,7 @@ pub fn draw_overlay(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform
             let transforming_this_shape =
                 app.ui.transform.as_ref().is_some_and(|t| t.layer == l.id.0 && !t.selection && t.target.is_none() && t.path.is_none());
             if !transforming_this_shape {
-                draw_path(&sh.path, anchors);
+                draw_path(moving_shape.as_ref().unwrap_or(&sh.path), anchors);
             }
         }
         // A targeted vector mask shows its path with any tool (#196).
@@ -194,12 +199,17 @@ pub fn draw_overlay(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform
             && st.is_some_and(|s| s.doc.id == doc.id)
             && let Some((r, path, _)) = crate::path_components::selected(app)
         {
-            let path = match r {
+            let moved_target = match r {
                 crate::direct_select::PathRef::Work => moved(MovedPath::Work),
                 crate::direct_select::PathRef::Saved(_) => moved(MovedPath::Saved),
+                crate::direct_select::PathRef::Layer(id)
+                    if st.is_some_and(|s| s.active_layer.is_some_and(|l| l.0 == id)) =>
+                {
+                    moving_shape.as_ref()
+                }
                 _ => None,
-            }
-            .unwrap_or(&path);
+            };
+            let path = moved_target.unwrap_or(&path);
             for k in app.ui.direct_selection.anchors.iter().filter_map(|[s, k]| path.subpaths.get(*s).and_then(|sp| sp.knots.get(*k))) {
                 draw_anchor(painter, to_scr([k.anchor.x, k.anchor.y]), true, accent);
             }

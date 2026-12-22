@@ -35,6 +35,9 @@ enum Geom {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
     layer: u64,
+    /// For a compound shape, the subpath this live component describes; `None` for the layer's
+    /// single live shape.
+    component: Option<usize>,
     geom: Geom,
     radii: [f64; 4],
 }
@@ -157,7 +160,7 @@ fn shows(app: &PhotocraftApp) -> bool {
 }
 
 /// A shape layer's live shape as a target, if it has corners.
-fn target(layer: u64, live: &LiveShape) -> Option<Target> {
+fn target(layer: u64, component: Option<usize>, live: &LiveShape) -> Option<Target> {
     let finite = |v: &[f64]| v.iter().all(|v| v.is_finite());
     let positive = |[x, y, w, h]: [f64; 4]| {
         let (x, w) = if w < 0.0 { (x + w, -w) } else { (x, w) };
@@ -167,7 +170,7 @@ fn target(layer: u64, live: &LiveShape) -> Option<Target> {
     match *live {
         LiveShape::Rect { rect, radii } => {
             let rect = positive(rect)?;
-            finite(&radii).then_some(Target { layer, geom: Geom::Rect(rect), radii })
+            finite(&radii).then_some(Target { layer, component, geom: Geom::Rect(rect), radii })
         }
         LiveShape::Polygon { rect, sides, star_ratio, corner_radius } => {
             positive(rect)?;
@@ -176,27 +179,42 @@ fn target(layer: u64, live: &LiveShape) -> Option<Target> {
             }
             let sharp = shapes::polygon(rect[0], rect[1], rect[2], rect[3], sides, star_ratio);
             let vertices = sharp.subpaths.first()?.knots.iter().map(|k| [k.anchor.x, k.anchor.y]).collect();
-            Some(Target { layer, geom: Geom::Polygon { rect, sides, star_ratio, vertices }, radii: [corner_radius.max(0.0); 4] })
+            Some(Target { layer, component, geom: Geom::Polygon { rect, sides, star_ratio, vertices }, radii: [corner_radius.max(0.0); 4] })
         }
         LiveShape::Ellipse { .. } | LiveShape::Line { .. } | LiveShape::ArrowLine { .. } => None,
     }
 }
 
-/// The selected layers that are live shapes with corners, front first.
+/// The selected layers that are live shapes with corners, front first. A compound shape shows
+/// the live components selected with Path Selection or a Shape tool's ⌘/Ctrl-click, or every live
+/// component when none is selected.
 fn targets(app: &PhotocraftApp) -> Vec<Target> {
     if !shows(app) {
         return Vec::new();
     }
     let Some(st) = app.session.active() else { return Vec::new() };
-    let mut out: Vec<Target> = st
-        .selected_layers()
-        .into_iter()
-        .filter_map(|id| {
-            let l = st.doc.layer(id)?;
-            let LayerContent::Shape(sh) = &l.content else { return None };
-            target(l.id.0, sh.live.as_ref()?)
-        })
-        .collect();
+    let selected_heads = crate::path_components::selected(app).and_then(|(r, _, heads)| match r {
+        crate::direct_select::PathRef::Layer(id) => Some((id, heads)),
+        _ => None,
+    });
+    let mut out: Vec<Target> = Vec::new();
+    for id in st.selected_layers() {
+        let Some(l) = st.doc.layer(id) else { continue };
+        let LayerContent::Shape(sh) = &l.content else { continue };
+        if let Some(t) = sh.live.as_ref().and_then(|live| target(l.id.0, None, live)) {
+            out.push(t);
+        } else if !sh.component_live.is_empty() {
+            let heads = selected_heads.as_ref().filter(|(lid, _)| *lid == l.id.0).map(|(_, h)| h);
+            for (idx, live) in sh.component_live.iter().enumerate() {
+                if heads.is_some_and(|h| !h.contains(&idx)) {
+                    continue;
+                }
+                if let Some(t) = live.as_ref().and_then(|live| target(l.id.0, Some(idx), live)) {
+                    out.push(t);
+                }
+            }
+        }
+    }
     // `selected_layers` lists bottom to top; the topmost widget wins a press.
     out.reverse();
     out
@@ -276,6 +294,8 @@ pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: Modifiers) -> bool 
             let Some(d) = app.ui.corner_radius.take() else { return true };
             // One history step for every layer changed.
             let key = format!("corner-radius-{}", app.ui.alloc_id());
+            let selection = app.ui.direct_selection.clone();
+            let mut edited = false;
             // The Properties fields show whole radii; a drag commits whole radii as well, so the
             // document never keeps a fractional radius hidden behind a rounded readout.
             for (t, now) in d.targets.iter().zip(&d.now) {
@@ -284,16 +304,25 @@ pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: Modifiers) -> bool 
                 if radii == t.radii {
                     continue;
                 }
-                let params = if t.is_rect() {
+                let mut params = if t.is_rect() {
                     serde_json::json!({"layer": t.layer, "radii": radii, "coalesce": key})
                 } else {
                     serde_json::json!({"layer": t.layer, "cornerRadius": radii[0], "coalesce": key})
                 };
-                if let Err(e) = app.run("shape.edit", params) {
-                    app.ui.status = e;
-                    app.ui.status_error = true;
-                    break;
+                if let Some(component) = t.component {
+                    params["component"] = serde_json::json!(component);
                 }
+                match app.run("shape.edit", params) {
+                    Ok(_) => edited = true,
+                    Err(e) => {
+                        app.ui.status = e;
+                        app.ui.status_error = true;
+                        break;
+                    }
+                }
+            }
+            if edited {
+                crate::path_components::rebind_shape_selection(app, selection);
             }
             true
         }
@@ -318,7 +347,9 @@ pub fn draw(app: &PhotocraftApp, painter: &egui::Painter, to_scr: &dyn Fn([f64; 
     }
     let z = zoom(app);
     for t in targets(app) {
-        let now = drag.and_then(|d| d.targets.iter().position(|g| g.layer == t.layer).and_then(|i| d.now.get(i)));
+        let now = drag.and_then(|d| {
+            d.targets.iter().position(|g| g.layer == t.layer && g.component == t.component).and_then(|i| d.now.get(i))
+        });
         let radii = now.copied().unwrap_or(t.radii);
         if now.is_some() {
             crate::vector_ui::draw_outline(painter, &t.path(radii), to_scr, accent);
