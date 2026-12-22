@@ -1491,6 +1491,51 @@ fn live_rectangle_corner_radius_edit_preserves_other_corners_and_history() {
     assert_eq!(get_radii(&app), [12.0; 4]);
 }
 
+/// The three stroke-geometry icon dropdowns in Properties open their small icon menus even on a
+/// fill-only shape (no stroke yet), and a pick is stored on a zero-width stroke so it is not
+/// lost — and never falls through to the shape tool's create-shape dialog.
+#[test]
+fn shape_property_geometry_dropdowns_work_without_a_stroke() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    let id = app.run("shape.create", json!({"kind": "rect", "rect": [10, 10, 100, 60], "fill": "#3070c0"})).unwrap()["layer"].as_u64().unwrap();
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1440.0, 900.0)).build_ui_state(
+        move |ui, app: &mut PhotocraftApp| {
+            if !ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                return;
+            }
+            egui::Panel::right("properties").resizable(false).exact_size(285.0).show(ui, |ui| shape_properties(app, ui, photocraft_doc::LayerId(id)));
+        },
+        app,
+    );
+    PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::Pro);
+    h.run_steps(4);
+    let stroke = |h: &egui_kittest::Harness<'_, PhotocraftApp>| {
+        let st = h.state().session.active().unwrap();
+        match &st.doc.layer(photocraft_doc::LayerId(id)).unwrap().content {
+            LayerContent::Shape(sh) => sh.stroke.clone(),
+            _ => None,
+        }
+    };
+    assert!(stroke(&h).is_none(), "the fixture starts without a stroke");
+    h.get_by_label("Caps: Butt / Flat").click();
+    h.run_steps(2);
+    h.get_by_label("Round").click();
+    h.run_steps(2);
+    let s = stroke(&h).expect("the geometry pick stored a zero-width stroke");
+    assert_eq!((s.width, s.cap), (0.0, photocraft_doc::LineCap::Round));
+    h.get_by_label("Corners: Miter").click();
+    h.run_steps(2);
+    h.get_by_label("Bevel").click();
+    h.run_steps(2);
+    assert_eq!(stroke(&h).unwrap().join, photocraft_doc::LineJoin::Bevel);
+    h.get_by_label("Stroke alignment: Center").click();
+    h.run_steps(2);
+    h.get_by_label("Outside").click();
+    h.run_steps(2);
+    assert_eq!(stroke(&h).unwrap().align, photocraft_doc::StrokeAlign::Outside);
+}
+
 /// #534: using a shape's fill popover, opened from the Properties panel at the right edge of
 /// the window, keeps it in place (it flipped from side to side as its width followed the
 /// colour readouts, which moved it under the pointer).

@@ -346,28 +346,24 @@ fn icon_dropdown(
     current: usize,
     labels: &[&str],
     prefix: &str,
-    enabled: bool,
 ) -> Option<usize> {
     let t = Tokens::get(ui.ctx());
-    let (rect, response) = ui.allocate_exact_size(vec2(width, crate::widgets::VALUE_FIELD_H), if enabled { Sense::click() } else { Sense::hover() });
+    let (rect, response) = ui.allocate_exact_size(vec2(width, crate::widgets::VALUE_FIELD_H), Sense::click());
     let current_name = tl!(labels.get(current).copied().unwrap_or(""));
     let full = format!("{}: {}", tl!(prefix), current_name);
     let response = response.on_hover_text(full.clone());
-    let hovered = enabled && response.hovered();
+    let hovered = response.hovered();
     crate::widgets::surface(ui, rect, if hovered { t.hover } else { t.field }, false);
     if !t.bevel {
         let border = if response.has_focus() { t.accent } else if hovered { t.accent_border } else { t.field_border };
         ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.0, border), StrokeKind::Inside);
     }
-    let ink = if enabled { t.text_dim } else { t.text_faint };
+    let ink = t.text_dim;
     let glyph = Rect::from_center_size(pos2(rect.left() + width * 0.5 - 4.0, rect.center().y), vec2(16.0, 16.0));
     paint_stroke_glyph(ui.painter(), glyph, ink, kind, current);
     let chevron = Rect::from_center_size(pos2(rect.right() - 11.0, rect.center().y), vec2(10.0, 10.0));
     crate::icons::paint(ui, chevron, "chevron-down", 10.0, ink);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, full.clone()));
-    if !enabled {
-        return None;
-    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, full.clone()));
     let mut picked = None;
     egui::Popup::menu(&response).show(|ui| {
         ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
@@ -396,8 +392,10 @@ fn icon_dropdown(
 /// Properties' three Photoshop icon dropdowns under the fill/stroke row: stroke alignment
 /// (inside / centered / outside), caps (flat / round / square) and corners (miter / round /
 /// bevel). The three fields share the row's full width equally, flush with both panel sides.
-/// Returns true when the user picked another value; disabled while the shape has no stroke.
-pub fn geometry_row(ui: &mut egui::Ui, style: &mut StrokeOptions, enabled: bool) -> bool {
+/// They always stay clickable: a shape without a stroke still configures its geometry, which
+/// becomes visible as soon as a stroke width is entered (Photoshop behaves the same way).
+/// Returns true when the user picked another value.
+pub fn geometry_row(ui: &mut egui::Ui, style: &mut StrokeOptions) -> bool {
     let gap = 4.0;
     let width = ((ui.available_width() - 2.0 * gap) / 3.0).max(40.0);
     let mut changed = false;
@@ -407,7 +405,7 @@ pub fn geometry_row(ui: &mut egui::Ui, style: &mut StrokeOptions, enabled: bool)
             .then_some(0)
             .or_else(|| matches!(style.align, StrokeAlign::Center).then_some(1))
             .unwrap_or(2);
-        if let Some(i) = icon_dropdown(ui, width, GlyphKind::Align, align, &["Inside", "Center", "Outside"], "Stroke alignment", enabled) {
+        if let Some(i) = icon_dropdown(ui, width, GlyphKind::Align, align, &["Inside", "Center", "Outside"], "Stroke alignment") {
             let next = [StrokeAlign::Inside, StrokeAlign::Center, StrokeAlign::Outside][i];
             if next != style.align {
                 style.align = next;
@@ -418,7 +416,7 @@ pub fn geometry_row(ui: &mut egui::Ui, style: &mut StrokeOptions, enabled: bool)
             .then_some(0)
             .or_else(|| matches!(style.cap, LineCap::Round).then_some(1))
             .unwrap_or(2);
-        if let Some(i) = icon_dropdown(ui, width, GlyphKind::Cap, cap, &["Butt / Flat", "Round", "Square"], "Caps", enabled) {
+        if let Some(i) = icon_dropdown(ui, width, GlyphKind::Cap, cap, &["Butt / Flat", "Round", "Square"], "Caps") {
             let next = [LineCap::Butt, LineCap::Round, LineCap::Square][i];
             if next != style.cap {
                 style.cap = next;
@@ -429,7 +427,7 @@ pub fn geometry_row(ui: &mut egui::Ui, style: &mut StrokeOptions, enabled: bool)
             .then_some(0)
             .or_else(|| matches!(style.join, LineJoin::Round).then_some(1))
             .unwrap_or(2);
-        if let Some(i) = icon_dropdown(ui, width, GlyphKind::Join, join, &["Miter", "Round", "Bevel"], "Corners", enabled) {
+        if let Some(i) = icon_dropdown(ui, width, GlyphKind::Join, join, &["Miter", "Round", "Bevel"], "Corners") {
             let next = [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel][i];
             if next != style.join {
                 style.join = next;

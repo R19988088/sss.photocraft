@@ -342,9 +342,15 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
             }
         });
         // The three icon dropdowns of Photoshop's next row: stroke alignment, caps, corners.
+        // Always clickable, even with stroke width 0: the geometry is stored on a zero-width
+        // stroke (never a click-through to the canvas) and shows once a width is set.
         let mut style = style_options;
-        if crate::shape_stroke_ui::geometry_row(ui, &mut style, stroke_enabled) {
-            edit = Some(json!({"stroke": style.params(), "coalesce": coalesce("stroke-geometry")}));
+        if crate::shape_stroke_ui::geometry_row(ui, &mut style) {
+            let mut stroke = style.params();
+            if sh.stroke.is_none() {
+                stroke["width"] = json!(0.0);
+            }
+            edit = Some(json!({"stroke": stroke, "coalesce": coalesce("stroke-geometry")}));
         }
         for (is_stroke, change) in picks {
             match change {
