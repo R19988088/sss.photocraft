@@ -269,15 +269,31 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
         let (fg, bg) = (app.session.tools.foreground, app.session.tools.background);
         let lib = crate::paint_picker::library(&app.session, ui.ctx());
         let mut picks: Vec<(bool, PaintChange)> = Vec::new();
+        let style_options = sh.stroke.as_ref().map(crate::shape_stroke_ui::StrokeOptions::from).unwrap_or_default();
+        let stroke_enabled = sh.stroke.as_ref().is_some_and(|stroke| stroke.width > 0.0);
+        let closed = sh.path.subpaths.iter().all(|s| s.closed);
+        let corners = !matches!(sh.live, Some(photocraft_doc::LiveShape::Ellipse { .. }));
+        let style_target = app.session.active().map(|st| (st.doc.id, id));
+        // One row, flush with both panel sides, in Photoshop's proportions: fill swatch, stroke
+        // swatch, stroke width, compact line-style dropdown.
+        let avail = ui.available_width();
+        let gap = 4.0;
+        let style_w = (avail * 0.30).clamp(64.0, 110.0);
+        let width_w = (avail - 60.0 - 4.0 * gap - style_w).max(48.0);
+        let mut gradients = GradientChoices {
+            presets: &app.session.presets.gradients,
+            current: &app.session.presets.gradient,
+            recent: &mut app.ui.recent_gradients,
+            fg,
+            bg,
+        };
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(tl!("Fill")).color(t.text_dim).size(12.0));
-            let mut gradients = GradientChoices {
-                presets: &app.session.presets.gradients,
-                current: &app.session.presets.gradient,
-                recent: &mut app.ui.recent_gradients,
-                fg,
-                bg,
-            };
+            ui.spacing_mut().item_spacing.x = gap;
+            // The swatches are unlabelled as in Photoshop's Live Shape Properties; a zero-width
+            // labelled slot keeps the accessible name the colour picker's tests and screen
+            // readers look for.
+            let (_, fill_label) = ui.allocate_exact_size(egui::vec2(0.0, crate::widgets::VALUE_FIELD_H), egui::Sense::hover());
+            fill_label.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, tl!("Fill")));
             if let Some(change) = swatch(ui, &lib, sh.fill.as_ref(), fg, tl!("Set shape fill type"), &mut gradients) {
                 let fill = match &change {
                     PaintChange::None => Some(Value::Null),
@@ -290,8 +306,6 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
                 }
                 picks.push((false, change));
             }
-            ui.add_space(12.0);
-            ui.label(egui::RichText::new(tl!("Stroke")).color(t.text_dim).size(12.0));
             if let Some(change) = swatch(ui, &lib, sh.stroke.as_ref().map(|s| &s.paint), fg, tl!("Set shape stroke type"), &mut gradients) {
                 let width = enabled_stroke_width(sh.stroke.as_ref().map_or(0.0, |s| s.width));
                 let stroke = match &change {
@@ -306,28 +320,19 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
                 picks.push((true, change));
             }
             let mut w = sh.stroke.as_ref().map_or(0.0, |s| s.width);
-            if crate::widgets::value_field_integer(ui, &mut w, 0.0..=288.0, "px", 60.0).accessible_name(tl!("Stroke:")).changed() && (sh.stroke.is_some() || w > 0.0) {
+            if crate::widgets::value_field_integer(ui, &mut w, 0.0..=288.0, "px", width_w).accessible_name(tl!("Stroke:")).changed() && (sh.stroke.is_some() || w > 0.0) {
                 edit = Some(json!({"stroke": {"width": w}, "coalesce": coalesce("stroke-w")}));
             }
-        });
-        let style = sh.stroke.as_ref().map(crate::shape_stroke_ui::StrokeOptions::from).unwrap_or_default();
-        let stroke_enabled = sh.stroke.as_ref().is_some_and(|stroke| stroke.width > 0.0);
-        // The stroke's alignment (inside, centered, outside the path) sits beside the line style
-        // dropdown, as in Photoshop's Appearance row.
-        ui.horizontal(|ui| {
-            let mut align = style.align;
-            if crate::shape_stroke_ui::align_button(ui, &mut align, stroke_enabled) {
-                edit = Some(json!({"stroke": {"align": format!("{align:?}").to_ascii_lowercase()}, "coalesce": coalesce("stroke-align")}));
-            }
-            if let Some(change) = crate::shape_stroke_ui::button(
+            if let Some(change) = crate::shape_stroke_ui::compact_button(
                 ui,
                 &key("style"),
-                &style,
+                &style_options,
                 &mut app.ui.stroke_editor,
-                sh.path.subpaths.iter().all(|s| s.closed),
-                !matches!(sh.live, Some(photocraft_doc::LiveShape::Ellipse { .. })),
-                app.session.active().map(|st| (st.doc.id, id)),
+                closed,
+                corners,
+                style_target,
                 stroke_enabled,
+                style_w,
             ) {
                 let mut stroke = change.options.params();
                 if !stroke_enabled {
@@ -336,6 +341,11 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
                 edit = Some(json!({"stroke": stroke, "coalesce": change.coalesce}));
             }
         });
+        // The three icon dropdowns of Photoshop's next row: stroke alignment, caps, corners.
+        let mut style = style_options;
+        if crate::shape_stroke_ui::geometry_row(ui, &mut style, stroke_enabled) {
+            edit = Some(json!({"stroke": style.params(), "coalesce": coalesce("stroke-geometry")}));
+        }
         for (is_stroke, change) in picks {
             match change {
                 PaintChange::OpenPicker => {

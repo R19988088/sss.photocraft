@@ -1,5 +1,6 @@
 //! Shape stroke geometry controls shared by the tool defaults and Properties.
-use egui::vec2;
+use egui::{Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use crate::theme::Tokens;
 use photocraft_doc::{LineCap, LineJoin, ShapeStroke, StrokeAlign};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -133,7 +134,7 @@ pub fn paint_shape_preview(painter: &egui::Painter, shape: &photocraft_doc::Shap
 
 mod editor;
 
-pub use editor::{StrokeEditor, button};
+pub use editor::{StrokeEditor, button, compact_button};
 
 fn open_frame_id() -> egui::Id {
     egui::Id::unique("shape-stroke-open-frame")
@@ -262,6 +263,180 @@ pub fn align_button(ui: &mut egui::Ui, align: &mut StrokeAlign, enabled: bool) -
             }
         });
     }
+    changed
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlyphKind {
+    Align,
+    Cap,
+    Join,
+}
+
+/// Draws the small Photoshop-style stroke geometry icons.
+fn paint_stroke_glyph(painter: &egui::Painter, r: Rect, ink: Color32, kind: GlyphKind, index: usize) {
+    match kind {
+        GlyphKind::Align => {
+            let path = r.shrink((r.width() * 0.18).max(1.5));
+            painter.rect_stroke(path, 0.0, Stroke::new(1.0, ink), StrokeKind::Inside);
+            for corner in [path.left_top(), path.right_top(), path.left_bottom(), path.right_bottom()] {
+                painter.rect_filled(Rect::from_center_size(corner, vec2(2.1, 2.1)), 0.0, ink);
+            }
+            let band = match index {
+                0 => path.shrink(2.0),
+                1 => path,
+                _ => path.expand(2.0),
+            };
+            painter.rect_stroke(band, 0.0, Stroke::new(1.4, ink), StrokeKind::Middle);
+        }
+        GlyphKind::Cap => {
+            let y = r.center().y;
+            let x0 = r.left() + 1.5;
+            let x1 = r.right() - 1.5;
+            let end = if index == 0 { x1 } else { x1 - 3.0 };
+            painter.line_segment([pos2(x0, y), pos2(end, y)], Stroke::new(2.2, ink));
+            match index {
+                0 => {
+                    painter.line_segment([pos2(x1, y - 3.8), pos2(x1, y + 3.8)], Stroke::new(1.2, ink));
+                }
+                1 => {
+                    painter.circle_filled(pos2(end, y), 3.0, ink);
+                }
+                _ => {
+                    painter.rect_filled(Rect::from_center_size(pos2((end + x1) / 2.0, y), vec2(5.6, 5.6)), 0.0, ink);
+                }
+            }
+        }
+        GlyphKind::Join => {
+            let (x0, y0, x1, y1) = (r.left() + 1.5, r.top() + 1.5, r.right() - 1.5, r.bottom() - 1.5);
+            let stroke = Stroke::new(2.1, ink);
+            match index {
+                0 => {
+                    painter.line_segment([pos2(x0, y1), pos2(x0, y0)], stroke);
+                    painter.line_segment([pos2(x0, y0), pos2(x1, y0)], stroke);
+                }
+                1 => {
+                    let rad = (r.width().min(r.height()) * 0.32).max(3.0);
+                    painter.line_segment([pos2(x0, y1), pos2(x0, y0 + rad)], stroke);
+                    let c = pos2(x0 + rad, y0 + rad);
+                    let pts: Vec<egui::Pos2> = (0..=6)
+                        .map(|i| {
+                            let a = std::f32::consts::PI + std::f32::consts::FRAC_PI_2 * i as f32 / 6.0;
+                            pos2(c.x + rad * a.cos(), c.y + rad * a.sin())
+                        })
+                        .collect();
+                    painter.add(egui::Shape::line(pts, stroke));
+                    painter.line_segment([pos2(x0 + rad, y0), pos2(x1, y0)], stroke);
+                }
+                _ => {
+                    let cut = (r.width().min(r.height()) * 0.32).max(3.0);
+                    painter.line_segment([pos2(x0, y1), pos2(x0, y0 + cut)], stroke);
+                    painter.line_segment([pos2(x0, y0 + cut), pos2(x0 + cut, y0)], stroke);
+                    painter.line_segment([pos2(x0 + cut, y0), pos2(x1, y0)], stroke);
+                }
+            }
+        }
+    }
+}
+
+fn icon_dropdown(
+    ui: &mut egui::Ui,
+    width: f32,
+    kind: GlyphKind,
+    current: usize,
+    labels: &[&str],
+    prefix: &str,
+    enabled: bool,
+) -> Option<usize> {
+    let t = Tokens::get(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, crate::widgets::VALUE_FIELD_H), if enabled { Sense::click() } else { Sense::hover() });
+    let current_name = tl!(labels.get(current).copied().unwrap_or(""));
+    let full = format!("{}: {}", tl!(prefix), current_name);
+    let response = response.on_hover_text(full.clone());
+    let hovered = enabled && response.hovered();
+    crate::widgets::surface(ui, rect, if hovered { t.hover } else { t.field }, false);
+    if !t.bevel {
+        let border = if response.has_focus() { t.accent } else if hovered { t.accent_border } else { t.field_border };
+        ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.0, border), StrokeKind::Inside);
+    }
+    let ink = if enabled { t.text_dim } else { t.text_faint };
+    let glyph = Rect::from_center_size(pos2(rect.left() + width * 0.5 - 4.0, rect.center().y), vec2(16.0, 16.0));
+    paint_stroke_glyph(ui.painter(), glyph, ink, kind, current);
+    let chevron = Rect::from_center_size(pos2(rect.right() - 11.0, rect.center().y), vec2(10.0, 10.0));
+    crate::icons::paint(ui, chevron, "chevron-down", 10.0, ink);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, full.clone()));
+    if !enabled {
+        return None;
+    }
+    let mut picked = None;
+    egui::Popup::menu(&response).show(|ui| {
+        ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+        ui.set_min_width(78.0);
+        for (i, label) in labels.iter().enumerate() {
+            let selected = i == current;
+            let (r, item) = ui.allocate_exact_size(vec2(72.0, 28.0), Sense::click());
+            if selected {
+                ui.painter().rect_filled(r, t.radius_sm, t.accent_soft);
+            } else if item.hovered() {
+                ui.painter().rect_filled(r, t.radius_sm, t.hover);
+            }
+            let ink = if selected { t.accent_text } else { t.text };
+            paint_stroke_glyph(ui.painter(), Rect::from_center_size(r.center(), vec2(16.0, 16.0)), ink, kind, i);
+            let item = item.on_hover_text(tl!(*label));
+            item.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tl!(*label)));
+            if item.clicked() {
+                picked = Some(i);
+                ui.close();
+            }
+        }
+    });
+    picked
+}
+
+/// Properties' three Photoshop icon dropdowns under the fill/stroke row: stroke alignment
+/// (inside / centered / outside), caps (flat / round / square) and corners (miter / round /
+/// bevel). The three fields share the row's full width equally, flush with both panel sides.
+/// Returns true when the user picked another value; disabled while the shape has no stroke.
+pub fn geometry_row(ui: &mut egui::Ui, style: &mut StrokeOptions, enabled: bool) -> bool {
+    let gap = 4.0;
+    let width = ((ui.available_width() - 2.0 * gap) / 3.0).max(40.0);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let align = matches!(style.align, StrokeAlign::Inside)
+            .then_some(0)
+            .or_else(|| matches!(style.align, StrokeAlign::Center).then_some(1))
+            .unwrap_or(2);
+        if let Some(i) = icon_dropdown(ui, width, GlyphKind::Align, align, &["Inside", "Center", "Outside"], "Stroke alignment", enabled) {
+            let next = [StrokeAlign::Inside, StrokeAlign::Center, StrokeAlign::Outside][i];
+            if next != style.align {
+                style.align = next;
+                changed = true;
+            }
+        }
+        let cap = matches!(style.cap, LineCap::Butt)
+            .then_some(0)
+            .or_else(|| matches!(style.cap, LineCap::Round).then_some(1))
+            .unwrap_or(2);
+        if let Some(i) = icon_dropdown(ui, width, GlyphKind::Cap, cap, &["Butt / Flat", "Round", "Square"], "Caps", enabled) {
+            let next = [LineCap::Butt, LineCap::Round, LineCap::Square][i];
+            if next != style.cap {
+                style.cap = next;
+                changed = true;
+            }
+        }
+        let join = matches!(style.join, LineJoin::Miter)
+            .then_some(0)
+            .or_else(|| matches!(style.join, LineJoin::Round).then_some(1))
+            .unwrap_or(2);
+        if let Some(i) = icon_dropdown(ui, width, GlyphKind::Join, join, &["Miter", "Round", "Bevel"], "Corners", enabled) {
+            let next = [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel][i];
+            if next != style.join {
+                style.join = next;
+                changed = true;
+            }
+        }
+    });
     changed
 }
 

@@ -76,6 +76,30 @@ fn style_button(ui: &mut egui::Ui, options: &StrokeOptions, label: &str, selecte
     response
 }
 
+/// Properties' compact style field: just the line sample and the chevron, as in Photoshop's
+/// Live Shape Properties row; the same Stroke Options popup opens from it.
+fn compact_style_button(ui: &mut egui::Ui, options: &StrokeOptions, width: f32, enabled: bool) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(vec2(width.max(36.0), crate::widgets::VALUE_FIELD_H), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tl!("Stroke Options")));
+    let active = response.has_focus() || response.hovered();
+    crate::widgets::surface(ui, rect, if active { t.hover } else { t.field }, false);
+    if !t.bevel {
+        ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.0, if active { t.accent_border } else { t.field_border }), egui::StrokeKind::Inside);
+    }
+    let ink = if enabled { t.text } else { t.text_faint };
+    let sample = Rect::from_min_max(pos2(rect.left() + 7.0, rect.top() + 3.0), pos2(rect.right() - 18.0, rect.bottom() - 3.0));
+    if enabled {
+        paint_sample(ui, sample, response.id.with("sample"), options, false, ink);
+    } else {
+        let mid = sample.center().y;
+        ui.painter().line_segment([pos2(sample.left(), mid), pos2(sample.right(), mid)], Stroke::new(1.0, ink));
+        ui.painter().line_segment([pos2(sample.right() - 8.0, mid + 4.0), pos2(sample.right(), mid - 4.0)], Stroke::new(1.4, t.danger));
+    }
+    crate::icons::paint(ui, Rect::from_center_size(rect.right_center() - vec2(10.0, 0.0), vec2(12.0, 12.0)), "chevron-down", 12.0, ink);
+    response
+}
+
 /// Emit only deliberate, valid changes. No confirmation footer or document preview snapshot.
 #[allow(clippy::too_many_arguments)]
 pub fn button(
@@ -88,8 +112,44 @@ pub fn button(
     target: Option<(photocraft_doc::DocId, photocraft_doc::LayerId)>,
     stroke_enabled: bool,
 ) -> Option<StrokeChange> {
+    button_impl(ui, key, current, editor, closed, corners, target, stroke_enabled, None)
+}
+
+/// The compact Properties variant of [`button`], sized to share its row with the fill/stroke
+/// swatches and the width field.
+#[allow(clippy::too_many_arguments)]
+pub fn compact_button(
+    ui: &mut egui::Ui,
+    key: &str,
+    current: &StrokeOptions,
+    editor: &mut Option<StrokeEditor>,
+    closed: bool,
+    corners: bool,
+    target: Option<(photocraft_doc::DocId, photocraft_doc::LayerId)>,
+    stroke_enabled: bool,
+    width: f32,
+) -> Option<StrokeChange> {
+    button_impl(ui, key, current, editor, closed, corners, target, stroke_enabled, Some(width))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn button_impl(
+    ui: &mut egui::Ui,
+    key: &str,
+    current: &StrokeOptions,
+    editor: &mut Option<StrokeEditor>,
+    closed: bool,
+    corners: bool,
+    target: Option<(photocraft_doc::DocId, photocraft_doc::LayerId)>,
+    stroke_enabled: bool,
+    compact_width: Option<f32>,
+) -> Option<StrokeChange> {
     let label = if stroke_enabled { current.label() } else { "No Color" };
-    let response = style_button(ui, current, label, false, 138.0, true, stroke_enabled).on_hover_text(tl!("Stroke Options"));
+    let response = match compact_width {
+        Some(width) => compact_style_button(ui, current, width, stroke_enabled),
+        None => style_button(ui, current, label, false, 138.0, true, stroke_enabled),
+    }
+    .on_hover_text(tl!("Stroke Options"));
     let own = editor.as_ref().is_some_and(|e| e.key == key);
     if response.clicked() {
         if let Some(e) = editor.as_ref() {
