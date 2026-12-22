@@ -737,22 +737,44 @@ pub fn arrow_keys(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
 /// the marquee.
 pub fn draw_overlay(app: &PhotocraftApp, painter: &egui::Painter, to_scr: &dyn Fn([f64; 2]) -> Pos2, accent: Color32, paths: bool) {
     let ds = &app.ui.direct_selection;
+    let mods = painter.ctx().input(|i| i.modifiers);
     // The idle Curvature Pen shows the anchors of the path it edits, not every shape's.
     let shown = if !paths {
         Vec::new()
-    } else if curvature_idle(app, painter.ctx().input(|i| i.modifiers)) {
+    } else if curvature_idle(app, mods) {
         active_paths(app)
     } else if crate::vector_ui::is_shape_tool(app.ui.tool) {
         // A Shape tool only drags the components it selected: draw that path alone, not every
         // visible shape layer's anchors.
         candidates(app).into_iter().filter(|(r, _)| ds.target.as_ref() == Some(r)).collect()
+    } else if app.ui.tool == Tool::PathSelection {
+        // Path Selection with ⌘/Ctrl held is temporary Direct Selection, but like the shape tools
+        // it draws only its target path: cloning and drawing every visible shape's anchors each
+        // frame made dragging a shape with ⌘/Ctrl stutter on busy documents.
+        let mut paths = active_paths(app);
+        match ds.target.as_ref() {
+            Some(target) => {
+                if let Some(i) = paths.iter().position(|(r, _)| r == target) {
+                    vec![paths.swap_remove(i)]
+                } else {
+                    candidates(app).into_iter().filter(|(r, _)| r == target).collect()
+                }
+            }
+            None => paths.drain(..).take(1).collect(),
+        }
     } else {
         candidates(app)
     };
+    let doc = app.session.active().map(|st| &st.doc);
     for (r, path) in shown {
         let path = match &ds.drag {
             Some(Drag::Edit { target, preview: Some(p), .. }) if *target == r => p.clone(),
-            _ => path,
+            _ => match (&r, doc) {
+                (PathRef::Layer(id), Some(doc)) if app.ui.tool == Tool::PathSelection => {
+                    crate::vector_ui::path_selection_shape_preview(app, doc, *id).unwrap_or(path)
+                }
+                _ => path,
+            },
         };
         crate::vector_ui::draw_outline(painter, &path, to_scr, accent);
         let ours = ds.target.as_ref() == Some(&r);
