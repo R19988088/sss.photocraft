@@ -228,11 +228,14 @@ impl Edit {
 }
 
 /// Is Direct Selection what the pointer does now: its own tool, or a Pen (the Pen, Freeform Pen
-/// or Curvature Pen), an anchor point tool or Convert Point with ⌘/Ctrl held.
+/// or Curvature Pen), an anchor point tool or Convert Point with ⌘/Ctrl held, or Path Selection
+/// with ⌘/Ctrl held (Photoshop's temporary Direct Selection: the vector points can be picked and
+/// dragged while ⌘ stays down).
 fn direct(tool: Tool, mods: Modifiers) -> bool {
     tool == Tool::DirectSelection
         || (matches!(tool, Tool::Pen | Tool::FreeformPen | Tool::CurvaturePen | Tool::AddAnchorPoint | Tool::DeleteAnchorPoint | Tool::ConvertPoint)
             && mods.command)
+        || (tool == Tool::PathSelection && mods.command)
 }
 
 /// Is Convert Point what the pointer does now: its own tool, or the Pen with ⌥ held while no path
@@ -306,14 +309,18 @@ pub(crate) fn candidates(app: &PhotocraftApp) -> Vec<(PathRef, Path)> {
         .map(|p| (PathRef::Pen, crate::vector_ui::pen_path(p)));
     let mut out: Vec<_> = pen.into_iter().chain(active_paths(app)).collect();
     if let Some(st) = app.session.active() {
-        for (path, _, l) in st.doc.walk().iter().rev() {
-            if !l.visible || !(1..=path.len()).all(|n| st.doc.layer_at(&path[..n]).is_some_and(|a| a.visible)) {
-                continue;
-            }
-            if let photocraft_doc::LayerContent::Shape(sh) = &l.content
-                && !out.iter().any(|(r, _)| *r == PathRef::Layer(l.id.0))
-            {
-                out.push((PathRef::Layer(l.id.0), sh.path.clone()));
+        // Select Across Layers off: only the active layer's path (already in `active_paths`),
+        // the work path and the selected saved path take part; other layers' shapes are left out.
+        if app.ui.tool_options.cross_layer_select {
+            for (path, _, l) in st.doc.walk().iter().rev() {
+                if !l.visible || !(1..=path.len()).all(|n| st.doc.layer_at(&path[..n]).is_some_and(|a| a.visible)) {
+                    continue;
+                }
+                if let photocraft_doc::LayerContent::Shape(sh) = &l.content
+                    && !out.iter().any(|(r, _)| *r == PathRef::Layer(l.id.0))
+                {
+                    out.push((PathRef::Layer(l.id.0), sh.path.clone()));
+                }
             }
         }
         if !out.iter().any(|(r, _)| *r == PathRef::Work) {
@@ -396,7 +403,12 @@ pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: Modifiers) -> bool 
             if !(direct(tool, mods) || convert) {
                 return false;
             }
-            if !pen_idle && tool != Tool::DirectSelection && !hits_pen(app, [x, y]) {
+            // Path Selection with ⌘/Ctrl edits a vector point (or its handle or segment) only when
+            // the pointer is on one; anywhere else its own press picks the shape and component.
+            if tool == Tool::PathSelection && mods.command && hit_target(app, [x, y], true).is_none() {
+                return false;
+            }
+            if !pen_idle && !matches!(tool, Tool::DirectSelection | Tool::PathSelection) && !hits_pen(app, [x, y]) {
                 // ⌘-click off the path being drawn ends it, which becomes editable, as in
                 // Photoshop. A press on it edits it in place and the Pen carries on (#4022). A
                 // refused commit keeps the draft and the press does nothing more.
@@ -723,6 +735,10 @@ pub fn draw_overlay(app: &PhotocraftApp, painter: &egui::Painter, to_scr: &dyn F
         Vec::new()
     } else if curvature_idle(app, painter.ctx().input(|i| i.modifiers)) {
         active_paths(app)
+    } else if crate::vector_ui::is_shape_tool(app.ui.tool) {
+        // A Shape tool only drags the components it selected: draw that path alone, not every
+        // visible shape layer's anchors.
+        candidates(app).into_iter().filter(|(r, _)| ds.target.as_ref() == Some(r)).collect()
     } else {
         candidates(app)
     };

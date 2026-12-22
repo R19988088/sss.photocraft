@@ -496,6 +496,9 @@ fn shape_drag_creates_layers_with_modifiers() {
     let st = app.session.active().unwrap();
     let b = st.doc.layer(st.active_layer.unwrap()).unwrap().surface().unwrap().content_bounds();
     assert!(b.x0.abs_diff(80) <= 1 && b.width().abs_diff(40) <= 1, "alt = from centre: {b:?}");
+    // With a pixel layer selected ⇧ constrains the line to 45° (with a shape layer selected it
+    // merges into that shape instead — `shift_drag_with_a_selected_shape_merges_into_it`).
+    app.run("layer.select", json!({"layer": app.session.active().unwrap().doc.layers[0].id.0})).unwrap();
     finish_shape(&mut app, Tool::Line, [10.0, 150.0], [90.0, 152.0], egui::Modifiers::SHIFT);
     assert_eq!(app.session.active().unwrap().doc.layers.len(), 4);
 }
@@ -633,6 +636,98 @@ fn shift_pressed_during_a_shape_drag_constrains_it() {
         // than its box, so the height tells).
         assert!(b.height().abs_diff(60) <= 1 && b.width() <= 61, "{tool:?}: ⇧ mid-drag keeps proportions: {b:?}");
     }
+}
+
+/// Coverage of the shape layer `id`'s path at pixel `(x, y)`.
+fn shape_covered(app: &PhotocraftApp, id: photocraft_doc::LayerId, x: i32, y: i32) -> f32 {
+    let st = app.session.active().unwrap();
+    let LayerContent::Shape(sh) = &st.doc.layer(id).unwrap().content else { panic!("layer {id:?} is not a shape") };
+    photocraft_vector::fill_rasterizer(&sh.path, photocraft_vector::DEFAULT_TOLERANCE).render(photocraft_geom::Rect::from_xywh(x, y, 1, 1))[0]
+}
+
+/// The active layer's id and its shape (panics when it is not a shape layer).
+fn active_shape(app: &PhotocraftApp) -> (photocraft_doc::LayerId, photocraft_doc::ShapeLayer) {
+    let st = app.session.active().unwrap();
+    let id = st.active_layer.expect("an active layer");
+    let LayerContent::Shape(sh) = &st.doc.layer(id).unwrap().content else { panic!("layer {id:?} is not a shape") };
+    (id, sh.clone())
+}
+
+/// ⇧ with a shape layer selected: the Shape tool adds its outline to that shape layer (Combine
+/// Shapes) instead of making a new layer — one vector shape layer with two independent, editable
+/// components — and ⇧ no longer constrains the drag's proportions. The layer keeps its own fill
+/// and stroke, and the preview shows that same outline and paint.
+#[test]
+fn shift_drag_with_a_selected_shape_merges_into_it() {
+    use photocraft_doc::PathOp;
+    let mut app = app();
+    app.ui.tool_options.shape_fill = true;
+    app.ui.tool_options.stroke_width = 0.0;
+    app.session.tools.foreground = [1.0, 0.0, 0.0, 1.0];
+    finish_shape(&mut app, Tool::Rectangle, [20.0, 20.0], [120.0, 100.0], egui::Modifiers::NONE);
+    let (id, before) = active_shape(&app);
+    let layers = app.session.active().unwrap().doc.layers.len();
+    let steps = app.session.active().unwrap().history.past_len();
+    assert_eq!(before.path.subpaths.len(), 1);
+    // A different options-bar paint: the merged outline keeps the layer's own paint.
+    app.session.tools.foreground = [0.0, 0.0, 1.0, 1.0];
+    app.ui.tool_options.stroke_width = 4.0;
+    // Preview: the new outline in the selected shape's paint, not square-constrained.
+    let shift = egui::Modifiers::SHIFT;
+    let preview = shape_preview(&app, Tool::EllipseShape, [80.0, 50.0], [150.0, 90.0], shift).expect("a preview");
+    assert_eq!(preview.fill, before.fill, "preview keeps the layer's fill");
+    assert_eq!(preview.stroke, before.stroke, "and its stroke, not the options bar's");
+    let pb = preview.path.control_bounds().unwrap();
+    assert!((pb.2 - pb.0 - 70.0).abs() < 0.5 && (pb.3 - pb.1 - 40.0).abs() < 0.5, "⇧ merges instead of squaring: {pb:?}");
+    assert_eq!(shape_mods(&app, shift), egui::Modifiers { shift: false, ..shift }, "⇧ is consumed by the merge");
+    assert_eq!(shape_mods(&app, egui::Modifiers::NONE), egui::Modifiers::NONE, "plain drags are untouched");
+    // Commit.
+    finish_shape(&mut app, Tool::EllipseShape, [80.0, 50.0], [150.0, 90.0], shift);
+    let st = app.session.active().unwrap();
+    assert_eq!(st.doc.layers.len(), layers, "no new layer");
+    assert_eq!(st.active_layer, Some(id), "the same shape layer");
+    assert_eq!(st.history.past_len(), steps + 1, "one step");
+    let (_, after) = active_shape(&app);
+    assert_eq!(after.path.subpaths.len(), 2, "two components on one vector path");
+    assert_eq!(after.path.subpaths[0].op, PathOp::Combine);
+    assert_eq!(after.path.subpaths[1].op, PathOp::Combine, "the new outline is a combined component of its own");
+    let ellipse_alone = photocraft_doc::vector::Path { subpaths: vec![after.path.subpaths[1].clone()], ..Default::default() };
+    let eb = ellipse_alone.control_bounds().unwrap();
+    assert!((eb.2 - eb.0 - 70.0).abs() < 0.5 && (eb.3 - eb.1 - 40.0).abs() < 0.5, "the ellipse is 70 × 40, not squared: {eb:?}");
+    assert_eq!(after.fill, before.fill, "fill kept");
+    assert_eq!(after.stroke, before.stroke, "stroke kept");
+    assert!(after.live.is_none(), "the merged shape is a plain path, as Photoshop bakes the live shape");
+    // Both components paint: the rectangle, the ellipse, and the overlap.
+    assert_eq!(shape_covered(&app, id, 40, 40), 1.0, "the rectangle");
+    assert_eq!(shape_covered(&app, id, 110, 70), 1.0, "overlap");
+    assert_eq!(shape_covered(&app, id, 140, 70), 1.0, "the ellipse beyond the rectangle");
+    assert_eq!(shape_covered(&app, id, 10, 90), 0.0, "outside both");
+    // One Undo takes the merged component off again.
+    app.run("edit.undo", json!({})).unwrap();
+    let (_, undone) = active_shape(&app);
+    assert_eq!(undone.path.subpaths.len(), 1);
+    assert_eq!(undone.path, before.path);
+}
+
+/// A ⇧ Custom Shape drag over a selected shape merges as one component: the Ring's hole joins
+/// the ring, so it cuts the ring only and leaves the shape under it whole (as in Path mode).
+#[test]
+fn shift_drag_with_a_selected_shape_merges_a_custom_shape_as_one_component() {
+    use photocraft_doc::PathOp;
+    let mut app = app();
+    finish_shape(&mut app, Tool::Rectangle, [20.0, 20.0], [120.0, 120.0], egui::Modifiers::NONE);
+    let (id, _) = active_shape(&app);
+    let layers = app.session.active().unwrap().doc.layers.len();
+    app.ui.presets_ui.custom_shape = "Ring".into();
+    finish_shape(&mut app, Tool::CustomShape, [80.0, 80.0], [180.0, 180.0], egui::Modifiers::SHIFT);
+    assert_eq!(app.session.active().unwrap().doc.layers.len(), layers, "no new layer");
+    let (_, merged) = active_shape(&app);
+    let ops: Vec<PathOp> = merged.path.subpaths.iter().map(|s| s.op).collect();
+    assert_eq!(ops, [PathOp::Combine, PathOp::Combine, PathOp::Join], "the rectangle, the ring and its hole");
+    assert_eq!(shape_covered(&app, id, 50, 50), 1.0, "the rectangle");
+    assert_eq!(shape_covered(&app, id, 110, 110), 1.0, "the rectangle under the ring's hole");
+    assert_eq!(shape_covered(&app, id, 130, 130), 0.0, "the ring's hole");
+    assert_eq!(shape_covered(&app, id, 170, 130), 1.0, "the ring");
 }
 
 #[test]
@@ -1438,15 +1533,14 @@ fn shape_options_bar_edits_the_selected_shape() {
     );
     PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::Studio);
     h.run_steps(4);
-    let click_fill = |h: &mut egui_kittest::Harness<'_, PhotocraftApp>| {
-        let label = h.query_all(egui_kittest::kittest::by().label("Fill:").include_labels()).next().expect("the Fill label").rect();
-        let at = egui::pos2(label.right() + h.ctx.global_style().spacing.item_spacing.x + 7.0, label.center().y);
-        h.hover_at(at);
-        h.step();
-        for pressed in [true, false] {
-            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
-            h.step();
-        }
+    // No separate Fill checkbox: the fill swatch's No Color turns the fill off.
+    assert!(h.query_all(egui_kittest::kittest::by().label("Fill:").include_labels()).next().is_none(), "no separate Fill checkbox");
+    let turn_fill_off = |h: &mut egui_kittest::Harness<'_, PhotocraftApp>| {
+        h.get_by_label("Fill color").click();
+        h.run_steps(3);
+        h.get_by_label("No Color").click();
+        h.run_steps(2);
+        h.key_press(egui::Key::Escape);
         h.run_steps(2);
     };
     // Stroke width.
@@ -1461,9 +1555,9 @@ fn shape_options_bar_edits_the_selected_shape() {
     let stroke = shape(h.state()).1.expect("the width field stroked the shape");
     assert_eq!(stroke.width, 6.0);
     assert_eq!(stroke.paint, photocraft_doc::Fill::Solid(photocraft_doc::Color::rgba(0.0, 0.0, 1.0, 1.0)));
-    // Fill off.
-    click_fill(&mut h);
-    assert_eq!(shape(h.state()).0, None, "unchecking Fill removed the shape's fill");
+    // Fill off through the swatch's No Color.
+    turn_fill_off(&mut h);
+    assert_eq!(shape(h.state()).0, None, "No Color removed the shape's fill");
     assert!(!h.state().ui.tool_options.shape_fill, "and the next shape has none either");
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert!(shape(h.state()).0.is_some());
@@ -1471,7 +1565,7 @@ fn shape_options_bar_edits_the_selected_shape() {
     h.state_mut().run("layer.new.layer", json!({})).unwrap();
     let history = h.state().session.active().unwrap().history.past_len();
     h.run_steps(2);
-    click_fill(&mut h);
+    turn_fill_off(&mut h);
     assert_eq!(h.state().session.active().unwrap().history.past_len(), history);
 }
 
@@ -1502,15 +1596,13 @@ fn path_selection_options_bar_edits_the_selected_shape() {
     );
     PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::Studio);
     h.run_steps(4);
-    let click_fill = |h: &mut egui_kittest::Harness<'_, PhotocraftApp>| {
-        let label = h.query_all(egui_kittest::kittest::by().label("Fill:").include_labels()).next().expect("the Fill label").rect();
-        let at = egui::pos2(label.right() + h.ctx.global_style().spacing.item_spacing.x + 7.0, label.center().y);
-        h.hover_at(at);
-        h.step();
-        for pressed in [true, false] {
-            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
-            h.step();
-        }
+    assert!(h.query_all(egui_kittest::kittest::by().label("Fill:").include_labels()).next().is_none(), "no separate Fill checkbox");
+    let turn_fill_off = |h: &mut egui_kittest::Harness<'_, PhotocraftApp>| {
+        h.get_by_label("Fill color").click();
+        h.run_steps(3);
+        h.get_by_label("No Color").click();
+        h.run_steps(2);
+        h.key_press(egui::Key::Escape);
         h.run_steps(2);
     };
     // Stroke width field is available on Path Selection bar too.
@@ -1525,13 +1617,16 @@ fn path_selection_options_bar_edits_the_selected_shape() {
     let stroke = shape(h.state()).1.expect("the width field stroked the shape");
     assert_eq!(stroke.width, 6.0);
     assert_eq!(stroke.paint, photocraft_doc::Fill::Solid(photocraft_doc::Color::rgba(0.0, 0.0, 1.0, 1.0)));
-    // Fill toggle.
-    click_fill(&mut h);
-    assert_eq!(shape(h.state()).0, None, "unchecking Fill removed the shape's fill");
+    // Fill off through the swatch's No Color.
+    turn_fill_off(&mut h);
+    assert_eq!(shape(h.state()).0, None, "No Color removed the shape's fill");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(shape(h.state()).0.is_some());
     // No shape selected: renders hint text instead.
     h.state_mut().run("layer.new.layer", json!({})).unwrap();
     h.run_steps(2);
     assert!(h.query_all(egui_kittest::kittest::by().label("Fill:").include_labels()).next().is_none());
+    assert!(h.query_all(egui_kittest::kittest::by().label("Fill color").include_labels()).next().is_none());
 }
 
 /// #6553: a Paths row dragged onto the footer's trash is deleted, whichever row is selected,

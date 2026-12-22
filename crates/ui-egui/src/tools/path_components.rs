@@ -7,13 +7,13 @@
 //! combines, so it keeps its operation. The selection is Direct Selection's: every anchor of a
 //! selected component.
 
-use egui::{Event, Key};
-use photocraft_doc::{Path, PathOp};
+use egui::{Event, Key, Modifiers};
+use photocraft_doc::{LayerContent, Path, PathOp};
 use photocraft_geom::Point;
 use serde_json::json;
 
 use crate::PhotocraftApp;
-use crate::direct_select::{DirectSelection, PathRef, active_paths};
+use crate::direct_select::{DirectSelection, Edit, Drag, PathRef, active_paths};
 use crate::state::Tool;
 
 /// The `pen_path_op` value of an operation (`Join` belongs to its component's first subpath).
@@ -32,11 +32,17 @@ fn target(app: &PhotocraftApp) -> Option<(PathRef, Path)> {
     active_paths(app).into_iter().next()
 }
 
+/// The tools that act on selected path components: Path Selection, and the Shape tools, whose
+/// ⌘/Ctrl-press picks a component of the shape under the pointer.
+fn selects_components(tool: Tool) -> bool {
+    tool == Tool::PathSelection || crate::vector_ui::is_shape_tool(tool)
+}
+
 /// The selected components: their path and the first subpath of each, in order. `None` with
-/// nothing selected, a selection on a path that is not an active one any more, or a tool other
-/// than Path Selection (the only one that shows it, so the only one that acts on it).
+/// nothing selected, a selection on a path that is not an active one any more, or a tool that
+/// does not act on components (the only ones that show them).
 pub(crate) fn selected(app: &PhotocraftApp) -> Option<(PathRef, Path, Vec<usize>)> {
-    if app.ui.tool != Tool::PathSelection {
+    if !selects_components(app.ui.tool) {
         return None;
     }
     let sel = &app.ui.direct_selection;
@@ -160,6 +166,106 @@ pub(crate) fn press(app: &mut PhotocraftApp, at: [f64; 2], shift: bool) {
     } else {
         DirectSelection { target: Some(r), anchors, owner: crate::direct_select::Owner::current(app), ..Default::default() }
     };
+}
+
+/// The component of the shape layer under `at` for a Shape tool's ⌘/Ctrl-press: the frontmost
+/// visible, unlocked shape layer with a component there, or only the active layer when Select
+/// Across Layers is off.
+fn shape_component_at(app: &PhotocraftApp, at: [f64; 2], tol: f64) -> Option<(u64, Path, std::ops::Range<usize>)> {
+    let st = app.session.active()?;
+    let mut layers: Vec<photocraft_doc::LayerId> = Vec::new();
+    if app.ui.tool_options.cross_layer_select {
+        for (path, _, l) in st.doc.walk().iter().rev() {
+            if !l.visible || !(1..=path.len()).all(|n| st.doc.layer_at(&path[..n]).is_some_and(|a| a.visible)) {
+                continue;
+            }
+            if matches!(l.content, LayerContent::Shape(_)) {
+                layers.push(l.id);
+            }
+        }
+    } else if let Some(id) = st.active_layer {
+        layers.push(id);
+    }
+    layers.into_iter().find_map(|id| {
+        let locks = st.doc.effective_locks(id);
+        if locks.all || locks.pixels {
+            return None;
+        }
+        let l = st.doc.layer(id)?;
+        let LayerContent::Shape(sh) = &l.content else { return None };
+        component_at(&sh.path, at, tol).map(|c| (id.0, sh.path.clone(), c))
+    })
+}
+
+/// The anchors of the components whose first subpaths are `heads`, in path order.
+fn anchors_of(path: &Path, heads: &[usize]) -> Vec<[usize; 2]> {
+    path.components()
+        .iter()
+        .filter(|c| heads.contains(&c.start))
+        .flat_map(|c| c.clone())
+        .flat_map(|s| (0..path.subpaths.get(s).map_or(0, |sp| sp.knots.len())).map(move |k| [s, k]))
+        .collect()
+}
+
+/// A Shape tool's ⌘/Ctrl-press at `at`: the shape component under the pointer becomes the
+/// selected component (⇧ adds or removes one, ⌥ removes one from the selection, a plain press
+/// keeps an already selected component so the drag moves every selected one) and the press starts
+/// dragging the selected components, so the release commits one `path.moveAnchors`. False when
+/// there is no shape component under the pointer: the press then moves the layer as before.
+pub(crate) fn shape_command_press(app: &mut PhotocraftApp, at: [f64; 2], mods: Modifiers) -> bool {
+    let tol = 6.0 / f64::from(app.point_zoom().max(0.01));
+    let Some((id, path, hit)) = shape_component_at(app, at, tol) else { return false };
+    if app.session.active().and_then(|st| st.active_layer).map(|l| l.0) != Some(id) && app.run("layer.select", json!({"layer": id})).is_err() {
+        return false;
+    }
+    let r = PathRef::Layer(id);
+    let components = path.components();
+    let current: Vec<usize> = if crate::direct_select::still_valid(app, &app.ui.direct_selection) && app.ui.direct_selection.target == Some(r) {
+        let mut heads: Vec<usize> = app
+            .ui
+            .direct_selection
+            .anchors
+            .iter()
+            .filter_map(|[s, _]| components.iter().find(|c| c.contains(s)).map(|c| c.start))
+            .collect();
+        heads.sort_unstable();
+        heads.dedup();
+        heads
+    } else {
+        Vec::new()
+    };
+    let was_selected = current.contains(&hit.start);
+    let heads: Vec<usize> = if mods.alt {
+        // ⌥ takes the component out of the selection; one that isn't selected changes nothing.
+        if !was_selected {
+            return true;
+        }
+        current.into_iter().filter(|h| *h != hit.start).collect()
+    } else if mods.shift {
+        if was_selected {
+            current.into_iter().filter(|h| *h != hit.start).collect()
+        } else {
+            current.into_iter().chain([hit.start]).collect()
+        }
+    } else if was_selected {
+        current
+    } else {
+        vec![hit.start]
+    };
+    let anchors = anchors_of(&path, &heads);
+    if anchors.is_empty() {
+        app.ui.direct_selection = DirectSelection::default();
+        return true;
+    }
+    let owner = crate::direct_select::Owner::current(app);
+    app.ui.direct_selection = DirectSelection {
+        target: Some(r),
+        anchors: anchors.clone(),
+        owner,
+        drag: Some(Drag::Edit { target: r, base: path, edit: Edit::Anchors(anchors), start: at, end: at, preview: None }),
+        ..Default::default()
+    };
+    true
 }
 
 /// Path Selection's drag by `d` with components selected on the path it edits: moves those

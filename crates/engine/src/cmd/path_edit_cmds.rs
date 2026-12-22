@@ -10,6 +10,7 @@
 //! type layer also has a vector mask). Knots are addressed by `subpath` and `knot` index, as
 //! listed by `path.info`, and the result is `{name, path}` in the compact JSON form.
 
+use photocraft_doc::vector::LiveShape;
 use photocraft_doc::{LayerContent, Path, PathOp};
 use photocraft_geom::Point;
 use photocraft_vector::edit::{self, Handle};
@@ -46,6 +47,77 @@ fn knot(cmd: &str, p: &Value) -> Result<[usize; 2]> {
     Ok([index(cmd, p, "subpath")?, index(cmd, p, "knot")?])
 }
 
+/// The offset every knot (and its handles) of `after` was moved by from `before`, when both
+/// paths have the same knots and `after` is `before` translated by that one offset.
+fn uniform_translation(before: &Path, after: &Path) -> Option<[f64; 2]> {
+    if before.subpaths.len() != after.subpaths.len() {
+        return None;
+    }
+    let mut d: Option<[f64; 2]> = None;
+    for (a, b) in before.subpaths.iter().zip(&after.subpaths) {
+        if a.knots.len() != b.knots.len() || a.closed != b.closed || a.op != b.op {
+            return None;
+        }
+        for (ka, kb) in a.knots.iter().zip(&b.knots) {
+            if ka.smooth != kb.smooth {
+                return None;
+            }
+            let delta = [kb.anchor.x - ka.anchor.x, kb.anchor.y - ka.anchor.y];
+            match d {
+                Some(d) if (delta[0] - d[0]).abs() > 1e-9 || (delta[1] - d[1]).abs() > 1e-9 => return None,
+                Some(_) => {}
+                None => d = Some(delta),
+            }
+            for (ca, cb) in [(ka.in_ctrl, kb.in_ctrl), (ka.out_ctrl, kb.out_ctrl)] {
+                if (cb.x - ca.x - delta[0]).abs() > 1e-9 || (cb.y - ca.y - delta[1]).abs() > 1e-9 {
+                    return None;
+                }
+            }
+        }
+    }
+    d
+}
+
+/// `path`'s rectangle when it is one closed subpath of four plain corner knots forming an
+/// axis-aligned rectangle (parallel horizontal and vertical edges): `[x, y, w, h]`, size > 0.
+fn axis_aligned_rect(path: &Path) -> Option<[f64; 4]> {
+    let [sp] = path.subpaths.as_slice() else { return None };
+    if !sp.closed || sp.knots.len() != 4 {
+        return None;
+    }
+    let mut pts = [[0.0; 2]; 4];
+    for (i, k) in sp.knots.iter().enumerate() {
+        let retracted = |c: Point| (c.x - k.anchor.x).abs() <= 1e-9 && (c.y - k.anchor.y).abs() <= 1e-9;
+        if k.smooth || !retracted(k.in_ctrl) || !retracted(k.out_ctrl) {
+            return None;
+        }
+        pts[i] = [k.anchor.x, k.anchor.y];
+        if !pts[i].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+    }
+    for i in 0..4 {
+        let (a, b) = (pts[i], pts[(i + 1) % 4]);
+        let (dx, dy) = ((b[0] - a[0]).abs(), (b[1] - a[1]).abs());
+        if (dx <= 1e-9) == (dy <= 1e-9) {
+            return None;
+        }
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for p in pts {
+        x0 = x0.min(p[0]);
+        y0 = y0.min(p[1]);
+        x1 = x1.max(p[0]);
+        y1 = y1.max(p[1]);
+    }
+    for c in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
+        if !pts.iter().any(|p| (p[0] - c[0]).abs() <= 1e-9 && (p[1] - c[1]).abs() <= 1e-9) {
+            return None;
+        }
+    }
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
 /// Applies `f` to the targeted path in one undoable step labelled `label`.
 fn edit_path(s: &mut Session, cmd: &str, p: &Value, label: &str, f: impl FnOnce(&mut Path) -> std::result::Result<(), String>) -> Result<Value> {
     // A malformed target is an error, never a silent edit of the Work Path or the active layer.
@@ -78,7 +150,37 @@ fn edit_path(s: &mut Session, cmd: &str, p: &Value, label: &str, f: impl FnOnce(
     let shape = layer.filter(|id| s.active().and_then(|d| d.doc.layer(*id)).is_some_and(|l| matches!(l.content, LayerContent::Shape(_))));
     let path = match shape {
         Some(id) => with_shape(s, id, label, |sh, _| {
+            let before = sh.path.clone();
+            let live = sh.live.clone();
             f(&mut sh.path).map_err(|e| bad(cmd, e))?;
+            // A live rectangle whose anchors still describe an axis-aligned rectangle (moved edge
+            // or corner points with ⇧ keeping the edges parallel, or the whole outline moved)
+            // stays a live rectangle, so its corner radii can still be set: rebuild its path from
+            // the live parameters with the radii kept.
+            let kept = match &live {
+                Some(l @ LiveShape::Rect { rect, radii }) => {
+                    if let Some([dx, dy]) = uniform_translation(&before, &sh.path) {
+                        (photocraft_vector::shapes::live_path(l) == before).then_some(([rect[0] + dx, rect[1] + dy, rect[2], rect[3]], *radii))
+                    } else {
+                        axis_aligned_rect(&sh.path).map(|r| (r, *radii))
+                    }
+                }
+                _ => None,
+            };
+            if let Some((rect, radii)) = kept {
+                let live = LiveShape::Rect { rect, radii };
+                let op = sh.path.subpaths.first().map(|sp| sp.op);
+                let (inverted, fill_rule) = (sh.path.inverted, sh.path.fill_rule);
+                sh.path = photocraft_vector::shapes::live_path(&live);
+                if let (Some(sp), Some(op)) = (sh.path.subpaths.first_mut(), op) {
+                    sp.op = op;
+                }
+                sh.path.inverted = inverted;
+                sh.path.fill_rule = fill_rule;
+                sh.live = Some(live);
+                sh.psd_raw = None;
+                return Ok(path_json(&sh.path));
+            }
             sh.live = None;
             sh.psd_raw = None;
             Ok(path_json(&sh.path))
@@ -405,7 +507,11 @@ mod tests {
             assert_eq!(anchor(&r, 1), [80.0, 10.0]);
             let st = s.active().unwrap();
             let photocraft_doc::LayerContent::Shape(ShapeLayer { live, cache, .. }) = &st.doc.layer(LayerId(id)).unwrap().content else { panic!("shape") };
-            assert!(live.is_none(), "an edited rectangle is a plain path now");
+            assert_eq!(
+                *live,
+                Some(photocraft_doc::vector::LiveShape::Rect { rect: [10.0, 10.0, 70.0, 40.0], radii: [0.0; 4] }),
+                "the right edge moved parallel: still a live rectangle"
+            );
             assert_eq!(cache.as_ref().unwrap().content_bounds().x1, 80, "depth {depth}: re-rendered");
         }
         let mut s = session();
@@ -414,6 +520,42 @@ mod tests {
         s.execute("path.moveAnchors", json!({"name": "layer", "layer": id, "anchors": [[0, 0]], "move": [-5, -5]})).unwrap();
         let vm = s.active().unwrap().doc.layer(LayerId(id)).unwrap().vector_mask.clone().unwrap();
         assert_eq!(vm.path.subpaths[0].knots[0].anchor, photocraft_geom::Point::new(5.0, 5.0));
+    }
+
+    #[test]
+    fn moving_rectangle_anchors_that_stay_parallel_keeps_it_live_and_settable() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 160, "height": 160})).unwrap();
+        let id = s.execute("shape.create", json!({"kind": "rect", "rect": [20, 20, 60, 40], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+        let live = |s: &Session| -> Option<photocraft_doc::vector::LiveShape> {
+            let st = s.active().unwrap();
+            let photocraft_doc::LayerContent::Shape(sh) = &st.doc.layer(LayerId(id)).unwrap().content else { panic!("shape") };
+            sh.live.clone()
+        };
+        // The top edge (knots 0 and 1 of the clockwise rectangle) moved up: the edges stay parallel
+        // and the outline is still an axis-aligned rectangle.
+        let r = s.execute("path.moveAnchors", json!({"name": "layer", "layer": id, "anchors": [[0, 0], [0, 1]], "move": [0, -10]})).unwrap();
+        assert_eq!((anchor(&r, 0), anchor(&r, 1)), ([20.0, 10.0], [80.0, 10.0]));
+        assert_eq!(
+            live(&s),
+            Some(photocraft_doc::vector::LiveShape::Rect { rect: [20.0, 10.0, 60.0, 50.0], radii: [0.0; 4] }),
+            "an edge moved in parallel stays a live rectangle"
+        );
+        // Its corner radius can be set again on the same live shape.
+        let r = s.execute("shape.edit", json!({"layer": id, "radii": [8, 8, 8, 8]})).unwrap();
+        assert_eq!(r["path"]["subpaths"][0]["knots"].as_array().unwrap().len(), 8, "rounded again");
+        assert!(matches!(live(&s), Some(photocraft_doc::vector::LiveShape::Rect { radii, .. }) if radii == [8.0; 4]));
+        // Moving every anchor of the rounded rectangle keeps it live too.
+        let anchors: Vec<[usize; 2]> = (0..8).map(|k| [0, k]).collect();
+        s.execute("path.moveAnchors", json!({"name": "layer", "layer": id, "anchors": anchors, "move": [5, 6]})).unwrap();
+        assert_eq!(
+            live(&s),
+            Some(photocraft_doc::vector::LiveShape::Rect { rect: [25.0, 16.0, 60.0, 50.0], radii: [8.0; 4] }),
+            "a moved rounded rectangle stays live"
+        );
+        // One anchor off the rectangle drops live: the path is no longer a rectangle.
+        s.execute("path.moveAnchors", json!({"name": "layer", "layer": id, "anchors": [[0, 0]], "move": [4, 0]})).unwrap();
+        assert!(live(&s).is_none(), "no longer a rectangle: a plain path");
     }
 
     fn curve() -> serde_json::Value {

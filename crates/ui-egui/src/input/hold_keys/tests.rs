@@ -784,17 +784,15 @@ fn cmd_click_with_the_brush_picks_the_layer_under_the_pointer() {
 }
 
 /// Tools that keep ⌘ for themselves, and the selection tools (their ⌘ is handled per press in
-/// `canvas`, #896), never become the Move tool this way.
+/// `canvas`, #896), never become the Move tool this way. The painting tools, the Shape tools and
+/// the Type tools do (Shape/Type pick the layer under the pointer there, `temporary_move_picks`).
 #[test]
-fn cmd_is_not_the_move_tool_for_selection_hand_zoom_pen_shape_or_type_tools() {
+fn cmd_is_the_move_tool_for_painting_shape_and_type_tools_only() {
     for tool in [
         Tool::Hand,
         Tool::RotateView,
         Tool::Zoom,
         Tool::Pen,
-        Tool::Rectangle,
-        Tool::Type,
-        Tool::VerticalType,
         Tool::Crop,
         Tool::PathSelection,
         Tool::DirectSelection,
@@ -813,9 +811,44 @@ fn cmd_is_not_the_move_tool_for_selection_hand_zoom_pen_shape_or_type_tools() {
         let want = (tool == Tool::Hand).then_some(Temporary::ZoomIn);
         assert_eq!(held_tool(h.state(), &h.ctx), want, "{tool:?}");
     }
-    for tool in [Tool::Brush, Tool::Eraser, Tool::Gradient, Tool::CloneStamp, Tool::Eyedropper, Tool::MagneticLasso, Tool::QuickSelection] {
+    for tool in [
+        Tool::Brush,
+        Tool::Eraser,
+        Tool::Gradient,
+        Tool::CloneStamp,
+        Tool::Eyedropper,
+        Tool::MagneticLasso,
+        Tool::QuickSelection,
+        // Shape and Type tools: ⌘/Ctrl moves the layer content (Shape tools also pick a shape there).
+        Tool::Rectangle,
+        Tool::EllipseShape,
+        Tool::Type,
+        Tool::VerticalType,
+    ] {
         assert!(cmd_moves(tool), "{tool:?}");
+        let mut h = harness(tool);
+        h.event(Event::ModifiersChanged(platform(Modifiers::COMMAND)));
+        h.run_steps(1);
+        assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::Move), "{tool:?}");
     }
+    // While a text is being edited ⌘ stays the type transform, not the Move tool.
+    let mut h = harness(Tool::Type);
+    let id = h.state_mut().run("type.create", json!({"text": "Aa", "size": 20, "x": 100, "y": 100})).unwrap()["layer"].as_u64().unwrap();
+    h.state_mut().ui.text_edit = Some(crate::state::TextEdit {
+        layer: id,
+        document: None,
+        caret: 1,
+        anchor: 1,
+        session: "t".into(),
+        created: false,
+        mask: false,
+        dragging: false,
+        resize: None,
+        preedit: None,
+    });
+    h.event(Event::ModifiersChanged(platform(Modifiers::COMMAND)));
+    h.run_steps(1);
+    assert_eq!(held_tool(h.state(), &h.ctx), None, "type editing keeps ⌘");
 }
 
 /// With the Hand tool, ⌘ (Ctrl off the Mac) held is Zoom In and ⌥ Zoom Out, as in Photoshop; the

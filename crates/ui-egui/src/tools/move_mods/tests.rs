@@ -246,17 +246,26 @@ fn cmd_arrows_nudge_the_layer_from_the_brush() {
 }
 
 /// #2474: tools where ⌘ means something else in Photoshop (Pen and path tools, Hand, Zoom,
-/// Crop, Type) keep ⌘-arrows away from the layer, as does an active Free Transform.
+/// Crop) keep ⌘-arrows away from the layer, as does an active Free Transform. The Shape and Type
+/// tools take ⌘ as the temporary Move tool now (like the Brush), so their ⌘-arrows nudge.
 #[test]
 fn cmd_arrows_leave_the_layer_alone_where_cmd_is_not_the_move_tool() {
     let mut app = app_with_layer();
     let id = app.session.active().unwrap().active_layer.unwrap();
-    for tool in [Tool::Pen, Tool::PathSelection, Tool::DirectSelection, Tool::Rectangle, Tool::Hand, Tool::Zoom, Tool::Crop, Tool::Type] {
+    for tool in [Tool::Pen, Tool::PathSelection, Tool::DirectSelection, Tool::Hand, Tool::Zoom, Tool::Crop] {
         app.ui.tool = tool;
         assert!(!press(&mut app, egui::Key::ArrowRight, CTRL), "{tool:?}");
         assert!(!press(&mut app, egui::Key::ArrowRight, MAC_CMD | egui::Modifiers::SHIFT), "{tool:?}");
     }
     assert_eq!(bounds(&app, id), photocraft_geom::Rect::new(8, 8, 24, 24));
+    for tool in [Tool::Rectangle, Tool::EllipseShape, Tool::Type, Tool::VerticalType] {
+        app.ui.tool = tool;
+        let before = bounds(&app, id);
+        assert!(press(&mut app, egui::Key::ArrowRight, CTRL), "{tool:?}");
+        let after = bounds(&app, id);
+        assert_eq!(after.x0, before.x0 + 1, "{tool:?}: ⌘→ nudges the layer");
+        assert_eq!(app.ui.tool, tool);
+    }
     app.ui.tool = Tool::Brush;
     crate::transform_tool::begin(&mut app, &egui::Context::default()).unwrap();
     let q0 = app.ui.transform.as_ref().unwrap().quad;

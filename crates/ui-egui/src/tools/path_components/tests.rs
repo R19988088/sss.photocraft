@@ -322,3 +322,164 @@ fn the_pen_carries_on_a_vector_masks_open_subpath() {
     assert_eq!(mask.path.subpaths[0].knots.len(), 3);
     assert!(st.doc.work_path.is_none());
 }
+
+/// Runs one pointer drag through the shared tool state machine.
+fn shape_drag(app: &mut PhotocraftApp, from: [f64; 2], to: [f64; 2], mods: egui::Modifiers) {
+    use crate::canvas::ToolEvent;
+    crate::canvas::tool_event(app, ToolEvent::Down { x: from[0], y: from[1], pressure: 1.0 }, mods);
+    let mid = [(from[0] + to[0]) / 2.0, (from[1] + to[1]) / 2.0];
+    crate::canvas::tool_event(app, ToolEvent::Move { x: mid[0], y: mid[1], pressure: 1.0 }, mods);
+    crate::canvas::tool_event(app, ToolEvent::Move { x: to[0], y: to[1], pressure: 1.0 }, mods);
+    crate::canvas::tool_event(app, ToolEvent::Up { x: to[0], y: to[1] }, mods);
+}
+
+fn first_anchor(app: &PhotocraftApp, sub: usize) -> (f64, f64) {
+    let (_, sh) = shape(app);
+    let p = sh.path.subpaths[sub].knots[0].anchor;
+    (p.x, p.y)
+}
+
+/// A Shape tool set up on a layer with three square components, snapping off.
+fn three_components() -> PhotocraftApp {
+    let mut app = app();
+    app.ui.tool_options.shape_fill = true;
+    square(&mut app, 10.0, 10.0, 40.0);
+    app.ui.tool_options.pen_path_op = "combine".into();
+    square(&mut app, 100.0, 10.0, 40.0);
+    square(&mut app, 100.0, 100.0, 40.0);
+    assert_eq!(shape(&app).1.path.subpaths.len(), 3, "one shape layer, three components");
+    app.ui.tool = Tool::Rectangle;
+    app.ui.extras.snap = false;
+    app.ui.view.show.smart_guides = false;
+    app
+}
+
+/// Shape tool + ⌘/Ctrl: a press on a component of a shape selects just that component (not the
+/// whole layer) and the drag moves only it, in one History step, without drawing a new shape.
+#[test]
+fn shape_tool_command_press_selects_and_drags_one_component() {
+    let mut app = three_components();
+    let (id, _) = shape(&app);
+    let steps = history(&app);
+    // A plain ⌘-click: only the component under the pointer is selected; nothing moves.
+    shape_drag(&mut app, [30.0, 30.0], [30.0, 30.0], egui::Modifiers::COMMAND);
+    assert_eq!(super::selected(&app).map(|(.., h)| h), Some(vec![0]), "just the component under the pointer");
+    assert_eq!(app.ui.tool, Tool::Rectangle, "the Rectangle tool stays");
+    assert_eq!(history(&app), steps, "a click edits nothing");
+    // ⌘-drag moves that component alone; the other components stay.
+    shape_drag(&mut app, [30.0, 30.0], [35.0, 40.0], egui::Modifiers::COMMAND);
+    assert_eq!(first_anchor(&app, 0), (15.0, 20.0), "the pressed component moved by the drag");
+    assert_eq!(first_anchor(&app, 1), (100.0, 10.0), "another component stays");
+    assert_eq!(first_anchor(&app, 2), (100.0, 100.0), "another component stays");
+    assert_eq!(history(&app), steps + 1, "one undoable step");
+    assert_eq!(super::selected(&app).map(|(.., h)| h), Some(vec![0]), "it stays selected after the drag");
+    assert_eq!(shape(&app).0, id, "still the same shape layer");
+    assert_eq!(app.ui.tool, Tool::Rectangle);
+}
+
+/// Shape tool + ⌘/Ctrl: ⇧ adds (or toggles off) components, ⌥ takes one out of the selection, and
+/// a drag on a selected component moves every selected component together.
+#[test]
+fn shape_tool_command_shift_adds_and_command_alt_subtracts_components() {
+    use egui::Modifiers;
+    let mut app = three_components();
+    let heads = |app: &PhotocraftApp| super::selected(app).map(|(.., h)| h);
+    let click = |app: &mut PhotocraftApp, at: [f64; 2], mods: Modifiers| shape_drag(app, at, at, mods);
+    click(&mut app, [30.0, 30.0], Modifiers::COMMAND);
+    assert_eq!(heads(&app), Some(vec![0]));
+    click(&mut app, [120.0, 30.0], Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(heads(&app), Some(vec![0, 1]), "⇧ adds another component");
+    click(&mut app, [120.0, 120.0], Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(heads(&app), Some(vec![0, 1, 2]), "and another");
+    click(&mut app, [120.0, 30.0], Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(heads(&app), Some(vec![0, 2]), "⌥ takes one component out");
+    click(&mut app, [120.0, 30.0], Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(heads(&app), Some(vec![0, 2]), "a component not selected changes nothing");
+    // Dragging a selected component moves every selected one; the subtracted one stays.
+    let steps = history(&app);
+    shape_drag(&mut app, [30.0, 30.0], [32.0, 34.0], Modifiers::COMMAND);
+    assert_eq!(first_anchor(&app, 0), (12.0, 14.0));
+    assert_eq!(first_anchor(&app, 1), (100.0, 10.0), "component 1 was taken out");
+    assert_eq!(first_anchor(&app, 2), (102.0, 104.0));
+    assert_eq!(history(&app), steps + 1, "one step for both components");
+    assert_eq!(heads(&app), Some(vec![0, 2]), "the selection stays");
+}
+
+/// Select Across Layers for the Shape tool: on (default), a ⌘-press on another layer's shape
+/// switches to that layer and picks its component; off, ⌘-presses only work on the active layer
+/// and never switch layers.
+#[test]
+fn shape_tool_cross_layer_selection_switches_layers_only_when_on() {
+    use egui::Modifiers;
+    let mut app = app();
+    app.ui.tool_options.shape_fill = true;
+    let a = app.run("shape.create", json!({"kind": "rect", "rect": [10, 10, 40, 40], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    let b = app.run("shape.create", json!({"kind": "rect", "rect": [100, 10, 40, 40], "fill": "#00ff00"})).unwrap()["layer"].as_u64().unwrap();
+    let (a, b) = (LayerId(a), LayerId(b));
+    app.sync_views();
+    app.run("layer.select", json!({"layer": a.0})).unwrap();
+    app.ui.tool = Tool::Rectangle;
+    app.ui.extras.snap = false;
+    app.ui.view.show.smart_guides = false;
+    assert!(app.ui.tool_options.cross_layer_select, "on by default");
+    let anchor_of = |app: &PhotocraftApp, id: LayerId| -> (f64, f64) {
+        let st = app.session.active().unwrap();
+        let LayerContent::Shape(sh) = &st.doc.layer(id).unwrap().content else { panic!("not a shape") };
+        let p = sh.path.subpaths[0].knots[0].anchor;
+        (p.x, p.y)
+    };
+    // On: ⌘-press on B's shape selects B and its component, and the drag moves B alone.
+    shape_drag(&mut app, [120.0, 30.0], [125.0, 35.0], Modifiers::COMMAND);
+    assert_eq!(app.session.active().unwrap().active_layer, Some(b), "switched to the layer under the pointer");
+    assert_eq!(super::selected(&app).map(|(r, .., h)| (r, h)), Some((PathRef::Layer(b.0), vec![0])), "its component is selected");
+    assert_eq!(anchor_of(&app, b), (105.0, 15.0), "B's shape moved");
+    assert_eq!(anchor_of(&app, a), (10.0, 10.0), "A stays");
+    // Off: ⌘-press on A's shape while B is active neither switches to A nor moves anything.
+    app.ui.tool_options.cross_layer_select = false;
+    let steps = history(&app);
+    shape_drag(&mut app, [30.0, 30.0], [40.0, 40.0], Modifiers::COMMAND);
+    assert_eq!(app.session.active().unwrap().active_layer, Some(b), "stays on the active layer");
+    assert_eq!(anchor_of(&app, a), (10.0, 10.0), "A stays");
+    assert_eq!(anchor_of(&app, b), (105.0, 15.0), "B stays: the press missed B's own shape");
+    assert_eq!(history(&app), steps, "nothing edited or created");
+    // Off, on the active layer's own shape: still picks and moves just that component.
+    shape_drag(&mut app, [125.0, 35.0], [127.0, 37.0], Modifiers::COMMAND);
+    assert_eq!(anchor_of(&app, b), (107.0, 17.0), "B's component moved on its own");
+    assert_eq!(anchor_of(&app, a), (10.0, 10.0), "A stays");
+    assert_eq!(super::selected(&app).map(|(r, .., h)| (r, h)), Some((PathRef::Layer(b.0), vec![0])));
+    assert_eq!(app.ui.tool, Tool::Rectangle);
+}
+
+/// Select Across Layers for the Pen's ⌘/Ctrl Direct Selection: on, its press picks anchors on any
+/// visible shape layer and switches to it; off, only the active layer's anchors take part.
+#[test]
+fn pen_command_selection_respects_cross_layer_selection() {
+    use egui::Modifiers;
+    let mut app = app();
+    let a = app.run("shape.create", json!({"kind": "rect", "rect": [10, 10, 40, 40], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    let b = app.run("shape.create", json!({"kind": "rect", "rect": [100, 10, 40, 40], "fill": "#00ff00"})).unwrap()["layer"].as_u64().unwrap();
+    let (a, b) = (LayerId(a), LayerId(b));
+    app.sync_views();
+    app.run("layer.select", json!({"layer": a.0})).unwrap();
+    app.ui.tool = Tool::Pen;
+    app.ui.tool_options.vector_mode = "path".into();
+    app.ui.extras.snap = false;
+    app.ui.view.show.smart_guides = false;
+    // On: ⌘-press on B's corner switches to B and selects that anchor.
+    let anchors = |app: &PhotocraftApp, id: LayerId, k: usize| -> (f64, f64) {
+        let st = app.session.active().unwrap();
+        let LayerContent::Shape(sh) = &st.doc.layer(id).unwrap().content else { panic!("not a shape") };
+        let p = sh.path.subpaths[0].knots[k].anchor;
+        (p.x, p.y)
+    };
+    shape_drag(&mut app, [100.0, 10.0], [103.0, 12.0], Modifiers::COMMAND);
+    assert_eq!(app.session.active().unwrap().active_layer, Some(b), "on: switched to B");
+    assert_eq!(anchors(&app, b, 0), (103.0, 12.0), "B's anchor moved");
+    assert_eq!(anchors(&app, a, 0), (10.0, 10.0), "A stays");
+    // Off: ⌘-press on A's corner while B is active leaves both alone and stays on B.
+    app.ui.tool_options.cross_layer_select = false;
+    shape_drag(&mut app, [10.0, 10.0], [13.0, 15.0], Modifiers::COMMAND);
+    assert_eq!(app.session.active().unwrap().active_layer, Some(b), "off: stays on the active layer");
+    assert_eq!(anchors(&app, a, 0), (10.0, 10.0), "A's anchor stays");
+    assert_eq!(anchors(&app, b, 0), (103.0, 12.0), "B's anchor stays");
+}

@@ -1042,6 +1042,29 @@ fn a_refused_popover_swatch_is_not_a_recently_used_colour() {
     }
 }
 
+/// Select Across Layers: a checkbox in the Shape tools' and Pen's options bars, on by default;
+/// Path Selection doesn't show it.
+#[test]
+fn cross_layer_select_checkbox_is_in_shape_and_pen_bars_and_on_by_default() {
+    for tool in [Tool::Rectangle, Tool::EllipseShape, Tool::Pen, Tool::FreeformPen, Tool::CurvaturePen] {
+        let mut a = app("rgb", 8);
+        a.ui.tool = tool;
+        let h = harness(a, false);
+        assert!(!h.get_by_label("Select Across Layers").accesskit_node().is_disabled(), "{tool:?}");
+        assert!(h.state().ui.tool_options.cross_layer_select, "{tool:?}: on by default");
+    }
+    let mut a = app("rgb", 8);
+    a.ui.tool = Tool::Rectangle;
+    let mut h = harness(a, false);
+    h.get_by_label("Select Across Layers").click();
+    h.run_steps(2);
+    assert!(!h.state().ui.tool_options.cross_layer_select, "the checkbox toggles the option");
+    let mut a = app("rgb", 8);
+    a.ui.tool = Tool::PathSelection;
+    let h = harness(a, false);
+    assert!(h.query_by_label("Select Across Layers").is_none(), "Path Selection has no such option");
+}
+
 /// CodeRabbit on #9456: Path mode hides Fill and Stroke (a path has no paint), but each tool's
 /// geometry stays in the options bar, as in Photoshop's Path tool mode.
 #[test]

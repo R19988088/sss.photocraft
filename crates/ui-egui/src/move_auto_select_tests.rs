@@ -304,3 +304,77 @@ fn a_click_on_the_background_alone_keeps_the_resized_box_open() {
     assert!(app.ui.transform.is_some(), "the box stays open");
     assert_eq!(active(&app), Some(b));
 }
+
+/// The shape layer `id`'s vector bounds (its path's control box, rounded).
+fn shape_bounds(app: &PhotocraftApp, id: LayerId) -> Rect {
+    let st = app.session.active().unwrap();
+    let photocraft_doc::LayerContent::Shape(sh) = &st.doc.layer(id).unwrap().content else { panic!("layer {id:?} is not a shape") };
+    let (x0, y0, x1, y1) = sh.path.control_bounds().expect("a shape path has bounds");
+    Rect::new(x0.round() as i32, y0.round() as i32, x1.round() as i32, y1.round() as i32)
+}
+
+/// Shape tools: ⌘/Ctrl-drag is the temporary Move tool and picks the layer under the pointer
+/// (unlike the Move tool's own ⌘ press, which suspends Auto-Select): on an existing shape it
+/// selects that shape and drags it — not a new shape layer — and on empty canvas it moves the
+/// active layer's content (vector path and all) instead of drawing a new shape or starting the
+/// layer marquee.
+#[test]
+fn command_drag_with_the_shape_tool_moves_the_shape_under_the_pointer_or_the_active_layer() {
+    let (mut app, a, b) = app();
+    // `app`: pixel layer A covers (8..24)², B (40..56)²; B is active. Add a shape S at (10..50, 30..50).
+    let s = app.session.execute("shape.create", json!({"kind": "rect", "rect": [10, 30, 40, 20], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    let s = LayerId(s);
+    app.sync_views();
+    app.session.execute("layer.select", json!({"layer": b.0})).unwrap();
+    app.ui.tool = Tool::Rectangle;
+    let layers = app.session.active().unwrap().doc.layers.len();
+    // ⌘-drag on the existing shape: it is selected and dragged; B, the layer count and the tool stay.
+    drag(&mut app, [20.0, 35.0], [5.0, 5.0], egui::Modifiers::COMMAND);
+    assert_eq!(active(&app), Some(s), "the shape under the pointer is selected");
+    assert_eq!(shape_bounds(&app, s), Rect::new(15, 35, 55, 55), "and dragged by the drag");
+    assert_eq!(bounds(&app, b), Rect::new(40, 40, 56, 56), "B stays put");
+    assert_eq!(bounds(&app, a), Rect::new(8, 8, 24, 24), "A stays put");
+    assert_eq!(app.session.active().unwrap().doc.layers.len(), layers, "no new shape layer was made");
+    assert_eq!(app.ui.tool, Tool::Rectangle, "the Rectangle tool stays selected");
+    assert!(
+        matches!(app.session.active().unwrap().doc.layer(s).unwrap().content, photocraft_doc::LayerContent::Shape(_)),
+        "still a vector shape layer"
+    );
+    // ⌘-drag on empty canvas with the shape layer active: its content moves, no new shape layer.
+    drag(&mut app, [150.0, 150.0], [3.0, 4.0], egui::Modifiers::COMMAND);
+    assert_eq!(active(&app), Some(s), "nothing under the pointer: the active layer stays selected");
+    assert_eq!(shape_bounds(&app, s), Rect::new(18, 39, 58, 59), "the active layer's content moved");
+    assert_eq!(app.session.active().unwrap().doc.layers.len(), layers, "no new shape layer on empty canvas either");
+    assert_eq!(app.ui.tool, Tool::Rectangle);
+}
+
+/// Type tools: ⌘/Ctrl-drag is the temporary Move tool, as with the Shape tools: on a layer it
+/// picks it and drags it; on empty canvas it moves the active layer's content. Either way no text
+/// layer or text edit session starts.
+#[test]
+fn command_drag_with_the_type_tool_moves_the_layer_under_the_pointer_or_the_active_layer() {
+    let (mut app, a, b) = app();
+    app.ui.tool = Tool::Type;
+    let layers = app.session.active().unwrap().doc.layers.len();
+    // ⌘-drag on B's pixels (B is active): B moves; no type layer is made, no text edit starts.
+    drag(&mut app, [45.0, 45.0], [2.0, 3.0], egui::Modifiers::COMMAND);
+    assert_eq!(active(&app), Some(b));
+    assert_eq!(bounds(&app, b), Rect::new(42, 43, 58, 59), "B moved");
+    assert_eq!(app.session.active().unwrap().doc.layers.len(), layers, "no type layer was made");
+    assert_eq!(app.ui.tool, Tool::Type, "the Type tool stays selected");
+    assert!(app.ui.text_edit.is_none(), "no text is being edited");
+    // ⌘-drag on A's pixels while B is active: Auto-Select picks A and drags it.
+    drag(&mut app, [16.0, 16.0], [-4.0, 0.0], egui::Modifiers::COMMAND);
+    assert_eq!(active(&app), Some(a), "the layer under the pointer is picked");
+    assert_eq!(bounds(&app, a), Rect::new(4, 8, 20, 24), "A moved");
+    assert_eq!(bounds(&app, b), Rect::new(42, 43, 58, 59), "B stays put");
+    assert_eq!(app.session.active().unwrap().doc.layers.len(), layers);
+    // ⌘-drag off the canvas (nothing under the pointer): moves the active layer (A) instead of
+    // starting a text box.
+    drag(&mut app, [150.0, 150.0], [0.0, 2.0], egui::Modifiers::COMMAND);
+    assert_eq!(active(&app), Some(a));
+    assert_eq!(bounds(&app, a), Rect::new(4, 10, 20, 26), "the active layer's content moved");
+    assert_eq!(app.session.active().unwrap().doc.layers.len(), layers, "no type layer on empty canvas either");
+    assert_eq!(app.ui.tool, Tool::Type);
+    assert!(app.ui.text_edit.is_none(), "no text is being edited");
+}

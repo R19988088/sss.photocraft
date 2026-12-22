@@ -188,8 +188,9 @@ pub fn draw_overlay(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform
         if let Some((_, p)) = active_type_path(app) {
             draw_path(&p, anchors);
         }
-        // Path Selection's selected components show solid anchors, as in Photoshop.
-        if tool == Tool::PathSelection
+        // Path Selection's selected components show solid anchors, as in Photoshop; the Shape
+        // tools show the component their ⌘/Ctrl-press selected the same way.
+        if (tool == Tool::PathSelection || super::shapes::is_shape_tool(tool))
             && st.is_some_and(|s| s.doc.id == doc.id)
             && let Some((r, path, _)) = crate::path_components::selected(app)
         {

@@ -817,3 +817,80 @@ fn changing_the_channel_vector_mask_target_cancels_an_owned_edit() {
     consume_stale_drag(&mut app);
     assert_eq!((work(&app), steps(&app)), (before, n));
 }
+
+/// Photoshop's Path Selection (black arrow) with ⌘/Ctrl is the Direct Selection tool for the
+/// press: dragging a vector point of a shape moves only that anchor (one undoable step) while the
+/// tool stays Path Selection. A ⌘-press off the points (the shape's interior) still picks the
+/// component and drags the whole shape.
+#[test]
+fn path_selection_with_command_drags_a_single_anchor() {
+    let mut app = app(Tool::PathSelection);
+    let id = app.run("shape.create", json!({"kind": "rect", "rect": [40, 40, 80, 80], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    let id = photocraft_doc::LayerId(id);
+    let anchors = |app: &PhotocraftApp| -> Vec<Point> {
+        let st = app.session.active().unwrap();
+        let photocraft_doc::LayerContent::Shape(sh) = &st.doc.layer(id).unwrap().content else { panic!("not a shape layer") };
+        sh.path.subpaths[0].knots.iter().map(|k| k.anchor).collect()
+    };
+    let before = anchors(&app);
+    let k = before.iter().position(|p| *p == Point::new(40.0, 40.0)).expect("the top-left corner is an anchor");
+    // ⌘-drag on the top-left anchor: only that anchor moves, as one step.
+    let n = steps(&app);
+    drag(&mut app, [40.0, 40.0], [30.0, 25.0], Modifiers::COMMAND);
+    assert_eq!(app.ui.tool, Tool::PathSelection, "the tool stays Path Selection");
+    assert_eq!(app.ui.direct_selection.anchors, vec![[0, k]], "the point under the press is selected");
+    let moved = anchors(&app);
+    assert_eq!(moved[k], Point::new(30.0, 25.0), "the dragged anchor moved");
+    for (i, (a, b)) in moved.iter().zip(&before).enumerate() {
+        assert!(i == k || a == b, "anchor {i} stays: {a:?} vs {b:?}");
+    }
+    assert_eq!(steps(&app), n + 1, "one undoable step for the whole drag");
+    // A ⌘-press off the points (the shape's interior): Path Selection picks the component and
+    // drags the whole shape, not a single anchor.
+    drag(&mut app, [80.0, 60.0], [85.0, 67.0], Modifiers::COMMAND);
+    let want: Vec<Point> = moved.iter().map(|p| Point::new(p.x + 5.0, p.y + 7.0)).collect();
+    assert_eq!(anchors(&app), want, "the whole shape moved by the drag");
+    assert_eq!(app.ui.tool, Tool::PathSelection, "the tool stays Path Selection");
+}
+
+/// ⇧ dragging a rectangle's top edge (its two anchors selected) keeps the edges parallel, so the
+/// shape stays a live rectangle and its corner radii can still be set afterwards.
+#[test]
+fn shift_dragging_a_rectangles_edge_anchors_keeps_it_live() {
+    let mut app = app(Tool::DirectSelection);
+    let id = app.run("shape.create", json!({"kind": "rect", "rect": [40, 40, 80, 60], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    let id = photocraft_doc::LayerId(id);
+    app.ui.extras.snap = false;
+    app.ui.view.show.smart_guides = false;
+    let live = |app: &PhotocraftApp| -> Option<photocraft_doc::vector::LiveShape> {
+        let st = app.session.active().unwrap();
+        match &st.doc.layer(id).unwrap().content {
+            photocraft_doc::LayerContent::Shape(sh) => sh.live.clone(),
+            _ => panic!("not a shape layer"),
+        }
+    };
+    // Marquee the top edge's two anchors.
+    drag(&mut app, [30.0, 30.0], [130.0, 50.0], Modifiers::NONE);
+    assert_eq!(app.ui.direct_selection.anchors, vec![[0, 0], [0, 1]], "the top edge's anchors are selected");
+    // Drag one of them with ⇧ held: the move is constrained vertically and both anchors go.
+    tool_event(&mut app, ToolEvent::Down { x: 40.0, y: 40.0, pressure: 1.0 }, Modifiers::NONE);
+    tool_event(&mut app, ToolEvent::Move { x: 41.0, y: 60.0, pressure: 1.0 }, Modifiers::SHIFT);
+    tool_event(&mut app, ToolEvent::Up { x: 41.0, y: 60.0 }, Modifiers::SHIFT);
+    assert_eq!(
+        live(&app),
+        Some(photocraft_doc::vector::LiveShape::Rect { rect: [40.0, 60.0, 80.0, 40.0], radii: [0.0; 4] }),
+        "the moved top edge is parallel: still a live rectangle"
+    );
+    // Its corner radius can be set again.
+    app.run("shape.edit", json!({"layer": id.0, "radii": [10, 10, 10, 10]})).unwrap();
+    assert!(matches!(live(&app), Some(photocraft_doc::vector::LiveShape::Rect { radii, .. }) if radii == [10.0; 4]));
+    // A ⇧ drag of one corner alone breaks the rectangle: the live shape is gone.
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(live(&app).is_some());
+    drag(&mut app, [150.0, 150.0], [150.0, 150.0], Modifiers::NONE);
+    tool_event(&mut app, ToolEvent::Down { x: 40.0, y: 40.0, pressure: 1.0 }, Modifiers::NONE);
+    tool_event(&mut app, ToolEvent::Move { x: 60.0, y: 40.0, pressure: 1.0 }, Modifiers::SHIFT);
+    tool_event(&mut app, ToolEvent::Up { x: 60.0, y: 40.0 }, Modifiers::SHIFT);
+    assert!(live(&app).is_none(), "one corner moved off the rectangle: a plain path");
+}

@@ -63,6 +63,7 @@ pub use pen::{
 #[cfg(test)]
 use pen::{closing, pen_path_op};
 pub use shapes::{create_shape, draw_shape_preview, finish_shape, is_shape_tool, shape_bounds};
+pub(crate) use shapes::shape_mods;
 #[cfg(test)]
 use shapes::{shape_geometry, shape_preview};
 

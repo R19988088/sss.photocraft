@@ -11,13 +11,17 @@
 //! - Space while a marquee, lasso or shape is being dragged repositions it; releasing Space
 //!   goes back to sizing it (the Crop tool does the same for its frame, `crop_ui`).
 //! - ⌘ (Ctrl off the Mac): the Move tool while held, with the painting, retouching, eraser,
-//!   gradient, eyedropper and other non-selection tools ([`cmd_moves`]); so ⌘-drag with the
-//!   Brush moves the layer, ⌘⌥-drag duplicates it first (`move_mods`), and a ⌘-click picks the
-//!   layer under the pointer, as with the Move tool itself; ⌘-arrows nudge ([`cmd_nudges`]). The
-//!   selection tools do their own ⌘ handling in `canvas` (⌘ inside the selection cuts the
-//!   selected pixels, outside it moves the layer, #896, in every selection mode; ⇧ while ⌘ is
-//!   held only constrains that move, it does not combine selections), and the Hand, Zoom, Crop,
-//!   Slice, Path Selection, shape, Pen and Type tools keep ⌘ for themselves.
+//!   gradient, eyedropper, Shape and Type tools and other non-selection tools ([`cmd_moves`]); so
+//!   ⌘-drag with the Brush moves the layer, ⌘⌥-drag duplicates it first (`move_mods`), and a
+//!   ⌘-click picks the layer under the pointer, as with the Move tool itself; ⌘-arrows nudge
+//!   ([`cmd_nudges`]). A ⌘-drag with a Shape or Type tool picks the layer under the pointer too
+//!   ([`temporary_move_picks`], so ⌘-dragging an existing shape selects and moves that shape), and
+//!   on empty canvas moves the active layer's content; while a text is being edited ⌘ stays with
+//!   the Type tool's own text transform. The selection tools do their own ⌘ handling in `canvas`
+//!   (⌘ inside the selection cuts the selected pixels, outside it moves the layer, #896, in every
+//!   selection mode; ⇧ while ⌘ is held only constrains that move, it does not combine
+//!   selections), and the Hand, Zoom, Crop, Slice, Path Selection, Pen and anchor tools keep ⌘ for
+//!   themselves.
 //! - With the Hand tool selected, ⌘ (Ctrl off the Mac) is Zoom In while held and ⌥ (with or
 //!   without ⌘) Zoom Out ([`hand_zoom`], #6434).
 //! - `C` with the Brush, Pencil or Lasso Fill: a stroke started while it is held erases, with
@@ -69,38 +73,48 @@ impl Temporary {
 }
 
 /// Tools on which holding ⌘ (Ctrl off the Mac) is the Move tool. Photoshop excepts the Hand,
-/// Rotate View, Zoom, Slice, Path and Direct Selection, shape, Pen and Type tools (⌘ means
-/// something else to each) and the Crop tool's frame; a Free Transform in progress keeps ⌘ for its
-/// distort handles. The selection tools are left out too: for them ⌘ is handled per press in
-/// `canvas::tool_event` (`selection_drag_kind`, `command_moves_layer`), which needs the selection
-/// tool to stay in effect.
+/// Rotate View, Zoom, Slice, Path and Direct Selection, Pen and anchor tools (⌘ means something
+/// else to each) and the Crop tool's frame; a Free Transform in progress keeps ⌘ for its distort
+/// handles, and while a text is being edited the Type tools keep ⌘ for the text transform. The
+/// selection tools are left out too: for them ⌘ is handled per press in `canvas::tool_event`
+/// (`selection_drag_kind`, `command_moves_layer`), which needs the selection tool to stay in
+/// effect. The Shape and Type tools take part: ⌘-drag moves the layer content
+/// ([`temporary_move_picks`]).
 pub fn cmd_moves(t: Tool) -> bool {
-    !t.is_type()
-        && !matches!(
-            t,
-            Tool::Move
-                | Tool::Hand
-                | Tool::RotateView
-                | Tool::Zoom
-                | Tool::Crop
-                | Tool::PerspectiveCrop
-                | Tool::Slice
-                | Tool::SliceSelect
-                | Tool::PathSelection
-                | Tool::DirectSelection
-                | Tool::Pen
-                | Tool::FreeformPen
-                | Tool::CurvaturePen
-                | Tool::AddAnchorPoint
-                | Tool::DeleteAnchorPoint
-                | Tool::ConvertPoint
-                | Tool::RectMarquee
-                | Tool::EllipseMarquee
-                | Tool::Lasso
-                | Tool::PolygonLasso
-                | Tool::MagicWand
-        )
-        && !crate::vector_ui::is_shape_tool(t)
+    !matches!(
+        t,
+        Tool::Move
+            | Tool::Hand
+            | Tool::RotateView
+            | Tool::Zoom
+            | Tool::Crop
+            | Tool::PerspectiveCrop
+            | Tool::Slice
+            | Tool::SliceSelect
+            | Tool::PathSelection
+            | Tool::DirectSelection
+            | Tool::Pen
+            | Tool::FreeformPen
+            | Tool::CurvaturePen
+            | Tool::AddAnchorPoint
+            | Tool::DeleteAnchorPoint
+            | Tool::ConvertPoint
+            | Tool::RectMarquee
+            | Tool::EllipseMarquee
+            | Tool::Lasso
+            | Tool::PolygonLasso
+            | Tool::MagicWand
+    )
+}
+
+/// Does a ⌘/Ctrl-drag with the Shape or Type tool (the temporary Move tool, [`cmd_moves`]) pick
+/// the layer under the pointer before moving it? Unlike the Move tool's own ⌘ press (which suspends
+/// Auto-Select), ⌘-dragging an existing shape or other layer with a Shape or Type tool selects
+/// that shape and moves it; with nothing under the pointer the active layer's content moves
+/// instead of starting the layer marquee. False while a text is being edited: ⌘ is the text
+/// transform there.
+pub fn temporary_move_picks(app: &PhotocraftApp) -> bool {
+    (crate::vector_ui::is_shape_tool(app.ui.tool) || app.ui.tool.is_type()) && app.ui.text_edit.is_none()
 }
 
 /// Do ⌘-arrows (Ctrl off the Mac) nudge as the Move tool's arrows do (#2474)? Wherever ⌘ is the

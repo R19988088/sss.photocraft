@@ -46,12 +46,12 @@ pub(crate) fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool
     let target = if paint { selected_shape(&app.session) } else { None };
     // Fill and Stroke edit the selected shape layer too (#3347), and still set the next shape's.
     let (fg, bg) = (app.session.tools.foreground, app.session.tools.background);
-    let (mut has_fill, fill, stroke) = match &target {
-        Some(s) => (s.fill.is_some(), s.fill.clone(), s.stroke.clone()),
+    let (fill, stroke) = match &target {
+        Some(s) => (s.fill.clone(), s.stroke.clone()),
         None => {
             let fill = o.shape_fill_gradient.clone().unwrap_or_else(|| solid(fg));
             let stroke = o.shape_stroke_gradient.clone().unwrap_or_else(|| solid(bg));
-            (o.shape_fill, o.shape_fill.then_some(fill), (o.stroke_width > 0.0).then(|| o.shape_stroke.stroke(o.stroke_width, stroke)))
+            (o.shape_fill.then_some(fill), (o.stroke_width > 0.0).then(|| o.shape_stroke.stroke(o.stroke_width, stroke)))
         }
     };
     let lib = crate::paint_picker::library(&app.session, ui.ctx());
@@ -66,11 +66,7 @@ pub(crate) fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool
     let mut edit: Option<Value> = None;
     let (mut fill_color, mut stroke_color) = (None, None);
     if paint {
-        lbl(ui, tl!("Fill:"));
-        if crate::widgets::checkbox(ui, &mut has_fill, tl!("Fill")).changed() {
-            o.shape_fill = has_fill;
-            edit = Some(json!({"fill": if has_fill { o.shape_fill_gradient.as_ref().map_or_else(|| json!(fg), paint_param) } else { Value::Null }}));
-        }
+        // No separate Fill checkbox: the fill swatch's popover picks No Color for no fill.
         fill_color = swatch(ui, &lib, fill.as_ref(), fg, tl!("Fill color"), &mut gradients);
         lbl(ui, tl!("Stroke:"));
         stroke_color = swatch(ui, &lib, stroke.as_ref().map(|s| &s.paint), bg, tl!("Stroke color"), &mut gradients);

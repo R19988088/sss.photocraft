@@ -73,6 +73,8 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
             crate::widgets::vline(ui, 22.0);
             crate::widgets::checkbox(ui, &mut o.pen_auto_add_delete, tl!("Auto Add/Delete"));
         }
+        crate::widgets::vline(ui, 22.0);
+        crate::widgets::checkbox(ui, &mut o.cross_layer_select, tl!("Select Across Layers"));
         let enter = crate::shortcuts::pretty("Enter");
         match tool {
             Tool::FreeformPen => {
@@ -134,6 +136,10 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
     // geometry, the Line's arrowheads included, stays.
     let paint = !(is_shape_tool(tool) && draws_path(&app.ui.tool_options));
     crate::shape_options::options_bar(app, ui, tool, paint);
+    if is_shape_tool(tool) {
+        crate::widgets::vline(ui, 22.0);
+        crate::widgets::checkbox(ui, &mut app.ui.tool_options.cross_layer_select, tl!("Select Across Layers"));
+    }
     // Photoshop-style arrowhead settings at the right of Line options.
     if tool == Tool::Line {
         crate::widgets::vline(ui, 22.0);

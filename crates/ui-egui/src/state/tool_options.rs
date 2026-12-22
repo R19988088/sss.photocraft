@@ -141,6 +141,11 @@ pub struct ToolOptions {
     /// on one of its anchors deletes it (#4144).
     #[serde(default = "yes")]
     pub pen_auto_add_delete: bool,
+    /// Shape and Pen tools › Select Across Layers: on, a ⌘/Ctrl-press may pick a path or shape
+    /// component on any visible layer and switch to it; off, it only edits the active layer's
+    /// paths and shapes and never switches layers.
+    #[serde(default = "yes")]
+    pub cross_layer_select: bool,
     /// Marquee options bar: "normal" | "fixedRatio" | "fixedSize", with the ratio or size.
     #[serde(default = "default_marquee_style")]
     pub marquee_style: String,
@@ -541,6 +546,7 @@ impl Default for ToolOptions {
             arrow_concavity: 0.0,
             curve_fit: default_curve_fit(),
             pen_auto_add_delete: true,
+            cross_layer_select: true,
             marquee_style: default_marquee_style(),
             marquee_width: 1.0,
             marquee_height: 1.0,

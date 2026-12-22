@@ -278,9 +278,30 @@ fn handle_move_pointer(app: &mut PhotocraftApp, ev: ToolEvent, tool: Tool, mods:
                 return true;
             }
             // Auto-Select (or ⌘-click while it is off) picks the layer under the pointer first
-            // (not when the selected pixels move: those are the active layer's).
-            if !crate::move_ui::moves_selected_pixels_with(app, tool) && app.ui.tool_options.move_auto_select != mods.command {
-                let target = app.ui.tool_options.move_target.clone();
+            // (not when the selected pixels move: those are the active layer's). A ⌘/Ctrl-drag
+            // with a Shape or Type tool is the temporary Move tool and picks too: a press on an
+            // existing shape selects that shape and drags it, and on empty canvas the active
+            // layer's content moves (no layer marquee).
+            let temp_move = crate::hold_keys::temporary_move_picks(app);
+            // Shape tool + ⌘/Ctrl on a shape component: selects just that component (not the
+            // whole layer) and drags the selected components through Direct Selection's anchor
+            // edit; the release commits one `path.moveAnchors`.
+            if temp_move && crate::vector_ui::is_shape_tool(app.ui.tool) {
+                let active_before = app.session.active().and_then(|st| st.active_layer);
+                if crate::path_components::shape_command_press(app, [x, y], mods) {
+                    note_move_pick(app, active_before);
+                    return true;
+                }
+                // Select Across Layers off: ⌘ only picks and moves components of the active
+                // layer's shapes; a press off them does nothing at all and never switches layers.
+                if !app.ui.tool_options.cross_layer_select {
+                    return true;
+                }
+            }
+            // Select Across Layers off with a Shape tool: the press never picks another layer.
+            let cross_layer = !crate::vector_ui::is_shape_tool(app.ui.tool) || app.ui.tool_options.cross_layer_select;
+            if !crate::move_ui::moves_selected_pixels_with(app, tool) && (temp_move || app.ui.tool_options.move_auto_select != mods.command) {
+                let target = if temp_move { "layer".to_string() } else { app.ui.tool_options.move_target.clone() };
                 let mode = if mods.shift { "add" } else { "replace" };
                 let before = app.session.active().map(|st| st.selected_layers());
                 let active_before = app.session.active().and_then(|st| st.active_layer);
@@ -288,34 +309,46 @@ fn handle_move_pointer(app: &mut PhotocraftApp, ev: ToolEvent, tool: Tool, mods:
                 // the layer marquee instead of reporting the lock (#4058). Probe without
                 // selecting so a locked hit doesn't become the selection first.
                 let probe = app.run("layer.pickAt", json!({"x": x, "y": y, "target": target, "select": false}));
-                let locked_hit = probe.as_ref().ok().and_then(|v| v["layer"].as_u64()).is_some_and(|id| {
-                    app.session.active().is_some_and(|st| {
-                        let id = photocraft_doc::LayerId(id);
-                        let locks = st.doc.effective_locks(id);
-                        locks.position || locks.all || st.doc.is_background(id)
-                    })
-                });
-                if locked_hit || (probe.as_ref().is_ok_and(|v| v["layer"].is_null()) && crate::move_box::empty_at(app, [x, y])) {
-                    if locked_hit {
-                        // A click still selects the locked layer, as in Photoshop; a drag's
-                        // marquee then replaces that selection on release.
+                let empty = probe.as_ref().is_ok_and(|v| v["layer"].is_null());
+                if temp_move {
+                    if !empty && cross_layer {
                         let _ = app.run("layer.pickAt", json!({"x": x, "y": y, "target": target, "mode": mode}));
                         note_move_pick(app, active_before);
+                        // Snapping (and the drag's box) started before the pick: point it at what moves.
+                        if app.session.active().map(|st| st.selected_layers()) != before {
+                            crate::snap_ui::retarget_move(app, [x, y], mods);
+                        }
                     }
-                    crate::move_box::begin(app, [x, y], mods.shift);
-                    return true;
-                }
-                let picked = app.run("layer.pickAt", json!({"x": x, "y": y, "target": target, "mode": mode}));
-                // No pixels there at all (an empty spot, or off the canvas): drag a marquee that
-                // selects the layers it touches instead (move_box.rs).
-                if picked.is_ok_and(|v| v["layer"].is_null()) && crate::move_box::empty_at(app, [x, y]) {
-                    crate::move_box::begin(app, [x, y], mods.shift);
-                    return true;
-                }
-                note_move_pick(app, active_before);
-                // Snapping (and the drag's box) started before the pick: point it at what moves.
-                if app.session.active().map(|st| st.selected_layers()) != before {
-                    crate::snap_ui::retarget_move(app, [x, y], mods);
+                } else {
+                    let locked_hit = probe.as_ref().ok().and_then(|v| v["layer"].as_u64()).is_some_and(|id| {
+                        app.session.active().is_some_and(|st| {
+                            let id = photocraft_doc::LayerId(id);
+                            let locks = st.doc.effective_locks(id);
+                            locks.position || locks.all || st.doc.is_background(id)
+                        })
+                    });
+                    if locked_hit || (empty && crate::move_box::empty_at(app, [x, y])) {
+                        if locked_hit {
+                            // A click still selects the locked layer, as in Photoshop; a drag's
+                            // marquee then replaces that selection on release.
+                            let _ = app.run("layer.pickAt", json!({"x": x, "y": y, "target": target, "mode": mode}));
+                            note_move_pick(app, active_before);
+                        }
+                        crate::move_box::begin(app, [x, y], mods.shift);
+                        return true;
+                    }
+                    let picked = app.run("layer.pickAt", json!({"x": x, "y": y, "target": target, "mode": mode}));
+                    // No pixels there at all (an empty spot, or off the canvas): drag a marquee that
+                    // selects the layers it touches instead (move_box.rs).
+                    if picked.is_ok_and(|v| v["layer"].is_null()) && crate::move_box::empty_at(app, [x, y]) {
+                        crate::move_box::begin(app, [x, y], mods.shift);
+                        return true;
+                    }
+                    note_move_pick(app, active_before);
+                    // Snapping (and the drag's box) started before the pick: point it at what moves.
+                    if app.session.active().map(|st| st.selected_layers()) != before {
+                        crate::snap_ui::retarget_move(app, [x, y], mods);
+                    }
                 }
             }
             // A locked layer: no drag, and Photoshop's message once the pointer moves (`move_lock`).

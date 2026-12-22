@@ -3718,3 +3718,5 @@ mixerBrush	Very Wet, Heavy Mix	非常潮湿，深混合
 	Select at least one preset to import	请至少选择一个要导入的预设
 	Image tip as a new brush preset	图像作为新的画笔预设笔尖
 @plural	Exported {n} brush to {file}|Exported {n} brushes to {file}	已将 {n} 个画笔导出到 {file}
+
+	Select Across Layers	跨层选择
