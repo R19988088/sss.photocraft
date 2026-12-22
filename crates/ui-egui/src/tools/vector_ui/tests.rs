@@ -492,6 +492,8 @@ fn shape_drag_creates_layers_with_modifiers() {
     let st = app.session.active().unwrap();
     let b = st.doc.layer(st.active_layer.unwrap()).unwrap().surface().unwrap().content_bounds();
     assert_eq!((b.width(), b.height()), (50, 50), "shift = square");
+    // With a non-shape layer selected ⌥ draws from the centre (over a selected shape it subtracts).
+    app.run("layer.select", json!({"layer": app.session.active().unwrap().doc.layers[0].id.0})).unwrap();
     finish_shape(&mut app, Tool::EllipseShape, [100.0, 100.0], [120.0, 110.0], egui::Modifiers::ALT);
     let st = app.session.active().unwrap();
     let b = st.doc.layer(st.active_layer.unwrap()).unwrap().surface().unwrap().content_bounds();
@@ -709,6 +711,45 @@ fn shift_drag_with_a_selected_shape_merges_into_it() {
     assert_eq!(undone.path, before.path);
 }
 
+/// Over a selected shape layer, ⌥ adds the outline as a Subtract component and ⇧⌥ as Intersect
+/// (Photoshop's path-operation modifiers): one shape layer, live-corner components preserved,
+/// and neither modifier constrains the drag or draws it from the centre.
+#[test]
+fn alt_drag_over_a_selected_shape_subtracts_and_shift_alt_intersects() {
+    use photocraft_doc::PathOp;
+    for (mods, expected, base, overlap, outside) in [
+        (egui::Modifiers::ALT, PathOp::Subtract, 1.0, 0.0, 0.0),
+        (egui::Modifiers::SHIFT | egui::Modifiers::ALT, PathOp::Intersect, 0.0, 1.0, 0.0),
+    ] {
+        let mut app = app();
+        app.ui.tool_options.shape_fill = true;
+        app.ui.tool_options.stroke_width = 0.0;
+        finish_shape(&mut app, Tool::Rectangle, [20.0, 20.0], [120.0, 100.0], egui::Modifiers::NONE);
+        let (id, before) = active_shape(&app);
+        let layers = app.session.active().unwrap().doc.layers.len();
+        // Alt is consumed by the operation (not centre drawing); the ellipse stays 70 × 40.
+        assert!(!shape_mods(&app, mods).alt, "alt consumed");
+        assert!(!shape_mods(&app, mods).shift, "shift consumed");
+        finish_shape(&mut app, Tool::EllipseShape, [80.0, 50.0], [150.0, 90.0], mods);
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc.layers.len(), layers, "{expected:?}: no new layer");
+        assert_eq!(st.active_layer, Some(id), "{expected:?}: same shape layer");
+        let (_, after) = active_shape(&app);
+        assert_eq!(after.path.subpaths.len(), 2, "{expected:?}: two components");
+        assert_eq!(after.path.subpaths[0].op, PathOp::Combine);
+        assert_eq!(after.path.subpaths[1].op, expected, "{expected:?}: operation");
+        assert_eq!(after.component_live.len(), 2, "{expected:?}: per-component live shapes kept");
+        assert!(after.component_live[0].is_some() && after.component_live[1].is_some(), "{expected:?}: both live");
+        let ellipse_alone = photocraft_doc::vector::Path { subpaths: vec![after.path.subpaths[1].clone()], ..Default::default() };
+        let eb = ellipse_alone.control_bounds().unwrap();
+        assert!((eb.2 - eb.0 - 70.0).abs() < 0.5 && (eb.3 - eb.1 - 40.0).abs() < 0.5, "{expected:?}: not doubled from the centre: {eb:?}");
+        assert_eq!(shape_covered(&app, id, 40, 40), base, "{expected:?}: base outside the ellipse");
+        assert_eq!(shape_covered(&app, id, 110, 70), overlap, "{expected:?}: overlap");
+        assert_eq!(shape_covered(&app, id, 140, 70), outside, "{expected:?}: ellipse outside the base");
+        assert!(before.path.subpaths.len() == 1);
+    }
+}
+
 /// A ⇧ Custom Shape drag over a selected shape merges as one component: the Ring's hole joins
 /// the ring, so it cuts the ring only and leaves the shape under it whole (as in Path mode).
 #[test]
@@ -739,6 +780,8 @@ fn shape_preview_is_the_committed_path() {
     };
     for tool in [Tool::Rectangle, Tool::EllipseShape, Tool::Triangle, Tool::Polygon, Tool::Line] {
         let shown = preview(&app, tool, [60.0, 30.0]).unwrap();
+        // No shape layer active: ⌥ draws from the centre; over a selected shape it subtracts.
+        app.run("layer.new.layer", json!({})).unwrap();
         finish_shape(&mut app, tool, [10.0, 10.0], [60.0, 30.0], egui::Modifiers::ALT);
         let st = app.session.active().unwrap();
         let LayerContent::Shape(sh) = &st.doc.layer(st.active_layer.unwrap()).unwrap().content else { panic!("{tool:?}: no shape layer") };

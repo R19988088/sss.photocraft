@@ -452,6 +452,7 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
             _ => {}
         });
     }
+    shape_operation_buttons(app, ui, id, &sh);
     if let Some(mut p) = edit {
         p["layer"] = json!(id.0);
         if let Some(component) = live_target.as_ref().and_then(|(component, _)| *component) {
@@ -490,5 +491,133 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
                 gesture.0 = gesture.0.wrapping_add(1);
             });
         }
+    }
+}
+
+/// Photoshop's four shape path operations in the Properties panel, in its order. Combining is the
+/// base component's operation; Subtract, Intersect and Exclude apply to the other components.
+const SHAPE_OPS: [(&str, &str, &str); 4] = [
+    ("combine", "Combine Shapes", "path-op-combine"),
+    ("subtract", "Subtract Front Shape", "path-op-subtract"),
+    ("intersect", "Intersect Shape Areas", "path-op-intersect"),
+    ("exclude", "Exclude Overlapping Shapes", "path-op-exclude"),
+];
+
+fn shape_op_name(op: photocraft_doc::vector::PathOp) -> &'static str {
+    use photocraft_doc::vector::PathOp;
+    match op {
+        PathOp::Combine | PathOp::Join => "combine",
+        PathOp::Subtract => "subtract",
+        PathOp::Intersect => "intersect",
+        PathOp::Exclude => "exclude",
+    }
+}
+
+/// The four path-operation buttons under a shape's Properties, as in Photoshop: the selected
+/// component's operation is highlighted (with no component selected the frontmost one is the
+/// target), and picking another turns the selected components with `path.setOperation`, one
+/// History step, keeping the component selection and live shape parameters.
+fn shape_operation_buttons(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocraft_doc::LayerId, sh: &photocraft_doc::ShapeLayer) {
+    let target = crate::direct_select::PathRef::Layer(id.0);
+    let heads: Vec<usize> = match crate::path_components::selected(app) {
+        Some((r, _, heads)) if r == target => heads,
+        _ => sh.path.components().last().map(|c| vec![c.start]).unwrap_or_default(),
+    };
+    if heads.is_empty() {
+        return;
+    }
+    let mut ops = heads.iter().filter(|h| **h < sh.path.subpaths.len()).map(|h| shape_op_name(sh.path.effective_op(*h)));
+    let current = ops.next().filter(|op| ops.all(|other| other == *op));
+    let mut picked: Option<&'static str> = None;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (op, label, glyph) in SHAPE_OPS {
+            if crate::icons::button_with_icon_size(ui, glyph, 28.0, 18.0, current == Some(op), tl!(label)).clicked() {
+                picked = Some(op);
+            }
+        }
+    });
+    if let Some(op) = picked {
+        apply_shape_operation(app, id, &heads, op);
+    }
+}
+
+fn apply_shape_operation(app: &mut PhotocraftApp, id: photocraft_doc::LayerId, heads: &[usize], op: &str) {
+    app.ui.tool_options.pen_path_op = op.into();
+    // The first component is the combined base of the others, never a subtraction or cutout.
+    let targets: Vec<usize> = heads.iter().copied().filter(|h| *h != 0).collect();
+    if targets.is_empty() {
+        return;
+    }
+    let unchanged = app.session.active().and_then(|st| st.doc.layer(id)).is_some_and(|l| match &l.content {
+        LayerContent::Shape(sh) => targets
+            .iter()
+            .all(|h| sh.path.subpaths.get(*h).is_some_and(|s| shape_op_name(s.op) == op)),
+        _ => false,
+    });
+    if unchanged {
+        return;
+    }
+    let params = json!({"name": "layer", "layer": id.0, "subpaths": targets, "op": op});
+    let selection = app.ui.direct_selection.clone();
+    match app.run("path.setOperation", params) {
+        Ok(_) => crate::path_components::rebind_shape_selection(app, selection),
+        Err(e) => {
+            app.ui.status = e;
+            app.ui.status_error = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod shape_operation_tests {
+    use super::*;
+
+    /// The Properties panel's four operation buttons change the targeted component's operation
+    /// through `path.setOperation` as one History step and leave both components live and
+    /// editable; an already-current operation adds no step.
+    #[test]
+    fn property_operation_buttons_change_a_component_and_keep_it_live() {
+        use photocraft_doc::vector::PathOp;
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 300, "height": 240})).unwrap();
+        let id = app
+            .run("shape.create", json!({"kind": "roundedRect", "rect": [20, 20, 80, 60], "radii": 10}))
+            .unwrap()["layer"]
+            .as_u64()
+            .unwrap();
+        app.run("shape.create", json!({"kind": "rect", "rect": [60, 40, 90, 70], "fill": "#00ff00", "addTo": id, "op": "combine"}))
+            .unwrap();
+        let id = photocraft_doc::LayerId(id);
+        let steps = app.session.active().unwrap().history.past_len();
+        let op = |app: &PhotocraftApp, sub: usize| {
+            let st = app.session.active().unwrap();
+            let LayerContent::Shape(sh) = &st.doc.layer(id).unwrap().content else { panic!("shape") };
+            sh.path.subpaths[sub].op
+        };
+        let lives = |app: &PhotocraftApp| {
+            let st = app.session.active().unwrap();
+            let LayerContent::Shape(sh) = &st.doc.layer(id).unwrap().content else { panic!("shape") };
+            (sh.live.is_none(), sh.component_live.iter().map(|l| l.is_some()).collect::<Vec<_>>())
+        };
+        apply_shape_operation(&mut app, id, &[1], "subtract");
+        assert_eq!((op(&app, 0), op(&app, 1)), (PathOp::Combine, PathOp::Subtract));
+        assert_eq!(app.session.active().unwrap().history.past_len(), steps + 1);
+        assert_eq!(lives(&app), (true, vec![true, true]));
+        // Already Subtract: no extra step; another operation changes it to Subtract/Exclude.
+        apply_shape_operation(&mut app, id, &[1], "subtract");
+        assert_eq!(app.session.active().unwrap().history.past_len(), steps + 1);
+        apply_shape_operation(&mut app, id, &[1], "intersect");
+        assert_eq!(op(&app, 1), PathOp::Intersect);
+        apply_shape_operation(&mut app, id, &[1], "exclude");
+        assert_eq!(op(&app, 1), PathOp::Exclude);
+        assert_eq!(lives(&app), (true, vec![true, true]));
+        // The first component stays the combined base when picked with the rest.
+        apply_shape_operation(&mut app, id, &[0, 1], "subtract");
+        assert_eq!((op(&app, 0), op(&app, 1)), (PathOp::Combine, PathOp::Subtract));
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(op(&app, 1), PathOp::Exclude);
+        assert_eq!(lives(&app), (true, vec![true, true]));
     }
 }
