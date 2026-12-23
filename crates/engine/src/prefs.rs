@@ -898,6 +898,12 @@ pub struct Cursors {
     pub other: OtherCursor,
     /// Brush preview (HUD) colour.
     pub brush_preview_color: String,
+    /// Brush-tip preview size, percent of the brush's nominal size: the hover ring/outline
+    /// (and the size shown while painting) is drawn at `brush.size × percent / 100`.
+    /// macOS starts at 50 % — the pen's pressure response leaves the dab at about half the
+    /// nominal size there, so the full-size ring looked half again too big against it; 100 %
+    /// elsewhere.
+    pub tip_preview_size: u32,
 }
 
 impl Default for Cursors {
@@ -908,6 +914,7 @@ impl Default for Cursors {
             show_only_crosshair_while_painting: false,
             other: OtherCursor::Standard,
             brush_preview_color: "#ff0000".into(),
+            tip_preview_size: if cfg!(target_os = "macos") { 50 } else { 100 },
         }
     }
 }

@@ -52,10 +52,10 @@ pub(crate) fn tip_axes(xf: &crate::canvas::ViewXform, size: f32) -> [Vec2; 2] {
 
 /// Apply pen orientation after the cached tip shape, in document space before the view.
 /// Keeping this outside `rings` avoids retracing a sampled tip on every tablet sample.
-pub(crate) fn pen_axes(xf: &crate::canvas::ViewXform, brush: &BrushSettings, pen: Option<crate::stylus::PenSample>) -> [Vec2; 2] {
+pub(crate) fn pen_axes(xf: &crate::canvas::ViewXform, brush: &BrushSettings, pen: Option<crate::stylus::PenSample>, size: f32) -> [Vec2; 2] {
     use photocraft_paint::brush::Control;
     use photocraft_paint::dynamics::{StepInput, apply_pose, control_angle};
-    let axes = tip_axes(xf, brush.size);
+    let axes = tip_axes(xf, size);
     if !brush.shape_dynamics.enabled {
         return axes;
     }
@@ -164,7 +164,7 @@ mod tests {
                 let _ = ctx.run_ui(Default::default(), |ui| {
                     for i in 0..360 {
                         let axes = if dynamic {
-                            pen_axes(&xf, &brush, Some(crate::stylus::PenSample { rotation: i as f32, ..Default::default() }))
+                            pen_axes(&xf, &brush, Some(crate::stylus::PenSample { rotation: i as f32, ..Default::default() }), brush.size)
                         } else {
                             tip_axes(&xf, brush.size)
                         };
@@ -182,9 +182,9 @@ mod tests {
         brush.shape_dynamics.angle.control = photocraft_paint::brush::Control::Rotation;
         let pen = crate::stylus::PenSample { rotation: 90.0, ..Default::default() };
         let xf = view(30.0, true, 2.0);
-        assert_eq!(pen_axes(&xf, &brush, Some(pen)), tip_axes(&xf, brush.size));
+        assert_eq!(pen_axes(&xf, &brush, Some(pen), brush.size), tip_axes(&xf, brush.size));
         brush.shape_dynamics.enabled = true;
-        assert_eq!(pen_axes(&xf, &brush, None), tip_axes(&xf, brush.size));
+        assert_eq!(pen_axes(&xf, &brush, None, brush.size), tip_axes(&xf, brush.size));
     }
 
     #[test]
@@ -199,7 +199,7 @@ mod tests {
         let cached = rings(&ctx, &brush, true).unwrap();
         for (rotation, flip, aspect) in [(0.0, false, 1.0), (30.0, true, 2.0)] {
             let xf = view(rotation, flip, aspect);
-            let axes = pen_axes(&xf, &brush, Some(crate::stylus::PenSample::default()));
+            let axes = pen_axes(&xf, &brush, Some(crate::stylus::PenSample::default()), brush.size);
             assert!(close(axes[0], xf.map_vec(Vec2::new(0.0, -10.0))));
             assert!(close(axes[1], xf.map_vec(Vec2::new(10.0, 0.0))));
             assert!(Arc::ptr_eq(&cached, &rings(&ctx, &brush, true).unwrap()));
@@ -212,10 +212,10 @@ mod tests {
         brush.shape_dynamics.enabled = true;
         brush.shape_dynamics.brush_projection = true;
         let xf = view(0.0, false, 1.0);
-        let axes = pen_axes(&xf, &brush, Some(crate::stylus::PenSample { tilt_x: 60.0, ..Default::default() }));
+        let axes = pen_axes(&xf, &brush, Some(crate::stylus::PenSample { tilt_x: 60.0, ..Default::default() }), brush.size);
         assert!(close(axes[0], Vec2::new(10.0, 0.0)));
         assert!(close(axes[1], Vec2::new(0.0, 20.0)));
-        assert_eq!(pen_axes(&xf, &brush, Some(crate::stylus::PenSample::default())), tip_axes(&xf, brush.size));
+        assert_eq!(pen_axes(&xf, &brush, Some(crate::stylus::PenSample::default()), brush.size), tip_axes(&xf, brush.size));
     }
 
     /// The axes are the screen offsets of the document points one radius right of and below the

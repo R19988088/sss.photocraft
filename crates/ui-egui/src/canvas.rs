@@ -1837,7 +1837,10 @@ fn draw_default_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &
             } else {
                 let painting = app.drag.is_some();
                 let brush = &app.session.tools.brush;
-                let full = (brush.size / 2.0 * xf.zoom).max(1.0);
+                // Preferences › Cursors › Tip Preview Size: the hover ring/outline is drawn at
+                // this share of the brush's nominal size (macOS starts at 50 %).
+                let tip_scale = (cur.tip_preview_size as f32 / 100.0).clamp(0.05, 2.0);
+                let full = (brush.size / 2.0 * xf.zoom * tip_scale).max(1.0);
                 match cur.painting {
                     PaintingCursor::Standard => egui::CursorIcon::Default,
                     PaintingCursor::Precise => crate::tool_cursor::crosshair(painter, p, 6.0, 0.0),
@@ -1872,7 +1875,7 @@ fn draw_default_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &
                     // tip keeps the circle.
                     _ => {
                         let centre = brush_tip_centre(tool, alt || app.ui.shell.sticky_alt, cur.show_crosshair_in_brush_tip);
-                        let axes = crate::brush_cursor::pen_axes(xf, brush, app.stylus.sample());
+                        let axes = crate::brush_cursor::pen_axes(xf, brush, app.stylus.sample(), brush.size * tip_scale);
                         crate::brush_cursor::cursor(painter, p, brush, full, axes, cur.painting == PaintingCursor::NormalTip, centre)
                     }
                 }

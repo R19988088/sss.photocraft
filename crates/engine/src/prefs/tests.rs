@@ -54,11 +54,27 @@ fn defaults_match_photoshop() {
     assert_eq!(p.transparency_and_gamut.colors(), [[255, 255, 255], [204, 204, 204]]);
     assert_eq!(p.transparency_and_gamut.square(), Some(8.0));
     assert_eq!(p.cursors.painting, PaintingCursor::NormalTip);
+    // The tip preview is 50 % on macOS (the pressure response there paints at about half the
+    // nominal size) and the nominal size everywhere else.
+    assert_eq!(p.cursors.tip_preview_size, if cfg!(target_os = "macos") { 50 } else { 100 });
     // Every dialog section is a key of the JSON form.
     let v = p.to_json();
     for (id, _) in SECTIONS {
         assert!(v.get(id).is_some_and(Value::is_object), "{id}");
     }
+}
+
+#[test]
+fn tip_preview_size_round_trips_and_old_files_get_the_platform_default() {
+    let want = if cfg!(target_os = "macos") { 50 } else { 100 };
+    let mut s = session();
+    assert_eq!(s.prefs().cursors.tip_preview_size, want);
+    s.execute("prefs.set", json!({"path": "cursors.tipPreviewSize", "value": 80})).unwrap();
+    assert_eq!(s.prefs().cursors.tip_preview_size, 80);
+    assert!(s.execute("prefs.set", json!({"path": "cursors.tipPreviewSize", "value": 999})).is_err(), "out of range");
+    let mut old = Session::new();
+    old.load_prefs_json(r#"{"cursors": {"painting": "precise"}}"#).unwrap();
+    assert_eq!(old.prefs().cursors.tip_preview_size, want, "a file without the key keeps the platform default");
 }
 
 #[test]

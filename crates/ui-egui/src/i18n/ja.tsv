@@ -4540,3 +4540,4 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 @plural	The gradient group “{group}” already exists ({n} gradient).|The gradient group “{group}” already exists ({n} gradients).	グラデーショングループ「{group}」はすでに存在します（{n} 個のグラデーション）。
 @plural	{what}: {n} Image Assets output failed|{what}: {n} Image Assets outputs failed	{what}：{n} 個の画像アセットの出力に失敗しました
 @plural	{what}: {n} file failed|{what}: {n} files failed	{what}：{n} 個のファイルに失敗しました
+	Tip Preview Size	筆先プレビューサイズ
