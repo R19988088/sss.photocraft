@@ -102,6 +102,7 @@ pub fn persist(app: &mut PhotocraftApp, ctx: &egui::Context) {
     persist_colors(app, ctx);
     persist_group_tools(app, ctx, tool);
     persist_brushes(app);
+    persist_slots(app);
     if app.prefs_rt.tool_options.as_ref() == Some(&app.ui.tool_options) {
         return;
     }
@@ -257,6 +258,28 @@ fn persist_brushes(app: &mut PhotocraftApp) {
     }
 }
 
+/// 把横向浮动工具条的槽位写进 preferences：只在槽位或激活槽变化时写，位图按引用存（同
+/// `tool_brushes`），位图太大写不进去的槽沿用上次存下的笔刷。
+fn persist_slots(app: &mut PhotocraftApp) {
+    crate::tool_slots::capture_live(app);
+    if app.prefs_rt.tool_slots.as_ref() == Some(&app.ui.tool_slots) {
+        return;
+    }
+    let old = app.session.prefs().tool_slots.clone();
+    let now = crate::tool_slots::saved_json(&app.ui.tool_slots, &old);
+    app.prefs_rt.tool_slots = Some(app.ui.tool_slots.clone());
+    if old != now {
+        app.session.prefs.edit(|p| p.tool_slots = now);
+    }
+}
+
+/// 读回横向浮动工具条的槽位；损坏或旧格式的值忽略，用默认空槽。
+fn restore_slots(app: &mut PhotocraftApp) {
+    let saved = app.session.prefs().tool_slots.clone();
+    crate::tool_slots::restore(app, &saved);
+    app.prefs_rt.tool_slots = Some(app.ui.tool_slots.clone());
+}
+
 /// The tool whose brush `last_brush` holds: the one that owns the session brush, once
 /// `last_brush::persist` has saved that brush. Until then (a sampled tip too big to embed, before
 /// the preset store takes it) `last_brush` still holds the previously saved owner's brush, so
@@ -304,6 +327,7 @@ fn restore_brushes(app: &mut PhotocraftApp) {
 /// The brush first, as in a frame, so the saved brush owner matches the saved brush.
 pub(crate) fn save_on_exit(app: &mut PhotocraftApp) -> Result<(), String> {
     let ctx = egui::Context::default();
+    crate::tool_slots::capture_live(app);
     crate::last_brush::persist(app, &ctx);
     persist(app, &ctx);
     flush_colors(app);
@@ -357,6 +381,7 @@ pub fn restore(app: &mut PhotocraftApp) {
     app.prefs_rt.tool_options = Some(app.ui.tool_options.clone());
     restore_colors(app);
     restore_brushes(app);
+    restore_slots(app);
 }
 
 /// The values Width and Height take under a marquee or Slice tool Style: a size in px for Fixed

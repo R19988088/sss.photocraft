@@ -96,6 +96,20 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, body_rect: Rect) {
         });
         app.ui.panels.options_float = Some(place);
     }
+
+    // 横向浮动工具条：画笔 5 个预设槽 + 橡皮 1 槽 + 涂抹 1 槽，与原有各工具选项栏互不影响。
+    if let Some(mut place) = app.ui.panels.tool_slots_float {
+        place[3] = crate::tool_slots::HEIGHT.min(bounds.height());
+        let used = ctx
+            .data(|d| d.get_temp::<f32>(egui::Id::new(("tool-slots-float", "bar-content"))))
+            .unwrap_or(place[2]);
+        // 内容左右边距 10、右侧留白 2 和左侧把手。
+        place[2] = (used + 22.0 + GRIP).clamp(260.0, bounds.width());
+        palette(app, ui, frame_rect, "float-tool-slots", &mut place, Handle::Left, |app, ui| {
+            crate::tool_slots::bar(app, ui);
+        });
+        app.ui.panels.tool_slots_float = Some(place);
+    }
 }
 
 /// One palette: a card at `place` with its own small shadow, its handle and its content. A press on
@@ -289,5 +303,14 @@ fn ensure(app: &mut PhotocraftApp, main: Rect) {
     }
     if app.ui.panels.options_float.is_none() && app.ui.panels.options_bar {
         app.ui.panels.options_float = Some([main.left() + 64.0, main.top() + 70.0, 620.0, 34.0]);
+    }
+    // 新横向浮动工具条：默认放在画布上方居中、工具选项栏下方，可拖动。
+    if app.ui.panels.tool_slots_float.is_none() {
+        app.ui.panels.tool_slots_float = Some([
+            main.center().x - 290.0,
+            main.top() + 112.0,
+            580.0,
+            crate::tool_slots::HEIGHT,
+        ]);
     }
 }

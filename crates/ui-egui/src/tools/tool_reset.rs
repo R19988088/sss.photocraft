@@ -87,6 +87,8 @@ fn reset_tool(app: &mut PhotocraftApp, tool: Tool) {
         crate::paint_mouse::sync_tool_brush(app);
         app.ui.tool_brushes.retain(|(t, _)| *t != tool);
         reset_session_brush(app);
+        crate::tool_slots::reset_tool_slot(app, tool);
+        crate::tool_slots::capture_live(app);
     }
 }
 
@@ -98,6 +100,8 @@ fn reset_all(app: &mut PhotocraftApp) {
     app.ui.artboard_tool = Default::default();
     app.ui.selection_mode = 0;
     reset_session_brush(app);
+    // The floating tool bar's preset slots start empty too, so no tool brings back a reset brush.
+    crate::tool_slots::reset_all_slots(app);
     // Every other painting tool gets its own starting brush. Left without one, it would take the
     // live brush when picked (`sync_tool_brush`), and the tools' starting tips differ (#11810).
     let (live, current) = (app.ui.brush_tool, app.session.tools.brush.clone());
@@ -106,6 +110,7 @@ fn reset_all(app: &mut PhotocraftApp) {
         .filter(|t| **t != live && crate::paint_mouse::has_brush_picker(**t))
         .map(|t| (*t, crate::paint_mouse::fresh_brush(*t, &current)))
         .collect();
+    crate::tool_slots::capture_live(app);
 }
 
 /// The live brush is `app.ui.brush_tool`'s: give it that tool's starting brush.

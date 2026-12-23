@@ -64,6 +64,7 @@ pub mod texel_guard;
 pub mod theme;
 pub use titlebar::{Caption, CaptionFamily, CaptionIcon, CaptionIcons, CaptionStyle, OsDrag, OsDragHook, RenderIconFn, set_os_drag_hook};
 pub(crate) mod tool_memory;
+pub mod tool_slots;
 pub mod updates_ui;
 pub mod widgets;
 pub mod work_area;

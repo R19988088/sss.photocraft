@@ -103,6 +103,9 @@ pub struct Panels {
     pub rail_float: Option<[f32; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options_float: Option<[f32; 4]>,
+    /// 横向浮动工具条（画笔 5 槽 + 橡皮 1 槽 + 涂抹 1 槽）的位置 [x, y, w, h]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_slots_float: Option<[f32; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dock_float: Option<[f32; 4]>,
     /// A panel the rail brought out as a card of its own, in this window: its place and its id.
@@ -174,6 +177,7 @@ impl Default for Panels {
             toolbar_float: None,
             rail_float: None,
             options_float: None,
+            tool_slots_float: None,
             dock_float: None,
         panel_float: None,
             hidden_by_tab: None,
@@ -431,6 +435,9 @@ pub struct UiState {
     pub brush_tool: Tool,
     #[serde(default)]
     pub tool_brushes: Vec<(Tool, photocraft_engine::paint::BrushSettings)>,
+    /// 横向浮动工具条的预设槽：画笔 5 槽、橡皮 1 槽、涂抹 1 槽，每槽绑定预设并记录独立临时参数。
+    #[serde(default)]
+    pub tool_slots: crate::tool_slots::ToolSlots,
     /// Pen path under construction.
     #[serde(default)]
     pub pen: Option<crate::vector_ui::PenPath>,
@@ -684,6 +691,7 @@ impl Default for UiState {
             selected_guide: None,
             brush_tool: Tool::Brush,
             tool_brushes: Vec::new(),
+            tool_slots: Default::default(),
             clone_source: None,
             clone_offset: None,
             pattern_stamp_phase: None,

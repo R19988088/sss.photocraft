@@ -1469,6 +1469,11 @@ pub struct Preferences {
     /// "brushes": {tool: brush}}`, where `owner` is the tool whose brush `last_brush` holds and
     /// the brushes are shaped by `brush_cmds::remembered_settings`. JSON owned by the shell.
     pub tool_brushes: Value,
+    /// The floating tool bar's preset slots: the Brush's five slots, the Eraser's and the Smudge's
+    /// single slots, each holding the bound brush preset and its own temporary brush settings, plus
+    /// the active brush slot. `{"brush": [...], "eraser": {...}, "smudge": {...}, "activeBrush": 0}`.
+    /// JSON owned by the shell.
+    pub tool_slots: Value,
     /// Last selected tool, restored at launch. A tool-name string owned and validated by the
     /// shell; null in older files. Kept separate from tool options so neither overwrites the other.
     pub selected_tool: Value,

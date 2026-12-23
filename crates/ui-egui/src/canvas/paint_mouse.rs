@@ -22,13 +22,32 @@ use crate::state::Tool;
 /// or painting with the Eraser works with any tool's brush.
 pub fn sync_tool_brush(app: &mut PhotocraftApp) {
     let tool = app.ui.tool;
-    if !has_brush_picker(tool) || app.ui.brush_tool == tool {
+    if !has_brush_picker(tool) {
+        return;
+    }
+    if app.ui.brush_tool == tool {
+        // Keep the active preset slot up to date with edits made in the options bar / Brushes
+        // panel and with presets picked for the active slot.
+        crate::tool_slots::capture_live(app);
         return;
     }
     // The live brush is the outgoing tool's, so save it there before the new one takes over: any
     // edit it made since it was last active is in it, so its copy never goes stale.
+    crate::tool_slots::capture_live(app);
     let current = app.session.tools.brush.clone();
     save_brush(app, app.ui.brush_tool, current.clone());
+    // The floating tool bar's preset slots come first: the Brush's five slots and the Eraser's
+    // and Smudge's single slots each hold a preset and their own temporary parameters.
+    if let Some((stored, preset)) = crate::tool_slots::take_active_brush(app, tool) {
+        let mut b = session_fields(&current, &stored);
+        let _ = app.session.load_brush_tips(&mut b);
+        app.session.tools.brush = b;
+        app.session.tools.current_preset = preset;
+        app.session.tools.brush_changed();
+        app.ui.brush_tool = tool;
+        crate::tool_slots::capture_live(app);
+        return;
+    }
     app.session.tools.brush = match app.ui.tool_brushes.iter().find(|(t, _)| *t == tool) {
         Some((_, b)) => {
             // A brush remembered from the previous run holds its stored tips as references:
@@ -54,6 +73,8 @@ pub fn sync_tool_brush(app: &mut PhotocraftApp) {
     app.session.tools.current_preset = None;
     app.session.tools.brush_changed();
     app.ui.brush_tool = tool;
+    // A slot tool seen for the first time starts its active slot on the brush it just got.
+    crate::tool_slots::capture_live(app);
 }
 
 /// The brush `tool` had when it was last active.

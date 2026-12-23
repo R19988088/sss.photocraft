@@ -60,6 +60,8 @@ pub struct Runtime {
     pub(crate) group_tools: Option<Vec<crate::state::Tool>>,
     /// The tool owning the session brush and the other tools' brushes, as last remembered.
     pub(crate) tool_brushes: Option<crate::tool_memory::ToolBrushes>,
+    /// 横向浮动工具条的预设槽，按上次写入 preferences 的状态记住。
+    pub(crate) tool_slots: Option<crate::tool_slots::ToolSlots>,
 }
 
 // ------------------------------------------------------------------ shortcuts
