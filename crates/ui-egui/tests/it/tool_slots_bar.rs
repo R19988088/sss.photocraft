@@ -145,6 +145,40 @@ fn harness(app: PhotocraftApp) -> Harness<'static, PhotocraftApp> {
     h
 }
 
+/// 绑定预设后槽按钮显示真实笔刷名，宽度按名字宽的 150% 留；点击真实名字仍切到对应槽。
+#[test]
+fn bound_slots_show_the_real_brush_name_with_150_percent_width() {
+    let mut placeholder_app = app();
+    placeholder_app.ui.tool_slots = Default::default();
+    let placeholder_h = harness(placeholder_app);
+    let placeholder_width: f32 = placeholder_h.ctx.data(|d| d.get_temp(egui::Id::new(("tool-slots-float", "bar-content")))).unwrap();
+
+    let mut app = app();
+    let (a, b) = preset_names(&app);
+    pick_preset(&mut app, &a);
+    tool_slots::capture_live(&mut app);
+    tool_slots::activate(&mut app, Tool::Brush, 1);
+    pick_preset(&mut app, &b);
+    tool_slots::capture_live(&mut app);
+
+    let mut h = harness(app);
+    let width: f32 = h.ctx.data(|d| d.get_temp(egui::Id::new(("tool-slots-float", "bar-content")))).unwrap();
+    assert!(width > placeholder_width, "named slots take the room of their names: {width} vs {placeholder_width}");
+    let font = egui::FontId::proportional(12.0);
+    let color = egui::Color32::WHITE;
+    let name_width = h.ctx.fonts_mut(|f| f.layout_no_wrap(a.clone(), font.clone(), color).size().x);
+    assert!(width - placeholder_width >= (name_width * 1.5 - 56.0) - 1.0, "slot width is 150% of the name width");
+
+    h.get_by_label(&b).click();
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool_slots.active_brush, 1);
+    h.get_by_label(&a).click();
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool_slots.active_brush, 0);
+    let brush1 = photocraft_ui_egui::i18n::fmt(photocraft_ui_egui::i18n::t("Brush {n}"), &[("n", "1")]);
+    assert!(h.query_by_label(&brush1).is_none(), "a bound slot no longer shows the placeholder label");
+}
+
 /// 点浮动条上的槽：画笔槽切到该槽，橡皮/涂抹槽切到对应工具。
 #[test]
 fn clicking_the_bar_activates_slots_and_tools() {
@@ -169,7 +203,7 @@ fn clicking_the_bar_activates_slots_and_tools() {
     assert_eq!(h.state().ui.brush_tool, Tool::Smudge);
 }
 
-/// 真实编辑器窗口里浮动条会显示在自己的位置，按钮可点。
+/// 真实编辑器窗口里浮动条会显示在自己的位置，槽上显示绑定的真实笔刷名，按钮可点。
 #[test]
 fn the_floating_bar_is_part_of_the_editor() {
     let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).with_max_steps(64).build_eframe(|cc| {
@@ -177,16 +211,25 @@ fn the_floating_bar_is_part_of_the_editor() {
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
         app.session.prefs.edit(|p| p.interface.language = "en".into());
         app.run("file.new", json!({"width": 800, "height": 600, "background": "white"})).expect("new");
+        let a = app.session.tools.presets[0].name.clone();
+        let b = app.session.tools.presets[1].name.clone();
+        app.run("tools.setBrush", json!({"preset": a})).expect("pick preset a");
+        tool_slots::capture_live(&mut app);
+        tool_slots::activate(&mut app, Tool::Brush, 1);
+        app.run("tools.setBrush", json!({"preset": b})).expect("pick preset b");
+        tool_slots::capture_live(&mut app);
         app
     });
     h.run_steps(6);
     let place = h.state().ui.panels.tool_slots_float.expect("the bar gets a place");
     assert!(place[2] >= 400.0, "the bar is wide enough for its slots: {place:?}");
     assert_eq!(place[3], tool_slots::HEIGHT);
-    let brush1 = photocraft_ui_egui::i18n::fmt(photocraft_ui_egui::i18n::t("Brush {n}"), &[("n", "1")]);
-    h.get_by_label(&brush1).click();
+    let b = h.state().session.tools.presets[1].name.clone();
+    let slot = h.query_all_by_label(&b).find(|n| n.rect().center().y < 300.0).expect("the floating bar shows the preset name");
+    slot.click();
     h.run_steps(3);
     assert_eq!(h.state().ui.tool, Tool::Brush);
+    assert_eq!(h.state().ui.tool_slots.active_brush, 1);
     if let Ok(dir) = std::env::var("PHOTOCRAFT_TOOL_SLOTS_SNAPSHOT") {
         std::fs::create_dir_all(&dir).unwrap();
         h.render().unwrap().save(std::path::Path::new(&dir).join("editor.png")).unwrap();

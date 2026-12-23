@@ -22,6 +22,8 @@ pub const BRUSH_SLOTS: usize = 5;
 pub const HEIGHT: f32 = 42.0;
 const SLOT_H: f32 = 26.0;
 const SLOT_W: f32 = 56.0;
+/// 绑定预设的槽按预设名宽的 150% 留宽。
+const NAME_WIDTH_SCALE: f32 = 1.5;
 const ICON_BOX: f32 = 24.0;
 const CONTENT_WIDTH_KEY: &str = "tool-slots-float";
 
@@ -286,10 +288,21 @@ fn slot_label(tool: Tool, index: usize) -> String {
     }
 }
 
+/// 槽显示的真实预设名：槽绑定的预设在笔刷列表里仍存在时，返回列表里的正式名字。
+fn bound_preset_name(app: &PhotocraftApp, tool: Tool, index: usize) -> Option<String> {
+    let name = app.ui.tool_slots.slot(tool, index)?.preset.as_deref()?;
+    app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(name)).map(|p| p.name.clone())
+}
+
+/// 槽位按钮文字：绑定预设时显示真实笔刷名，未绑定（或预设已不存在）时显示「笔刷 1..5」「橡皮擦」「涂抹」。
+fn slot_text(app: &PhotocraftApp, tool: Tool, index: usize) -> String {
+    bound_preset_name(app, tool, index).unwrap_or_else(|| slot_label(tool, index))
+}
+
 /// 单个槽的 tooltip：槽名 + 绑定的预设名（有的话）。
 fn slot_tip(app: &PhotocraftApp, tool: Tool, index: usize) -> String {
     let label = slot_label(tool, index);
-    match app.ui.tool_slots.slot(tool, index).and_then(|s| s.preset.as_deref()) {
+    match bound_preset_name(app, tool, index) {
         Some(preset) => format!("{label} · {preset}"),
         None => label,
     }
@@ -326,17 +339,24 @@ fn group(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens, tool: Tool) {
         activate(app, tool, active_index);
     }
     for i in 0..ToolSlots::slot_count(tool) {
-        let label = slot_label(tool, i);
+        let label = slot_text(app, tool, i);
+        let bound = bound_preset_name(app, tool, i).is_some();
         let selected = active_tool && active_index == i;
         let tip = slot_tip(app, tool, i);
-        if slot_button(ui, t, &label, selected, &tip).clicked() {
+        if slot_button(ui, t, &label, bound, selected, &tip).clicked() {
             activate(app, tool, i);
         }
     }
 }
 
-fn slot_button(ui: &mut egui::Ui, t: &Tokens, label: &str, selected: bool, tip: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(SLOT_W, SLOT_H), Sense::click());
+fn slot_button(ui: &mut egui::Ui, t: &Tokens, label: &str, bound: bool, selected: bool, tip: &str) -> egui::Response {
+    let font = FontId::proportional(12.0);
+    let width = if bound {
+        (ui.painter().layout_no_wrap(label.to_owned(), font.clone(), t.text).size().x * NAME_WIDTH_SCALE).max(SLOT_W)
+    } else {
+        SLOT_W
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, SLOT_H), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label));
     let corner = t.radius_sm.min(6.0);
     if selected {
@@ -349,7 +369,7 @@ fn slot_button(ui: &mut egui::Ui, t: &Tokens, label: &str, selected: bool, tip: 
         ui.painter().rect_stroke(rect, corner, Stroke::new(1.0, t.card_border), StrokeKind::Inside);
     }
     let color = if selected { t.accent_text } else { t.text };
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), color);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, font, color);
     if tip == label { resp } else { resp.on_hover_text(tip) }
 }
 
