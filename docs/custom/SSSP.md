@@ -80,8 +80,8 @@ C3 把同类调整层里的所有效果合成**一个面板**：一层携带 `en
 
 - `crates/io/src/lib.rs`：`route()` 识别 `.sssp` 后缀或 `SQLite format 3` 签名 → `Route::Sssp`；`IoError::Sssp`
 - `crates/io/src/sssp.rs`
-  - **打开**：`import(name, bytes)` → `Document`（画布取容器尺寸、`canvasDPI` 作分辨率）。栅格层 `assemble_layer` → `f16 → f32` → `Surface(RGBA32F)`；调整层先按 `processingKinds`（`enabledKinds` 排序后）挑第一个能渲染的 kind——`halftone` → `Adjustment::Halftone`（`frequency` → `size = max(2, 180/frequency)`，即 C3 着色器的 `cellSize`；`colorMode == "color"` 才彩色；shape 认 circle/square/line/ellipse，缺字段给默认值）、`cmykScreenPrint` → `Adjustment::CmykScreenPrint`（payload 里平铺的 `cmykDotSize/cmykAngle/cmykCyan/cmykMagenta/cmykYellow/cmykBlack`）、`lineArt` → `Adjustment::LineArt`（payload 的 `lineArt{blendMode,color,intensity,sharpness,thickness,*Opacity}`）、`curves` → `Adjustment::Curves`（`controlPoints{rgb,r,g,b}` 0..255 → 0..1）；挑不出来时存成 `Adjustment::Unsupported { psd_key: kind, raw: 原始 JSON }` 并给一条提示，帧不乱、数据不丢；组暂拍平并提示
-  - **另存为**：`export(doc, ctl)` → 重新生成容器（tile 256、栅格层 `split_layer` 按块写、调整层回写 JSON、`Halftone` 反向生成 payload）。`Unsupported` 原样写回 C3 的 `{kind, payload, enabledKinds, strengths, processingOrder}`，所以「C3 打开 → 改 → 存回 C3」不丢效果
+  - **打开**：`import(name, bytes)` → `Document`（画布取容器尺寸、`canvasDPI` 作分辨率）。栅格层 `assemble_layer` → `f16 → f32` → `Surface(RGBA32F)`；调整层先按 `processingKinds`（`enabledKinds` 排序后）挑第一个能渲染的 kind——`halftone` → `Adjustment::Halftone`（`frequency` → `size = max(2, 180/frequency)`，即 C3 着色器的 `cellSize`；`colorMode == "color"` 才彩色；shape 认 circle/square/line/ellipse，缺字段给默认值）、`cmykScreenPrint` → `Adjustment::CmykScreenPrint`（payload 里平铺的 `cmykDotSize/cmykAngle/cmykCyan/cmykMagenta/cmykYellow/cmykBlack`）、`lineArt` → `Adjustment::LineArt`（payload 的 `lineArt{blendMode,color,intensity,sharpness,thickness,*Opacity}`）、`curves` → `Adjustment::Curves`（`controlPoints{rgb,r,g,b}` 0..255 → 0..1）；挑不出来时存成 `Adjustment::Unsupported { psd_key: kind, raw: 原始 JSON }` 并给一条提示，帧不乱、数据不丢；组按 `groups`/`parentID`/`insertionIndex` 重建为嵌套 Group（不再拍平）
+  - **另存为**：`export(doc, ctl)` → 重新生成容器（tile 256、栅格层 `split_layer` 按块写、调整层回写 JSON、`Halftone` 反向生成 payload）。`Unsupported` 原样写回 C3 的 `{kind, payload, enabledKinds, strengths, processingOrder}`，所以「C3 打开 → 改 → 存回 C3」不丢效果；嵌套组、Fill/Text/Shape/Smart 像素化与 `pc` 扩展见下文「调整层映射与 `pc` 扩展」
   - **版本号**：每层的块 id 以层 id 做种子（`split_layer(..., &id)`），跨层不撞 `tile_payloads.version_id`（曾撞过：同名列的块互相覆盖，读回报 `tile falls outside the layer`）
 - `apps` 保存路径：`files.rs` 的 `writable` 认 `sssp`，`.sssp` 文档另存默认还是 `.sssp`
 - 图层行 `sssp_only()`：网点层，以及从 SSSP 导入、无本地实现的 C3 调整层（key 是 `gradientFault` 这种词而不是 4 字节 PSD key），右侧都打 `SSSP`
@@ -90,3 +90,15 @@ C3 的三个印刷类调整层在本地都是**独立的调整层类型**（不�
 GPU 与 CPU 的逐像素一致性有 `crates/gpu/tests/it/parity.rs` 的 `c3_printing_adjustments_match_cpu` 守着；线条强化在大于 `CHUNK=1024` 的画布上块边界会有极细接缝（块内只读得到本块像素），导出走 CPU 所以成图不受影响。
 
 验证：`cargo test -p photocraft-io --lib sssp` —— 真文件 `s2.sssp`（5000×6000、8 层、7789 块）导入 8 层、含网点/未知调整、栅格层有像素；再导出回读，层数/画布/head 一致，再导入仍是 8 层。
+
+## 调整层映射与 `pc` 扩展（P0–P4）
+
+- **原生无损**：`halftone`、`cmykScreenPrint`、`lineArt`、`chromaticAberration`、`curves`、`gradientMap`、`psHueSaturation`（仅 master）、`levels`（仅 RGB master）、`psColorBalance`、`photoFilter`（密度 ×100 ↔ ÷100）、`posterize`、`lut`（`fileName/dimension/values`，红最快）。
+- **子集映射 + 警告 + `pc.adjustment`**：多通道 Levels、HueSaturation 分色范围、非 RGB/pencil/超过 8 点的 Curves、GradientMap `dither`、Halftone `diamond/cross`。
+- **纯扩展**：BrightnessContrast / Exposure / BlackWhite / ChannelMixer / Threshold / SelectiveColor 等写一个合法惰性 C3 栈（`kind` 为合法枚举、`enabledKinds: []`），完整 `Adjustment` 存入 `pc.adjustment`；任何路径都不再写 `kind:"unknown"` 或 PSD 4 字节 key。
+- **图层字段**：`locked`、`isSolidBackground`、`clipsToLayerBelow`、`colorHex`、`style`（纯色 Stroke + DropShadow）、`groups`（嵌套 `parentID/insertionIndex`）、`activeLayerID` 正常写入/读回；不可映射的混合模式写 `normal` 并告警。
+- **内容层像素化**：Fill/Text/Shape/Smart 导出为 tiles（内容+蒙版+效果先渲染，`opacity/blend/clip` 保留在层字段），`style` 置 `{}`；其中 Shape 额外写 `type:"shape"`（完整矢量、缓存与组件独立样式 `pc.content.componentStyles` 存入 `pc.content`，C3 把未知 type 当 raster 显示 tiles 并保留未知 `pc` 键；C3 重存写回 `type:"raster"` 时 PhotoCraft 仍按 `pc.content` 恢复矢量层），其余仍写 `type:"raster"`。Fill/Shape 可还原为可编辑层，Text/Smart 还原为栅格并警告。Fill/Shape 的效果另存到 `pc.effects`（它们的蒙版/矢量蒙版/帧照常保存），读回后从矢量路径/填充重新渲染并只应用一次蒙版与效果（Shape 的缓存由矢量重新渲染，不复用已烘焙 tiles）；Text/Smart 的 `pc` 仍保留蒙版/矢量蒙版/帧记录，但读回为栅格时不再叠加，避免二次应用。
+- **`pc` 信封**（`version: 1`）：可选字段 `locks`、`label`、`mask`（画布尺寸 + 通道 + base64 f32 灰度）、`vectorMask`、`fillOpacity`、`frame`、`blendIf`、`advanced`、`effects`、`excludedChannels`、`linkGroup`、`xmp`（非调整层）、`content`、`group`（组扩展）、`adjustment`、`adjustmentFingerprint`。超过 256 KB 的 base64 字符串导出时经 `photocraft_sssp::extract` 放入 `resources`，导入先 `inline_resources()` 展开（兼容 C3 重存后的内联形态）。
+- **读回优先级**：`pc.adjustment` 仅当 `adjustmentFingerprint`（`blake3:` 规范化 JSON 哈希，数值按 f64 值而非 JSON 写法参与哈希）与当前 C3 `adjustment` 一致时采用，否则以 C3 栈为准并提示「C3 调整参数已被修改」；`style` 的启用项更新 `pc.effects` 中对应的 Colour Stroke/DropShadow（保留超集效果与 `overprint`/`noise`/`useGlobalLight`/`knockOut` 等属性），没有对应项才新增，其余效果原样保留。C3 无对应字段的 `pc.*` 始终采用。C3 会整体替换顶层 `groups`，组扩展 `pc.group` 在 C3 重存后可能丢失（接受降级）。
+- **旧栈清理**：从旧版 PhotoCraft 存下的 `kind:"unknown"` / PSD 4 字节 key 的调整层读入后是 `Unsupported`；写回前会校验 C3 的 23 种合法 `kind` 并过滤 `enabledKinds`/`processingOrder` 中的非法项，非法栈改写成合法惰性栈（`enabledKinds: []`）并把原始记录放进 `pc.adjustment`，旧文件重存也不会再写出 `kind:"unknown"`。
+- **边界**：`pc.*` 依赖 layer id 保持 `pc-N`；C3 删除重建该层后扩展失效。PSD 溯源字段（`psd_blocks`/`psd_id`/`fill_cache`）不保存。

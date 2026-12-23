@@ -291,6 +291,10 @@ pub enum ContentM {
         /// Per-subpath live parameters of a compound shape (Shape tool add).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         component_live: Vec<Option<LiveShape>>,
+        /// Per-component paint overrides of a multi-colour compound shape (aligned with
+        /// [`photocraft_doc::Path::components`]). Older versions ignore this optional field.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        component_styles: Vec<Option<photocraft_doc::ShapeComponentStyle>>,
         /// The path's density as the fill's mask; older files have none (100 %).
         #[serde(default = "full_density")]
         density: f32,

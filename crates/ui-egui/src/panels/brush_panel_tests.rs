@@ -344,20 +344,40 @@ fn unsupported_brush_options_and_smoothing_are_hidden_and_symmetry_works() {
 
 #[test]
 fn blend_field_is_on_brush_smudge_and_mixer_brush_bars() {
-    use egui_kittest::kittest::Queryable;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    fn blend_value(h: &Harness<'static, PhotocraftApp>, tool: crate::state::Tool) -> Option<f64> {
+        h.query_all(egui_kittest::kittest::by().role(Role::SpinButton))
+            .find(|n| n.accesskit_node().label().is_some_and(|l| l.trim_end_matches(':') == "Blend"))
+            .unwrap_or_else(|| panic!("{tool:?} bar's 混合 SpinButton"))
+            .accesskit_node()
+            .numeric_value()
+    }
     for tool in [crate::state::Tool::Brush, crate::state::Tool::Smudge, crate::state::Tool::MixerBrush] {
         let mut h = options_bar_harness(tool);
         assert_eq!(h.query_all_by_label("Blend").count(), 1, "{tool:?} bar must show the 混合 field once");
         assert!(h.get_by_label("Blend").rect().is_positive(), "{tool:?} bar is missing 混合");
-        // A brush without its own 混合 parameter takes the screenshot state: Mixing enabled on its
-        // curve, Blur disabled flat, v1, master 100 %.
+        // A brush that carries its own 混合 parameter shows its amount, and the bar changes nothing.
+        h.state_mut()
+            .session
+            .execute("tools.setBrush", json!({"brush": {"mixSettings": {"enabled": true, "blend": 0.6}}}))
+            .unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().session.tools.brush.mix_settings.blend_amount(), 0.6, "{tool:?}: an enabled brush keeps its 混合 amount");
+        assert_eq!(blend_value(&h, tool), Some(60.0), "{tool:?}");
+        let n = h.state().session.journal.len();
+        // Switching to a brush that has no 混合 parameter of its own, with a mixing brush still
+        // in mind, leaves it a closed switch: the field reads 0 %, the brush stays untouched and
+        // the bar journals nothing (it must not inherit or invent 混合).
+        let plain = serde_json::to_value(BrushSettings::default()).unwrap();
+        h.state_mut().session.execute("tools.setBrush", json!({"brush": plain})).unwrap();
+        assert!(!h.state().session.tools.brush.mix_settings.has_blend_parameter(), "{tool:?}: the new brush has no 混合 parameter");
+        h.run_steps(3);
         let m = &h.state().session.tools.brush.mix_settings;
-        assert!(m.enabled && m.has_blend_parameter(), "{tool:?}");
-        assert_eq!(m.blend_amount(), 1.0);
-        let mix = m.mix_pressure_curve.as_ref().expect("Mixing curve");
-        assert!(mix.enabled);
-        let blur = m.blur_pressure_curve.as_ref().expect("Blur curve");
-        assert!(!blur.enabled && blur.points.iter().all(|p| p[1] == 0.0));
+        assert!(!m.enabled && !m.has_blend_parameter(), "{tool:?}: showing the bar must not switch 混合 on");
+        assert_eq!(m.blend_display_amount(), 0.0, "{tool:?}");
+        assert_eq!(h.state().session.journal.len(), n + 1, "{tool:?} bar journaled {:?}", &h.state().session.journal[n..]);
+        assert_eq!(blend_value(&h, tool), Some(0.0), "{tool:?}: 混合 is switched off");
     }
 }
 

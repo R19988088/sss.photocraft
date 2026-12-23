@@ -202,6 +202,25 @@ pub(crate) fn selected_live(
     sh.live_at(*idx).map(|live| (Some(*idx), live.clone()))
 }
 
+/// The single subpath selected with Path Selection / Direct Selection on shape layer `id`, when
+/// the layer has no single-layer live shape (`sh.live`): the paint target of a compound shape's
+/// component. Empty or multiple selection targets the layer as a whole.
+pub(crate) fn selected_component_subpath(
+    app: &PhotocraftApp,
+    id: photocraft_doc::LayerId,
+    sh: &photocraft_doc::ShapeLayer,
+) -> Option<usize> {
+    if sh.live.is_some() {
+        return None;
+    }
+    let (r, _, heads) = crate::path_components::selected(app)?;
+    if r != crate::direct_select::PathRef::Layer(id.0) {
+        return None;
+    }
+    let [idx] = heads.as_slice() else { return None };
+    sh.component_index_of_subpath(*idx).map(|_| *idx)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Properties (shape layers)
 
@@ -255,6 +274,10 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
     };
     let t = Tokens::get(ui.ctx());
     let live_target = selected_live(app, id, &sh);
+    let component_target = live_target.as_ref().and_then(|(component, _)| *component).or_else(|| selected_component_subpath(app, id, &sh));
+    let component_style = component_target.and_then(|idx| sh.component_index_of_subpath(idx)).and_then(|ci| sh.component_style_at(ci));
+    let fill = component_style.map_or(sh.fill.as_ref(), |style| style.fill.as_ref());
+    let stroke = component_style.map_or(sh.stroke.as_ref(), |style| style.stroke.as_ref());
     let mut edit: Option<Value> = None;
     // A swatch picked in a Fill/Stroke popover joins the Recently Used Colors once the edit took it.
     let mut recent: Option<[f32; 3]> = None;
@@ -262,15 +285,16 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
     let key = |k: &str| format!("shape-{doc_id:?}-{}-{k}", id.0);
     let gesture_key = ui.scope_id().with(key("paint-gesture"));
     let gesture = paint_gesture(ui, gesture_key);
-    let coalesce = |field: &str| format!("{}:{}:{gesture}", key(field), gesture_key.value());
+    let component_key = component_target.map_or(usize::MAX, |c| c);
+    let coalesce = |field: &str| format!("{}:{}:{component_key}:{gesture}", key(field), gesture_key.value());
     // The shared collapsible section headers (#155).
     // Prefs "Appearance" is theme chrome (Giao diện); shape fill/stroke is Diện mạo.
     if crate::props_layout::section(ui, "appearance", crate::i18n::tr_ctx(crate::i18n::current(), "shape", "Appearance")) {
         let (fg, bg) = (app.session.tools.foreground, app.session.tools.background);
         let lib = crate::paint_picker::library(&app.session, ui.ctx());
         let mut picks: Vec<(bool, PaintChange)> = Vec::new();
-        let style_options = sh.stroke.as_ref().map(crate::shape_stroke_ui::StrokeOptions::from).unwrap_or_default();
-        let stroke_enabled = sh.stroke.as_ref().is_some_and(|stroke| stroke.width > 0.0);
+        let style_options = stroke.map(crate::shape_stroke_ui::StrokeOptions::from).unwrap_or_default();
+        let stroke_enabled = stroke.is_some_and(|stroke| stroke.width > 0.0);
         let closed = sh.path.subpaths.iter().all(|s| s.closed);
         let corners = !matches!(sh.live, Some(photocraft_doc::LiveShape::Ellipse { .. }));
         let style_target = app.session.active().map(|st| (st.doc.id, id));
@@ -294,7 +318,7 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
             // readers look for.
             let (_, fill_label) = ui.allocate_exact_size(egui::vec2(0.0, crate::widgets::VALUE_FIELD_H), egui::Sense::hover());
             fill_label.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, tl!("Fill")));
-            if let Some(change) = swatch(ui, &lib, sh.fill.as_ref(), fg, tl!("Set shape fill type"), &mut gradients) {
+            if let Some(change) = swatch(ui, &lib, fill, fg, tl!("Set shape fill type"), &mut gradients) {
                 let fill = match &change {
                     PaintChange::None => Some(Value::Null),
                     PaintChange::Color(color) => Some(json!(color)),
@@ -306,8 +330,8 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
                 }
                 picks.push((false, change));
             }
-            if let Some(change) = swatch(ui, &lib, sh.stroke.as_ref().map(|s| &s.paint), fg, tl!("Set shape stroke type"), &mut gradients) {
-                let width = enabled_stroke_width(sh.stroke.as_ref().map_or(0.0, |s| s.width));
+            if let Some(change) = swatch(ui, &lib, stroke.map(|s| &s.paint), fg, tl!("Set shape stroke type"), &mut gradients) {
+                let width = enabled_stroke_width(stroke.map_or(0.0, |s| s.width));
                 let stroke = match &change {
                     PaintChange::None => Some(Value::Null),
                     PaintChange::Color(color) => Some(json!({"color": color, "width": width})),
@@ -319,8 +343,8 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
                 }
                 picks.push((true, change));
             }
-            let mut w = sh.stroke.as_ref().map_or(0.0, |s| s.width);
-            if crate::widgets::value_field_integer(ui, &mut w, 0.0..=288.0, "px", width_w).accessible_name(tl!("Stroke:")).changed() && (sh.stroke.is_some() || w > 0.0) {
+            let mut w = stroke.map_or(0.0, |s| s.width);
+            if crate::widgets::value_field_integer(ui, &mut w, 0.0..=288.0, "px", width_w).accessible_name(tl!("Stroke:")).changed() && (stroke.is_some() || w > 0.0) {
                 edit = Some(json!({"stroke": {"width": w}, "coalesce": coalesce("stroke-w")}));
             }
             if let Some(change) = crate::shape_stroke_ui::compact_button(
@@ -346,11 +370,11 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
         // stroke (never a click-through to the canvas) and shows once a width is set.
         let mut style = style_options;
         if crate::shape_stroke_ui::geometry_row(ui, &mut style) {
-            let mut stroke = style.params();
-            if sh.stroke.is_none() {
-                stroke["width"] = json!(0.0);
+            let mut stroke_params = style.params();
+            if stroke.is_none() {
+                stroke_params["width"] = json!(0.0);
             }
-            edit = Some(json!({"stroke": stroke, "coalesce": coalesce("stroke-geometry")}));
+            edit = Some(json!({"stroke": stroke_params, "coalesce": coalesce("stroke-geometry")}));
         }
         for (is_stroke, change) in picks {
             match change {
@@ -471,7 +495,7 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: photocra
     shape_operation_buttons(app, ui, id, &sh);
     if let Some(mut p) = edit {
         p["layer"] = json!(id.0);
-        if let Some(component) = live_target.as_ref().and_then(|(component, _)| *component) {
+        if let Some(component) = component_target {
             p["component"] = json!(component);
         }
 

@@ -678,3 +678,29 @@ fn flatten_interrupt_stops_during_preparation() {
     assert_eq!(polls.load(Ordering::Relaxed), 6);
     assert_eq!(flatten::flatten_path_with(&path, DEFAULT_TOLERANCE, &Interrupt::NONE), Some(flatten_path(&path, DEFAULT_TOLERANCE)));
 }
+
+#[test]
+fn shape_components_render_independent_fills() {
+    let green = Fill::Solid(Color::rgb(0.0, 1.0, 0.0));
+    let blue = Fill::Solid(Color::rgb(0.0, 0.0, 1.0));
+    let path = Path::new(vec![
+        Subpath::polygon(&[(0.0, 0.0), (4.0, 0.0), (4.0, 8.0), (0.0, 8.0)]),
+        Subpath::polygon(&[(4.0, 0.0), (8.0, 0.0), (8.0, 8.0), (4.0, 8.0)]),
+    ]);
+    let sh = ShapeLayer {
+        path: path.clone(),
+        fill: Some(green),
+        component_styles: vec![None, Some(photocraft_doc::ShapeComponentStyle { fill: Some(blue), stroke: None })],
+        ..Default::default()
+    };
+    let rect = Rect::new(0, 0, 8, 8);
+    let px = CompiledShape::new(&sh, DEFAULT_TOLERANCE, rect).render_rgba(rect);
+    assert!(px[0][1] > 0.99 && px[0][2] < 0.01, "left component is green: {:?}", px[0]);
+    assert!(px[7][2] > 0.99 && px[7][1] < 0.01, "right component is blue: {:?}", px[7]);
+
+    let mut subtracted = sh.clone();
+    subtracted.path.subpaths[1].op = PathOp::Subtract;
+    let px = CompiledShape::new(&subtracted, DEFAULT_TOLERANCE, rect).render_rgba(rect);
+    assert!(px[0][1] > 0.99, "the base fill remains: {:?}", px[0]);
+    assert!(px[7][3] < 0.01, "subtracted component removes the area: {:?}", px[7]);
+}

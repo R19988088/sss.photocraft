@@ -105,6 +105,11 @@ pub fn paint_shape_preview(painter: &egui::Painter, shape: &photocraft_doc::Shap
         if let Some(stroke) = proxy.stroke.as_mut() {
             stroke.width *= scale;
         }
+        for style in proxy.component_styles.iter_mut().flatten() {
+            if let Some(stroke) = style.stroke.as_mut() {
+                stroke.width *= scale;
+            }
+        }
         let canvas = photocraft_geom::Rect::from_size(photocraft_geom::Size::new((clip.width() * scale).ceil() as u32, (clip.height() * scale).ceil() as u32));
         let compiled = photocraft_vector::CompiledShape::new(&proxy, photocraft_vector::DEFAULT_TOLERANCE, canvas);
         let bounds = compiled.bounds()?.intersect(&canvas);

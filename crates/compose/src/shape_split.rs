@@ -54,11 +54,15 @@ pub fn purge_cache() -> usize {
 /// stroke: the stroke follows Photoshop's coverage (psd-tools double-stroke-effects).
 pub fn split(sh: &ShapeLayer, canvas: Rect, depth: SampleType) -> Option<(Surface, Surface)> {
     let generation = photocraft_raster::spill::read_error_generation();
-    sh.stroke.as_ref()?;
+    let has_stroke = sh.stroke.as_ref().is_some_and(|s| s.width > 0.0 && s.opacity > 0.0)
+        || sh.component_styles.iter().flatten().any(|st| st.stroke.as_ref().is_some_and(|s| s.width > 0.0 && s.opacity > 0.0));
+    if !has_stroke {
+        return None;
+    }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (canvas.x0, canvas.y0, canvas.x1, canvas.y1).hash(&mut h);
     depth.hash(&mut h);
-    format!("{:?}{:?}{:?}{:?}", sh.path, sh.fill, sh.stroke, sh.live).hash(&mut h);
+    format!("{:?}{:?}{:?}{:?}{:?}", sh.path, sh.fill, sh.stroke, sh.component_styles, sh.live).hash(&mut h);
     (sh.density.to_bits(), sh.feather.to_bits()).hash(&mut h);
     if let Some(c) = &sh.cache {
         format!("{:?}{:?}", c.format(), c.default_pixel()).hash(&mut h);
@@ -77,8 +81,14 @@ pub fn split(sh: &ShapeLayer, canvas: Rect, depth: SampleType) -> Option<(Surfac
         }
     }
     let fmt = PixelFormat::RGBA8.with_sample(depth);
-    let fill_only = ShapeLayer { stroke: None, cache: None, ..sh.clone() };
-    let stroke_only = ShapeLayer { fill: None, cache: None, ..sh.clone() };
+    let mut fill_only = ShapeLayer { stroke: None, cache: None, ..sh.clone() };
+    for style in fill_only.component_styles.iter_mut().flatten() {
+        style.stroke = None;
+    }
+    let mut stroke_only = ShapeLayer { fill: None, cache: None, ..sh.clone() };
+    for style in stroke_only.component_styles.iter_mut().flatten() {
+        style.fill = None;
+    }
     let mut parts = (photocraft_vector::render_shape(&fill_only, fmt, canvas), photocraft_vector::render_shape(&stroke_only, fmt, canvas));
     if let Some(cache) = &sh.cache {
         fit_stroke(&parts.0, &mut parts.1, cache, canvas);

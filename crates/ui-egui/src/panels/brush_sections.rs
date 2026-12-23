@@ -1128,11 +1128,11 @@ pub(crate) fn section_body_with_canvas(
 }
 
 fn signed_curve(ui: &mut egui::Ui, id: &str, curve: &mut Option<paint::pigment_material::SignedCurve>, maximum: f32, minimum: f32, control: Control) {
-    // With the control off the thickness curve is a flat 100 % line (C3's default); once a
-    // pressure-like control is chosen, show the matching straight response until the user bends it.
+    // Every curve starts flat along the bottom (0 %); once a pressure-like control is chosen,
+    // show the matching straight response until the user bends it.
     let lower = if maximum > 1e-4 { (minimum / maximum).clamp(0.0, 1.0) } else { 0.0 };
     let fallback = match control {
-        Control::Off => paint::pigment_material::SignedCurve::flat(),
+        Control::Off => paint::pigment_material::SignedCurve::default(),
         Control::PenPressureInverse => paint::pigment_material::SignedCurve::line_between(1.0, lower),
         _ => paint::pigment_material::SignedCurve::line_between(lower, 1.0),
     };
@@ -1272,16 +1272,19 @@ fn mix_settings(ui: &mut egui::Ui, m: &mut paint::transport::BrushMixSettings) {
     widgets::dropdown(ui, "mix-algorithm", "", &mut m.algorithm, &[(A::V1, "v1"), (A::V2, "v2"), (A::V3, "v3")], 130.0);
     // Each curve is its effect's switch and strength at once: the tick turns mixing / blur on
     // and off, the curve sets the strength under pen pressure (flat 100 % for a mouse).
+    // With no stored curve every section starts flat along the bottom (0 %), never at the top.
     reference_effect_curve(ui, "mix-pressure-curve", tl!("Mixing"), &mut m.mix_pressure_curve, true);
     reference_effect_curve(ui, "blur-pressure-curve", tl!("Blur"), &mut m.blur_pressure_curve, false);
 }
 
+fn default_effect_curve(enabled: bool) -> paint::pigment_material::SignedCurve {
+    let mut c = paint::pigment_material::SignedCurve::default();
+    c.enabled = enabled;
+    c
+}
+
 fn reference_effect_curve(ui: &mut egui::Ui, id: &str, label: &str, curve: &mut Option<paint::pigment_material::SignedCurve>, default_enabled: bool) {
-    let mut value = curve.clone().unwrap_or_else(|| {
-        let mut c = paint::pigment_material::SignedCurve::flat();
-        c.enabled = default_enabled;
-        c
-    });
+    let mut value = curve.clone().unwrap_or_else(|| default_effect_curve(default_enabled));
     let was_absolute = value.absolute;
     if was_absolute {
         // Old absolute curves baked their strength into the Y height; rescale the peak to 100 %
@@ -1289,8 +1292,7 @@ fn reference_effect_curve(ui: &mut egui::Ui, id: &str, label: &str, curve: &mut 
         let peak = value.peak();
         if peak <= 1e-4 {
             let enabled = value.enabled;
-            value = paint::pigment_material::SignedCurve::flat();
-            value.enabled = enabled;
+            value = default_effect_curve(enabled);
         } else {
             value.normalize_absolute(peak, 0.0);
         }
@@ -1524,6 +1526,16 @@ mod tests {
         sync_pressure_shortcuts(&mut transfer_off, &old);
         assert!(!transfer_off.pressure_opacity && !transfer_off.pressure_flow);
         assert!(transfer_off.pressure_size, "the untouched Size control keeps its switch");
+    }
+
+    #[test]
+    fn fresh_effect_curves_start_flat_at_the_bottom() {
+        let mix = default_effect_curve(true);
+        assert!(mix.enabled && mix.points.iter().all(|p| p[1] == 0.0), "{:?}", mix.points);
+        let blur = default_effect_curve(false);
+        assert!(!blur.enabled && blur.points.iter().all(|p| p[1] == 0.0), "{:?}", blur.points);
+        let pigment = paint::pigment_material::SignedCurve::default();
+        assert!(pigment.points.iter().all(|p| p[1] == 0.0), "{:?}", pigment.points);
     }
 
     #[test]

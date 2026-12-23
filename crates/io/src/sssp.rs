@@ -10,22 +10,26 @@
 //! * the JSON project's `canvasTexture` block (C3's canvas material light effect) is ignored:
 //!   nothing here paints it, and the artwork reads the same without it;
 //! * an adjustment layer renders the kinds C3 has switched on (`enabledKinds`, in
-//!   `processingOrder`): 网点 (`halftone`), 色相/饱和度, 渐变映射, CMYK 分色, 线条强化 and
-//!   曲线 (`curves`) map onto the matching adjustment, and a layer whose effects are all off
-//!   stays inert the way it is in C3;
+//!   `processingOrder`): 网点 (`halftone`), 色相/饱和度, 渐变映射, RGB 曲线, RGB 色阶,
+//!   色彩平衡, 照片滤镜, 色调分离, 颜色查找, CMYK 分色, 线条强化 and 色散 map onto the
+//!   matching adjustment, and a layer whose effects are all off stays inert the way it is in C3;
 //! * every other adjustment kind keeps its JSON in [`Adjustment::Unsupported`], so a round trip
 //!   does not lose the stack C3 built (PSD cannot hold those kinds at all);
-//! * groups are imported as a warning-free flat list for now (C3's group nesting is recorded
-//!   separately in its metadata and is not needed to view the artwork).
+//! * groups are rebuilt as nested [`LayerContent::Group`] layers from C3's `groups` metadata;
+//! * layer fields C3 lacks (masks, extra lock bits, fill opacity, extra effects, blend-if,
+//!   advanced blending…) travel in the layer's `pc` envelope, and Fill / Shape / Text / Smart
+//!   layers are written as C3 raster pixels while their editable description stays in `pc`.
 //!
 //! A save also embeds a 1024 px PNG preview — the page C3's picker and Home's calendar draw —
 //! and [`preview_png`] reads that page back without decoding a single layer.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use photocraft_codecs::{ChannelLayout, SampleType as CSample};
-use photocraft_color::{BlendMode, ColorMode, PixelFormat, SampleType};
-use photocraft_doc::{Adjustment, Document, Layer, LayerContent};
+use photocraft_color::{BlendMode, Color, ColorMode, PixelFormat, SampleType};
+use photocraft_doc::effects::{Contour, Effect, FxCommon, FxPaint, Shadow, StrokeFx, StrokePosition};
+use photocraft_doc::{Adjustment, Document, Effects, LabelColor, Layer, LayerContent, Locks};
 use photocraft_geom::{Rect, Size};
 use photocraft_raster::Surface;
 use serde_json::Value;
@@ -167,6 +171,91 @@ fn gradient_map(adjustment: &Value) -> Option<Adjustment> {
         stops: map,
         reverse: boolean(payload, "reverse", false),
         dither: false,
+    })
+}
+
+fn levels(adjustment: &Value) -> Option<Adjustment> {
+    use photocraft_doc::adjust::{LevelsChannel, ToneSpace};
+    let payload = adjustment.get("payload")?.get("levels")?;
+    // C3 stores one channel per payload (`rgb`, `r`, `g`, `b`); only the RGB master has a
+    // one-to-one record here.
+    if text(payload, "channel").unwrap_or("rgb") != "rgb" {
+        return None;
+    }
+    let scaled = |key: &str, default: f32| number(payload, key).unwrap_or(default as f64) as f32 / 255.0;
+    Some(Adjustment::Levels {
+        master: LevelsChannel {
+            in_black: scaled("inputBlack", 0.0),
+            in_white: scaled("inputWhite", 255.0),
+            gamma: number(payload, "inputGamma").unwrap_or(1.0) as f32,
+            out_black: scaled("outputBlack", 0.0),
+            out_white: scaled("outputWhite", 255.0),
+        },
+        per_channel: Default::default(),
+        space: ToneSpace::Rgb,
+        black: LevelsChannel::default(),
+    })
+}
+
+fn color_balance(adjustment: &Value) -> Option<Adjustment> {
+    let payload = adjustment.get("payload")?.get("psColorBalance")?;
+    let zone = |key: &str| {
+        let zone = payload.get(key);
+        [
+            zone.and_then(|z| number(z, "cyanRed")).unwrap_or(0.0) as f32,
+            zone.and_then(|z| number(z, "magentaGreen")).unwrap_or(0.0) as f32,
+            zone.and_then(|z| number(z, "yellowBlue")).unwrap_or(0.0) as f32,
+        ]
+    };
+    Some(Adjustment::ColorBalance {
+        shadows: zone("shadows"),
+        midtones: zone("midtones"),
+        highlights: zone("highlights"),
+        preserve_luminosity: boolean(payload, "preserveLuminosity", true),
+    })
+}
+
+fn photo_filter(adjustment: &Value) -> Option<Adjustment> {
+    let payload = adjustment.get("payload")?.get("photoFilter")?;
+    Some(Adjustment::PhotoFilter {
+        color: text(payload, "color").and_then(hex_color).unwrap_or([0.925, 0.541, 0.0]),
+        // PhotoCraft keeps density in 0..=1, C3 stores a percentage.
+        density: number(payload, "density").unwrap_or(25.0) as f32 / 100.0,
+        preserve_luminosity: boolean(payload, "preserveLuminosity", true),
+    })
+}
+
+fn posterize(adjustment: &Value) -> Option<Adjustment> {
+    let payload = adjustment.get("payload")?.get("posterize")?;
+    Some(Adjustment::Posterize {
+        levels: number(payload, "levels").unwrap_or(4.0).round().clamp(1.0, 255.0) as u32,
+    })
+}
+
+fn color_lookup(adjustment: &Value) -> Option<Adjustment> {
+    let payload = adjustment.get("payload")?.get("lut")?;
+    let dimension = number(payload, "dimension")?;
+    if !(2.0..=256.0).contains(&dimension) || dimension.fract() != 0.0 {
+        return None;
+    }
+    let size = dimension as u32;
+    let values: Vec<f32> = payload
+        .get("values")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_f64)
+        .map(|value| value as f32)
+        .collect();
+    if photocraft_doc::adjust::lut3d_len(size)? != values.len() {
+        return None;
+    }
+    Some(Adjustment::ColorLookup {
+        name: text(payload, "fileName").unwrap_or("").to_string(),
+        lut: Some(std::sync::Arc::new(values)),
+        size,
+        tetrahedral: false,
+        dither: false,
+        source: None,
     })
 }
 
@@ -338,6 +427,45 @@ fn recorded_stack(layer: &Layer) -> Option<Value> {
     packet.get(SSPP_ADJUSTMENT_XMP).cloned()
 }
 
+/// Every kind C3's `DrawingAdjustmentKind` can decode. A stack whose `kind` (or one of the
+/// kinds in `enabledKinds` / `processingOrder`) falls outside this list makes C3's
+/// `try? decode` fail and drop the whole adjustment, so such stacks must never be written back.
+const C3_ADJUSTMENT_KINDS: [&str; 23] = [
+    "levels", "toneAdjust", "colorAdjust", "curves", "psColorBalance", "psHueSaturation",
+    "photoFilter", "posterize", "lut", "gradientMap", "replaceColor", "details", "halftone",
+    "illustration", "pixel8bit", "cmykScreenPrint", "highlightSeparation",
+    "chromaticAberration", "lineArt", "glitch", "grid", "twirl", "ripple",
+];
+
+fn c3_adjustment_kind_legal(kind: &str) -> bool {
+    C3_ADJUSTMENT_KINDS.contains(&kind)
+}
+
+/// Make a recorded stack safe to write back: `kind` must be legal (returns false otherwise) and
+/// kind lists may only name legal kinds. Old PhotoCraft saves wrote `kind: "unknown"` /
+/// PSD 4-byte keys like `curv`; those stacks cannot be handed to C3 and take the inert-stack path.
+fn sanitize_c3_stack(stack: &mut Value) -> bool {
+    let Some(kind) = stack.get("kind").and_then(Value::as_str) else { return false };
+    if !c3_adjustment_kind_legal(kind) {
+        return false;
+    }
+    for key in ["enabledKinds", "processingOrder"] {
+        let Some(value) = stack.get_mut(key) else { continue };
+        if let Some(list) = value.as_array() {
+            let filtered: Vec<Value> = list
+                .iter()
+                .filter(|item| item.as_str().is_some_and(c3_adjustment_kind_legal))
+                .cloned()
+                .collect();
+            *value = Value::Array(filtered);
+        } else if !value.is_null() {
+            // C3's decodeIfPresent treats null like a missing key (falling back to `kind`).
+            *value = Value::Null;
+        }
+    }
+    true
+}
+
 fn adjustment_layer(layer: &Value, warnings: &mut Vec<String>) -> LayerContent {
     let name = text(layer, "name").unwrap_or("Adjustment");
     let Some(adjustment) = layer.get("adjustment") else {
@@ -376,6 +504,11 @@ fn adjustment_layer(layer: &Value, warnings: &mut Vec<String>) -> LayerContent {
             "halftone" => halftone(adjustment),
             "psHueSaturation" => hue_saturation(adjustment),
             "gradientMap" => gradient_map(adjustment),
+            "levels" => levels(adjustment),
+            "psColorBalance" => color_balance(adjustment),
+            "photoFilter" => photo_filter(adjustment),
+            "posterize" => posterize(adjustment),
+            "lut" => color_lookup(adjustment),
             "cmykScreenPrint" => cmyk_screen_print(adjustment),
             "lineArt" => line_art(adjustment),
             "chromaticAberration" => chromatic_aberration(adjustment),
@@ -446,19 +579,731 @@ pub fn import_path(name: &str, path: &Path) -> Result<ImportResult> {
     import_project(name, project)
 }
 
+/// Whether a C3 blend mode name is one our enum talks to without loss.
+fn blend_name_known(name: &str) -> bool {
+    let key: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    matches!(
+        key.as_str(),
+        "passthrough"
+            | "normal"
+            | "dissolve"
+            | "darken"
+            | "multiply"
+            | "colorburn"
+            | "watercolorburn"
+            | "linearburn"
+            | "darkercolor"
+            | "lighten"
+            | "screen"
+            | "spectral"
+            | "colordodge"
+            | "lineardodge"
+            | "add"
+            | "lightercolor"
+            | "overlay"
+            | "softlight"
+            | "hardlight"
+            | "vividlight"
+            | "linearlight"
+            | "pinlight"
+            | "hardmix"
+            | "difference"
+            | "exclusion"
+            | "subtract"
+            | "divide"
+            | "invert"
+            | "invertcolor"
+            | "hue"
+            | "saturation"
+            | "color"
+            | "luminosity"
+    )
+}
+
+/// The fixed colour table shared with C3 labels. `None` is C3's neutral white.
+const LABEL_COLORS: [(LabelColor, &str); 11] = [
+    (LabelColor::Red, "#E24A4A"),
+    (LabelColor::Orange, "#E8893A"),
+    (LabelColor::Yellow, "#E5C43F"),
+    (LabelColor::Green, "#69B34C"),
+    (LabelColor::Seafoam, "#4DB6AC"),
+    (LabelColor::Blue, "#4A90E2"),
+    (LabelColor::Indigo, "#5C6BC0"),
+    (LabelColor::Violet, "#8E6CCF"),
+    (LabelColor::Magenta, "#C95BB8"),
+    (LabelColor::Fuchsia, "#E05BA8"),
+    (LabelColor::Gray, "#9E9E9E"),
+];
+
+fn label_hex(label: LabelColor) -> &'static str {
+    LABEL_COLORS
+        .iter()
+        .find(|(candidate, _)| *candidate == label)
+        .map(|(_, hex)| *hex)
+        .unwrap_or("#FFFFFF")
+}
+
+fn label_from_hex(hex: &str) -> Option<LabelColor> {
+    let trimmed = hex.trim().trim_start_matches('#').to_ascii_uppercase();
+    if trimmed.len() < 6 {
+        return None;
+    }
+    let rgb = &trimmed[..6];
+    if rgb == "FFFFFF" {
+        return Some(LabelColor::None);
+    }
+    LABEL_COLORS.iter().find(|(_, candidate)| *candidate == format!("#{rgb}")).map(|(label, _)| *label)
+}
+
+fn color_hex(color: &Color) -> String {
+    hex_text(color.to_rgb())
+}
+
+fn parse_color_hex(text: &str) -> Option<Color> {
+    hex_color(text).map(|[r, g, b]| Color::rgb(r, g, b))
+}
+
+fn pc_object(json: &mut Value) -> &mut serde_json::Map<String, Value> {
+    if !json.get("pc").is_some_and(Value::is_object) {
+        json["pc"] = serde_json::json!({ "version": 1 });
+    }
+    json["pc"].as_object_mut().expect("pc extension object")
+}
+
+fn locks_json(locks: Locks) -> Value {
+    serde_json::json!({
+        "pixels": locks.pixels,
+        "transparency": locks.transparency,
+        "position": locks.position,
+        "artboard": locks.artboard,
+        "all": locks.all,
+    })
+}
+
+fn locks_from_json(value: &Value) -> Locks {
+    Locks {
+        pixels: boolean(value, "pixels", false),
+        transparency: boolean(value, "transparency", false),
+        position: boolean(value, "position", false),
+        artboard: boolean(value, "artboard", false),
+        all: boolean(value, "all", false),
+    }
+}
+
+fn label_name(label: LabelColor) -> &'static str {
+    match label {
+        LabelColor::None => "None",
+        LabelColor::Red => "Red",
+        LabelColor::Orange => "Orange",
+        LabelColor::Yellow => "Yellow",
+        LabelColor::Green => "Green",
+        LabelColor::Blue => "Blue",
+        LabelColor::Violet => "Violet",
+        LabelColor::Gray => "Gray",
+        LabelColor::Seafoam => "Seafoam",
+        LabelColor::Indigo => "Indigo",
+        LabelColor::Magenta => "Magenta",
+        LabelColor::Fuchsia => "Fuchsia",
+    }
+}
+
+fn label_from_name(name: &str) -> Option<LabelColor> {
+    LabelColor::ALL.into_iter().find(|label| label_name(*label) == name)
+}
+
+fn canonical_feed(value: &Value, hasher: &mut blake3::Hasher) {
+    match value {
+        Value::Null => { hasher.update(b"n;"); }
+        Value::Bool(v) => { hasher.update(if *v { b"t;" } else { b"f;" }); }
+        Value::Number(n) => {
+            hasher.update(b"d:");
+            // Feed the numeric value, not its JSON spelling: C3 rewriting `1` as `1.0` must not
+            // invalidate the fingerprint of an untouched stack.
+            match n.as_f64() {
+                Some(v) => {
+                    hasher.update(&v.to_bits().to_le_bytes());
+                }
+                None => {
+                    hasher.update(n.to_string().as_bytes());
+                }
+            }
+            hasher.update(b";");
+        }
+        Value::String(s) => {
+            hasher.update(b"s:");
+            hasher.update(&(s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+            hasher.update(b";");
+        }
+        Value::Array(items) => {
+            hasher.update(b"[");
+            for item in items {
+                canonical_feed(item, hasher);
+            }
+            hasher.update(b"]");
+        }
+        Value::Object(map) => {
+            hasher.update(b"{");
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for key in keys {
+                hasher.update(&(key.len() as u64).to_le_bytes());
+                hasher.update(key.as_bytes());
+                canonical_feed(&map[key], hasher);
+            }
+            hasher.update(b"}");
+        }
+    }
+}
+
+fn adjustment_fingerprint(adjustment: &Value) -> String {
+    let mut hasher = blake3::Hasher::new();
+    canonical_feed(adjustment, &mut hasher);
+    format!("blake3:{}", hasher.finalize().to_hex())
+}
+
+fn mask_to_json(mask: &photocraft_doc::LayerMask, width: u32, height: u32) -> Value {
+    let rect = Rect { x0: 0, y0: 0, x1: width as i32, y1: height as i32 };
+    let samples = mask.surface.read_region(rect);
+    let mut bytes = Vec::with_capacity(samples.len() * 4);
+    for value in &samples {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    serde_json::json!({
+        "enabled": mask.enabled,
+        "linked": mask.linked,
+        "density": mask.density,
+        "feather": mask.feather,
+        "width": width,
+        "height": height,
+        "channels": mask.surface.channels(),
+        "values": photocraft_sssp::base64_encode(&bytes),
+    })
+}
+
+fn mask_from_json(value: &Value, width: u32, height: u32) -> Option<photocraft_doc::LayerMask> {
+    let encoded = text(value, "values")?;
+    let bytes = photocraft_sssp::base64_decode(encoded).ok()?;
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let samples: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect();
+    let channels = number(value, "channels").unwrap_or(1.0).max(1.0) as usize;
+    if samples.len() != width as usize * height as usize * channels {
+        return None;
+    }
+    let mut surface = Surface::new(PixelFormat::GRAY8);
+    let rect = Rect { x0: 0, y0: 0, x1: width as i32, y1: height as i32 };
+    let gray: Vec<f32> = if channels == 1 {
+        samples
+    } else {
+        samples.chunks_exact(channels).map(|px| px[0]).collect()
+    };
+    surface.try_write_region(rect, &gray).ok()?;
+    Some(photocraft_doc::LayerMask {
+        surface,
+        enabled: boolean(value, "enabled", true),
+        linked: boolean(value, "linked", true),
+        density: number(value, "density").unwrap_or(1.0) as f32,
+        feather: number(value, "feather").unwrap_or(0.0) as f32,
+    })
+}
+
+fn effects_to_json(effects: &Effects) -> Value {
+    serde_json::json!({
+        "enabled": effects.enabled,
+        "items": serde_json::to_value(&effects.items).unwrap_or(Value::Null),
+    })
+}
+
+fn effects_from_json(value: &Value) -> Option<Effects> {
+    let items: Vec<Effect> = serde_json::from_value(value.get("items")?.clone()).ok()?;
+    let mut effects = Effects::default();
+    effects.enabled = value.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    effects.items = items;
+    Some(effects)
+}
+
+/// Map PhotoCraft's stroke / drop shadow onto C3's layer style subset. Everything C3 cannot
+/// express is preserved in `pc.effects`; one warning states that the style is only complete in
+/// PhotoCraft when a visible property was lost.
+fn style_for_layer(layer: &Layer, warnings: &mut Vec<String>) -> (Value, Option<Value>) {
+    if layer.effects.items.is_empty() {
+        return (serde_json::json!({}), None);
+    }
+    let mut style = serde_json::json!({});
+    let mut mapped = 0usize;
+    let mut lossy = false;
+    let mut stroke_seen = false;
+    let mut shadow_seen = false;
+    if layer.effects.enabled {
+        for effect in &layer.effects.items {
+            match effect {
+                Effect::Stroke(stroke) if stroke.common.enabled => {
+                    if stroke_seen {
+                        lossy = true;
+                        continue;
+                    }
+                    stroke_seen = true;
+                    if let FxPaint::Color(color) = &stroke.paint {
+                        let blend = blend_text(stroke.common.blend);
+                        if stroke.common.blend != BlendMode::Normal && blend == "normal" {
+                            warnings.push(format!(
+                                "{}: 描边混合模式 {:?} 在 C3 中没有对应，导出为 Normal",
+                                layer.name, stroke.common.blend
+                            ));
+                            lossy = true;
+                        }
+                        if stroke.overprint {
+                            lossy = true;
+                        }
+                        let position = match stroke.position {
+                            StrokePosition::Outside => "outside",
+                            StrokePosition::Inside => "inside",
+                            StrokePosition::Center => "center",
+                        };
+                        style["stroke"] = serde_json::json!({
+                            "enabled": true,
+                            "color": color_hex(color),
+                            "size": stroke.size,
+                            "position": position,
+                            "blendMode": blend,
+                            "opacity": stroke.common.opacity,
+                        });
+                        mapped += 1;
+                    } else {
+                        lossy = true;
+                    }
+                }
+                Effect::DropShadow(shadow) if shadow.common.enabled => {
+                    if shadow_seen {
+                        lossy = true;
+                        continue;
+                    }
+                    shadow_seen = true;
+                    let blend = blend_text(shadow.common.blend);
+                    if shadow.common.blend != BlendMode::Multiply && shadow.common.blend != BlendMode::Normal && blend == "normal" {
+                        warnings.push(format!(
+                            "{}: 投影混合模式 {:?} 在 C3 中没有对应，导出为 Normal",
+                            layer.name, shadow.common.blend
+                        ));
+                        lossy = true;
+                    }
+                    if shadow.use_global_light
+                        || shadow.noise > 0.0
+                        || shadow.knocks_out
+                        || !shadow.anti_alias
+                        || !matches!(shadow.contour, Contour::Linear)
+                    {
+                        lossy = true;
+                    }
+                    style["shadow"] = serde_json::json!({
+                        "enabled": true,
+                        "color": color_hex(&shadow.color),
+                        "opacity": shadow.common.opacity,
+                        "angle": shadow.angle,
+                        "distance": shadow.distance,
+                        "hardness": shadow.spread.clamp(0.0, 1.0),
+                        "size": shadow.size,
+                        "blendMode": blend,
+                    });
+                    mapped += 1;
+                }
+                effect if effect.enabled() => lossy = true,
+                _ => {}
+            }
+        }
+    }
+    let need_pc = lossy || mapped < layer.effects.items.len() || !layer.effects.enabled;
+    if lossy {
+        warnings.push(format!(
+            "{}: 图层样式包含 SSSP 无法完整表达的属性，完整样式保存在 PhotoCraft 扩展中（C3 只显示可映射的描边/投影子集）",
+            layer.name
+        ));
+    }
+    let pc = need_pc.then(|| effects_to_json(&layer.effects));
+    (style, pc)
+}
+
+/// Read C3's style subset. `pc.effects` is the base when present (it keeps InnerShadow, glows,
+/// overlays etc.), then enabled C3 stroke / shadow replace their mapped counterparts.
+fn effects_from_layer_json(layer_name: &str, layer_json: &Value, warnings: &mut Vec<String>) -> Effects {
+    let mut effects = layer_json
+        .get("pc")
+        .and_then(|pc| pc.get("effects"))
+        .and_then(effects_from_json)
+        .unwrap_or_default();
+    effects.enabled = layer_json
+        .get("pc")
+        .and_then(|pc| pc.get("effects"))
+        .map(|_| effects.enabled)
+        .unwrap_or(true);
+    let Some(style) = layer_json.get("style").filter(|value| value.is_object()) else {
+        return effects;
+    };
+    if let Some(stroke) = style.get("stroke").filter(|value| value.is_object()) {
+        if boolean(stroke, "enabled", false) {
+            let color_text = text(stroke, "color").unwrap_or("#788000");
+            let color = parse_color_hex(color_text).unwrap_or_else(|| {
+                warnings.push(format!("{layer_name}: 描边颜色 {color_text} 无法解析，使用黑色"));
+                Color::BLACK
+            });
+            let blend_name = text(stroke, "blendMode").unwrap_or("normal");
+            if !blend_name_known(blend_name) {
+                warnings.push(format!(
+                    "{layer_name}: 描边混合模式 {blend_name} 在 PhotoCraft 中没有对应，按 Normal 导入"
+                ));
+            }
+            let position = match text(stroke, "position").unwrap_or("outside") {
+                "inside" => StrokePosition::Inside,
+                "center" => StrokePosition::Center,
+                "outside" => StrokePosition::Outside,
+                other => {
+                    warnings.push(format!("{layer_name}: 描边位置 {other} 无法识别，按 Outside 导入"));
+                    StrokePosition::Outside
+                }
+            };
+            let opacity = number(stroke, "opacity").unwrap_or(1.0) as f32;
+            let size = number(stroke, "size").unwrap_or(25.0) as f32;
+            // `pc.effects` may carry a richer stroke (gradient/pattern paint, overprint, duplicate
+            // strokes). Only a colour stroke becomes a C3 style, so update that one in place and
+            // leave every property C3 cannot carry intact; otherwise add the C3 stroke.
+            let existing = effects.items.iter().position(|effect| match effect {
+                Effect::Stroke(stroke) => stroke.common.enabled && matches!(stroke.paint, FxPaint::Color(_)),
+                _ => false,
+            }).or_else(|| effects.items.iter().position(|effect| match effect {
+                Effect::Stroke(stroke) => matches!(stroke.paint, FxPaint::Color(_)),
+                _ => false,
+            }));
+            if let Some(index) = existing {
+                let Effect::Stroke(stroke) = &mut effects.items[index] else { unreachable!() };
+                stroke.common.enabled = true;
+                stroke.common.blend = blend_mode(Some(blend_name));
+                stroke.common.opacity = opacity;
+                stroke.size = size;
+                stroke.position = position;
+                stroke.paint = FxPaint::Color(color);
+            } else {
+                effects.items.push(Effect::Stroke(StrokeFx {
+                    common: FxCommon {
+                        enabled: true,
+                        blend: blend_mode(Some(blend_name)),
+                        opacity,
+                    },
+                    size,
+                    position,
+                    paint: FxPaint::Color(color),
+                    overprint: false,
+                }));
+            }
+        }
+    }
+    if let Some(shadow) = style.get("shadow").filter(|value| value.is_object()) {
+        if boolean(shadow, "enabled", false) {
+            let color_text = text(shadow, "color").unwrap_or("#000000");
+            let color = parse_color_hex(color_text).unwrap_or_else(|| {
+                warnings.push(format!("{layer_name}: 投影颜色 {color_text} 无法解析，使用黑色"));
+                Color::BLACK
+            });
+            let blend_name = text(shadow, "blendMode").unwrap_or("multiply");
+            if !blend_name_known(blend_name) {
+                warnings.push(format!(
+                    "{layer_name}: 投影混合模式 {blend_name} 在 PhotoCraft 中没有对应，按 Multiply 导入"
+                ));
+            }
+            let opacity = number(shadow, "opacity").unwrap_or(0.35) as f32;
+            let angle = number(shadow, "angle").unwrap_or(120.0) as f32;
+            let distance = number(shadow, "distance").unwrap_or(16.0) as f32;
+            let spread = number(shadow, "hardness").unwrap_or(0.0) as f32;
+            let size = number(shadow, "size").unwrap_or(24.0) as f32;
+            // Like the stroke: update the shadow `pc.effects` kept (noise, knockout, custom
+            // contour, global light…) rather than replacing it with C3's subset.
+            let existing = effects.items.iter().position(|effect| matches!(effect, Effect::DropShadow(shadow) if shadow.common.enabled))
+                .or_else(|| effects.items.iter().position(|effect| matches!(effect, Effect::DropShadow(_))));
+            if let Some(index) = existing {
+                let Effect::DropShadow(shadow) = &mut effects.items[index] else { unreachable!() };
+                shadow.common.enabled = true;
+                shadow.common.blend = blend_mode(Some(blend_name));
+                shadow.common.opacity = opacity;
+                shadow.color = color;
+                shadow.angle = angle;
+                shadow.distance = distance;
+                shadow.spread = spread;
+                shadow.size = size;
+            } else {
+                effects.items.push(Effect::DropShadow(Shadow {
+                    common: FxCommon {
+                        enabled: true,
+                        blend: blend_mode(Some(blend_name)),
+                        opacity,
+                    },
+                    color,
+                    angle,
+                    use_global_light: false,
+                    distance,
+                    spread,
+                    size,
+                    contour: Contour::Linear,
+                    anti_alias: true,
+                    noise: 0.0,
+                    knocks_out: false,
+                }));
+            }
+        }
+    }
+    if style.get("blur").filter(|value| value.is_object()).is_some_and(|blur| boolean(blur, "enabled", false)) {
+        warnings.push(format!("{layer_name}: C3 图层模糊在 PhotoCraft 中没有对应，导入后不生效"));
+    }
+    effects
+}
+
 /// The properties every imported layer shares (visibility, blending, opacity, locks) and the C3
 /// adjustment stack recorded on adjustment layers.
-fn finish_layer(mut layer: Layer, layer_json: &Value) -> Layer {
+fn finish_layer(mut layer: Layer, layer_json: &Value, warnings: &mut Vec<String>) -> Layer {
     layer.visible = boolean(layer_json, "visible", true);
-    layer.blend = blend_mode(text(layer_json, "blendMode"));
-    layer.opacity = number(layer_json, "opacity").unwrap_or(1.0) as f32;
-    if boolean(layer_json, "locked", false) {
-        layer.locks = photocraft_doc::Locks { all: true, ..Default::default() };
+    let blend_name = text(layer_json, "blendMode");
+    if let Some(name) = blend_name {
+        if !blend_name_known(name) {
+            warnings.push(format!(
+                "{}: 混合模式 {name} 在 PhotoCraft 中没有对应，按 Normal 导入",
+                layer.name
+            ));
+        }
     }
+    layer.blend = blend_mode(blend_name);
+    layer.opacity = number(layer_json, "opacity").unwrap_or(1.0) as f32;
+    layer.clipped = boolean(layer_json, "clipsToLayerBelow", false);
+    if let Some(hex) = text(layer_json, "colorHex") {
+        if let Some(label) = label_from_hex(hex) {
+            layer.label = label;
+        }
+    }
+    if let Some(locks) = layer_json.get("pc").and_then(|pc| pc.get("locks")).filter(|value| value.is_object()) {
+        layer.locks = locks_from_json(locks);
+    } else if boolean(layer_json, "locked", false) {
+        layer.locks = Locks { all: true, ..Default::default() };
+    }
+    if boolean(layer_json, "isSolidBackground", false) {
+        layer.locks.transparency = true;
+        layer.locks.position = true;
+    }
+    layer.effects = effects_from_layer_json(&layer.name, layer_json, warnings);
     if matches!(layer.content, LayerContent::Adjustment(_)) {
         record_stack(&mut layer, layer_json);
     }
     layer
+}
+
+#[derive(Clone)]
+struct C3Group {
+    id: String,
+    name: String,
+    members: Vec<String>,
+    color_hex: Option<String>,
+    opacity: f32,
+    visible: bool,
+    blend: Option<String>,
+    parent: Option<String>,
+    insertion: Option<usize>,
+    pc_group: Option<Value>,
+}
+
+fn read_c3_groups(root: &Value) -> Vec<C3Group> {
+    let Some(items) = root.get("groups").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|group| {
+            let id = text(group, "id")?.to_string();
+            let members = group
+                .get("memberLayerIDs")
+                .and_then(Value::as_array)
+                .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            Some(C3Group {
+                id,
+                name: text(group, "name").unwrap_or("Group").to_string(),
+                members,
+                color_hex: text(group, "colorHex").map(str::to_string),
+                opacity: number(group, "opacity").unwrap_or(1.0) as f32,
+                visible: boolean(group, "visible", true),
+                blend: text(group, "blendMode").map(str::to_string),
+                parent: text(group, "parentID").map(str::to_string),
+                insertion: number(group, "insertionIndex").map(|value| value.max(0.0) as usize),
+                pc_group: group.get("pc").and_then(|pc| pc.get("group")).cloned(),
+            })
+        })
+        .collect()
+}
+
+/// Rebuild nested PhotoCraft groups from C3's flat layer list and `groups` metadata.
+/// `flat` is bottom-to-top; `layerOrder` already put it in that order.
+fn assemble_groups(
+    flat: Vec<(String, Layer)>,
+    root: &Value,
+    warnings: &mut Vec<String>,
+) -> Vec<Layer> {
+    let groups = read_c3_groups(root);
+    if groups.is_empty() {
+        return flat.into_iter().map(|(_, layer)| layer).collect();
+    }
+    let index: HashMap<String, usize> = groups.iter().enumerate().map(|(i, group)| (group.id.clone(), i)).collect();
+    let parent_of: Vec<Option<usize>> = groups
+        .iter()
+        .map(|group| group.parent.as_ref().and_then(|parent| index.get(parent).copied()))
+        .collect();
+    let depth = |mut i: usize| -> usize {
+        let mut depth = 0;
+        while let Some(parent) = parent_of[i] {
+            if parent == i || depth > groups.len() {
+                break;
+            }
+            i = parent;
+            depth += 1;
+        }
+        depth
+    };
+    let mut owner: HashMap<String, usize> = HashMap::new();
+    for (layer_index_pos, (layer_id, _)) in flat.iter().enumerate() {
+        let _ = layer_index_pos;
+        let mut best: Option<(usize, usize)> = None;
+        for (group_index, group) in groups.iter().enumerate() {
+            if group.members.iter().any(|member| member == layer_id) {
+                let candidate_depth = depth(group_index);
+                if best.is_none_or(|(_, best_depth)| candidate_depth > best_depth) {
+                    best = Some((group_index, candidate_depth));
+                }
+            }
+        }
+        if let Some((group_index, _)) = best {
+            owner.insert(layer_id.clone(), group_index);
+        }
+    }
+    let mut children_groups: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
+    for (group_index, parent) in parent_of.iter().enumerate() {
+        let parent = parent.filter(|parent| *parent != group_index);
+        children_groups.entry(parent).or_default().push(group_index);
+    }
+    let positions: HashMap<String, usize> = flat.iter().enumerate().map(|(position, (id, _))| (id.clone(), position)).collect();
+    let flat_len = flat.len();
+    let mut pool: HashMap<String, Layer> = flat.into_iter().collect();
+    let mut visiting: Vec<usize> = Vec::new();
+
+    fn build_group(
+        group_index: usize,
+        groups: &[C3Group],
+        parent_of: &[Option<usize>],
+        children_groups: &HashMap<Option<usize>, Vec<usize>>,
+        owner: &HashMap<String, usize>,
+        pool: &mut HashMap<String, Layer>,
+        positions: &HashMap<String, usize>,
+        flat_len: usize,
+        visiting: &mut Vec<usize>,
+        warnings: &mut Vec<String>,
+    ) -> Option<(i64, Layer)> {
+        if visiting.contains(&group_index) {
+            warnings.push(format!("{}: 组嵌套出现循环，已忽略这一层组", groups[group_index].name));
+            return None;
+        }
+        visiting.push(group_index);
+        let meta = &groups[group_index];
+        let mut items: Vec<(i64, Layer)> = Vec::new();
+        for member in &meta.members {
+            if owner.get(member) != Some(&group_index) {
+                continue;
+            }
+            if let (Some(layer), Some(position)) = (pool.remove(member), positions.get(member)) {
+                items.push((*position as i64, layer));
+            }
+        }
+        if let Some(child_groups) = children_groups.get(&Some(group_index)) {
+            for child_index in child_groups {
+                if parent_of[*child_index] != Some(group_index) {
+                    continue;
+                }
+                if let Some((key, child)) = build_group(
+                    *child_index,
+                    groups,
+                    parent_of,
+                    children_groups,
+                    owner,
+                    pool,
+                    positions,
+                    flat_len,
+                    visiting,
+                    warnings,
+                ) {
+                    items.push((key, child));
+                }
+            }
+        }
+        visiting.pop();
+        items.sort_by_key(|(key, _)| *key);
+        let key = items
+            .first()
+            .map(|(key, _)| *key)
+            .unwrap_or_else(|| flat_len as i64 - meta.insertion.unwrap_or(flat_len) as i64);
+        let children: Vec<Layer> = items.into_iter().map(|(_, layer)| layer).collect();
+        let mut layer = Layer::group(meta.name.clone(), children);
+        layer.visible = meta.visible;
+        layer.opacity = meta.opacity;
+        layer.blend = blend_mode(meta.blend.as_deref());
+        if let Some(hex) = &meta.color_hex {
+            if let Some(label) = label_from_hex(hex) {
+                layer.label = label;
+            }
+        }
+        if let Some(extra) = &meta.pc_group {
+            layer.clipped = boolean(extra, "clipped", false);
+            if let Some(locks) = extra.get("locks") {
+                layer.locks = locks_from_json(locks);
+            }
+            if let Some(effects) = extra.get("effects").and_then(effects_from_json) {
+                layer.effects = effects;
+            }
+        }
+        Some((key, layer))
+    }
+
+    let mut top: Vec<(i64, Layer)> = Vec::new();
+    for (layer_id, position) in &positions {
+        if !owner.contains_key(layer_id) {
+            if let Some(layer) = pool.remove(layer_id) {
+                top.push((*position as i64, layer));
+            }
+        }
+    }
+    if let Some(root_groups) = children_groups.get(&None) {
+        for group_index in root_groups {
+            if parent_of[*group_index].is_some() {
+                continue;
+            }
+            if let Some(item) = build_group(
+                *group_index,
+                &groups,
+                &parent_of,
+                &children_groups,
+                &owner,
+                &mut pool,
+                &positions,
+                flat_len,
+                &mut visiting,
+                warnings,
+            ) {
+                top.push(item);
+            }
+        }
+    }
+    top.sort_by_key(|(key, _)| *key);
+    top.into_iter().map(|(_, layer)| layer).collect()
 }
 
 /// Import the JSON flavour of an `.sssp` project (`formatName: "sssp"`, `formatVersion: 1`).
@@ -504,14 +1349,20 @@ fn import_json(name: &str, bytes: &[u8]) -> Result<ImportResult> {
             layers.push(layer);
         }
     }
+    let mut flat: Vec<(String, Layer)> = Vec::new();
     for layer in layers.into_iter().rev() {
         let layer_name = text(layer, "name").unwrap_or("Layer").to_string();
+        let layer_id = text(layer, "id").unwrap_or("").to_string();
         let content = match text(layer, "type").unwrap_or("raster") {
             "adjustment" => adjustment_layer(layer, &mut warnings),
             _ => LayerContent::Raster(json_raster_surface(layer, width, height)?),
         };
-        document.layers.push(finish_layer(Layer::new(layer_name, content), layer));
+        let mut finished = finish_layer(Layer::new(layer_name, content), layer, &mut warnings);
+        restore_pc_fields(&mut finished, layer, width, height, &mut warnings);
+        restore_pc_content(&mut finished, layer, width, height);
+        flat.push((layer_id, finished));
     }
+    document.layers = assemble_groups(flat, &root, &mut warnings);
     Ok(ImportResult { document, warnings, source_read_only: true, preview_only: false })
 }
 
@@ -573,13 +1424,14 @@ fn import_project(name: &str, project: photocraft_sssp::Project) -> Result<Impor
         .and_then(Value::as_f64)
         .unwrap_or(72.0) as f32;
     document.resolution_dpi = dpi;
-    if project.metadata.get("groups").and_then(Value::as_array).is_some_and(|g| !g.is_empty()) {
-        warnings.push("group nesting is not imported yet: the layers are placed flat".into());
-    }
 
+    let inline = project.inline_resources().unwrap_or_else(|_| project.metadata.clone());
+    let stored_layers = inline["layers"].as_array().cloned().unwrap_or_default();
+    let mut flat: Vec<(String, Layer)> = Vec::new();
     // C3 lists layers top to bottom; a document stores them bottom to top.
-    for layer in project.layers().iter().rev() {
+    for layer in stored_layers.iter().rev() {
         let name = text(layer, "name").unwrap_or("Layer").to_string();
+        let layer_id = text(layer, "id").unwrap_or("").to_string();
         let kind = text(layer, "type").unwrap_or("raster");
         let content = match kind {
             "adjustment" => adjustment_layer(layer, &mut warnings),
@@ -596,8 +1448,12 @@ fn import_project(name: &str, project: photocraft_sssp::Project) -> Result<Impor
                 LayerContent::Raster(surface)
             }
         };
-        document.layers.push(finish_layer(Layer::new(name, content), layer));
+        let mut finished = finish_layer(Layer::new(name, content), layer, &mut warnings);
+        restore_pc_fields(&mut finished, layer, width, height, &mut warnings);
+        restore_pc_content(&mut finished, layer, width, height);
+        flat.push((layer_id, finished));
     }
+    document.layers = assemble_groups(flat, &inline, &mut warnings);
     Ok(ImportResult { document, warnings, source_read_only: true, preview_only: false })
 }
 
@@ -682,7 +1538,7 @@ fn container_thumbnail_png(path: &Path, max_dim: u32) -> Option<Vec<u8>> {
 /// C3's camelCase name for a blend mode (the inverse of [`blend_mode`]).
 fn blend_text(mode: BlendMode) -> &'static str {
     match mode {
-        BlendMode::PassThrough => "passThrough",
+        BlendMode::PassThrough => "normal",
         BlendMode::Normal => "normal",
         BlendMode::Dissolve => "dissolve",
         BlendMode::Darken => "darken",
@@ -721,9 +1577,342 @@ fn blend_text(mode: BlendMode) -> &'static str {
 /// `.sssp`): everything C3 needs to read the layer back as the kind it is.
 fn new_stack_json(adjustment: &Adjustment) -> Option<Value> {
     halftone_json(adjustment)
+        .or_else(|| gradient_map_json(adjustment))
+        .or_else(|| hue_saturation_json(adjustment))
+        .or_else(|| levels_json(adjustment))
+        .or_else(|| color_balance_json(adjustment))
+        .or_else(|| photo_filter_json(adjustment))
+        .or_else(|| posterize_json(adjustment))
+        .or_else(|| color_lookup_json(adjustment))
         .or_else(|| cmyk_screen_json(adjustment))
         .or_else(|| line_art_json(adjustment))
         .or_else(|| chromatic_aberration_json(adjustment))
+        .or_else(|| curves_json(adjustment))
+}
+
+fn hex_text(color: [f32; 3]) -> String {
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        (color[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+        (color[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+        (color[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Gradient-map stops as C3 stores them. Existing stops keep their `id`, `midpoint` and
+/// `opacity` when a recorded C3 stack is refreshed (matched by position, then by index), so a
+/// C3-authored stop never loses its handles to an export.
+fn gradient_stops_json(stops: &[(f32, [f32; 3])], original: Option<&[Value]>) -> Vec<Value> {
+    let original = original.unwrap_or_default();
+    let mut used = vec![false; original.len()];
+    stops
+        .iter()
+        .enumerate()
+        .map(|(index, (position, color))| {
+            let by_position = original.iter().enumerate().find_map(|(i, stop)| {
+                let at = number(stop, "position")?;
+                ((at - *position as f64).abs() < 1e-4 && !used[i]).then_some(i)
+            });
+            let matched = by_position.or_else(|| (index < original.len() && !used[index]).then_some(index));
+            if let Some(i) = matched {
+                used[i] = true;
+                let mut stop = original[i].as_object().cloned().unwrap_or_default();
+                stop.insert("position".into(), Value::from(*position));
+                stop.insert("color".into(), Value::String(hex_text(*color)));
+                Value::Object(stop)
+            } else {
+                serde_json::json!({
+                    "id": format!("pc-stop-{index}"),
+                    "position": position,
+                    "midpoint": 0.5,
+                    "opacity": 1.0,
+                    "color": hex_text(*color),
+                })
+            }
+        })
+        .collect()
+}
+
+fn gradient_map_json(adjustment: &Adjustment) -> Option<Value> {
+    let Adjustment::GradientMap { stops, reverse, .. } = adjustment else { return None };
+    if stops.len() < 2 {
+        return None;
+    }
+    Some(serde_json::json!({
+        "kind": "gradientMap",
+        "payload": {
+            "mode": "gradientMap",
+            "gradientMap": {
+                // C3 defaults are intensity 65 / preserveLuminosity 55; write the neutral values
+                // explicitly so the look matches the 100% gradient PhotoCraft shows.
+                "intensity": 100.0, "tonalBias": 0.0, "preserveLuminosity": 0.0,
+                "reverse": reverse, "blendMode": "normal", "mixMode": "standard",
+                "stops": gradient_stops_json(stops, None),
+            },
+        },
+        "enabledKinds": ["gradientMap"],
+        "strengths": {},
+        "processingOrder": ["gradientMap"],
+    }))
+}
+
+fn hue_saturation_json(adjustment: &Adjustment) -> Option<Value> {
+    let Adjustment::HueSaturation { hue, saturation, lightness, colorize, .. } = adjustment else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "kind": "psHueSaturation",
+        "payload": {
+            "mode": "psHueSaturation",
+            "psHueSaturation": {
+                "range": "master", "hue": hue, "saturation": saturation,
+                "lightness": lightness, "tolerance": 0.0, "colorize": colorize,
+            },
+        },
+        "enabledKinds": ["psHueSaturation"],
+        "strengths": {},
+        "processingOrder": ["psHueSaturation"],
+    }))
+}
+
+/// Whether Levels has more than the RGB master channel (which is all C3's one-channel record
+/// can carry).
+fn levels_is_master_only(adjustment: &Adjustment) -> bool {
+    use photocraft_doc::adjust::{LevelsChannel, ToneSpace};
+    let Adjustment::Levels { per_channel, space, black, .. } = adjustment else { return false };
+    *space == ToneSpace::Rgb
+        && *black == LevelsChannel::default()
+        && per_channel.iter().all(|channel| *channel == LevelsChannel::default())
+}
+
+fn levels_json(adjustment: &Adjustment) -> Option<Value> {
+    if !levels_is_master_only(adjustment) {
+        return None;
+    }
+    let Adjustment::Levels { master, .. } = adjustment else { return None };
+    Some(serde_json::json!({
+        "kind": "levels",
+        "payload": {
+            "mode": "levels",
+            "levels": {
+                "channel": "rgb",
+                "inputBlack": master.in_black * 255.0,
+                "inputWhite": master.in_white * 255.0,
+                "inputGamma": master.gamma,
+                "outputBlack": master.out_black * 255.0,
+                "outputWhite": master.out_white * 255.0,
+            },
+        },
+        "enabledKinds": ["levels"],
+        "strengths": {},
+        "processingOrder": ["levels"],
+    }))
+}
+
+fn color_balance_zone_json(zone: [f32; 3]) -> Value {
+    serde_json::json!({ "cyanRed": zone[0], "magentaGreen": zone[1], "yellowBlue": zone[2] })
+}
+
+fn color_balance_json(adjustment: &Adjustment) -> Option<Value> {
+    let Adjustment::ColorBalance { shadows, midtones, highlights, preserve_luminosity } = adjustment else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "kind": "psColorBalance",
+        "payload": {
+            "mode": "psColorBalance",
+            "psColorBalance": {
+                "tone": "midtones", "preserveLuminosity": preserve_luminosity, "tolerance": 0.0,
+                "shadows": color_balance_zone_json(*shadows),
+                "midtones": color_balance_zone_json(*midtones),
+                "highlights": color_balance_zone_json(*highlights),
+            },
+        },
+        "enabledKinds": ["psColorBalance"],
+        "strengths": {},
+        "processingOrder": ["psColorBalance"],
+    }))
+}
+
+fn photo_filter_json(adjustment: &Adjustment) -> Option<Value> {
+    let Adjustment::PhotoFilter { color, density, preserve_luminosity } = adjustment else { return None };
+    Some(serde_json::json!({
+        "kind": "photoFilter",
+        "payload": {
+            "mode": "photoFilter",
+            "photoFilter": {
+                "color": hex_text(*color),
+                // PhotoCraft keeps 0..=1, C3's field is a 0..=100 percentage.
+                "density": density * 100.0,
+                "preserveLuminosity": preserve_luminosity,
+            },
+        },
+        "enabledKinds": ["photoFilter"],
+        "strengths": {},
+        "processingOrder": ["photoFilter"],
+    }))
+}
+
+fn posterize_json(adjustment: &Adjustment) -> Option<Value> {
+    let Adjustment::Posterize { levels } = adjustment else { return None };
+    Some(serde_json::json!({
+        "kind": "posterize",
+        "payload": { "mode": "posterize", "posterize": { "levels": levels } },
+        "enabledKinds": ["posterize"],
+        "strengths": {},
+        "processingOrder": ["posterize"],
+    }))
+}
+
+fn color_lookup_json(adjustment: &Adjustment) -> Option<Value> {
+    let Adjustment::ColorLookup { name, lut, size, .. } = adjustment else { return None };
+    let lut = lut.as_deref()?;
+    if photocraft_doc::adjust::lut3d_len(*size) != Some(lut.len()) {
+        return None;
+    }
+    let values: Vec<Value> = lut.iter().map(|value| Value::from(*value)).collect();
+    Some(serde_json::json!({
+        "kind": "lut",
+        "payload": {
+            "mode": "lut",
+            "lut": { "fileName": name, "dimension": size, "values": values },
+        },
+        "enabledKinds": ["lut"],
+        "strengths": {},
+        "processingOrder": ["lut"],
+    }))
+}
+
+/// The `pc` envelope keeping data C3's layer schema cannot hold. Other layer properties join
+/// it in later stages of the SSSP fidelity plan; merging here keeps existing keys intact.
+fn attach_pc_adjustment(json: &mut Value, adjustment: &Adjustment) {
+    if !json.get("pc").is_some_and(Value::is_object) {
+        json["pc"] = serde_json::json!({ "version": 1 });
+    }
+    json["pc"]["adjustment"] = serde_json::to_value(adjustment).unwrap_or(Value::Null);
+}
+
+/// A legal C3 kind that is switched off, used when a C3 payload cannot represent the
+/// adjustment at all. `enabledKinds` stays empty so C3 decodes the layer and renders nothing.
+fn inert_stack_json(adjustment: &Adjustment) -> Value {
+    let kind = match adjustment {
+        Adjustment::Curves { .. } | Adjustment::BlackWhite { .. } | Adjustment::ChannelMixer { .. } | Adjustment::Invert => "curves",
+        Adjustment::GradientMap { .. } => "gradientMap",
+        Adjustment::Levels { .. } => "levels",
+        Adjustment::HueSaturation { .. } | Adjustment::SelectiveColor { .. } => "psHueSaturation",
+        Adjustment::ColorBalance { .. } => "psColorBalance",
+        Adjustment::PhotoFilter { .. } => "photoFilter",
+        Adjustment::Posterize { .. } | Adjustment::Threshold { .. } => "posterize",
+        Adjustment::ColorLookup { .. } => "lut",
+        Adjustment::Halftone { .. } => "halftone",
+        _ => "colorAdjust",
+    };
+    serde_json::json!({
+        "kind": kind, "payload": {}, "enabledKinds": [],
+        "strengths": {}, "processingOrder": [],
+    })
+}
+
+/// Copy the fields this build manages from a freshly built payload into a recorded C3 object,
+/// leaving every other field C3 kept there untouched.
+fn merge_fields(target: &mut Value, source: &Value, fields: &[&str]) {
+    if !target.is_object() {
+        *target = serde_json::json!({});
+    }
+    for field in fields {
+        if let Some(value) = source.get(*field) {
+            target[*field] = value.clone();
+        }
+    }
+}
+
+/// A curve as C3 stores it: sorted integer `{x, y}` pairs in 0..255, one point per x, at most
+/// eight points (C3's `DrawingCurveCore.normalized` keeps only the first eight and clamps the
+/// ends). Longer curves are sampled evenly across the curve so both endpoints survive; the bool
+/// reports that sampling happened.
+fn c3_curve_points(points: &[photocraft_doc::adjust::CurvePoint]) -> (Vec<Value>, bool) {
+    let mut merged: Vec<(i64, i64)> = points
+        .iter()
+        .filter(|point| point.input.is_finite() && point.output.is_finite())
+        .map(|point| {
+            (
+                (point.input.clamp(0.0, 1.0) as f64 * 255.0).round() as i64,
+                (point.output.clamp(0.0, 1.0) as f64 * 255.0).round() as i64,
+            )
+        })
+        .collect();
+    merged.sort_by_key(|point| point.0);
+    let mut unique: Vec<(i64, i64)> = Vec::with_capacity(merged.len());
+    for point in merged {
+        match unique.last_mut() {
+            Some(last) if last.0 == point.0 => *last = point,
+            _ => unique.push(point),
+        }
+    }
+    if unique.is_empty() {
+        return (
+            vec![serde_json::json!({ "x": 0, "y": 0 }), serde_json::json!({ "x": 255, "y": 255 })],
+            false,
+        );
+    }
+    if unique.len() == 1 {
+        let (x, y) = unique[0];
+        let mut padded = Vec::with_capacity(3);
+        if x > 0 {
+            padded.push((0, y));
+        }
+        padded.push((x, y));
+        if x < 255 {
+            padded.push((255, y));
+        }
+        unique = padded;
+    }
+    let mut sampled = false;
+    if unique.len() > 8 {
+        let last = unique.len() - 1;
+        unique = (0..8).map(|index| unique[index * last / 7]).collect();
+        sampled = true;
+    }
+    (
+        unique
+            .into_iter()
+            .map(|(x, y)| serde_json::json!({ "x": x, "y": y }))
+            .collect(),
+        sampled,
+    )
+}
+
+fn curves_downsampled(adjustment: &Adjustment) -> bool {
+    let Adjustment::Curves { master, per_channel, .. } = adjustment else { return false };
+    std::iter::once(master).chain(per_channel.iter()).any(|points| c3_curve_points(points).1)
+}
+
+/// `curves`: C3's tone curves, four control-point lists in 0..255 (`rgb` master plus `r` / `g` /
+/// `b`). Only RGB, non-pencil curves map natively; CMYK / Lab or pencil maps have no C3
+/// equivalent and go through the PhotoCraft extension instead.
+fn curves_json(adjustment: &Adjustment) -> Option<Value> {
+    use photocraft_doc::adjust::{is_identity_curve, ToneSpace};
+    let Adjustment::Curves { master, per_channel, space, black, pencil } = adjustment else { return None };
+    if *space != ToneSpace::Rgb || *pencil || !(black.is_empty() || is_identity_curve(black)) {
+        return None;
+    }
+    let (rgb, _) = c3_curve_points(master);
+    let channels: Vec<Value> = per_channel
+        .iter()
+        .map(|curve| Value::Array(c3_curve_points(curve).0))
+        .collect();
+    Some(serde_json::json!({
+        "kind": "curves",
+        "payload": { "curves": {
+            "rgb": 0, "r": 0, "g": 0, "b": 0,
+            "controlPoints": {
+                "rgb": rgb, "r": channels[0], "g": channels[1], "b": channels[2],
+            },
+        }},
+        "enabledKinds": ["curves"],
+        "strengths": {},
+        "processingOrder": ["curves"],
+    }))
 }
 
 /// `cmykScreenPrint`: C3 keeps the plates flat in the payload and turns the panel on with
@@ -854,6 +2043,13 @@ fn refresh_curves(
         ("b", &per_channel[2]),
     ];
     for (key, curve) in channels {
+        // C3 only reads the first eight control points; sample longer curves evenly so both
+        // endpoints survive instead of letting C3 drop the tail on its own.
+        let mut curve = curve.to_vec();
+        if curve.len() > 8 {
+            let last = curve.len() - 1;
+            curve = (0..8).map(|index| curve[index * last / 7].clone()).collect();
+        }
         let original: Vec<Value> = points
             .get(key)
             .and_then(Value::as_array)
@@ -888,6 +2084,186 @@ fn refresh_curves(
     }
 }
 
+/// Copy what this build edits into a recorded C3 stack while keeping C3's own extra fields
+/// (`range`, `tolerance`, stop handles, merged kinds) intact.
+fn refresh_recorded_stack(recorded: &mut Value, adjustment: &Adjustment) {
+    if !recorded.get("payload").is_some_and(Value::is_object) {
+        recorded["payload"] = serde_json::json!({});
+    }
+    if let Some(halftone) = halftone_json(adjustment) {
+        // A merged panel's `kind` is only its title; keep it unless it is missing or was the old
+        // invalid placeholder.
+        let legal_kind = recorded
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(c3_adjustment_kind_legal);
+        if !legal_kind {
+            recorded["kind"] = Value::String("halftone".into());
+        }
+        if !recorded["payload"].get("halftone").is_some_and(Value::is_object) {
+            recorded["payload"]["halftone"] = serde_json::json!({});
+        }
+        merge_fields(
+            &mut recorded["payload"]["halftone"],
+            &halftone["payload"]["halftone"],
+            &["frequency", "angle", "density", "contrast", "brightness", "jitter", "shape", "colorMode", "preserveWhite", "white", "black"],
+        );
+    } else if let Adjustment::CmykScreenPrint { dot_size, angle, cyan, magenta, yellow, black } = adjustment {
+        let payload = &mut recorded["payload"];
+        payload["cmykDotSize"] = Value::from(*dot_size);
+        payload["cmykAngle"] = Value::from(*angle);
+        payload["cmykCyan"] = Value::from(*cyan);
+        payload["cmykMagenta"] = Value::from(*magenta);
+        payload["cmykYellow"] = Value::from(*yellow);
+        payload["cmykBlack"] = Value::from(*black);
+        payload["cmykMode"] = Value::Bool(true);
+    } else if let Adjustment::LineArt { intensity, sharpness, thickness, shadows, midtones, highlights, color, blend } = adjustment {
+        recorded["payload"]["lineArt"] = serde_json::json!({
+            "blendMode": match blend {
+                photocraft_doc::adjust::LineArtBlend::Normal => "normal",
+                photocraft_doc::adjust::LineArtBlend::Multiply => "multiply",
+                photocraft_doc::adjust::LineArtBlend::Screen => "screen",
+                photocraft_doc::adjust::LineArtBlend::Overlay => "overlay",
+            },
+            "color": hex_text(*color),
+            "intensity": intensity, "sharpness": sharpness, "thickness": thickness,
+            "shadowsOpacity": shadows, "midtonesOpacity": midtones, "highlightsOpacity": highlights,
+        });
+    } else if let Adjustment::GradientMap { stops, reverse, .. } = adjustment {
+        if stops.len() < 2 {
+            return;
+        }
+        if !recorded["payload"].get("gradientMap").is_some_and(Value::is_object) {
+            recorded["payload"]["gradientMap"] = serde_json::json!({});
+        }
+        let original = recorded["payload"]["gradientMap"]
+            .get("stops")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        recorded["payload"]["gradientMap"]["reverse"] = Value::Bool(*reverse);
+        recorded["payload"]["gradientMap"]["stops"] =
+            Value::Array(gradient_stops_json(stops, Some(&original)));
+    } else if let Adjustment::HueSaturation { .. } = adjustment {
+        let refreshed = hue_saturation_json(adjustment).expect("hue/saturation serializer");
+        if !recorded["payload"].get("psHueSaturation").is_some_and(Value::is_object) {
+            recorded["payload"]["psHueSaturation"] = serde_json::json!({});
+        }
+        merge_fields(
+            &mut recorded["payload"]["psHueSaturation"],
+            &refreshed["payload"]["psHueSaturation"],
+            &["hue", "saturation", "lightness", "colorize"],
+        );
+    } else if let Adjustment::Levels { .. } = adjustment {
+        if let Some(refreshed) = levels_json(adjustment) {
+            if !recorded["payload"].get("levels").is_some_and(Value::is_object) {
+                recorded["payload"]["levels"] = serde_json::json!({});
+            }
+            merge_fields(
+                &mut recorded["payload"]["levels"],
+                &refreshed["payload"]["levels"],
+                &["channel", "inputBlack", "inputWhite", "inputGamma", "outputBlack", "outputWhite"],
+            );
+        }
+    } else if let Adjustment::ColorBalance { .. } = adjustment {
+        let refreshed = color_balance_json(adjustment).expect("color balance serializer");
+        if !recorded["payload"].get("psColorBalance").is_some_and(Value::is_object) {
+            recorded["payload"]["psColorBalance"] = serde_json::json!({});
+        }
+        merge_fields(
+            &mut recorded["payload"]["psColorBalance"],
+            &refreshed["payload"]["psColorBalance"],
+            &["preserveLuminosity", "shadows", "midtones", "highlights"],
+        );
+    } else if let Adjustment::PhotoFilter { .. } = adjustment {
+        let refreshed = photo_filter_json(adjustment).expect("photo filter serializer");
+        if !recorded["payload"].get("photoFilter").is_some_and(Value::is_object) {
+            recorded["payload"]["photoFilter"] = serde_json::json!({});
+        }
+        merge_fields(
+            &mut recorded["payload"]["photoFilter"],
+            &refreshed["payload"]["photoFilter"],
+            &["color", "density", "preserveLuminosity"],
+        );
+    } else if let Adjustment::Posterize { .. } = adjustment {
+        let refreshed = posterize_json(adjustment).expect("posterize serializer");
+        if !recorded["payload"].get("posterize").is_some_and(Value::is_object) {
+            recorded["payload"]["posterize"] = serde_json::json!({});
+        }
+        merge_fields(
+            &mut recorded["payload"]["posterize"],
+            &refreshed["payload"]["posterize"],
+            &["levels"],
+        );
+    } else if let Adjustment::ColorLookup { .. } = adjustment {
+        if let Some(refreshed) = color_lookup_json(adjustment) {
+            if !recorded["payload"].get("lut").is_some_and(Value::is_object) {
+                recorded["payload"]["lut"] = serde_json::json!({});
+            }
+            merge_fields(
+                &mut recorded["payload"]["lut"],
+                &refreshed["payload"]["lut"],
+                &["fileName", "dimension", "values"],
+            );
+        }
+    } else if let Adjustment::Curves { master, per_channel, .. } = adjustment {
+        // Only RGB non-pencil curves share C3's control-point model; other spaces / pencil maps
+        // must not overwrite the recorded C3 curve with points that mean something else.
+        if curves_json(adjustment).is_some() {
+            refresh_curves(recorded, master, per_channel);
+        }
+    } else if let Some(refreshed) = chromatic_aberration_json(adjustment) {
+        recorded["payload"]["chromaticAberration"] = refreshed["payload"]["chromaticAberration"].clone();
+    }
+}
+
+/// Warn about (and preserve in `pc`) the parts of an adjustment that C3 cannot evaluate even
+/// after its native subset was written.
+fn note_adjustment_losses(layer_name: &str, adjustment: &Adjustment, json: &mut Value, warnings: &mut Vec<String>) {
+    match adjustment {
+        Adjustment::Curves { .. } => {
+            if curves_json(adjustment).is_some() {
+                if curves_downsampled(adjustment) {
+                    warnings.push(format!(
+                        "{layer_name}: 曲线超过 8 个控制点，已均匀降采样为 8 点写入 C3；完整曲线保存在 PhotoCraft 扩展中"
+                    ));
+                    attach_pc_adjustment(json, adjustment);
+                }
+            } else {
+                warnings.push(format!(
+                    "{layer_name}: Curves 仅支持 RGB 非铅笔曲线写入 C3；当前层在 C3 中不生效，完整参数保存在 PhotoCraft 扩展中"
+                ));
+                attach_pc_adjustment(json, adjustment);
+            }
+        }
+        Adjustment::GradientMap { dither: true, .. } => {
+            warnings.push(format!(
+                "{layer_name}: GradientMap 的抖动选项在 C3 中没有对应，仅保存在 PhotoCraft 扩展中"
+            ));
+            attach_pc_adjustment(json, adjustment);
+        }
+        Adjustment::HueSaturation { ranges, .. } if ranges.iter().any(|range| !range.is_neutral()) => {
+            warnings.push(format!(
+                "{layer_name}: Hue/Saturation 的分色范围在 SSSP 中没有对应，仅保存在 PhotoCraft 扩展中（C3 中只生效主通道）"
+            ));
+            attach_pc_adjustment(json, adjustment);
+        }
+        Adjustment::ColorLookup { tetrahedral, dither, source, .. } if *tetrahedral || *dither || source.is_some() => {
+            warnings.push(format!(
+                "{layer_name}: ColorLookup 的四面体插值/抖动/源文件信息在 C3 中没有对应，仅保存在 PhotoCraft 扩展中"
+            ));
+            attach_pc_adjustment(json, adjustment);
+        }
+        Adjustment::Halftone { shape: photocraft_doc::adjust::HalftoneShape::Diamond | photocraft_doc::adjust::HalftoneShape::Cross, .. } => {
+            warnings.push(format!(
+                "{layer_name}: 网点形状 Diamond/Cross 在 C3 中没有对应，C3 中按圆点显示，完整参数保存在 PhotoCraft 扩展中"
+            ));
+            attach_pc_adjustment(json, adjustment);
+        }
+        _ => {}
+    }
+}
+
 /// Longest side of the PNG preview an `.sssp` save embeds. C3's picker draws it, and Home's
 /// calendar and long-press preview read it without assembling a single layer, so one page serves
 /// every size those views ask for.
@@ -904,47 +2280,356 @@ fn composite_png(doc: &Document, max_dim: u32) -> Option<Vec<u8>> {
     photocraft_codecs::encode(&image, photocraft_codecs::Format::Png, &photocraft_codecs::EncodeOptions::default()).ok()
 }
 
-/// Save a document as an SSSP project C3 can open again.
-pub fn export(doc: &Document, ctl: &photocraft_raster::Interrupt) -> Result<ExportResult> {
-    let width = doc.size.width;
-    let height = doc.size.height;
-    let mut warnings = Vec::new();
-    let project = photocraft_sssp::Project::new_document(width, height, 256);
-    let tile_size = project.tile_size();
-    let rect = Rect { x0: 0, y0: 0, x1: width as i32, y1: height as i32 };
-    let mut layers = Vec::new();
-    let mut tiles = Vec::new();
-    // A document lists layers bottom to top; C3 stores them top to bottom.
-    for (index, layer) in doc.layers.iter().rev().enumerate() {
-        ctl.check().map_err(|_| IoError::Cancelled)?;
+/// Convert one RGBA32F surface to C3 half-float tiles and append them to `tiles`.
+fn append_raster_tiles(
+    id: &str,
+    layer_name: &str,
+    surface: &Surface,
+    width: u32,
+    height: u32,
+    tile_size: u32,
+    rect: Rect,
+    tiles: &mut Vec<photocraft_sssp::Tile>,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let samples = surface
+        .try_read_region(rect)
+        .map_err(|e| invalid(format!("{layer_name}: {e}")))?;
+    let mut half = Vec::with_capacity(samples.len() * 2);
+    for sample in &samples {
+        half.extend_from_slice(&photocraft_codecs::f16::from_f32(*sample).to_bits().to_le_bytes());
+    }
+    match photocraft_sssp::split_layer(id, width, height, tile_size, &half, id) {
+        Ok(mut layer_tiles) => tiles.append(&mut layer_tiles),
+        Err(e) => warnings.push(format!("{layer_name}: tiles were left empty ({e})")),
+    }
+    Ok(())
+}
+
+/// Render non-raster content (Fill / Text / Shape / Smart) to a canvas-sized RGBA32F surface.
+/// Layer opacity/fill opacity/blend/clip stay on the C3 layer fields, while masks and effects are
+/// baked into these pixels (so such layers must not also carry a C3 `style`).
+fn render_layer_surface(doc: &Document, layer: &Layer, rect: Rect) -> Option<Surface> {
+    let mut render_layer = layer.clone();
+    render_layer.visible = true;
+    render_layer.opacity = 1.0;
+    render_layer.fill_opacity = 1.0;
+    render_layer.blend = BlendMode::Normal;
+    render_layer.clipped = false;
+    let buffer = photocraft_compose::render_layer_in(doc, &render_layer, rect);
+    if buffer.rect != rect || buffer.px.len() != rect.width() as usize * rect.height() as usize {
+        return None;
+    }
+    let mut surface = Surface::new(PixelFormat::RGBA32F);
+    let width = rect.width() as usize;
+    for y in rect.y0..rect.y1 {
+        let start = (y - rect.y0) as usize * width;
+        let end = start + width;
+        let mut samples = Vec::with_capacity(width * 4);
+        for px in &buffer.px[start..end] {
+            samples.extend_from_slice(px);
+        }
+        surface
+            .try_write_region(Rect { x0: rect.x0, y0: y, x1: rect.x1, y1: y + 1 }, &samples)
+            .ok()?;
+    }
+    Some(surface)
+}
+
+/// A JSON descriptor for editable non-raster content kept in `pc.content`.
+fn content_descriptor(layer: &Layer) -> Option<Value> {
+    match &layer.content {
+        LayerContent::Fill(fill) => Some(serde_json::json!({
+            "kind": "fill",
+            "fill": serde_json::to_value(fill).ok()?,
+        })),
+        LayerContent::Shape(shape) => Some(serde_json::json!({
+            "kind": "shape",
+            "path": serde_json::to_value(&shape.path).ok()?,
+            "fill": shape.fill.as_ref().and_then(|fill| serde_json::to_value(fill).ok()),
+            "stroke": shape.stroke.as_ref().and_then(|stroke| serde_json::to_value(stroke).ok()),
+            "componentStyles": serde_json::to_value(&shape.component_styles).ok()?,
+            "live": shape.live.as_ref().and_then(|live| serde_json::to_value(live).ok()),
+            "componentLive": serde_json::to_value(&shape.component_live).ok()?,
+            "density": shape.density,
+            "feather": shape.feather,
+        })),
+        LayerContent::Text(text) => Some(serde_json::json!({
+            "kind": "text",
+            "text": text.text,
+            "fontFamily": text.font_family,
+            "sizePt": text.size_pt,
+            "color": serde_json::to_value(&text.color).ok()?,
+            "transform": format!("{:?}", text.transform),
+        })),
+        LayerContent::Smart(smart) => Some(serde_json::json!({
+            "kind": "smart",
+            "filtersEnabled": smart.filters_enabled,
+            "filterCount": smart.smart_filters.len(),
+        })),
+        _ => None,
+    }
+}
+
+/// Restore fields C3 cannot carry from the `pc` extension envelope. Adjustment data is only
+/// trusted while its fingerprint matches the C3 stack (so edits made in C3 win).
+fn restore_pc_fields(
+    layer: &mut Layer,
+    layer_json: &Value,
+    width: u32,
+    height: u32,
+    warnings: &mut Vec<String>,
+) {
+    let Some(pc) = layer_json.get("pc").filter(|value| value.is_object()) else {
+        return;
+    };
+    // Text / Smart layers are exported with their mask, vector mask, frame stroke and effects
+    // baked into the raster tiles and are restored as that raster: restoring those fields too
+    // would apply them a second time. Fill / Shape are restored as editable content and re-render
+    // from the metadata, so their mask / effects are restored normally.
+    let baked_content = matches!(
+        pc.get("content").and_then(|content| content.get("kind")).and_then(Value::as_str),
+        Some("text" | "smart")
+    );
+    if let Some(value) = pc.get("fillOpacity").and_then(Value::as_f64) {
+        layer.fill_opacity = value as f32;
+    }
+    if let Some(label) = pc.get("label").and_then(Value::as_str).and_then(label_from_name) {
+        layer.label = label;
+    }
+    if !baked_content {
+        if let Some(mask_value) = pc.get("mask") {
+            if let Some(mask) = mask_from_json(mask_value, width, height) {
+                layer.mask = Some(mask);
+            }
+        }
+        if let Some(value) = pc.get("vectorMask") {
+            if let Ok(mask) = serde_json::from_value(value.clone()) {
+                layer.vector_mask = Some(mask);
+            }
+        }
+        if let Some(value) = pc.get("frame") {
+            if let Ok(frame) = serde_json::from_value::<photocraft_doc::frame::Frame>(value.clone()) {
+                layer.frame = Some(Box::new(frame));
+            }
+        }
+    }
+    if let Some(value) = pc.get("linkGroup").and_then(Value::as_u64) {
+        layer.link_group = Some(value);
+    }
+    if let Some(value) = pc.get("excludedChannels").and_then(Value::as_u64) {
+        layer.excluded_channels = value as u32;
+    }
+    if let Some(value) = pc.get("blendIf") {
+        if let Ok(blend_if) = serde_json::from_value(value.clone()) {
+            layer.blend_if = blend_if;
+        }
+    }
+    if let Some(value) = pc.get("advanced") {
+        if let Ok(advanced) = serde_json::from_value(value.clone()) {
+            layer.advanced = advanced;
+        }
+    }
+    if let Some(value) = pc.get("xmp").and_then(Value::as_str) {
+        if !matches!(layer.content, LayerContent::Adjustment(_)) {
+            layer.xmp = Some(value.into());
+        }
+    }
+    if let Some(extension) = pc.get("adjustment") {
+        let matches = layer_json
+            .get("adjustment")
+            .map(|stack| adjustment_fingerprint(stack) == pc.get("adjustmentFingerprint").and_then(Value::as_str).unwrap_or(""))
+            .unwrap_or(false);
+        if matches {
+            if let Ok(adjustment) = serde_json::from_value::<Adjustment>(extension.clone()) {
+                layer.content = LayerContent::Adjustment(adjustment);
+            }
+        } else {
+            warnings.push(format!(
+                "{}: C3 调整参数已被修改，忽略旧的 PhotoCraft 扩展参数",
+                layer.name
+            ));
+        }
+    }
+}
+
+/// Restore editable Fill / Shape content from `pc.content`; layers whose editable form is not
+/// carried there stay comfortable raster pixels (what C3 showed).
+fn restore_pc_content(layer: &mut Layer, layer_json: &Value, width: u32, height: u32) {
+    let Some(content) = layer_json.get("pc").and_then(|pc| pc.get("content")) else {
+        return;
+    };
+    match text(content, "kind") {
+        Some("fill") => {
+            if let Some(fill) = content.get("fill").and_then(|value| serde_json::from_value::<photocraft_doc::Fill>(value.clone()).ok()) {
+                layer.content = LayerContent::Fill(fill);
+            }
+        }
+        Some("shape") => {
+            let path = content
+                .get("path")
+                .and_then(|value| serde_json::from_value::<photocraft_doc::vector::Path>(value.clone()).ok());
+            let Some(path) = path else { return };
+            let mut shape = photocraft_doc::vector::ShapeLayer { path, cache: None, ..Default::default() };
+            shape.fill = content.get("fill").and_then(|value| serde_json::from_value(value.clone()).ok());
+            shape.stroke = content.get("stroke").and_then(|value| serde_json::from_value(value.clone()).ok());
+            shape.component_styles = content
+                .get("componentStyles")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or_default();
+            shape.reconcile_component_styles();
+            shape.live = content.get("live").and_then(|value| serde_json::from_value(value.clone()).ok());
+            shape.component_live = content
+                .get("componentLive")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or_default();
+            shape.density = number(content, "density").unwrap_or(1.0) as f32;
+            shape.feather = number(content, "feather").unwrap_or(0.0) as f32;
+            // Re-render the vector definition (fill/stroke only). The raster tiles C3 showed
+            // already have the layer mask and effects baked in, so reusing those as the cache
+            // would make the compositor apply them a second time.
+            let bounds = Rect { x0: 0, y0: 0, x1: width as i32, y1: height as i32 };
+            shape.cache = Some(photocraft_vector::render_shape(&shape, PixelFormat::RGBA32F, bounds));
+            layer.content = LayerContent::Shape(shape);
+        }
+        _ => {}
+    }
+}
+
+struct ExportState<'a, 'ctl> {
+    doc: &'a Document,
+    width: u32,
+    height: u32,
+    tile_size: u32,
+    rect: Rect,
+    ctl: &'a photocraft_raster::Interrupt<'ctl>,
+    tiles: Vec<photocraft_sssp::Tile>,
+    layers: Vec<Value>,
+    order: Vec<String>,
+    groups: Vec<Value>,
+    warnings: Vec<String>,
+    next_id: usize,
+    next_group_id: usize,
+}
+
+impl<'a, 'ctl> ExportState<'a, 'ctl> {
+    fn write_leaf(&mut self, layer: &Layer) -> Result<String> {
+        self.ctl.check().map_err(|_| IoError::Cancelled)?;
+        let index = self.next_id;
+        self.next_id += 1;
         let id = format!("pc-{index}");
+        let exported_blend = blend_text(layer.blend);
+        if layer.blend != BlendMode::Normal && exported_blend == "normal" {
+            self.warnings.push(format!(
+                "{}: 混合模式 {:?} 在 C3 中没有对应，导出为 Normal",
+                layer.name, layer.blend
+            ));
+        }
+        let pixelized = matches!(
+            layer.content,
+            LayerContent::Fill(_) | LayerContent::Text(_) | LayerContent::Shape(_) | LayerContent::Smart(_)
+        );
+        // Fill / Shape come back as editable layers, so their effects must also come back from
+        // `pc.effects` (their C3 pixels have the effects baked, hence no C3 `style`). Text / Smart
+        // stay raster pixels with everything baked; restoring effects on top of those would double them.
+        let editable_pixelized = matches!(layer.content, LayerContent::Fill(_) | LayerContent::Shape(_));
+        let (style, pc_effects) = if pixelized {
+            let effects = (editable_pixelized && (!layer.effects.items.is_empty() || !layer.effects.enabled))
+                .then(|| effects_to_json(&layer.effects));
+            (serde_json::json!({}), effects)
+        } else {
+            style_for_layer(layer, &mut self.warnings)
+        };
         let mut json = serde_json::json!({
             "id": id,
             "name": layer.name,
             "visible": layer.visible,
-            "locked": layer.locks.all,
-            "isSolidBackground": false,
+            "locked": layer.locks.any(),
+            "isSolidBackground": layer.has_background_traits(),
             "opacity": layer.opacity,
-            "blendMode": blend_text(layer.blend),
+            "blendMode": exported_blend,
             "clipsToLayerBelow": layer.clipped,
-            "colorHex": "#FFFFFF",
-            "style": {},
+            "colorHex": label_hex(layer.label),
+            "style": style,
         });
+        if let Some(effects) = pc_effects {
+            pc_object(&mut json).insert("effects".into(), effects);
+        }
+        if pixelized {
+            if let Some(content) = content_descriptor(layer) {
+                pc_object(&mut json).insert("content".into(), content);
+            }
+        }
+        if layer.locks != Locks::default() {
+            pc_object(&mut json).insert("locks".into(), locks_json(layer.locks));
+        }
+        if (layer.fill_opacity - 1.0).abs() > f32::EPSILON {
+            pc_object(&mut json).insert("fillOpacity".into(), Value::from(layer.fill_opacity));
+            self.warnings.push(format!(
+                "{}: 填充不透明度在 C3 中没有对应，仅保存在 PhotoCraft 扩展中（C3 中整体外观会略偏浓）",
+                layer.name
+            ));
+        }
+        if layer.label != LabelColor::None {
+            pc_object(&mut json).insert("label".into(), Value::String(label_name(layer.label).into()));
+        }
+        if let Some(mask) = &layer.mask {
+            pc_object(&mut json).insert("mask".into(), mask_to_json(mask, self.width, self.height));
+        }
+        if let Some(vector_mask) = &layer.vector_mask {
+            if let Ok(value) = serde_json::to_value(vector_mask) {
+                pc_object(&mut json).insert("vectorMask".into(), value);
+            }
+        }
+        if let Some(frame) = &layer.frame {
+            if let Ok(value) = serde_json::to_value(frame.as_ref()) {
+                pc_object(&mut json).insert("frame".into(), value);
+            }
+            self.warnings.push(format!(
+                "{}: Frame 容器属性在 C3 中没有对应，仅保存在 PhotoCraft 扩展中",
+                layer.name
+            ));
+        }
+        if layer.link_group.is_some() {
+            pc_object(&mut json).insert("linkGroup".into(), Value::from(layer.link_group.unwrap()));
+        }
+        if layer.excluded_channels != 0 {
+            pc_object(&mut json).insert("excludedChannels".into(), Value::from(layer.excluded_channels));
+        }
+        if layer.blend_if != Default::default() {
+            if let Ok(value) = serde_json::to_value(&layer.blend_if) {
+                pc_object(&mut json).insert("blendIf".into(), value);
+            }
+        }
+        if layer.advanced != Default::default() {
+            if let Ok(value) = serde_json::to_value(&layer.advanced) {
+                pc_object(&mut json).insert("advanced".into(), value);
+            }
+        }
+        if !matches!(layer.content, LayerContent::Adjustment(_)) {
+            if let Some(xmp) = &layer.xmp {
+                pc_object(&mut json).insert("xmp".into(), Value::String(xmp.to_string()));
+            }
+        }
+        if layer.video.is_some() {
+            self.warnings.push(format!(
+                "{}: 视频图层元数据在 SSSP 中没有对应，不会保存",
+                layer.name
+            ));
+        }
         match &layer.content {
             LayerContent::Raster(surface) => {
-                let samples = surface
-                    .try_read_region(rect)
-                    .map_err(|e| invalid(format!("{}: {e}", layer.name)))?;
-                let mut half = Vec::with_capacity(samples.len() * 2);
-                for sample in &samples {
-                    half.extend_from_slice(&photocraft_codecs::f16::from_f32(*sample).to_bits().to_le_bytes());
-                }
-                match photocraft_sssp::split_layer(&id, width, height, tile_size, &half, &id) {
-                    Ok(mut layer_tiles) => tiles.append(&mut layer_tiles),
-                    Err(e) => {
-                        warnings.push(format!("{}: tiles were left empty ({e})", layer.name));
-                    }
-                }
+                append_raster_tiles(
+                    &id,
+                    &layer.name,
+                    surface,
+                    self.width,
+                    self.height,
+                    self.tile_size,
+                    self.rect,
+                    &mut self.tiles,
+                    &mut self.warnings,
+                )?;
                 json["type"] = Value::String("raster".into());
                 json["imageDataBase64"] = Value::String(String::new());
             }
@@ -953,112 +2638,258 @@ pub fn export(doc: &Document, ctl: &photocraft_raster::Interrupt) -> Result<Expo
                 // A layer that came from C3 carries its whole stack (kind order and the kinds
                 // nothing here evaluates): write that back so the merged panel stays merged on
                 // C3's side, and only refresh the part this build really shows.
-                if let Some(mut recorded) = recorded_stack(layer) {
-                    // Refresh the one kind this build really shows, keep the rest of the stack.
-                    if let Some(halftone) = halftone_json(adjustment) {
-                        recorded["kind"] = Value::String("halftone".into());
-                        recorded["payload"]["halftone"] = halftone["payload"]["halftone"].clone();
-                    } else if let Adjustment::CmykScreenPrint { dot_size, angle, cyan, magenta, yellow, black } = adjustment {
-                        let payload = &mut recorded["payload"];
-                        payload["cmykDotSize"] = Value::from(*dot_size);
-                        payload["cmykAngle"] = Value::from(*angle);
-                        payload["cmykCyan"] = Value::from(*cyan);
-                        payload["cmykMagenta"] = Value::from(*magenta);
-                        payload["cmykYellow"] = Value::from(*yellow);
-                        payload["cmykBlack"] = Value::from(*black);
-                        payload["cmykMode"] = Value::Bool(true);
-                    } else if let Adjustment::LineArt { intensity, sharpness, thickness, shadows, midtones, highlights, color, blend } = adjustment {
-                        recorded["payload"]["lineArt"] = serde_json::json!({
-                            "blendMode": match blend {
-                                photocraft_doc::adjust::LineArtBlend::Normal => "normal",
-                                photocraft_doc::adjust::LineArtBlend::Multiply => "multiply",
-                                photocraft_doc::adjust::LineArtBlend::Screen => "screen",
-                                photocraft_doc::adjust::LineArtBlend::Overlay => "overlay",
-                            },
-                            "color": format!(
-                                "#{:02X}{:02X}{:02X}",
-                                (color[0] * 255.0).round().clamp(0.0, 255.0) as u8,
-                                (color[1] * 255.0).round().clamp(0.0, 255.0) as u8,
-                                (color[2] * 255.0).round().clamp(0.0, 255.0) as u8
-                            ),
-                            "intensity": intensity, "sharpness": sharpness, "thickness": thickness,
-                            "shadowsOpacity": shadows, "midtonesOpacity": midtones, "highlightsOpacity": highlights,
-                        });
-                    } else if let Adjustment::GradientMap { stops, reverse, .. } = adjustment {
-                        recorded["payload"]["gradientMap"]["reverse"] = Value::Bool(*reverse);
-                        let mut stops_json: Vec<Value> = stops
-                            .iter()
-                            .map(|(at, color)| {
-                                serde_json::json!({
-                                    "position": at,
-                                    "color": format!(
-                                        "#{:02X}{:02X}{:02X}",
-                                        (color[0] * 255.0).round() as u8,
-                                        (color[1] * 255.0).round() as u8,
-                                        (color[2] * 255.0).round() as u8
-                                    ),
-                                })
-                            })
-                            .collect();
-                        recorded["payload"]["gradientMap"]["stops"] = Value::Array(std::mem::take(&mut stops_json));
-                    } else if let Adjustment::HueSaturation { hue, saturation, lightness, colorize, .. } = adjustment {
-                        recorded["payload"]["psHueSaturation"] = serde_json::json!({
-                            "colorize": colorize, "hue": hue, "saturation": saturation, "lightness": lightness,
-                        });
-                    } else if let Adjustment::Curves { master, per_channel, .. } = adjustment {
-                        refresh_curves(&mut recorded, master, per_channel);
-                    } else if let Some(refreshed) = chromatic_aberration_json(adjustment) {
-                        recorded["payload"]["chromaticAberration"] = refreshed["payload"]["chromaticAberration"].clone();
+                let mut recorded = recorded_stack(layer);
+                if let Some(stack) = recorded.as_mut() {
+                    if !sanitize_c3_stack(stack) {
+                        recorded = None;
                     }
-                    json["adjustment"] = recorded;
-                    layers.push(json);
-                    continue;
                 }
-                match new_stack_json(adjustment) {
-                    Some(adjustment) => json["adjustment"] = adjustment,
-                    None => match adjustment {
-                        Adjustment::Unsupported { psd_key, raw } => {
-                            match serde_json::from_slice::<Value>(raw) {
-                                Ok(original) => json["adjustment"] = original,
-                                Err(_) => {
-                                    warnings.push(format!(
-                                        "{}: the {psd_key} adjustment has no SSSP payload and is saved empty",
-                                        layer.name
-                                    ));
-                                    json["adjustment"] = serde_json::json!({
-                                        "kind": psd_key, "payload": {}, "enabledKinds": [psd_key],
-                                        "strengths": {}, "processingOrder": [psd_key],
-                                    });
+                if let Some(mut recorded) = recorded {
+                    refresh_recorded_stack(&mut recorded, adjustment);
+                    json["adjustment"] = recorded;
+                    note_adjustment_losses(&layer.name, adjustment, &mut json, &mut self.warnings);
+                } else {
+                    match new_stack_json(adjustment) {
+                        Some(stack) => {
+                            json["adjustment"] = stack;
+                            note_adjustment_losses(&layer.name, adjustment, &mut json, &mut self.warnings);
+                        }
+                        None => match adjustment {
+                            Adjustment::Unsupported { psd_key, raw } => match serde_json::from_slice::<Value>(raw) {
+                                Ok(mut original) => {
+                                    if sanitize_c3_stack(&mut original) {
+                                        json["adjustment"] = original;
+                                    } else {
+                                        if psd_key == "unknown" || psd_key.is_empty() || psd_key == "adj?" {
+                                            self.warnings.push(format!(
+                                                "{}: 这个调整层没有可写入 C3 的参数（旧版本保存时已丢失），在 C3 中不生效，原始记录保存在 PhotoCraft 扩展中",
+                                                layer.name
+                                            ));
+                                        } else {
+                                            self.warnings.push(format!(
+                                                "{}: 调整 {psd_key} 没有 SSSP 数据，参数仅保存在 PhotoCraft 扩展中（C3 打开时不生效）",
+                                                layer.name
+                                            ));
+                                        }
+                                        json["adjustment"] = inert_stack_json(adjustment);
+                                        attach_pc_adjustment(&mut json, adjustment);
+                                    }
                                 }
+                                Err(_) => {
+                                    if psd_key == "unknown" || psd_key.is_empty() || psd_key == "adj?" {
+                                        self.warnings.push(format!(
+                                            "{}: 这个调整层没有可写入 C3 的参数（旧版本保存时已丢失），在 C3 中不生效，原始记录保存在 PhotoCraft 扩展中",
+                                            layer.name
+                                        ));
+                                    } else {
+                                        self.warnings.push(format!(
+                                            "{0}: 调整 {psd_key} 没有 SSSP 数据，参数仅保存在 PhotoCraft 扩展中（C3 打开时不生效）",
+                                            layer.name
+                                        ));
+                                    }
+                                    json["adjustment"] = inert_stack_json(adjustment);
+                                    attach_pc_adjustment(&mut json, adjustment);
+                                }
+                            },
+                            Adjustment::Curves { .. } => {
+                                self.warnings.push(format!(
+                                    "{}: Curves 仅支持 RGB 非铅笔曲线写入 C3；当前层在 C3 中不生效，完整参数保存在 PhotoCraft 扩展中",
+                                    layer.name
+                                ));
+                                json["adjustment"] = inert_stack_json(adjustment);
+                                attach_pc_adjustment(&mut json, adjustment);
                             }
-                        }
-                        _ => {
-                            warnings.push(format!(
-                                "{}: {} cannot be expressed in SSSP yet and is saved empty",
-                                layer.name,
-                                adjustment.label()
-                            ));
-                            json["adjustment"] = serde_json::json!({
-                                "kind": "unknown", "payload": {}, "enabledKinds": [],
-                                "strengths": {}, "processingOrder": [],
-                            });
-                        }
-                    },
+                            Adjustment::Levels { .. } => {
+                                self.warnings.push(format!(
+                                    "{}: Levels 仅支持 RGB 主通道写入 C3；当前层含分通道/非 RGB 色阶，在 C3 中不生效，完整参数保存在 PhotoCraft 扩展中",
+                                    layer.name
+                                ));
+                                json["adjustment"] = inert_stack_json(adjustment);
+                                attach_pc_adjustment(&mut json, adjustment);
+                            }
+                            Adjustment::ColorLookup { .. } => {
+                                self.warnings.push(format!(
+                                    "{}: ColorLookup 没有可写入 C3 的 LUT 表，当前层在 C3 中不生效，完整参数保存在 PhotoCraft 扩展中",
+                                    layer.name
+                                ));
+                                json["adjustment"] = inert_stack_json(adjustment);
+                                attach_pc_adjustment(&mut json, adjustment);
+                            }
+                            _ => {
+                                self.warnings.push(format!(
+                                    "{}: {} 在 C3 中没有对应效果，参数仅保存在 PhotoCraft 扩展中（C3 打开时不生效）",
+                                    layer.name,
+                                    adjustment.label()
+                                ));
+                                json["adjustment"] = inert_stack_json(adjustment);
+                                attach_pc_adjustment(&mut json, adjustment);
+                            }
+                        },
+                    }
+                }
+                if json.pointer("/pc/adjustment").is_some() {
+                    let fingerprint = adjustment_fingerprint(&json["adjustment"]);
+                    pc_object(&mut json).insert("adjustmentFingerprint".into(), Value::String(fingerprint));
                 }
             }
             other => {
-                warnings.push(format!("{}: {} layers are flattened away in SSSP", layer.name, other.kind_name()));
-                json["type"] = Value::String("raster".into());
+                match render_layer_surface(self.doc, layer, self.rect) {
+                    Some(surface) => {
+                        append_raster_tiles(
+                            &id,
+                            &layer.name,
+                            &surface,
+                            self.width,
+                            self.height,
+                            self.tile_size,
+                            self.rect,
+                            &mut self.tiles,
+                            &mut self.warnings,
+                        )?;
+                        json["type"] = Value::String(if matches!(other, LayerContent::Shape(_)) { "shape" } else { "raster" }.into());
+                        json["imageDataBase64"] = Value::String(String::new());
+                        // Shape layers are a first-class SSSP extension (`type: "shape"` with the
+                        // vector definition in `pc.content` and baked tiles for C3's raster
+                        // fallback); no lossy-conversion warning is needed.
+                        if !matches!(other, LayerContent::Shape(_)) {
+                            let detail = match other {
+                                LayerContent::Text(_) => "不能再编辑文字",
+                                LayerContent::Fill(_) => "可编辑填充数据保存在 PhotoCraft 扩展中",
+                                LayerContent::Smart(_) => "嵌入对象数据不随 SSSP 保存，不能再编辑",
+                                _ => "不能再编辑",
+                            };
+                            self.warnings.push(format!(
+                                "{}: {} 层在 SSSP 中以像素保存（C3 可显示，{}）",
+                                layer.name,
+                                other.kind_name(),
+                                detail
+                            ));
+                        }
+                    }
+                    None => {
+                        json["type"] = Value::String("raster".into());
+                        json["imageDataBase64"] = Value::String(String::new());
+                        self.warnings.push(format!(
+                            "{}: {} 层无法在 SSSP 中像素化（画布过大或渲染失败），导出为空像素层",
+                            layer.name,
+                            other.kind_name()
+                        ));
+                    }
+                }
             }
         }
-        layers.push(json);
+        self.order.push(id.clone());
+        self.layers.push(json);
+        Ok(id)
     }
-    let ids: Vec<Value> = layers.iter().map(|l| l["id"].clone()).collect();
+
+    fn write_group(&mut self, layer: &Layer, group: &photocraft_doc::Group, parent: Option<&str>) -> Result<()> {
+        self.ctl.check().map_err(|_| IoError::Cancelled)?;
+        let group_index = self.next_group_id;
+        self.next_group_id += 1;
+        let group_id = format!("pcg-{group_index}");
+        let insertion_index = self.order.len();
+        let mut direct_members = Vec::new();
+        for child in group.children.iter().rev() {
+            match &child.content {
+                LayerContent::Group(child_group) => {
+                    self.write_group(child, child_group, Some(&group_id))?;
+                }
+                _ => {
+                    let child_id = self.write_leaf(child)?;
+                    direct_members.push(Value::String(child_id));
+                }
+            }
+        }
+        let exported_blend = blend_text(layer.blend);
+        if !matches!(layer.blend, BlendMode::PassThrough | BlendMode::Normal) && exported_blend == "normal" {
+            self.warnings.push(format!(
+                "{}: 组混合模式 {:?} 在 C3 中没有对应，导出为 Normal",
+                layer.name, layer.blend
+            ));
+        }
+        let mut record = serde_json::json!({
+            "id": group_id,
+            "name": layer.name,
+            "memberLayerIDs": direct_members,
+            "colorHex": label_hex(layer.label),
+            "opacity": layer.opacity,
+            "visible": layer.visible,
+            "blendMode": exported_blend,
+            "parentID": parent,
+            "insertionIndex": insertion_index,
+        });
+        let mut extras = serde_json::Map::new();
+        if layer.clipped {
+            extras.insert("clipped".into(), Value::Bool(true));
+        }
+        if layer.locks != Locks::default() {
+            extras.insert("locks".into(), locks_json(layer.locks));
+        }
+        if !layer.effects.items.is_empty() || !layer.effects.enabled {
+            extras.insert("effects".into(), effects_to_json(&layer.effects));
+        }
+        if layer.mask.is_some() {
+            extras.insert("hasMask".into(), Value::Bool(true));
+        }
+        if !extras.is_empty() {
+            record["pc"] = serde_json::json!({ "version": 1, "group": extras });
+        }
+        self.groups.push(record);
+        Ok(())
+    }
+}
+
+/// Save a document as an SSSP project C3 can open again.
+pub fn export(doc: &Document, ctl: &photocraft_raster::Interrupt) -> Result<ExportResult> {
+    let width = doc.size.width;
+    let height = doc.size.height;
+    let project = photocraft_sssp::Project::new_document(width, height, 256);
+    let tile_size = project.tile_size();
+    let rect = Rect { x0: 0, y0: 0, x1: width as i32, y1: height as i32 };
+    let mut state = ExportState {
+        doc,
+        width,
+        height,
+        tile_size,
+        rect,
+        ctl,
+        tiles: Vec::new(),
+        layers: Vec::new(),
+        order: Vec::new(),
+        groups: Vec::new(),
+        warnings: Vec::new(),
+        next_id: 0,
+        next_group_id: 0,
+    };
+    // A document lists layers bottom to top; C3 stores them top to bottom.
+    for layer in doc.layers.iter().rev() {
+        match &layer.content {
+            LayerContent::Group(group) => state.write_group(layer, group, None)?,
+            _ => {
+                state.write_leaf(layer)?;
+            }
+        }
+    }
+    let ids: Vec<Value> = state.order.iter().cloned().map(Value::String).collect();
     let mut project = project;
-    project.metadata["layers"] = Value::Array(layers);
+    project.metadata["layers"] = Value::Array(state.layers);
     project.metadata["layerOrder"] = Value::Array(ids);
+    if !state.groups.is_empty() {
+        project.metadata["groups"] = Value::Array(state.groups);
+    }
+    if let Some(active) = state.order.first() {
+        project.metadata["activeLayerID"] = Value::String(active.clone());
+    }
     project.metadata["canvasDPI"] = Value::from(doc.resolution_dpi);
-    project.tiles = tiles;
+    project.tiles = state.tiles;
+    let warnings = state.warnings;
+    // Big extension payloads (full-canvas masks, editable content blobs) live in the resource
+    // table; C3 expands the placeholders and PhotoCraft inlines them on import.
+    if let Ok((stripped, resources)) = photocraft_sssp::extract(&project.metadata, 256 * 1024) {
+        project.metadata = stripped;
+        project.resources = resources;
+    }
     // C3 keeps a preview per save, and Home's calendar draws it instead of decoding the layers.
     // A project saved without one falls back to a generic icon until it is saved again.
     project.preview = composite_png(doc, PREVIEW_SIDE).map(|bytes| photocraft_sssp::Preview { generation: project.generation, bytes });
@@ -1274,6 +3105,569 @@ mod tests {
         assert_eq!(points["r"].as_array().map(Vec::len), Some(4));
     }
 
+    fn curves_document(curves: Adjustment) -> Document {
+        let mut doc = Document::new("curves", Size::new(8, 8), ColorMode::Rgb, SampleType::F32);
+        let mut surface = Surface::new(PixelFormat::RGBA32F);
+        let samples: Vec<f32> = (0..8 * 8).flat_map(|_| [0.2, 0.4, 0.6, 1.0]).collect();
+        surface
+            .try_write_region(Rect { x0: 0, y0: 0, x1: 8, y1: 8 }, &samples)
+            .expect("write pixels");
+        doc.layers.push(Layer::new("Background", LayerContent::Raster(surface)));
+        doc.layers.push(Layer::new("Curves 1", LayerContent::Adjustment(curves)));
+        doc
+    }
+
+    #[test]
+    fn curves_layer_from_photocraft_writes_a_c3_curves_stack() {
+        use photocraft_doc::adjust::{CurvePoint, ToneSpace};
+        let line = || vec![CurvePoint { input: 0.0, output: 0.0 }, CurvePoint { input: 1.0, output: 1.0 }];
+        let curves = Adjustment::Curves {
+            master: vec![
+                CurvePoint { input: 0.0, output: 0.0 },
+                CurvePoint { input: 0.5, output: 0.4 },
+                CurvePoint { input: 1.0, output: 1.0 },
+            ],
+            per_channel: [
+                vec![
+                    CurvePoint { input: 0.0, output: 0.0 },
+                    CurvePoint { input: 0.25, output: 0.75 },
+                    CurvePoint { input: 1.0, output: 1.0 },
+                ],
+                line(),
+                line(),
+            ],
+            space: ToneSpace::Rgb,
+            black: Vec::new(),
+            pencil: false,
+        };
+        let doc = curves_document(curves);
+        let saved = export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+        assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("re-read");
+        let layer = project.layers().iter().find(|l| l["name"] == "Curves 1").expect("curves layer");
+        let stack = &layer["adjustment"];
+        assert_eq!(stack["kind"].as_str(), Some("curves"));
+        assert_eq!(stack["enabledKinds"], serde_json::json!(["curves"]));
+        assert_eq!(stack["processingOrder"], serde_json::json!(["curves"]));
+        let curves = &stack["payload"]["curves"];
+        assert_eq!(curves["rgb"], serde_json::json!(0));
+        assert_eq!(curves["r"], serde_json::json!(0));
+        assert_eq!(curves["g"], serde_json::json!(0));
+        assert_eq!(curves["b"], serde_json::json!(0));
+        let points = &curves["controlPoints"];
+        assert_eq!(points["rgb"], serde_json::json!([
+            { "x": 0, "y": 0 }, { "x": 128, "y": 102 }, { "x": 255, "y": 255 }
+        ]));
+        assert_eq!(points["r"], serde_json::json!([
+            { "x": 0, "y": 0 }, { "x": 64, "y": 191 }, { "x": 255, "y": 255 }
+        ]));
+        assert_eq!(points["g"], serde_json::json!([{ "x": 0, "y": 0 }, { "x": 255, "y": 255 }]));
+        assert_eq!(points["b"], serde_json::json!([{ "x": 0, "y": 0 }, { "x": 255, "y": 255 }]));
+        assert!(layer.get("pc").is_none(), "an exact mapping needs no extension");
+    }
+
+    #[test]
+    fn curves_round_trips_through_import_export() {
+        use photocraft_doc::adjust::{CurvePoint, ToneSpace};
+        let curve = |points: &[(f32, f32)]| -> Vec<CurvePoint> {
+            points.iter().map(|&(input, output)| CurvePoint { input, output }).collect()
+        };
+        let master = curve(&[(0.0, 0.0), (0.31, 0.52), (0.68, 0.44), (1.0, 1.0)]);
+        let red = curve(&[(0.0, 0.1), (0.5, 0.7), (1.0, 0.9)]);
+        let green = curve(&[(0.0, 0.0), (1.0, 1.0)]);
+        let blue = curve(&[(0.0, 0.2), (0.4, 0.3), (1.0, 1.0)]);
+        let doc = curves_document(Adjustment::Curves {
+            master: master.clone(),
+            per_channel: [red.clone(), green.clone(), blue.clone()],
+            space: ToneSpace::Rgb,
+            black: Vec::new(),
+            pencil: false,
+        });
+        let saved = export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+        assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
+        let imported = import("curves.sssp", &saved.bytes).expect("import");
+        let (back_master, back_channels) = imported
+            .document
+            .layers
+            .iter()
+            .find_map(|layer| match &layer.content {
+                LayerContent::Adjustment(Adjustment::Curves { master, per_channel, .. }) => {
+                    Some((master.clone(), per_channel.clone()))
+                }
+                _ => None,
+            })
+            .expect("a curves adjustment");
+        let close = |a: &[CurvePoint], b: &[CurvePoint]| {
+            assert_eq!(a.len(), b.len(), "{a:?} vs {b:?}");
+            for (before, after) in a.iter().zip(b.iter()) {
+                assert!((before.input - after.input).abs() <= 1.0 / 255.0 + 1e-4);
+                assert!((before.output - after.output).abs() <= 1.0 / 255.0 + 1e-4);
+            }
+        };
+        close(&master, &back_master);
+        close(&red, &back_channels[0]);
+        close(&green, &back_channels[1]);
+        close(&blue, &back_channels[2]);
+    }
+
+    #[test]
+    fn curves_with_more_than_eight_points_are_downsampled_with_a_warning() {
+        use photocraft_doc::adjust::{CurvePoint, ToneSpace};
+        let line = || vec![CurvePoint { input: 0.0, output: 0.0 }, CurvePoint { input: 1.0, output: 1.0 }];
+        let long: Vec<CurvePoint> = (0..10)
+            .map(|index| {
+                let x = index as f32 / 9.0;
+                CurvePoint { input: x, output: x * x }
+            })
+            .collect();
+        let doc = curves_document(Adjustment::Curves {
+            master: long.clone(),
+            per_channel: [line(), line(), line()],
+            space: ToneSpace::Rgb,
+            black: Vec::new(),
+            pencil: false,
+        });
+        let saved = export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+        assert!(saved.warnings.iter().any(|w| w.contains("超过 8 个控制点")), "{:?}", saved.warnings);
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("re-read");
+        let layer = project.layers().iter().find(|l| l["name"] == "Curves 1").expect("curves layer");
+        let points = layer["adjustment"]["payload"]["curves"]["controlPoints"]["rgb"]
+            .as_array()
+            .expect("control points");
+        assert_eq!(points.len(), 8);
+        assert_eq!(points[0]["x"], serde_json::json!(0));
+        assert_eq!(points[7]["x"], serde_json::json!(255));
+        assert!(points.windows(2).all(|w| w[0]["x"].as_i64() < w[1]["x"].as_i64()));
+        let stored = &layer["pc"]["adjustment"]["Curves"]["master"];
+        assert_eq!(stored.as_array().map(Vec::len), Some(10), "the original curve stays in pc");
+    }
+
+    #[test]
+    fn curves_that_c3_cannot_evaluate_use_a_legal_inert_stack_and_a_dedicated_warning() {
+        use photocraft_doc::adjust::{CurvePoint, ToneSpace};
+        let line = || vec![CurvePoint { input: 0.0, output: 0.0 }, CurvePoint { input: 1.0, output: 1.0 }];
+        let bent = vec![CurvePoint { input: 0.0, output: 0.2 }, CurvePoint { input: 1.0, output: 1.0 }];
+        let mut doc = curves_document(Adjustment::Curves {
+            master: bent.clone(),
+            per_channel: [line(), line(), line()],
+            space: ToneSpace::Cmyk,
+            black: Vec::new(),
+            pencil: false,
+        });
+        doc.layers.push(Layer::new(
+            "Pencil 1",
+            LayerContent::Adjustment(Adjustment::Curves {
+                master: bent,
+                per_channel: [line(), line(), line()],
+                space: ToneSpace::Rgb,
+                black: Vec::new(),
+                pencil: true,
+            }),
+        ));
+        let saved = export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+        assert!(!saved.warnings.iter().any(|w| w.contains("unknown")), "{:?}", saved.warnings);
+        assert_eq!(
+            saved.warnings.iter().filter(|w| w.contains("仅支持 RGB 非铅笔曲线")).count(),
+            2,
+            "{:?}",
+            saved.warnings
+        );
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("re-read");
+        for name in ["Curves 1", "Pencil 1"] {
+            let layer = project.layers().iter().find(|l| l["name"] == name).expect("adjustment layer");
+            let stack = &layer["adjustment"];
+            assert_eq!(stack["kind"].as_str(), Some("curves"), "a legal C3 kind, never unknown");
+            assert_eq!(stack["enabledKinds"], serde_json::json!([]));
+            assert!(layer["pc"]["adjustment"].is_object(), "the whole adjustment stays in pc");
+        }
+    }
+
+    fn adjustment_document(name: &str, adjustment: Adjustment) -> Document {
+        let mut doc = Document::new("adjustments", Size::new(8, 8), ColorMode::Rgb, SampleType::F32);
+        let mut surface = Surface::new(PixelFormat::RGBA32F);
+        let samples: Vec<f32> = (0..8 * 8).flat_map(|_| [0.2, 0.4, 0.6, 1.0]).collect();
+        surface
+            .try_write_region(Rect { x0: 0, y0: 0, x1: 8, y1: 8 }, &samples)
+            .expect("write pixels");
+        doc.layers.push(Layer::new("Background", LayerContent::Raster(surface)));
+        doc.layers.push(Layer::new(name, LayerContent::Adjustment(adjustment)));
+        doc
+    }
+
+    #[test]
+    fn tier_one_adjustments_export_and_round_trip() {
+        use photocraft_doc::adjust::{LevelsChannel, ToneSpace};
+        let gradient = Adjustment::GradientMap {
+            stops: vec![
+                (0.0, [0.1, 0.2, 0.3]),
+                (0.5, [0.8, 0.7, 0.6]),
+                (1.0, [1.0, 0.9, 0.8]),
+            ],
+            reverse: true,
+            dither: false,
+        };
+        let hue_saturation = Adjustment::HueSaturation {
+            hue: 15.0,
+            saturation: -20.0,
+            lightness: 5.0,
+            colorize: false,
+            ranges: photocraft_doc::adjust::HueRange::defaults(),
+        };
+        let levels = Adjustment::Levels {
+            master: LevelsChannel { in_black: 0.1, in_white: 0.9, gamma: 1.2, out_black: 0.05, out_white: 0.95 },
+            per_channel: Default::default(),
+            space: ToneSpace::Rgb,
+            black: LevelsChannel::default(),
+        };
+        let color_balance = Adjustment::ColorBalance {
+            shadows: [1.0, -2.0, 3.0],
+            midtones: [4.0, -5.0, 6.0],
+            highlights: [7.0, -8.0, 9.0],
+            preserve_luminosity: false,
+        };
+        let photo_filter = Adjustment::PhotoFilter {
+            color: [0.5, 0.25, 0.1],
+            density: 0.42,
+            preserve_luminosity: false,
+        };
+        let posterize = Adjustment::Posterize { levels: 7 };
+        let lut: Vec<f32> = (0..24).map(|i| i as f32 / 23.0).collect();
+        let color_lookup = Adjustment::ColorLookup {
+            name: "test.cube".into(),
+            lut: Some(std::sync::Arc::new(lut.clone())),
+            size: 2,
+            tetrahedral: false,
+            dither: false,
+            source: None,
+        };
+
+        let mut doc = Document::new("tier1", Size::new(8, 8), ColorMode::Rgb, SampleType::F32);
+        let mut surface = Surface::new(PixelFormat::RGBA32F);
+        let samples: Vec<f32> = (0..8 * 8).flat_map(|_| [0.2, 0.4, 0.6, 1.0]).collect();
+        surface
+            .try_write_region(Rect { x0: 0, y0: 0, x1: 8, y1: 8 }, &samples)
+            .expect("write pixels");
+        doc.layers.push(Layer::new("Background", LayerContent::Raster(surface)));
+        for (name, adjustment) in [
+            ("Gradient", gradient.clone()),
+            ("HueSat", hue_saturation.clone()),
+            ("Levels", levels.clone()),
+            ("Balance", color_balance.clone()),
+            ("Filter", photo_filter.clone()),
+            ("Posterize", posterize.clone()),
+            ("LUT", color_lookup.clone()),
+        ] {
+            doc.layers.push(Layer::new(name, LayerContent::Adjustment(adjustment)));
+        }
+
+        let saved = export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+        assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("re-read");
+        let stack = |name: &str| -> Value {
+            let layer = project.layers().iter().find(|l| l["name"] == name).expect("layer");
+            assert!(layer.get("pc").is_none(), "a tier-1 mapping needs no extension: {name}");
+            layer["adjustment"].clone()
+        };
+
+        let gradient_stack = stack("Gradient");
+        assert_eq!(gradient_stack["kind"].as_str(), Some("gradientMap"));
+        let payload = &gradient_stack["payload"]["gradientMap"];
+        assert_eq!(payload["intensity"], serde_json::json!(100.0));
+        assert_eq!(payload["tonalBias"], serde_json::json!(0.0));
+        assert_eq!(payload["preserveLuminosity"], serde_json::json!(0.0));
+        assert_eq!(payload["blendMode"].as_str(), Some("normal"));
+        assert_eq!(payload["mixMode"].as_str(), Some("standard"));
+        assert_eq!(payload["reverse"].as_bool(), Some(true));
+        assert_eq!(payload["stops"].as_array().map(Vec::len), Some(3));
+        assert_eq!(payload["stops"][0]["color"].as_str(), Some("#1A334D"));
+        assert!(payload["stops"][0]["id"].as_str().is_some());
+        assert_eq!(payload["stops"][0]["midpoint"], serde_json::json!(0.5));
+        assert_eq!(payload["stops"][0]["opacity"], serde_json::json!(1.0));
+
+        let hue_stack = stack("HueSat");
+        assert_eq!(hue_stack["kind"].as_str(), Some("psHueSaturation"));
+        assert_eq!(hue_stack["payload"]["psHueSaturation"]["range"].as_str(), Some("master"));
+        assert_eq!(hue_stack["payload"]["psHueSaturation"]["tolerance"], serde_json::json!(0.0));
+        assert_eq!(hue_stack["payload"]["psHueSaturation"]["hue"], serde_json::json!(15.0));
+
+        let levels_stack = stack("Levels");
+        assert_eq!(levels_stack["kind"].as_str(), Some("levels"));
+        assert_eq!(levels_stack["payload"]["levels"]["channel"].as_str(), Some("rgb"));
+        assert_eq!(levels_stack["payload"]["levels"]["inputBlack"], serde_json::json!(25.5));
+        assert_eq!(levels_stack["payload"]["levels"]["inputWhite"], serde_json::json!(229.5));
+        assert_eq!(levels_stack["payload"]["levels"]["outputWhite"], serde_json::json!(242.25));
+
+        let balance_stack = stack("Balance");
+        assert_eq!(balance_stack["kind"].as_str(), Some("psColorBalance"));
+        assert_eq!(balance_stack["payload"]["psColorBalance"]["preserveLuminosity"], serde_json::json!(false));
+        assert_eq!(balance_stack["payload"]["psColorBalance"]["shadows"]["cyanRed"], serde_json::json!(1.0));
+        assert_eq!(balance_stack["payload"]["psColorBalance"]["highlights"]["yellowBlue"], serde_json::json!(9.0));
+
+        let filter_stack = stack("Filter");
+        assert_eq!(filter_stack["kind"].as_str(), Some("photoFilter"));
+        assert_eq!(filter_stack["payload"]["photoFilter"]["density"], serde_json::json!(42.0));
+        assert_eq!(filter_stack["payload"]["photoFilter"]["preserveLuminosity"], serde_json::json!(false));
+
+        let posterize_stack = stack("Posterize");
+        assert_eq!(posterize_stack["kind"].as_str(), Some("posterize"));
+        assert_eq!(posterize_stack["payload"]["posterize"]["levels"], serde_json::json!(7));
+
+        let lut_stack = stack("LUT");
+        assert_eq!(lut_stack["kind"].as_str(), Some("lut"));
+        assert_eq!(lut_stack["payload"]["lut"]["dimension"], serde_json::json!(2));
+        assert_eq!(lut_stack["payload"]["lut"]["values"].as_array().map(Vec::len), Some(24));
+
+        let imported = import("tier1.sssp", &saved.bytes).expect("import");
+        let find = |name: &str| -> Adjustment {
+            imported
+                .document
+                .layers
+                .iter()
+                .find_map(|layer| match &layer.content {
+                    LayerContent::Adjustment(adjustment) if layer.name == name => Some(adjustment.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("imported {name}: {:?}", imported.warnings))
+        };
+        match find("Gradient") {
+            Adjustment::GradientMap { stops, reverse, .. } => {
+                assert!(reverse);
+                assert_eq!(stops.len(), 3);
+                for (got, want) in stops.iter().zip([(0.0, [0.1, 0.2, 0.3]), (0.5, [0.8, 0.7, 0.6]), (1.0, [1.0, 0.9, 0.8])]) {
+                    assert!((got.0 - want.0).abs() < 1e-4);
+                    for channel in 0..3 {
+                        assert!((got.1[channel] - want.1[channel]).abs() <= 1.0 / 255.0 + 1e-4);
+                    }
+                }
+            }
+            other => panic!("expected gradient map, got {other:?}"),
+        }
+        match find("HueSat") {
+            Adjustment::HueSaturation { hue, saturation, lightness, colorize, .. } => {
+                assert_eq!((hue, saturation, lightness, colorize), (15.0, -20.0, 5.0, false));
+            }
+            other => panic!("expected hue/saturation, got {other:?}"),
+        }
+        match find("Levels") {
+            Adjustment::Levels { master, space, .. } => {
+                assert_eq!(space, ToneSpace::Rgb);
+                assert!((master.in_black - 0.1).abs() < 1e-4);
+                assert!((master.gamma - 1.2).abs() < 1e-4);
+                assert!((master.out_white - 0.95).abs() < 1e-4);
+            }
+            other => panic!("expected levels, got {other:?}"),
+        }
+        match find("Balance") {
+            Adjustment::ColorBalance { shadows, midtones, highlights, preserve_luminosity } => {
+                assert_eq!(shadows, [1.0, -2.0, 3.0]);
+                assert_eq!(midtones, [4.0, -5.0, 6.0]);
+                assert_eq!(highlights, [7.0, -8.0, 9.0]);
+                assert!(!preserve_luminosity);
+            }
+            other => panic!("expected color balance, got {other:?}"),
+        }
+        match find("Filter") {
+            Adjustment::PhotoFilter { color, density, preserve_luminosity } => {
+                for (got, want) in color.iter().zip([0.5, 0.25, 0.1]) {
+                    assert!((got - want).abs() <= 1.0 / 255.0 + 1e-4);
+                }
+                assert!((density - 0.42).abs() < 1e-4);
+                assert!(!preserve_luminosity);
+            }
+            other => panic!("expected photo filter, got {other:?}"),
+        }
+        match find("Posterize") {
+            Adjustment::Posterize { levels } => assert_eq!(levels, 7),
+            other => panic!("expected posterize, got {other:?}"),
+        }
+        match find("LUT") {
+            Adjustment::ColorLookup { name, lut: imported_lut, size, .. } => {
+                assert_eq!(name, "test.cube");
+                assert_eq!(size, 2);
+                assert_eq!(imported_lut.as_deref(), Some(&lut));
+            }
+            other => panic!("expected color lookup, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tier_two_adjustment_details_are_warned_and_kept_in_pc() {
+        use photocraft_doc::adjust::{HalftoneShape, HueRange, LevelsChannel};
+        let mut ranges = HueRange::defaults();
+        ranges[0].hue = 12.0;
+        let mut doc = adjustment_document(
+            "HueSat",
+            Adjustment::HueSaturation { hue: 0.0, saturation: 5.0, lightness: 0.0, colorize: false, ranges },
+        );
+        doc.layers.push(Layer::new(
+            "Gradient",
+            LayerContent::Adjustment(Adjustment::GradientMap {
+                stops: vec![(0.0, [0.0, 0.0, 0.0]), (1.0, [1.0, 1.0, 1.0])],
+                reverse: false,
+                dither: true,
+            }),
+        ));
+        let mut per_channel: [LevelsChannel; 3] = Default::default();
+        per_channel[0].in_black = 0.2;
+        doc.layers.push(Layer::new(
+            "Levels",
+            LayerContent::Adjustment(Adjustment::Levels {
+                master: LevelsChannel::default(),
+                per_channel,
+                space: photocraft_doc::adjust::ToneSpace::Rgb,
+                black: LevelsChannel::default(),
+            }),
+        ));
+        doc.layers.push(Layer::new(
+            "Dots",
+            LayerContent::Adjustment(Adjustment::Halftone {
+                size: 8.0, angle: 45.0, density: 50.0, contrast: 0.0, brightness: 0.0, jitter: 0.0,
+                shape: HalftoneShape::Diamond, color: false, preserve_white: true, white: 0.0, black: 0.0,
+            }),
+        ));
+        let lut: Vec<f32> = (0..24).map(|i| i as f32 / 23.0).collect();
+        doc.layers.push(Layer::new(
+            "LUT",
+            LayerContent::Adjustment(Adjustment::ColorLookup {
+                name: "look.cube".into(),
+                lut: Some(std::sync::Arc::new(lut)),
+                size: 2,
+                tetrahedral: true,
+                dither: false,
+                source: None,
+            }),
+        ));
+        let saved = export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+        assert!(saved.warnings.iter().any(|w| w.contains("分色范围")), "{:?}", saved.warnings);
+        assert!(saved.warnings.iter().any(|w| w.contains("抖动")), "{:?}", saved.warnings);
+        assert!(saved.warnings.iter().any(|w| w.contains("Levels 仅支持 RGB 主通道")), "{:?}", saved.warnings);
+        assert!(saved.warnings.iter().any(|w| w.contains("Diamond/Cross")), "{:?}", saved.warnings);
+        assert!(saved.warnings.iter().any(|w| w.contains("ColorLookup")), "{:?}", saved.warnings);
+        assert!(!saved.warnings.iter().any(|w| w.contains("unknown")), "{:?}", saved.warnings);
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("re-read");
+        let layer = |name: &str| project.layers().iter().find(|l| l["name"] == name).expect("layer");
+        assert_eq!(layer("HueSat")["adjustment"]["payload"]["psHueSaturation"]["saturation"], serde_json::json!(5.0));
+        assert!(layer("HueSat")["pc"]["adjustment"]["HueSaturation"].is_object());
+        assert_eq!(layer("Gradient")["adjustment"]["payload"]["gradientMap"]["intensity"], serde_json::json!(100.0));
+        assert!(layer("Gradient")["pc"]["adjustment"]["GradientMap"]["dither"].as_bool().unwrap());
+        assert_eq!(layer("Levels")["adjustment"]["kind"].as_str(), Some("levels"));
+        assert_eq!(layer("Levels")["adjustment"]["enabledKinds"], serde_json::json!([]));
+        assert!(layer("Levels")["pc"]["adjustment"]["Levels"].is_object());
+        assert_eq!(layer("Dots")["adjustment"]["payload"]["halftone"]["shape"].as_str(), Some("round"));
+        assert_eq!(layer("Dots")["pc"]["adjustment"]["Halftone"]["shape"].as_str(), Some("diamond"));
+        assert!(layer("LUT")["pc"]["adjustment"]["ColorLookup"]["tetrahedral"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn refreshing_a_recorded_c3_stack_keeps_c3_only_fields() {
+        let mut project = photocraft_sssp::Project::new_document(20, 20, 16);
+        project.metadata["layers"] = serde_json::json!([
+            {
+                "id": "hue", "name": "HueSat", "type": "adjustment", "visible": true, "opacity": 1.0, "blendMode": "normal",
+                "adjustment": {
+                    "kind": "psHueSaturation", "enabledKinds": ["psHueSaturation"], "strengths": {},
+                    "processingOrder": ["psHueSaturation"],
+                    "payload": { "psHueSaturation": { "range": "reds", "tolerance": 18, "hue": 0, "saturation": 0,
+                        "lightness": 0, "colorize": false } }
+                }
+            },
+            {
+                "id": "grad", "name": "Gradient", "type": "adjustment", "visible": true, "opacity": 1.0, "blendMode": "normal",
+                "adjustment": {
+                    "kind": "gradientMap", "enabledKinds": ["gradientMap"], "strengths": {},
+                    "processingOrder": ["gradientMap"],
+                    "payload": { "gradientMap": { "intensity": 70, "reverse": false,
+                        "stops": [
+                            { "id": "stop-a", "position": 0, "midpoint": 0.4, "opacity": 0.8, "color": "#000000" },
+                            { "id": "stop-b", "position": 1, "midpoint": 0.6, "opacity": 0.9, "color": "#FFFFFF" }
+                        ] } }
+                }
+            }
+        ]);
+        let bytes = photocraft_sssp::write_bytes(&project).expect("write");
+        let mut result = import("recorded.sssp", &bytes).expect("import");
+        for layer in &mut result.document.layers {
+            match &mut layer.content {
+                LayerContent::Adjustment(Adjustment::HueSaturation { hue, saturation, .. }) if layer.name == "HueSat" => {
+                    *hue = 30.0;
+                    *saturation = 10.0;
+                }
+                LayerContent::Adjustment(Adjustment::GradientMap { reverse, .. }) if layer.name == "Gradient" => {
+                    *reverse = true;
+                }
+                _ => {}
+            }
+        }
+        let saved = export(&result.document, &photocraft_raster::Interrupt::NONE).expect("export");
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("re-read");
+        let layers = project.layers();
+        let hue = layers.iter().find(|l| l["name"] == "HueSat").expect("hue").clone();
+        let payload = &hue["adjustment"]["payload"]["psHueSaturation"];
+        assert_eq!(payload["range"].as_str(), Some("reds"), "range survives a refresh");
+        assert_eq!(payload["tolerance"].as_f64(), Some(18.0));
+        assert_eq!(payload["hue"], serde_json::json!(30.0));
+        assert_eq!(payload["saturation"], serde_json::json!(10.0));
+
+        let grad = layers.iter().find(|l| l["name"] == "Gradient").expect("gradient").clone();
+        let payload = &grad["adjustment"]["payload"]["gradientMap"];
+        assert_eq!(payload["intensity"].as_f64(), Some(70.0), "unmanaged fields stay as C3 wrote them");
+        assert_eq!(payload["reverse"], serde_json::json!(true));
+        assert_eq!(payload["stops"][0]["id"].as_str(), Some("stop-a"));
+        assert_eq!(payload["stops"][0]["midpoint"].as_f64(), Some(0.4));
+        assert_eq!(payload["stops"][0]["opacity"].as_f64(), Some(0.8));
+        assert_eq!(payload["stops"][1]["id"].as_str(), Some("stop-b"));
+        assert_eq!(payload["stops"][1]["midpoint"].as_f64(), Some(0.6));
+    }
+
+    #[test]
+    fn every_adjustment_writes_a_legal_c3_kind_and_never_unknown() {
+        use photocraft_doc::adjust::{CurvePoint, HalftoneShape, LevelsChannel, LutFormat, LutSource, ToneSpace};
+        let line = || vec![CurvePoint { input: 0.0, output: 0.0 }, CurvePoint { input: 1.0, output: 1.0 }];
+        let lut: Vec<f32> = (0..24).map(|i| i as f32 / 23.0).collect();
+        let adjustments: Vec<(&str, Adjustment)> = vec![
+            ("Brightness", Adjustment::BrightnessContrast { brightness: 5.0, contrast: 10.0, legacy: false }),
+            ("Levels", Adjustment::Levels { master: LevelsChannel { in_black: 0.1, in_white: 0.9, gamma: 1.0, out_black: 0.0, out_white: 1.0 }, per_channel: Default::default(), space: ToneSpace::Rgb, black: LevelsChannel::default() }),
+            ("Curves", Adjustment::Curves { master: vec![CurvePoint { input: 0.0, output: 0.0 }, CurvePoint { input: 0.5, output: 0.7 }, CurvePoint { input: 1.0, output: 1.0 }], per_channel: [line(), line(), line()], space: ToneSpace::Rgb, black: Vec::new(), pencil: false }),
+            ("Exposure", Adjustment::Exposure { exposure: 0.5, offset: 0.1, gamma: 1.0 }),
+            ("Vibrance", Adjustment::Vibrance { vibrance: 10.0, saturation: 5.0 }),
+            ("HueSat", Adjustment::HueSaturation { hue: 5.0, saturation: 0.0, lightness: 0.0, colorize: false, ranges: photocraft_doc::adjust::HueRange::defaults() }),
+            ("Balance", Adjustment::ColorBalance { shadows: [0.0; 3], midtones: [1.0, 0.0, 0.0], highlights: [0.0; 3], preserve_luminosity: true }),
+            ("BlackWhite", Adjustment::BlackWhite { weights: [0.4, 0.3, 0.2, 0.1, 0.0, 0.0], tint: None }),
+            ("Filter", Adjustment::PhotoFilter { color: [1.0, 0.5, 0.0], density: 0.25, preserve_luminosity: true }),
+            ("Mixer", Adjustment::ChannelMixer { matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], monochrome: false }),
+            ("Lookup", Adjustment::ColorLookup { name: "icc".into(), lut: None, size: 0, tetrahedral: false, dither: false, source: None }),
+            ("Lookup2", Adjustment::ColorLookup { name: "look.cube".into(), lut: Some(std::sync::Arc::new(lut.clone())), size: 2, tetrahedral: false, dither: false, source: Some(LutSource { format: LutFormat::Cube, bytes: std::sync::Arc::new(Vec::new()) }) }),
+            ("Invert", Adjustment::Invert),
+            ("Posterize", Adjustment::Posterize { levels: 5 }),
+            ("Threshold", Adjustment::Threshold { level: 0.5 }),
+            ("Gradient", Adjustment::GradientMap { stops: vec![(0.0, [0.0, 0.0, 0.0]), (1.0, [1.0, 1.0, 1.0])], reverse: false, dither: false }),
+            ("Selective", Adjustment::SelectiveColor { relative: true, adjustments: [[0.0; 4]; 9] }),
+            ("Dots", Adjustment::Halftone { size: 8.0, angle: 45.0, density: 50.0, contrast: 0.0, brightness: 0.0, jitter: 0.0, shape: HalftoneShape::Round, color: false, preserve_white: true, white: 0.0, black: 0.0 }),
+            ("CMYK", Adjustment::CmykScreenPrint { dot_size: 60.0, angle: 15.0, cyan: 0.0, magenta: 0.0, yellow: 0.0, black: 0.0 }),
+            ("Line", Adjustment::LineArt { intensity: 100.0, sharpness: 100.0, thickness: 13.0, shadows: 24.0, midtones: 32.0, highlights: 90.0, color: [0.0; 3], blend: photocraft_doc::adjust::LineArtBlend::Normal }),
+            ("Split", Adjustment::ChromaticAberration { strength: 35.0, edge_sharpen: 40.0, angle: 0.0, corner_boost: 0.0, dynamic_blur: 0.0 }),
+            ("PsUnsupported", Adjustment::Unsupported { psd_key: "curv".into(), raw: std::sync::Arc::from(b"not json".as_slice()) }),
+        ];
+        let mut doc = adjustment_document("BackgroundDummy", adjustments[0].1.clone());
+        doc.layers.truncate(1);
+        for (name, adjustment) in adjustments {
+            doc.layers.push(Layer::new(name, LayerContent::Adjustment(adjustment)));
+        }
+        let saved = export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+        assert!(!saved.warnings.iter().any(|w| w.contains("unknown") || w.contains("saved empty")), "{:?}", saved.warnings);
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("re-read");
+        let legal = [
+            "levels", "toneAdjust", "colorAdjust", "curves", "psColorBalance", "psHueSaturation", "photoFilter",
+            "posterize", "lut", "gradientMap", "replaceColor", "details", "halftone", "illustration", "pixel8bit",
+            "cmykScreenPrint", "highlightSeparation", "chromaticAberration", "lineArt", "glitch", "grid", "twirl", "ripple",
+        ];
+        for layer in project.layers() {
+            let Some(stack) = layer.get("adjustment") else { continue };
+            let kind = stack["kind"].as_str().unwrap_or("");
+            assert!(legal.contains(&kind), "{} wrote illegal kind {kind:?}", layer["name"]);
+        }
+    }
+
     #[test]
     fn halftone_frequency_becomes_the_screen_period() {
         let mut project = photocraft_sssp::Project::new_document(20, 20, 16);
@@ -1323,7 +3717,7 @@ mod tests {
             "opacity": 1.0,
             "blendMode": "normal",
             "adjustment": {
-                "kind": "screenPrint",
+                "kind": "halftone",
                 "enabledKinds": ["halftone", "gradientMap"],
                 "processingOrder": ["gradientMap", "halftone"],
                 "strengths": { "gradientMap": 1.0, "halftone": 0.5 },
@@ -1342,7 +3736,7 @@ mod tests {
         let bytes = photocraft_sssp::write_bytes(&project).expect("write");
         let result = import("merged.sssp", &bytes).expect("import");
         assert_eq!(result.document.layers.len(), 1);
-        // `kind` (screenPrint) has no panel here, so the first kind of the order takes over.
+        // `kind` is only the panel title; the first kind of the order takes over.
         match &result.document.layers[0].content {
             LayerContent::Adjustment(Adjustment::GradientMap { stops, .. }) => assert_eq!(stops.len(), 2),
             other => panic!("expected the gradient map, got {other:?}: {:?}", result.warnings),
@@ -1353,7 +3747,7 @@ mod tests {
         let saved = export(&result.document, &ctl).expect("export");
         let project = photocraft_sssp::read_bytes(&saved.bytes).expect("re-read");
         let stack = &project.layers()[0]["adjustment"];
-        assert_eq!(stack["kind"].as_str(), Some("screenPrint"), "the layer keeps C3's own kind");
+        assert_eq!(stack["kind"].as_str(), Some("halftone"), "the layer keeps C3's own kind");
         assert_eq!(stack["enabledKinds"], serde_json::json!(["halftone", "gradientMap"]));
         assert_eq!(stack["processingOrder"], serde_json::json!(["gradientMap", "halftone"]));
         assert_eq!(stack["strengths"]["halftone"], serde_json::json!(0.5));
@@ -1437,6 +3831,417 @@ mod tests {
         assert_eq!(stacks[2]["kind"].as_str(), Some("lineArt"));
         assert_eq!(stacks[2]["payload"]["lineArt"]["blendMode"].as_str(), Some("screen"));
         assert_eq!(stacks[2]["payload"]["lineArt"]["thickness"], serde_json::json!(9.0));
+    }
+
+    #[test]
+    fn blend_modes_round_trip_and_lossy_modes_warn() {
+        let mut doc = Document::new("blend", Size::new(8, 8), ColorMode::Rgb, SampleType::F32);
+        let mut modes: Vec<BlendMode> = BlendMode::MENU_MODES.into_iter().collect();
+        modes.extend(BlendMode::PAINT_NET_MODES);
+        modes.extend(BlendMode::SSSP_MODES);
+        for mode in &modes {
+            let mut layer = raster_layer("label");
+            layer.name = format!("{mode:?}");
+            layer.blend = *mode;
+            doc.layers.push(layer);
+        }
+        let mut pass = raster_layer("label");
+        pass.name = "PassThrough".into();
+        pass.blend = BlendMode::PassThrough;
+        doc.layers.push(pass);
+        let ctl = photocraft_raster::Interrupt::NONE;
+        let saved = export(&doc, &ctl).expect("export");
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("project");
+        let exported = project.layers();
+        let unsupported = [BlendMode::Shade, BlendMode::Reflect, BlendMode::Glow, BlendMode::Negation, BlendMode::Xor, BlendMode::PaintNetColorBurn, BlendMode::PaintNetColorDodge];
+        for mode in &modes {
+            let layer = exported.iter().find(|layer| layer["name"] == format!("{mode:?}")).expect("layer");
+            if unsupported.contains(mode) || *mode == BlendMode::PassThrough || *mode == BlendMode::Normal {
+                assert_eq!(layer["blendMode"].as_str(), Some("normal"), "{mode:?}");
+            } else {
+                assert_ne!(layer["blendMode"].as_str(), Some("normal"), "{mode:?} keeps its C3 name");
+            }
+        }
+        assert_eq!(exported.iter().find(|l| l["name"] == "PassThrough").unwrap()["blendMode"].as_str(), Some("normal"));
+        assert_eq!(saved.warnings.iter().filter(|w| w.contains("混合模式")).count(), unsupported.len() + 1);
+        let imported = import("blend.sssp", &saved.bytes).expect("import");
+        for mode in &modes {
+            let layer = imported.document.layers.iter().find(|l| l.name == format!("{mode:?}")).expect("layer");
+            let expected = if unsupported.contains(mode) || *mode == BlendMode::PassThrough { BlendMode::Normal } else { *mode };
+            assert_eq!(layer.blend, expected, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn label_colors_map_both_ways_and_survive_export() {
+        for label in LabelColor::ALL {
+            assert_eq!(label_from_hex(label_hex(label)), Some(label), "{label:?}");
+        }
+        let mut doc = Document::new("labels", Size::new(8, 8), ColorMode::Rgb, SampleType::F32);
+        for label in LabelColor::ALL {
+            let mut layer = raster_layer("label");
+            layer.name = format!("{label:?}");
+            layer.label = label;
+            doc.layers.push(layer);
+        }
+        let saved = export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("project");
+        for layer in project.layers() {
+            let label = LabelColor::ALL.into_iter().find(|label| format!("{label:?}") == layer["name"].as_str().unwrap()).unwrap();
+            assert_eq!(layer["colorHex"].as_str(), Some(label_hex(label)), "{label:?}");
+        }
+        let imported = import("labels.sssp", &saved.bytes).expect("import");
+        for label in LabelColor::ALL {
+            let layer = imported.document.layers.iter().find(|l| l.name == format!("{label:?}")).unwrap();
+            assert_eq!(layer.label, label);
+        }
+    }
+
+    #[test]
+    fn stroke_and_shadow_map_to_c3_style_and_back() {
+        let mut doc = Document::new("style", Size::new(8, 8), ColorMode::Rgb, SampleType::F32);
+        let mut layer = raster_layer("label");
+        layer.name = "Styled".into();
+        layer.label = LabelColor::Red;
+        layer.locks = Locks { transparency: true, position: true, ..Default::default() };
+        layer.effects.items = vec![
+            Effect::Stroke(StrokeFx {
+                common: FxCommon { enabled: true, blend: BlendMode::Normal, opacity: 0.8 },
+                size: 5.0,
+                position: StrokePosition::Inside,
+                paint: FxPaint::Color(Color::rgb(1.0, 0.0, 0.0)),
+                overprint: false,
+            }),
+            Effect::DropShadow(Shadow {
+                common: FxCommon { enabled: true, blend: BlendMode::Multiply, opacity: 0.4 },
+                color: Color::rgb(0.0, 0.0, 0.0),
+                angle: 120.0,
+                use_global_light: false,
+                distance: 8.0,
+                spread: 0.25,
+                size: 12.0,
+                contour: Contour::Linear,
+                anti_alias: true,
+                noise: 0.0,
+                knocks_out: false,
+            }),
+        ];
+        doc.layers.push(layer);
+        let saved = export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+        assert!(saved.warnings.iter().all(|w| !w.contains("图层样式")), "{:?}", saved.warnings);
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("project");
+        let layer = &project.layers()[0];
+        assert_eq!(layer["colorHex"].as_str(), Some("#E24A4A"));
+        assert_eq!(layer["clipsToLayerBelow"], Value::Bool(false));
+        assert!(layer["locked"].as_bool().unwrap());
+        assert!(layer["isSolidBackground"].as_bool().unwrap());
+        assert_eq!(layer["pc"]["locks"]["position"], Value::Bool(true));
+        assert_eq!(layer["pc"]["locks"]["transparency"], Value::Bool(true));
+        assert_eq!(layer["style"]["stroke"]["enabled"], Value::Bool(true));
+        assert_eq!(layer["style"]["stroke"]["color"].as_str(), Some("#FF0000"));
+        assert_eq!(layer["style"]["stroke"]["position"].as_str(), Some("inside"));
+        assert_eq!(layer["style"]["stroke"]["size"].as_f64(), Some(5.0));
+        assert!((layer["style"]["stroke"]["opacity"].as_f64().unwrap() - 0.8).abs() < 1e-6);
+        assert_eq!(layer["style"]["shadow"]["enabled"], Value::Bool(true));
+        assert_eq!(layer["style"]["shadow"]["blendMode"].as_str(), Some("multiply"));
+        assert_eq!(layer["style"]["shadow"]["hardness"].as_f64(), Some(0.25));
+        assert_eq!(layer["style"]["shadow"]["distance"].as_f64(), Some(8.0));
+        let imported = import("style.sssp", &saved.bytes).expect("import");
+        let layer = &imported.document.layers[0];
+        assert_eq!(layer.label, LabelColor::Red);
+        assert!(!layer.clipped);
+        assert!(layer.locks.transparency && layer.locks.position);
+        assert!(layer.has_background_traits());
+        let stroke = layer.effects.items.iter().find_map(|effect| match effect {
+            Effect::Stroke(stroke) => Some(stroke),
+            _ => None,
+        }).expect("stroke");
+        assert_eq!(stroke.size, 5.0);
+        assert_eq!(stroke.position, StrokePosition::Inside);
+        assert_eq!(stroke.paint, FxPaint::Color(Color::rgb(1.0, 0.0, 0.0)));
+        let shadow = layer.effects.items.iter().find_map(|effect| match effect {
+            Effect::DropShadow(shadow) => Some(shadow),
+            _ => None,
+        }).expect("shadow");
+        assert_eq!(shadow.spread, 0.25);
+        assert_eq!(shadow.distance, 8.0);
+        assert_eq!(shadow.common.blend, BlendMode::Multiply);
+    }
+
+    #[test]
+    fn unmappable_effects_and_extra_lock_bits_are_warned_and_kept_in_pc() {
+        let mut doc = Document::new("extra", Size::new(8, 8), ColorMode::Rgb, SampleType::F32);
+        let mut layer = raster_layer("label");
+        layer.name = "Extra".into();
+        layer.locks = Locks { pixels: true, ..Default::default() };
+        layer.clipped = true;
+        layer.fill_opacity = 0.6;
+        layer.effects.items = vec![Effect::ColorOverlay {
+            common: FxCommon { enabled: true, blend: BlendMode::Normal, opacity: 0.5 },
+            color: Color::rgb(0.0, 1.0, 0.0),
+        }];
+        doc.layers.push(layer);
+        let saved = export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+        assert!(saved.warnings.iter().any(|w| w.contains("图层样式")), "{:?}", saved.warnings);
+        assert!(saved.warnings.iter().any(|w| w.contains("填充不透明度")), "{:?}", saved.warnings);
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("project");
+        let layer = &project.layers()[0];
+        assert_eq!(layer["locked"], Value::Bool(true));
+        assert_eq!(layer["clipsToLayerBelow"], Value::Bool(true));
+        assert_eq!(layer["isSolidBackground"], Value::Bool(false));
+        assert_eq!(layer["pc"]["locks"]["pixels"], Value::Bool(true));
+        assert!((layer["pc"]["fillOpacity"].as_f64().unwrap() - 0.6).abs() < 1e-6);
+        assert!(layer["pc"]["effects"]["items"].is_array(), "the whole style stays in pc");
+        let imported = import("extra.sssp", &saved.bytes).expect("import");
+        let layer = &imported.document.layers[0];
+        assert!(layer.locks.pixels);
+        assert!(layer.clipped);
+        assert!((layer.fill_opacity - 0.6).abs() < 1e-5);
+        assert!(layer.effects.items.iter().any(|effect| matches!(effect, Effect::ColorOverlay { .. })));
+    }
+
+    fn solid_surface(r: f32, g: f32, b: f32, a: f32) -> Surface {
+        let mut surface = Surface::new(PixelFormat::RGBA32F);
+        let mut samples = Vec::with_capacity(8 * 8 * 4);
+        for _ in 0..8 * 8 {
+            samples.extend_from_slice(&[r, g, b, a]);
+        }
+        surface
+            .try_write_region(Rect { x0: 0, y0: 0, x1: 8, y1: 8 }, &samples)
+            .expect("write 8x8");
+        surface
+    }
+
+    #[test]
+fn pc_adjustment_is_used_only_while_the_c3_stack_matches_its_fingerprint() {
+        let mut ranges = photocraft_doc::adjust::HueRange::defaults();
+        ranges[0].hue = 90.0;
+        ranges[0].saturation = 10.0;
+        let hue = Adjustment::HueSaturation {
+            hue: 40.0,
+            saturation: 0.0,
+            lightness: 0.0,
+            colorize: false,
+            ranges,
+        };
+        let mut doc = Document::new("fp", Size::new(8, 8), ColorMode::Rgb, SampleType::F32);
+        doc.layers.push(Layer::new("Hue", LayerContent::Adjustment(hue.clone())));
+        doc.layers.push(Layer::new("Poster", LayerContent::Adjustment(Adjustment::Posterize { levels: 7 })));
+        let saved = export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+
+        // Unchanged C3 stack: fingerprint matches and the full PhotoCraft ranges come back.
+        let unchanged = import("fp.sssp", &saved.bytes).expect("import unchanged");
+        assert_eq!(unchanged.document.layers[0].content, LayerContent::Adjustment(hue));
+
+        // Simulate C3 editing the stack (replacing it with a different native adjustment).
+        let mut project = photocraft_sssp::read_bytes(&saved.bytes).expect("project");
+        let native = project.layers().iter().find(|l| l["name"] == "Poster").unwrap()["adjustment"].clone();
+        if let Some(layer) = project.metadata["layers"].as_array_mut().unwrap().iter_mut().find(|l| l["name"] == "Hue") {
+            layer["adjustment"] = native;
+        }
+        let modified = photocraft_sssp::write_bytes(&project).expect("write modified");
+        let changed = import("fp.sssp", &modified).expect("import changed");
+        assert!(changed.warnings.iter().any(|w| w.contains("C3 调整参数已被修改")), "{:?}", changed.warnings);
+        assert_eq!(changed.document.layers[0].content, LayerContent::Adjustment(Adjustment::Posterize { levels: 7 }));
+    }
+
+    #[test]
+    fn fill_text_shape_and_smart_layers_export_pixels_and_restore_editable_fill_shape() {
+        let mut doc = Document::new("pixelize", Size::new(8, 8), ColorMode::Rgb, SampleType::F32);
+        let mut fill = Layer::new("Fill", LayerContent::Fill(photocraft_doc::Fill::Solid(Color::rgb(1.0, 0.0, 0.0))));
+        fill.blend = BlendMode::Multiply;
+        fill.opacity = 0.5;
+        doc.layers.push(fill);
+
+        let shape_path = photocraft_doc::Path::new(vec![
+            photocraft_doc::vector::Subpath::polygon(&[(0.0, 0.0), (4.0, 0.0), (4.0, 8.0), (0.0, 8.0)]),
+            photocraft_doc::vector::Subpath::polygon(&[(4.0, 0.0), (8.0, 0.0), (8.0, 8.0), (4.0, 8.0)]),
+        ]);
+        let mut shape_layer = photocraft_doc::ShapeLayer {
+            path: shape_path,
+            fill: Some(photocraft_doc::Fill::Solid(Color::rgb(0.0, 1.0, 0.0))),
+            ..Default::default()
+        };
+        shape_layer.component_styles = vec![
+            None,
+            Some(photocraft_doc::ShapeComponentStyle {
+                fill: Some(photocraft_doc::Fill::Solid(Color::rgb(0.0, 0.0, 1.0))),
+                stroke: None,
+            }),
+        ];
+        shape_layer.cache = Some(photocraft_vector::render_shape(
+            &shape_layer,
+            PixelFormat::RGBA32F,
+            Rect { x0: 0, y0: 0, x1: 8, y1: 8 },
+        ));
+        let shape = Layer::new("Shape", LayerContent::Shape(shape_layer));
+        doc.layers.push(shape);
+
+        let mut text = Layer::new(
+            "Text",
+            LayerContent::Text(photocraft_doc::TextLayer {
+                text: "Hi".into(),
+                font_family: "Arial".into(),
+                cache: Some(solid_surface(0.0, 0.0, 1.0, 1.0)),
+                ..Default::default()
+            }),
+        );
+        text.effects.items = vec![Effect::ColorOverlay {
+            common: FxCommon { enabled: true, blend: BlendMode::Normal, opacity: 1.0 },
+            color: Color::rgb(1.0, 1.0, 0.0),
+        }];
+        doc.layers.push(text);
+
+        let smart = Layer::new(
+            "Smart",
+            LayerContent::Smart(photocraft_doc::SmartObject::new(
+                photocraft_doc::SmartSource::Embedded { file_name: "src.png".into(), bytes: std::sync::Arc::new(vec![1, 2, 3]) },
+                photocraft_geom::Affine::IDENTITY,
+                Some(solid_surface(1.0, 0.0, 1.0, 1.0)),
+            )),
+        );
+        doc.layers.push(smart);
+
+        let saved = export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+        for needle in ["文字", "嵌入对象", "填充"] {
+            assert!(saved.warnings.iter().any(|w| w.contains(needle)), "missing warning {needle}: {:?}", saved.warnings);
+        }
+        assert!(!saved.warnings.iter().any(|w| w.contains("形状")), "shape layers are a first-class extension now: {:?}", saved.warnings);
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("project");
+        for layer in project.layers() {
+            let expected = if layer["name"] == "Shape" { "shape" } else { "raster" };
+            assert_eq!(layer["type"], expected, "{}", layer["name"]);
+            assert_eq!(layer["style"], serde_json::json!({}), "{}", layer["name"]);
+            assert!(!project.tiles_of(layer["id"].as_str().unwrap()).is_empty(), "{}", layer["name"]);
+        }
+        let imported = import("pixelize.sssp", &saved.bytes).expect("import");
+        assert!(matches!(imported.document.layers[0].content, LayerContent::Fill(photocraft_doc::Fill::Solid(_))));
+        assert_eq!(imported.document.layers[0].blend, BlendMode::Multiply, "layer blend stays on the C3 layer");
+        let LayerContent::Shape(restored_shape) = &imported.document.layers[1].content else {
+            panic!("shape restored")
+        };
+        assert!(restored_shape.cache.is_some(), "an editable shape re-renders its cache from the path");
+        assert!(matches!(
+            restored_shape.fill_for_component(1),
+            Some(photocraft_doc::Fill::Solid(c)) if c.c[2] > 0.9 && c.c[1] < 0.1
+        ));
+        assert!(matches!(imported.document.layers[2].content, LayerContent::Raster(_)));
+        assert!(matches!(imported.document.layers[3].content, LayerContent::Raster(_)));
+        let buffer = photocraft_compose::render_layer_in(&imported.document, &imported.document.layers[1], Rect { x0: 0, y0: 0, x1: 8, y1: 8 });
+        assert!(buffer.px[0][1] > 0.9 && buffer.px[0][0] < 0.1, "green pixels kept for component 0: {:?}", buffer.px[0]);
+        assert!(buffer.px[7][2] > 0.9 && buffer.px[7][1] < 0.1, "blue pixels kept for component 1: {:?}", buffer.px[7]);
+    }
+
+    #[test]
+    fn pc_envelope_round_trips_masks_frame_blend_if_and_advanced_fields() {
+        let mut doc = Document::new("pc", Size::new(8, 8), ColorMode::Rgb, SampleType::F32);
+        let mut layer = raster_layer("pc");
+        layer.name = "PcFields".into();
+        layer.label = LabelColor::Green;
+        layer.link_group = Some(7);
+        layer.excluded_channels = 0b101;
+        layer.xmp = Some("<x>meta</x>".into());
+        layer.vector_mask = Some(photocraft_doc::VectorMask::new(photocraft_doc::Path::default()));
+        layer.frame = Some(Box::new(photocraft_doc::frame::Frame {
+            path: photocraft_doc::Path::default(),
+            transform: photocraft_geom::Affine::IDENTITY,
+            stroke: None,
+        }));
+        layer.blend_if.set(0, [photocraft_doc::blend_if::BlendRange::FULL, photocraft_doc::blend_if::BlendRange { black: [20, 20], white: [240, 240] }]);
+        layer.advanced = photocraft_doc::advanced::AdvancedBlending { blend_interior: true, ..Default::default() };
+        let mut mask = Surface::new(PixelFormat::GRAY8);
+        let mask_values = vec![0.25f32; 8 * 8];
+        mask.try_write_region(Rect { x0: 0, y0: 0, x1: 8, y1: 8 }, &mask_values).expect("mask");
+        layer.mask = Some(photocraft_doc::LayerMask { surface: mask, enabled: true, linked: false, density: 0.5, feather: 1.5 });
+        doc.layers.push(layer);
+
+        let saved = export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("project");
+        let exported = &project.layers()[0];
+        assert_eq!(exported["pc"]["label"], "Green");
+        assert_eq!(exported["pc"]["linkGroup"], 7);
+        assert_eq!(exported["pc"]["excludedChannels"], 5);
+        assert_eq!(exported["pc"]["xmp"], "<x>meta</x>");
+        assert!(exported["pc"]["mask"]["values"].is_string());
+        assert!(exported["pc"]["vectorMask"].is_object());
+        assert!(exported["pc"]["frame"].is_object());
+        assert!(exported["pc"]["blendIf"].is_object());
+        assert!(exported["pc"]["advanced"].is_object());
+
+        let imported = import("pc.sssp", &saved.bytes).expect("import");
+        let restored = &imported.document.layers[0];
+        assert_eq!(restored.label, LabelColor::Green);
+        assert_eq!(restored.link_group, Some(7));
+        assert_eq!(restored.excluded_channels, 5);
+        assert_eq!(restored.xmp.as_deref(), Some("<x>meta</x>"));
+        assert!(restored.vector_mask.is_some());
+        assert!(restored.frame.is_some());
+        assert!(restored.blend_if.ranges.len() == 1 && !restored.blend_if.is_default());
+        assert!(restored.advanced.blend_interior);
+        let mask = restored.mask.as_ref().expect("mask restored");
+        assert!(!mask.linked);
+        assert!((mask.density - 0.5).abs() < 1e-6);
+        assert!((mask.feather - 1.5).abs() < 1e-6);
+        let samples = mask.surface.read_region(Rect { x0: 0, y0: 0, x1: 8, y1: 8 });
+        assert!(samples.iter().all(|value| (value - 0.25).abs() < 0.005), "mask samples: {:?}", &samples[..4]);
+    }
+
+    #[test]
+    fn nested_groups_export_as_c3_groups_and_import_back() {
+        let mut doc = Document::new("groups", Size::new(8, 8), ColorMode::Rgb, SampleType::F32);
+        let mut outer = Layer::group("Outer", vec![]);
+        outer.label = LabelColor::Blue;
+        outer.opacity = 0.75;
+        outer.visible = true;
+        outer.blend = BlendMode::Normal;
+        let inner = Layer::group("Inner", vec![raster_layer("C"), raster_layer("D")]);
+        let mut b = raster_layer("B");
+        b.visible = false;
+        let e = raster_layer("E");
+        if let LayerContent::Group(group) = &mut outer.content {
+            group.children = vec![b, inner, e];
+        }
+        doc.layers.push(raster_layer("A"));
+        doc.layers.push(outer);
+        doc.layers.push(raster_layer("F"));
+        let saved = export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+        assert!(saved.warnings.is_empty(), "{:?}", saved.warnings);
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("project");
+        let order: Vec<&str> = project.metadata["layerOrder"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(order.len(), 6, "all six leaf layers are exported");
+        assert_eq!(project.layers().len(), 6);
+        let groups = project.metadata["groups"].as_array().expect("groups metadata");
+        assert_eq!(groups.len(), 2);
+        let outer_json = groups.iter().find(|g| g["name"] == "Outer").expect("outer group");
+        let inner_json = groups.iter().find(|g| g["name"] == "Inner").expect("inner group");
+        assert_eq!(outer_json["memberLayerIDs"].as_array().unwrap().len(), 2, "only direct members B/E");
+        assert_eq!(inner_json["memberLayerIDs"].as_array().unwrap().len(), 2);
+        assert_eq!(inner_json["parentID"], outer_json["id"]);
+        assert_eq!(outer_json["colorHex"].as_str(), Some("#4A90E2"));
+        assert_eq!(outer_json["opacity"].as_f64(), Some(0.75));
+        assert_eq!(outer_json["visible"], Value::Bool(true));
+
+        let imported = import("groups.sssp", &saved.bytes).expect("import");
+        let top_names: Vec<&str> = imported.document.layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(top_names, vec!["A", "Outer", "F"]);
+        let LayerContent::Group(outer) = &imported.document.layers[1].content else { panic!("outer group") };
+        assert_eq!(imported.document.layers[1].label, LabelColor::Blue);
+        assert_eq!(imported.document.layers[1].opacity, 0.75);
+        let outer_names: Vec<&str> = outer.children.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(outer_names, vec!["B", "Inner", "E"]);
+        assert!(!outer.children[0].visible, "B keeps visible=false");
+        let LayerContent::Group(inner) = &outer.children[1].content else { panic!("inner group") };
+        let inner_names: Vec<&str> = inner.children.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(inner_names, vec!["C", "D"]);
+    }
+
+    fn raster_layer(name: &str) -> Layer {
+        let mut surface = Surface::new(PixelFormat::RGBA32F);
+        let samples = vec![0.0f32; 8 * 8 * 4];
+        surface
+            .try_write_region(Rect { x0: 0, y0: 0, x1: 8, y1: 8 }, &samples)
+            .expect("write 8x8");
+        Layer::new(name, LayerContent::Raster(surface))
     }
 
     #[test]
@@ -1600,5 +4405,194 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let image = photocraft_codecs::decode(&png).expect("decode thumbnail");
         assert_eq!(image.dimensions(), (4, 3));
+    }
+
+    #[test]
+    fn legacy_unknown_adjustment_layers_are_rewritten_with_a_legal_inert_stack() {
+        // A file saved by the old exporter: a local Curves layer was written as
+        // `kind: "unknown", enabledKinds: []` with an empty payload.
+        let mut project = photocraft_sssp::Project::new_document(8, 8, 16);
+        project.metadata["layers"] = serde_json::json!([{
+            "id": "pc-0", "name": "Curves 1", "type": "adjustment", "visible": true,
+            "opacity": 1.0, "blendMode": "normal",
+            "adjustment": { "kind": "unknown", "enabledKinds": [], "strengths": {}, "payload": {} }
+        }]);
+        project.metadata["layerOrder"] = serde_json::json!(["pc-0"]);
+        project.metadata["activeLayerID"] = serde_json::json!("pc-0");
+        let bytes = photocraft_sssp::write_bytes(&project).expect("write");
+        let imported = import("legacy.sssp", &bytes).expect("import");
+        assert!(matches!(
+            imported.document.layers[0].content,
+            LayerContent::Adjustment(Adjustment::Unsupported { .. })
+        ));
+        let saved = export(&imported.document, &photocraft_raster::Interrupt::NONE).expect("export");
+        assert!(
+            !saved.warnings.iter().any(|w| w.contains("unknown") || w.contains("saved empty")),
+            "{:?}",
+            saved.warnings
+        );
+        let output = photocraft_sssp::read_bytes(&saved.bytes).expect("re-read");
+        let stack = &output.layers()[0]["adjustment"];
+        assert!(
+            c3_adjustment_kind_legal(stack["kind"].as_str().unwrap_or("")),
+            "an old unknown stack must not be written back: {stack}"
+        );
+        assert_eq!(stack["enabledKinds"], serde_json::json!([]));
+        assert!(output.layers()[0]["pc"]["adjustment"].is_object(), "the original record stays in pc");
+
+        // Re-saving again stays legal instead of bouncing back to `unknown`.
+        let again = import("legacy-again.sssp", &saved.bytes).expect("re-import");
+        let saved_again = export(&again.document, &photocraft_raster::Interrupt::NONE).expect("re-export");
+        let output_again = photocraft_sssp::read_bytes(&saved_again.bytes).expect("re-read again");
+        assert!(c3_adjustment_kind_legal(output_again.layers()[0]["adjustment"]["kind"].as_str().unwrap_or("")));
+    }
+
+    #[test]
+    fn imported_style_keeps_extra_effect_properties_from_pc() {
+        let mut doc = Document::new("effect-extras", Size::new(8, 8), ColorMode::Rgb, SampleType::F32);
+        let mut layer = raster_layer("style");
+        layer.name = "Styled".into();
+        layer.effects.items = vec![
+            Effect::Stroke(StrokeFx {
+                common: FxCommon { enabled: true, blend: BlendMode::Normal, opacity: 0.8 },
+                size: 5.0,
+                position: StrokePosition::Inside,
+                paint: FxPaint::Color(Color::rgb(1.0, 0.0, 0.0)),
+                overprint: true,
+            }),
+            Effect::DropShadow(Shadow {
+                common: FxCommon { enabled: true, blend: BlendMode::Multiply, opacity: 0.4 },
+                color: Color::rgb(0.0, 0.0, 0.0),
+                angle: 120.0,
+                use_global_light: true,
+                distance: 8.0,
+                spread: 0.25,
+                size: 12.0,
+                contour: Contour::Linear,
+                anti_alias: false,
+                noise: 0.25,
+                knocks_out: true,
+            }),
+        ];
+        doc.layers.push(layer);
+        let saved = export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+        assert!(saved.warnings.iter().any(|w| w.contains("图层样式")), "{:?}", saved.warnings);
+        let imported = import("effect-extras.sssp", &saved.bytes).expect("import");
+        let restored = &imported.document.layers[0];
+        let stroke = restored.effects.items.iter().find_map(|effect| match effect {
+            Effect::Stroke(stroke) => Some(stroke),
+            _ => None,
+        }).expect("stroke");
+        assert!(stroke.overprint, "overprint saved in pc.effects survives C3's style merge");
+        assert_eq!(stroke.common.opacity, 0.8);
+        assert_eq!(stroke.size, 5.0);
+        let shadow = restored.effects.items.iter().find_map(|effect| match effect {
+            Effect::DropShadow(shadow) => Some(shadow),
+            _ => None,
+        }).expect("shadow");
+        assert!(shadow.use_global_light);
+        assert!((shadow.noise - 0.25).abs() < 1e-6);
+        assert!(shadow.knocks_out);
+        assert!(!shadow.anti_alias);
+        assert!((shadow.common.opacity - 0.4).abs() < 1e-6);
+        assert_eq!(shadow.common.blend, BlendMode::Multiply);
+    }
+
+    #[test]
+    fn pixelized_layers_restore_mask_and_effects_once() {
+        let rect = Rect { x0: 0, y0: 0, x1: 8, y1: 8 };
+        let half_mask = || {
+            let mut surface = Surface::new(PixelFormat::GRAY8);
+            surface
+                .try_write_region(rect, &vec![0.5f32; 8 * 8])
+                .expect("write mask");
+            photocraft_doc::LayerMask { surface, enabled: true, linked: true, density: 1.0, feather: 0.0 }
+        };
+        let shadow = || Shadow {
+            common: FxCommon { enabled: true, blend: BlendMode::Multiply, opacity: 0.4 },
+            color: Color::rgb(0.0, 0.0, 0.0),
+            angle: 120.0,
+            use_global_light: false,
+            distance: 1.0,
+            spread: 0.0,
+            size: 2.0,
+            contour: Contour::Linear,
+            anti_alias: true,
+            noise: 0.0,
+            knocks_out: false,
+        };
+        let square = || {
+            photocraft_doc::Path::new(vec![photocraft_doc::vector::Subpath::polygon(&[
+                (-2.0, -2.0), (10.0, -2.0), (10.0, 10.0), (-2.0, 10.0),
+            ])])
+        };
+
+        let mut doc = Document::new("pixelized", Size::new(8, 8), ColorMode::Rgb, SampleType::F32);
+        let mut fill = Layer::new("Fill", LayerContent::Fill(photocraft_doc::Fill::Solid(Color::rgb(1.0, 0.0, 0.0))));
+        fill.mask = Some(half_mask());
+        fill.effects.items = vec![Effect::DropShadow(shadow())];
+        doc.layers.push(fill);
+
+        let mut shape = Layer::new(
+            "Shape",
+            LayerContent::Shape(photocraft_doc::ShapeLayer {
+                path: square(),
+                fill: Some(photocraft_doc::Fill::Solid(Color::rgb(0.0, 1.0, 0.0))),
+                cache: Some(solid_surface(0.0, 1.0, 0.0, 1.0)),
+                ..Default::default()
+            }),
+        );
+        shape.mask = Some(half_mask());
+        shape.effects.items = vec![Effect::Stroke(StrokeFx {
+            common: FxCommon { enabled: true, blend: BlendMode::Normal, opacity: 0.8 },
+            size: 2.0,
+            position: StrokePosition::Inside,
+            paint: FxPaint::Color(Color::rgb(0.0, 0.0, 1.0)),
+            overprint: false,
+        })];
+        doc.layers.push(shape);
+
+        let mut text = Layer::new(
+            "Text",
+            LayerContent::Text(photocraft_doc::TextLayer {
+                text: "Hi".into(),
+                font_family: "Arial".into(),
+                cache: Some(solid_surface(0.0, 0.0, 1.0, 1.0)),
+                ..Default::default()
+            }),
+        );
+        text.mask = Some(half_mask());
+        doc.layers.push(text);
+
+        let before: Vec<_> = doc.layers.iter().map(|layer| photocraft_compose::render_layer_in(&doc, layer, rect).px.clone()).collect();
+        let saved = export(&doc, &photocraft_raster::Interrupt::NONE).expect("export");
+        let imported = import("pixelized.sssp", &saved.bytes).expect("import");
+
+        let restored_fill = &imported.document.layers[0];
+        assert!(matches!(restored_fill.content, LayerContent::Fill(_)));
+        assert!(restored_fill.mask.is_some(), "Fill is editable again and keeps its mask");
+        assert!(restored_fill.effects.items.iter().any(|effect| matches!(effect, Effect::DropShadow(_))));
+        let after_fill = photocraft_compose::render_layer_in(&imported.document, restored_fill, rect);
+        for (a, b) in before[0].iter().zip(after_fill.px.iter()) {
+            assert!(a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.02), "fill masked+styled pixels differ: {a:?} vs {b:?}");
+        }
+
+        let restored_shape = &imported.document.layers[1];
+        let LayerContent::Shape(shape_content) = &restored_shape.content else { panic!("shape restored") };
+        assert!(shape_content.cache.is_some(), "the cache is re-rendered from the vector path");
+        assert!(restored_shape.mask.is_some());
+        assert!(restored_shape.effects.items.iter().any(|effect| matches!(effect, Effect::Stroke(_))));
+        let after_shape = photocraft_compose::render_layer_in(&imported.document, restored_shape, rect);
+        for (a, b) in before[1].iter().zip(after_shape.px.iter()) {
+            assert!(a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.02), "shape masked+styled pixels differ: {a:?} vs {b:?}");
+        }
+
+        let restored_text = &imported.document.layers[2];
+        assert!(matches!(restored_text.content, LayerContent::Raster(_)));
+        assert!(restored_text.mask.is_none(), "text pixels already contain the mask; restoring it would apply it twice");
+        let after_text = photocraft_compose::render_layer_in(&imported.document, restored_text, rect);
+        for (a, b) in before[2].iter().zip(after_text.px.iter()) {
+            assert!(a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.02), "text masked pixels differ: {a:?} vs {b:?}");
+        }
     }
 }

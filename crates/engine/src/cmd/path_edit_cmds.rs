@@ -218,10 +218,16 @@ fn edit_path(s: &mut Session, cmd: &str, p: &Value, label: &str, f: impl FnOnce(
     let path = match shape {
         Some(id) => with_shape(s, id, label, |sh, _| {
             let before = sh.path.clone();
+            let old_components = before.components().len();
             f(&mut sh.path).map_err(|e| bad(cmd, e))?;
             let (live, components) = preserve_lives(&before, &mut sh.path, sh.live.clone(), sh.component_live.clone());
             sh.live = live;
             sh.component_live = components;
+            if old_components != sh.path.components().len() {
+                sh.component_styles.clear();
+            } else {
+                sh.reconcile_component_styles();
+            }
             sh.psd_raw = None;
             Ok(path_json(&sh.path))
         })?,

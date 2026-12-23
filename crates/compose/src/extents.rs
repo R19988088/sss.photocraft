@@ -198,11 +198,18 @@ pub fn relayout_damage(a: &Document, b: &Document) -> Rect {
 /// The bounding box of a shape layer's path and stroke, ignoring its Density and Feather: its
 /// path control bounds plus stroke width (a conservative reach for any alignment, cap and join).
 pub fn hard_shape_bounds(sh: &photocraft_doc::ShapeLayer) -> Option<Rect> {
-    if sh.fill.is_none() && sh.stroke.as_ref().is_none_or(|s| s.width <= 0.0 || s.opacity <= 0.0) {
+    let has_fill = sh.fill.is_some() || sh.component_styles.iter().flatten().any(|s| s.fill.is_some());
+    let stroke_width = std::iter::once(sh.stroke.as_ref())
+        .chain(sh.component_styles.iter().flatten().map(|s| s.stroke.as_ref()))
+        .flatten()
+        .filter(|s| s.opacity > 0.0 && s.width > 0.0)
+        .map(|s| s.width)
+        .fold(0.0f32, f32::max);
+    if !has_fill && stroke_width <= 0.0 {
         return None;
     }
     let (x0, y0, x1, y1) = sh.path.control_bounds()?;
-    let stroke_margin = sh.stroke.as_ref().filter(|s| s.opacity > 0.0).map_or(0.0, |s| s.width.ceil()) as i32;
+    let stroke_margin = stroke_width.ceil() as i32;
     let r = Rect::new(x0.floor() as i32, y0.floor() as i32, x1.ceil() as i32, y1.ceil() as i32).inflate(stroke_margin);
     (!r.is_empty()).then_some(r)
 }
@@ -217,7 +224,15 @@ pub fn hard_shape_bounds(sh: &photocraft_doc::ShapeLayer) -> Option<Rect> {
 pub fn soft_shape_frame(sh: &photocraft_doc::ShapeLayer, format: photocraft_color::PixelFormat, canvas: Rect) -> Option<Rect> {
     let mut path = sh.path.clone();
     path.inverted = false;
-    let hard = photocraft_doc::ShapeLayer { density: 1.0, feather: 0.0, path, fill: sh.fill.clone(), stroke: sh.stroke.clone(), ..Default::default() };
+    let hard = photocraft_doc::ShapeLayer {
+        density: 1.0,
+        feather: 0.0,
+        path,
+        fill: sh.fill.clone(),
+        stroke: sh.stroke.clone(),
+        component_styles: sh.component_styles.clone(),
+        ..Default::default()
+    };
     let shape = photocraft_vector::CompiledShape::new(&hard, photocraft_vector::DEFAULT_TOLERANCE, canvas);
     let r = shape.bounds()?.intersect(&canvas);
     trim_to_painted(r, |strip| shape.render(format, strip).content_bounds())
@@ -281,7 +296,8 @@ pub(crate) fn trim_to_painted(mut r: Rect, mut painted: impl FnMut(Rect) -> Rect
 pub fn shape_bounds(sh: &photocraft_doc::ShapeLayer) -> Option<Rect> {
     let r = hard_shape_bounds(sh)?;
     // A soft fill reaches past the path: by its feather, or everywhere below 100 % density.
-    if sh.fill.is_some() && sh.has_soft_mask() {
+    let has_fill = sh.fill.is_some() || sh.component_styles.iter().flatten().any(|s| s.fill.is_some());
+    if has_fill && sh.has_soft_mask() {
         if sh.density.is_finite() && sh.density < 1.0 {
             return Some(Rect::new(i32::MIN / 4, i32::MIN / 4, i32::MAX / 4, i32::MAX / 4));
         }

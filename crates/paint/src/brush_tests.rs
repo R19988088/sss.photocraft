@@ -1616,14 +1616,20 @@ fn a_mixing_brush_still_applies_the_paint_mode() {
 }
 
 #[test]
-fn color_attributes_screen_keeps_a_new_layer_plain_and_never_darkens_an_opaque_backdrop() {
-    let attrs = |enabled| ColorAttributes { enabled, blend: AttributeMode::Screen, blend_strength: 0.5, color: AttributeMode::Off, color_strength: 0.0 };
-    let b = |enabled| BrushSettings { size: 20.0, hardness: 0.5, color: [0.3, 0.3, 0.3, 1.0], color_attributes: attrs(enabled), ..brush() };
+fn color_attributes_screen_keeps_a_new_layer_plain_and_matches_w3c_on_an_opaque_backdrop() {
+    let attrs = |enabled, strength| ColorAttributes { enabled, blend: AttributeMode::Screen, blend_strength: strength, color: AttributeMode::Off, color_strength: 0.0 };
+    let b = |enabled, strength| BrushSettings {
+        size: 20.0,
+        hardness: 0.5,
+        color: [0.3, 0.3, 0.3, 1.0],
+        color_attributes: attrs(enabled, strength),
+        ..brush()
+    };
     // A new (transparent) layer: the attribute is a no-op, identical to plain Normal painting.
     let mut attributed = Surface::new(PixelFormat::RGBA32F);
     let mut plain = Surface::new(PixelFormat::RGBA32F);
-    render_stroke(&mut attributed, &b(true), &line(4.0, 28.0, 16.0), None, false, 1.0);
-    render_stroke(&mut plain, &b(false), &line(4.0, 28.0, 16.0), None, false, 1.0);
+    render_stroke(&mut attributed, &b(true, 0.5), &line(4.0, 28.0, 16.0), None, false, 1.0);
+    render_stroke(&mut plain, &b(false, 0.5), &line(4.0, 28.0, 16.0), None, false, 1.0);
     for y in 0..32 {
         for x in 0..32 {
             let (a, p) = (attributed.rgba(x, y), plain.rgba(x, y));
@@ -1632,13 +1638,21 @@ fn color_attributes_screen_keeps_a_new_layer_plain_and_never_darkens_an_opaque_b
             }
         }
     }
-    // An opaque existing backdrop: Screen at 50 % with a darker brush never darkens any channel.
+    // An opaque existing backdrop: Screen @ 50 % / brush 0.3 over 0.6 is a real 50 % mix of the
+    // Normal result (0.30) and the full Screen result (0.72): 0.51 at full coverage, below the
+    // backdrop — there is no brighten floor.
     let mut back = Surface::new(PixelFormat::RGBA32F);
     back.fill_rect(Rect::new(0, 0, 32, 32), &[0.6, 0.6, 0.6, 1.0]);
-    render_stroke(&mut back, &b(true), &line(4.0, 28.0, 16.0), None, false, 1.0);
+    render_stroke(&mut back, &b(true, 0.5), &line(4.0, 28.0, 16.0), None, false, 1.0);
+    let c = back.rgba(16, 16);
+    assert!((c[0] - 0.51).abs() < 1e-4, "Screen @ 50 % center: {c:?}");
+    // At unit strength the brighten formula itself never darkens an opaque backdrop.
+    let mut full = Surface::new(PixelFormat::RGBA32F);
+    full.fill_rect(Rect::new(0, 0, 32, 32), &[0.6, 0.6, 0.6, 1.0]);
+    render_stroke(&mut full, &b(true, 1.0), &line(4.0, 28.0, 16.0), None, false, 1.0);
     for y in 0..32 {
         for x in 0..32 {
-            let c = back.rgba(x, y);
+            let c = full.rgba(x, y);
             for i in 0..3 {
                 assert!(c[i] >= 0.6 - 1e-4, "({x},{y}) Screen darkened the backdrop: {c:?}");
             }
@@ -2178,23 +2192,44 @@ fn blend_scales_mixing_and_blur_together_proportionally() {
 }
 
 #[test]
-fn brushes_without_mix_settings_get_the_screenshot_blend_fallback() {
-    use crate::transport::{BrushMixSettings, MIX_BLEND_MAX, MIX_FALLBACK_CURVE};
-    let mut m = BrushMixSettings::default();
+fn brushes_without_mix_settings_are_a_closed_blend_switch() {
+    use crate::transport::{BrushMixSettings, MIX_BLEND_MAX};
+    // A brush saved without a 混合 parameter stays switched off: the options bar reads 0 % and
+    // nothing is taken over from a brush that has mixing.
+    let m = BrushMixSettings::default();
     assert!(!m.has_blend_parameter());
-    assert_eq!(m.blend_amount(), MIX_BLEND_MAX);
-    assert!(m.apply_screenshot_blend_fallback());
-    assert!(m.enabled);
-    assert_eq!(m.algorithm, crate::transport::MixAlgorithm::V1);
-    let mix = m.mix_pressure_curve.as_ref().unwrap();
-    assert!(mix.enabled);
-    assert_eq!(mix.points, MIX_FALLBACK_CURVE);
-    let blur = m.blur_pressure_curve.as_ref().unwrap();
-    assert!(!blur.enabled);
-    assert!(blur.points.iter().all(|p| p[1] == 0.0));
-    assert_eq!(m.blend_amount(), 1.0);
-    // A brush that already has its own 混合 curves is never overwritten by the fallback.
-    assert!(!m.apply_screenshot_blend_fallback());
+    assert!(!m.enabled);
+    assert_eq!(m.blend_display_amount(), 0.0);
+    assert!(m.mix_pressure_curve.is_none() && m.blur_pressure_curve.is_none());
+    // A brush whose 混合 switch is off also reads 0 %, though its saved curves and amount stay.
+    let mut off = BrushMixSettings { enabled: false, mix_pressure_curve: Some(crate::pigment_material::SignedCurve::line()), ..Default::default() };
+    assert!(off.has_blend_parameter());
+    assert_eq!(off.blend_display_amount(), 0.0);
+    // Switching 混合 on shows its stored amount; the default is 100 %.
+    off.enabled = true;
+    assert_eq!(off.blend_display_amount(), MIX_BLEND_MAX);
+    off.blend = 0.4;
+    assert_eq!(off.blend_display_amount(), 0.4);
+    // Raising the options bar's 混合 on a brush with no parameters switches 混合 on for that
+    // brush, keeps the amount and invents no curve; 0 % leaves a closed switch closed.
+    let mut raised = BrushMixSettings::default();
+    raised.set_blend_from_options(30.0);
+    assert!(raised.enabled && raised.has_blend_parameter());
+    assert_eq!(raised.blend_amount(), 0.3);
+    assert_eq!(raised.blend_display_amount(), 0.3);
+    assert!(raised.mix_pressure_curve.is_none() && raised.blur_pressure_curve.is_none());
+    let mut closed = BrushMixSettings::default();
+    closed.set_blend_from_options(0.0);
+    assert!(!closed.enabled && !closed.has_blend_parameter());
+    assert_eq!(closed.blend_display_amount(), 0.0);
+    // Lowering an already switched-on brush to 0 % keeps its switch and curves.
+    off.set_blend_from_options(0.0);
+    assert!(off.enabled && off.blend_amount() == 0.0 && off.mix_pressure_curve.is_some());
+    // Picking a preset without mixing over a mixing brush does not carry its 混合 state over.
+    let mixing = BrushSettings { mix_settings: BrushMixSettings { enabled: true, blend: 0.4, ..Default::default() }, ..brush() };
+    let picked = BrushSettings::default().picked_over(&mixing);
+    assert!(!picked.mix_settings.enabled && !picked.mix_settings.has_blend_parameter());
+    assert_eq!(picked.mix_settings.blend_display_amount(), 0.0);
     // Older saved brushes without `blend` read back at 100 %.
     let old: BrushMixSettings = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
     assert_eq!(old.blend, MIX_BLEND_MAX);

@@ -3615,7 +3615,7 @@ impl StrokeRenderer {
             |t| {
                 let value = t.visible().rgba(x, y);
                 let value = paint_mode_over(brush.mode, destination, lane_wet_color(false, brush, value));
-                if brush.color_attributes.enabled { brush.color_attributes.composite(value, destination, value, self.cov.get(x, y) * value[3]) } else { value }
+                lane_color_attribute_value(&brush.color_attributes, value, destination, self.cov.get(x, y))
             },
         );
         let output: [f32; 4] = if let (Some(ctx), Some(dm)) = (&self.ctx.secondary, &self.dual) {
@@ -3631,11 +3631,7 @@ impl StrokeRenderer {
                 |t| {
                     let value = t.visible().rgba(x, y);
                     let value = paint_mode_over(ctx.brush.mode, destination, lane_wet_color(true, &ctx.brush, value));
-                    if ctx.brush.color_attributes.enabled {
-                        ctx.brush.color_attributes.composite(value, destination, value, dm.get(x, y) * value[3])
-                    } else {
-                        value
-                    }
+                    lane_color_attribute_value(&ctx.brush.color_attributes, value, destination, dm.get(x, y))
                 },
             );
             let p = self.cov.get(x, y) * brush.opacity * brush.dual_brush.primary_strength;
@@ -4248,6 +4244,16 @@ fn lane_composite(fmt: &PixelFormat, b: &BrushSettings, destination: [f32; 4], s
     normal
 }
 
+/// Apply color attributes to a mixing lane's pixel. The lane pixel is the mixed picture content
+/// itself (`normal`) and also the source colour of the attribute blend; its effective source
+/// alpha is the lane's stroke coverage (never multiplied by the lane pixel's own alpha again).
+fn lane_color_attribute_value(attrs: &crate::ColorAttributes, value: [f32; 4], destination: [f32; 4], coverage: f32) -> [f32; 4] {
+    if !attrs.enabled {
+        return value;
+    }
+    attrs.composite(value, destination, [value[0], value[1], value[2], 1.0], coverage)
+}
+
 /// Read a transport lane's pixel back as the stroke's paint: the lane already holds the dab laid
 /// over the pre-stroke pixels, so the options-bar Mode has to blend that pixel with the backdrop
 /// here — otherwise a mixing brush paints the plain colour whatever the mode says. Normal and
@@ -4640,6 +4646,32 @@ mod material_regression {
         for i in 0..4 {
             assert!((actual[i] - expected[i]).abs() < 1e-6, "{actual:?} != {expected:?}");
         }
+    }
+
+    #[test]
+    fn lane_color_attribute_uses_lane_content_and_coverage_once() {
+        let attrs = crate::ColorAttributes {
+            enabled: true,
+            blend: crate::AttributeMode::Overlay,
+            blend_strength: 1.0,
+            color: crate::AttributeMode::Off,
+            color_strength: 0.0,
+        };
+        let destination = [0.90, 0.75, 0.60, 1.0];
+        let value = [0.95, 0.85, 0.75, 0.5];
+        let out = lane_color_attribute_value(&attrs, value, destination, 0.8);
+        // Opaque backdrop: dst + (Overlay(dst, laneRGB) - dst) * cov, once.
+        // Overlay = (0.99, 0.925, 0.80); -> (0.972, 0.890, 0.760).
+        for (got, want) in out[..3].iter().zip([0.972, 0.890, 0.760]) {
+            assert!((got - want).abs() < 1e-4, "{out:?}");
+        }
+        assert_eq!(out[3], value[3]);
+        // The lane pixel's own alpha no longer multiplies coverage again.
+        let opaque_lane = lane_color_attribute_value(&attrs, [value[0], value[1], value[2], 1.0], destination, 0.8);
+        assert_eq!(out[..3], opaque_lane[..3]);
+        // Off / disabled leaves the lane pixel untouched.
+        let off = crate::ColorAttributes { enabled: false, ..attrs };
+        assert_eq!(lane_color_attribute_value(&off, value, destination, 0.8), value);
     }
 
     #[test]

@@ -117,12 +117,6 @@ impl AttributeMode {
             Self::Invert => "Invert Color",
         }
     }
-    /// Per-channel monotone brightening modes: `B(dst, src) >= dst` for every channel
-    /// (`Lighten`, `Screen`, `Color Dodge`, `Linear Dodge`). The colour composite keeps these
-    /// from ever ending below the destination colour, however low the strength or coverage is.
-    pub fn is_brighten(self) -> bool {
-        matches!(self, Self::Lighten | Self::Screen | Self::ColorDodge | Self::LinearDodge)
-    }
     pub fn blend(self, d: [f32; 3], s: [f32; 3]) -> [f32; 3] {
         let ordinary = match self {
             Self::Darken => Some(BlendMode::Darken),
@@ -294,26 +288,36 @@ mod tests {
         ColorAttributes { enabled: true, blend, blend_strength, color, color_strength }
     }
 
-    /// Straight Normal-paint result over an opaque backdrop (brush alpha 1).
+    /// Straight Normal source-over result for an opaque backdrop and opaque brush (alpha 1).
     fn normal_over(dst: [f32; 4], src: [f32; 4], cov: f32) -> [f32; 4] {
         std::array::from_fn(|i| if i < 3 { dst[i] + (src[i] - dst[i]) * cov } else { 1.0 })
     }
 
+    /// Reference W3C source-over composite with a blend function, for opaque-brush assertions.
+    fn w3c(mode: AttributeMode, dst: [f32; 4], src: [f32; 4], as_: f32) -> [f32; 4] {
+        let ab = dst[3];
+        let ao = as_ + ab * (1.0 - as_);
+        let b = mode.blend([dst[0], dst[1], dst[2]], [src[0], src[1], src[2]]);
+        let mut out = [0.0; 4];
+        for i in 0..3 {
+            out[i] = ((1.0 - as_) * ab * dst[i] + (1.0 - ab) * as_ * src[i] + as_ * ab * b[i]) / ao;
+        }
+        out[3] = ao;
+        out
+    }
+
     #[test]
-    fn c3_color_attributes_use_independent_destination_and_preserve_alpha() {
+    fn color_attributes_use_same_destination_and_preserve_alpha() {
         let a = attrs(AttributeMode::Multiply, 0.4, AttributeMode::Screen, 0.6);
         let d = [0.2, 0.4, 0.8, 0.7];
         let s = [0.9, 0.3, 0.1, 1.0];
         let normal = [0.55, 0.35, 0.45, 0.85];
         let out = a.composite(normal, d, s, 0.5);
-        // Both attributes read the same destination / brush pair (no chaining of the two blend
-        // results); the partial backdrop fades the attribute in with its alpha (0.7).
-        // Main Multiply @ 0.4: multiply 0.18/0.12/0.08 is clamped between dst and brush on the
-        // soft edge (coverage 0.5 < 0.75) to 0.2/0.3/0.1 -> 0.305/0.35/0.45 -> out 0.452/0.35/0.45.
-        // Secondary Screen @ 0.6: 0.51/0.371/0.597, then the brighten floor keeps it >= dst
-        // (0.371 -> 0.4, 0.597 -> 0.8).
-        for (got, want) in out[..3].iter().zip([0.5108, 0.4, 0.8]) {
-            assert!((got - want).abs() < 1e-5, "{out:?}");
+        // Both attributes read the same destination / brush pair through the W3C composite:
+        // Multiply full = [0.31529, 0.26706, 0.38000]; Screen full = [0.62000, 0.45647, 0.68471].
+        // Main then secondary: 0.55 -> 0.45612 -> 0.55445, etc.
+        for (got, want) in out[..3].iter().zip([0.55445, 0.40061, 0.57962]) {
+            assert!((got - want).abs() < 1e-4, "{out:?}");
         }
         assert_eq!(out[3], normal[3]);
     }
@@ -337,57 +341,154 @@ mod tests {
     }
 
     #[test]
-    fn semi_transparent_destination_fades_attributes_in_with_its_alpha() {
+    fn semi_transparent_destination_follows_w3c_without_an_alpha_gate() {
         let src = [0.9, 0.3, 0.1, 1.0];
-        let normal = [0.55, 0.35, 0.45, 0.85];
         for mode in AttributeMode::ALL {
-            let a = attrs(mode, 1.0, AttributeMode::Off, 0.0);
-            let opaque = a.composite(normal, [0.2, 0.4, 0.8, 1.0], src, 0.5);
-            let half = a.composite(normal, [0.2, 0.4, 0.8, 0.5], src, 0.5);
-            for i in 0..3 {
-                let (lo, hi) = (normal[i].min(opaque[i]), normal[i].max(opaque[i]));
-                assert!(half[i] >= lo - 1e-6 && half[i] <= hi + 1e-6, "{mode:?} ch{i}: half {half:?}, normal {normal:?}, opaque {opaque:?}");
+            if mode == AttributeMode::Off {
+                continue;
             }
-        }
-    }
-
-    #[test]
-    fn brighten_attributes_never_end_below_an_opaque_destination() {
-        let dst = [0.6, 0.6, 0.6, 1.0];
-        let src = [0.3, 0.3, 0.3, 1.0];
-        for mode in [AttributeMode::Lighten, AttributeMode::Screen, AttributeMode::ColorDodge, AttributeMode::LinearDodge] {
-            assert!(mode.is_brighten(), "{mode:?}");
-            for strength in [0.1, 0.25, 0.5, 0.75, 1.0] {
-                for cov in [0.05, 0.3, 0.6, 1.0] {
-                    let n = normal_over(dst, src, cov);
-                    for a in [attrs(mode, strength, AttributeMode::Off, 0.0), attrs(AttributeMode::Off, 0.0, mode, strength)] {
-                        let out = a.composite(n, dst, src, cov);
-                        for i in 0..3 {
-                            assert!(out[i] >= dst[i] - 1e-6, "{mode:?} {strength} cov {cov}: {out:?} < {dst:?}");
-                        }
+            let a = attrs(mode, 1.0, AttributeMode::Off, 0.0);
+            let mut at_gate: Option<([f32; 4], [f32; 4])> = None;
+            for ab in [0.0, 1.0 / 255.0, 0.004, 0.01, 0.25, 0.5, 1.0] {
+                let dst = [0.2, 0.4, 0.8, ab];
+                let as_ = 0.5;
+                let normal = [0.55, 0.35, 0.45, as_ + ab * (1.0 - as_)];
+                let out = a.composite(normal, dst, src, as_);
+                let want = w3c(mode, dst, src, as_);
+                for i in 0..3 {
+                    assert!((out[i] - want[i]).abs() < 1e-5, "{mode:?} ab {ab}: {out:?} != {want:?}");
+                }
+                if ab == 1.0 / 255.0 {
+                    at_gate = Some((out, want));
+                } else if ab == 0.004 {
+                    // No threshold jump at the old 1/255 backdrop gate: the result moves with
+                    // the W3C formula across it.
+                    let (gate_out, gate_want) = at_gate.unwrap();
+                    for i in 0..3 {
+                        let step = (out[i] - gate_out[i]).abs();
+                        let bound = (want[i] - gate_want[i]).abs() + 0.01;
+                        assert!(step <= bound, "{mode:?} jump at ab {ab}: {gate_out:?} -> {out:?}");
                     }
                 }
             }
         }
-        // Screen @ 50 % over 0.6 with a 0.3 brush used to come out 0.51; it must stay >= 0.6.
-        let out = attrs(AttributeMode::Screen, 0.5, AttributeMode::Off, 0.0).composite(normal_over(dst, src, 1.0), dst, src, 1.0);
-        assert!(out[0] >= 0.6 - 1e-6, "{out:?}");
-        // Darken-family modes keep their own behaviour (no floor).
+    }
+
+    #[test]
+    fn attribute_strength_is_linear_between_normal_and_full() {
+        let dst = [0.90, 0.75, 0.60, 1.0];
+        let src = [0.72, 0.68, 0.86, 1.0];
+        let cov = 0.8;
+        let normal = normal_over(dst, src, cov);
+        for mode in [AttributeMode::Overlay, AttributeMode::Screen, AttributeMode::Multiply, AttributeMode::Hue] {
+            let full = w3c(mode, dst, src, cov);
+            for strength in [0.0, 0.25, 0.5, 1.0] {
+                let out = attrs(mode, strength, AttributeMode::Off, 0.0).composite(normal, dst, src, cov);
+                for i in 0..3 {
+                    let want = normal[i] + (full[i] - normal[i]) * strength;
+                    assert!((out[i] - want).abs() < 1e-5, "{mode:?} s={strength} ch{i}: {out:?} != {want:?}");
+                }
+            }
+            let off = attrs(mode, 0.0, AttributeMode::Off, 0.0).composite(normal, dst, src, cov);
+            assert_eq!(off, normal, "{mode:?} strength 0 must be the normal result");
+        }
+    }
+
+    #[test]
+    fn brighten_attributes_have_no_floor_at_partial_strength() {
+        let dst = [0.6, 0.6, 0.6, 1.0];
+        let src = [0.3, 0.3, 0.3, 1.0];
+        // Normal = 0.30, full Screen = 0.72; half strength must be 0.51, not floored to dst 0.6.
+        let normal = normal_over(dst, src, 1.0);
+        let full = w3c(AttributeMode::Screen, dst, src, 1.0);
+        assert!((full[0] - 0.72).abs() < 1e-5);
+        let out = attrs(AttributeMode::Screen, 0.5, AttributeMode::Off, 0.0).composite(normal, dst, src, 1.0);
+        assert!((out[0] - 0.51).abs() < 1e-5, "{out:?}");
+        // At unit strength the brighten modes stay >= dst across coverage, by the blend formula itself.
+        for mode in [AttributeMode::Lighten, AttributeMode::Screen, AttributeMode::ColorDodge, AttributeMode::LinearDodge]
+            .into_iter()
+            .filter(|m| mode_is_brighten(*m))
+        {
+            for cov in [0.05, 0.3, 0.6, 1.0] {
+                let n = normal_over(dst, src, cov);
+                let out = attrs(mode, 1.0, AttributeMode::Off, 0.0).composite(n, dst, src, cov);
+                for i in 0..3 {
+                    assert!(out[i] >= dst[i] - 1e-6, "{mode:?} cov {cov}: {out:?} < {dst:?}");
+                }
+            }
+        }
         let mult = attrs(AttributeMode::Multiply, 1.0, AttributeMode::Off, 0.0).composite(normal_over(dst, src, 1.0), dst, src, 1.0);
         assert!(mult[0] < dst[0], "{mult:?}");
     }
 
+    fn mode_is_brighten(m: AttributeMode) -> bool {
+        matches!(m, AttributeMode::Lighten | AttributeMode::Screen | AttributeMode::ColorDodge | AttributeMode::LinearDodge)
+    }
+
     #[test]
-    fn attribute_blend_is_clamped_between_destination_and_brush_on_soft_edges() {
-        let dst = [0.2, 0.2, 0.2, 1.0];
-        let src = [0.8, 0.8, 0.8, 1.0];
-        let a = attrs(AttributeMode::Screen, 1.0, AttributeMode::Off, 0.0);
-        // coverage 0.3 < 0.75: clamped to the brush colour (0.8) -> same as Normal, no halo.
-        let soft = a.composite(normal_over(dst, src, 0.3), dst, src, 0.3);
-        assert!((soft[0] - 0.38).abs() < 1e-5, "soft edge: {soft:?}");
-        // A solid interior lets the natural Screen through: 0.2 + 0.8 - 0.16 = 0.84.
-        let solid = a.composite(normal_over(dst, src, 1.0), dst, src, 1.0);
-        assert!((solid[0] - 0.84).abs() < 1e-5, "solid interior: {solid:?}");
+    fn overlay_soft_edge_has_no_per_channel_max_plateau() {
+        let dst = [0.90, 0.75, 0.60, 1.0];
+        let src = [0.72, 0.68, 0.86, 1.0];
+        let a = attrs(AttributeMode::Overlay, 1.0, AttributeMode::Off, 0.0);
+        for (cov, want) in [
+            (0.30, [0.913, 0.777, 0.686]),
+            (0.74, [0.933, 0.817, 0.813]),
+            (1.00, [0.944, 0.840, 0.888]),
+        ] {
+            let n = normal_over(dst, src, cov);
+            let out = a.composite(n, dst, src, cov);
+            for i in 0..3 {
+                assert!((out[i] - want[i]).abs() < 1e-3, "cov {cov} ch{i}: {out:?} != {want:?}");
+            }
+        }
+        // The old [low, high] clamp produced (0.900, 0.750, 0.792) at cov 0.74.
+        let n74 = normal_over(dst, src, 0.74);
+        let out74 = a.composite(n74, dst, src, 0.74);
+        assert!((out74[0] - 0.900).abs() > 0.02 && (out74[1] - 0.750).abs() > 0.04, "clamp is back: {out74:?}");
+        // No step across the old smoothstep window.
+        for w in [0.74, 0.75, 0.76, 0.97, 0.98, 1.0].windows(2) {
+            let (c0, c1) = (w[0], w[1]);
+            let o0 = a.composite(normal_over(dst, src, c0), dst, src, c0);
+            let o1 = a.composite(normal_over(dst, src, c1), dst, src, c1);
+            let real0 = w3c(AttributeMode::Overlay, dst, src, c0);
+            let real1 = w3c(AttributeMode::Overlay, dst, src, c1);
+            for i in 0..3 {
+                let step = (o1[i] - o0[i]).abs();
+                let bound = (real1[i] - real0[i]).abs() + 1e-4;
+                assert!(step <= bound, "jump {c0}->{c1} ch{i}: {o0:?} -> {o1:?} (real {real0:?} -> {real1:?})");
+            }
+        }
+    }
+
+    #[test]
+    fn light_tan_cream_overlay_edge_is_smooth() {
+        let dst = [0.90, 0.75, 0.60, 1.0];
+        let src = [0.97, 0.88, 0.78, 1.0];
+        let a = attrs(AttributeMode::Overlay, 1.0, AttributeMode::Off, 0.0);
+        let out = a.composite(normal_over(dst, src, 0.8), dst, src, 0.8);
+        for (got, want) in out[..3].iter().zip([0.975, 0.902, 0.779]) {
+            assert!((got - want).abs() < 1e-3, "{out:?}");
+        }
+        let out74 = a.composite(normal_over(dst, src, 0.74), dst, src, 0.74);
+        assert!((out74[0] - 0.970).abs() < 1e-3 && (out74[1] - 0.891).abs() < 1e-3, "{out74:?}");
+    }
+
+    #[test]
+    fn all_modes_are_finite_bounded_and_keep_normal_alpha() {
+        let dst = [0.4, 0.6, 0.3, 0.6];
+        let src = [0.8, 0.2, 0.7, 1.0];
+        for mode in AttributeMode::ALL {
+            for cov in [0.0, 0.3, 0.75, 1.0] {
+                let as_ = cov;
+                let normal = w3c(AttributeMode::Normal, dst, src, as_);
+                for strength in [0.0, 0.5, 1.0] {
+                    let out = attrs(mode, strength, AttributeMode::Off, 0.0).composite(normal, dst, src, as_);
+                    assert!(out.iter().all(|v| v.is_finite()), "{mode:?} {cov} {strength}: {out:?}");
+                    assert!(out[..3].iter().all(|v| (0.0..=1.0).contains(v)), "{mode:?}: {out:?}");
+                    assert_eq!(out[3], normal[3], "{mode:?}");
+                }
+            }
+        }
     }
 
     #[test]

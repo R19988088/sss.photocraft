@@ -168,6 +168,7 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
                 _ => None,
             },
             component_live: s.component_live.clone(),
+            component_styles: s.component_styles.clone(),
             density: s.density,
             feather: s.feather,
         },
@@ -492,10 +493,11 @@ impl Loader<'_> {
                     warp: warp.clone(),
                 })
             }
-            ContentM::Shape { fill, cache, psd_raw, path, stroke, live, arrow_live, component_live, density, feather } => LayerContent::Shape(ShapeLayer {
+            ContentM::Shape { fill, cache, psd_raw, path, stroke, live, arrow_live, component_live, component_styles, density, feather } => LayerContent::Shape(ShapeLayer {
                 path: path.clone(),
                 fill: fill.clone(),
                 stroke: stroke.clone(),
+                component_styles: component_styles.clone(),
                 live: arrow_live.as_ref().filter(|shape| matches!(shape, photocraft_doc::LiveShape::ArrowLine { .. })).cloned().or_else(|| live.clone()),
                 component_live: component_live.clone(),
                 cache: self.opt_surface(cache)?,

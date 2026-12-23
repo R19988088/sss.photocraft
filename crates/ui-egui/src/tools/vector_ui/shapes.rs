@@ -156,9 +156,9 @@ pub fn finish_shape(app: &mut PhotocraftApp, tool: Tool, start: [f64; 2], end: [
         return;
     }
     if let Some((id, op)) = merge {
-        // The selected shape layer keeps its fill and stroke; the new outline is appended as its
-        // own component with the chosen path operation, so every subpath stays vector,
-        // independent and editable.
+        // The selected shape layer keeps its existing components' paint; the new outline is
+        // appended as its own independently painted component with the chosen path operation, so
+        // every subpath stays vector, independent and editable.
         let r = if tool == Tool::CustomShape {
             match shape_outline(app, tool, start, end, mods) {
                 Some(outline) => {
@@ -172,7 +172,17 @@ pub fn finish_shape(app: &mut PhotocraftApp, tool: Tool, start: [f64; 2], end: [
                         })
                         .unwrap_or_default();
                     let outline = as_one_component(&outline, rule).unwrap_or(outline);
-                    app.run("shape.create", json!({"kind": "path", "path": photocraft_engine::vector_cmds::path_json(&outline), "addTo": id.0, "op": op}))
+                    app.run(
+                        "shape.create",
+                        json!({
+                            "kind": "path",
+                            "path": photocraft_engine::vector_cmds::path_json(&outline),
+                            "addTo": id.0,
+                            "op": op,
+                            "fill": fill_param(app),
+                            "stroke": stroke_param(app),
+                        }),
+                    )
                 }
                 None => return,
             }
@@ -181,6 +191,8 @@ pub fn finish_shape(app: &mut PhotocraftApp, tool: Tool, start: [f64; 2], end: [
                 Some(mut p) => {
                     p["addTo"] = json!(id.0);
                     p["op"] = json!(op);
+                    p["fill"] = fill_param(app);
+                    p["stroke"] = stroke_param(app);
                     app.run("shape.create", p)
                 }
                 None => return,
@@ -276,23 +288,16 @@ fn shape_outline(app: &PhotocraftApp, tool: Tool, start: [f64; 2], end: [f64; 2]
 
 /// The preview and command both use the full float tool colours, including transparent paint.
 /// In Path mode only the outline shows, as the drag draws no layer. A ⇧-merge into a selected
-/// shape layer previews in that layer's fill and stroke, since the merge keeps them.
+/// shape layer previews its new component in the tool's current fill and stroke, as committed.
 pub(super) fn shape_preview(app: &PhotocraftApp, tool: Tool, start: [f64; 2], end: [f64; 2], mods: egui::Modifiers) -> Option<photocraft_doc::ShapeLayer> {
     let o = &app.ui.tool_options;
-    let merge = shape_merge(app, mods);
     let mods = shape_mods(app, mods);
     let path = shape_outline(app, tool, start, end, mods)?;
     let paint = !draws_path(o);
-    let (fill, stroke) = match merge {
-        Some((id, _)) => match app.session.active().and_then(|st| st.doc.layer(id)).map(|l| &l.content) {
-            Some(LayerContent::Shape(sh)) => (sh.fill.clone(), sh.stroke.clone()),
-            _ => (None, None),
-        },
-        None => (
-            (paint && o.shape_fill).then(|| tool_paint(app, false)),
-            (paint && o.stroke_width > 0.0).then(|| o.shape_stroke.stroke(o.stroke_width, tool_paint(app, true))),
-        ),
-    };
+    let (fill, stroke) = (
+        (paint && o.shape_fill).then(|| tool_paint(app, false)),
+        (paint && o.stroke_width > 0.0).then(|| o.shape_stroke.stroke(o.stroke_width, tool_paint(app, true))),
+    );
     Some(photocraft_doc::ShapeLayer { path, fill, stroke, ..Default::default() })
 }
 

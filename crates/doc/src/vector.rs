@@ -331,6 +331,18 @@ pub enum LiveShape {
     },
 }
 
+/// Paint override for one vector shape component of a compound [`ShapeLayer`]. A component is one
+/// outline range in [`Path::components`]; its joined subpaths (a custom shape's holes) share it.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ShapeComponentStyle {
+    /// Independent fill of this component (`None` = no fill).
+    #[serde(default)]
+    pub fill: Option<Fill>,
+    /// Independent stroke of this component (`None` = no stroke).
+    #[serde(default)]
+    pub stroke: Option<ShapeStroke>,
+}
+
 /// A shape layer: a filled and/or stroked path.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShapeLayer {
@@ -338,6 +350,9 @@ pub struct ShapeLayer {
     /// `None` = no fill (Photoshop's fill "none").
     pub fill: Option<Fill>,
     pub stroke: Option<ShapeStroke>,
+    /// Per-component paint overrides, aligned with [`Path::components`]. `None` inherits the
+    /// layer's `fill` / `stroke`; empty means every component shares the layer paint.
+    pub component_styles: Vec<Option<ShapeComponentStyle>>,
     pub live: Option<LiveShape>,
     /// Live parameters per subpath for a compound shape (e.g. shapes added to a shape layer with
     /// the Shape tool): aligned with `path.subpaths`, `None` for a plain subpath. Empty for a
@@ -357,7 +372,18 @@ pub struct ShapeLayer {
 
 impl Default for ShapeLayer {
     fn default() -> Self {
-        ShapeLayer { path: Path::default(), fill: None, stroke: None, live: None, component_live: Vec::new(), cache: None, psd_raw: None, density: 1.0, feather: 0.0 }
+        ShapeLayer {
+            path: Path::default(),
+            fill: None,
+            stroke: None,
+            component_styles: Vec::new(),
+            live: None,
+            component_live: Vec::new(),
+            cache: None,
+            psd_raw: None,
+            density: 1.0,
+            feather: 0.0,
+        }
     }
 }
 
@@ -375,6 +401,74 @@ impl ShapeLayer {
             return self.component_live.get(subpath).and_then(Option::as_ref);
         }
         (subpath == 0 && self.path.subpaths.len() == 1).then_some(self.live.as_ref()).flatten()
+    }
+
+    /// Index of the component holding `subpath`, in [`Path::components`] order.
+    pub fn component_index_of_subpath(&self, subpath: usize) -> Option<usize> {
+        self.path.components().iter().position(|range| range.contains(&subpath))
+    }
+
+    /// Paint override for component `component`, if it has one.
+    pub fn component_style_at(&self, component: usize) -> Option<&ShapeComponentStyle> {
+        self.component_styles.get(component).and_then(Option::as_ref)
+    }
+
+    /// Effective fill of component `component`: its own override, else the layer fill.
+    pub fn fill_for_component(&self, component: usize) -> Option<&Fill> {
+        match self.component_style_at(component) {
+            Some(style) => style.fill.as_ref(),
+            None => self.fill.as_ref(),
+        }
+    }
+
+    /// Effective stroke of component `component`: its own override, else the layer stroke.
+    pub fn stroke_for_component(&self, component: usize) -> Option<&ShapeStroke> {
+        match self.component_style_at(component) {
+            Some(style) => style.stroke.as_ref(),
+            None => self.stroke.as_ref(),
+        }
+    }
+
+    /// Whether any component carries its own paint (a multi-colour shape layer).
+    pub fn has_component_styles(&self) -> bool {
+        self.component_styles.iter().any(Option::is_some)
+    }
+
+    /// Sets component `component`'s paint override. When the component has no override yet its
+    /// current effective fill/stroke are kept by the caller.
+    pub fn set_component_style(&mut self, component: usize, style: ShapeComponentStyle) {
+        let count = self.path.components().len();
+        if component >= count {
+            return;
+        }
+        if self.component_styles.len() != count {
+            self.component_styles.resize(count, None);
+        }
+        self.component_styles[component] = Some(style);
+    }
+
+    /// The effective paint of component `component`, cloned for independent editing.
+    pub fn effective_component_style(&self, component: usize) -> ShapeComponentStyle {
+        match self.component_style_at(component) {
+            Some(style) => style.clone(),
+            None => ShapeComponentStyle { fill: self.fill.clone(), stroke: self.stroke.clone() },
+        }
+    }
+
+    /// Drops component paint overrides if the path no longer has the same component count (a
+    /// structurally edited path; keeping the old indices would paint the wrong shapes).
+    pub fn reconcile_component_styles(&mut self) {
+        let count = self.path.components().len();
+        if self.component_styles.len() != count && !self.component_styles.is_empty() {
+            if count == 0 {
+                self.component_styles.clear();
+            } else {
+                self.component_styles.truncate(count);
+                if self.component_styles.len() < count {
+                    self.component_styles.resize(count, None);
+                }
+            }
+        }
     }
 }
 

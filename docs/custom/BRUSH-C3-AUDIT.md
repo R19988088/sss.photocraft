@@ -471,3 +471,18 @@ raw[i] = exp(-i² / (2σ²))
 半径越大 tap 越多、中心权重最大、偏移单调递增。
 
 paint **207 全绿**、engine **3298 全绿**、全工作区编译通过。
+
+---
+
+## 11. 颜色属性（Color Attributes）有意偏离 C3 的记录
+
+背景：开启混合后，颜色属性（如 Overlay 叠加）会在浅色笔触边缘混入白色。C3 参考实现里同样存在逐通道夹紧、`smoothstep` 覆盖率门控、`has_backdrop` 淡入、brighten 类地板 `out.max(dst)` 四层补偿；这些补偿会把透明/半透明边缘的笔触颜色硬拉亮，并非真实的画面混色。
+
+**本仓库选择偏离 C3，回到 W3C/Photoshop 的可分离混合合成公式**（`crates/paint/src/brush.rs`）：
+
+- 颜色属性只按当前像素与 backdrop 做 `B(Cb, Cs)` 混合（Overlay 等按通道公式），不再叠加逐通道夹紧、smoothstep 门控或 `has_backdrop`/`dst_a` 淡入；
+- 删除 `AttributeMode::is_brighten` 及其 `out.max(dst)` 地板，屏幕/变亮等模式在浅色底上不额外抬白；
+- 混合笔调用 `composite(value, destination, value, cov * value[3])` 改为传入 lane 真实内容与一次覆盖率，不再二次相乘覆盖度或丢弃 lane 内容（`crates/paint/src/render.rs::lane_color_attribute_value`）；
+- 回归测试位于 `crates/paint/src/brush_tests.rs` 与 `attributes.rs` 单测：边缘与浅色底不得出现高于混合公式结果的白色亮边，`cargo test -p photocraft-paint --lib` 215 全绿。
+
+**影响**：开启颜色属性 + 混合笔刷的边缘观感与 C3 不同（C3 会更亮/更白）；以真实混色为准，不回加补偿。分析文档见工作区 `颜色属性叠加边缘混白分析与修复计划.md`。

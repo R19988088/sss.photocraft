@@ -8,7 +8,7 @@ use crate::shape_gradient_ui::GradientChoices;
 use crate::shape_paint_ui::{PaintChange, paint_param, swatch};
 use crate::state::Tool;
 use crate::theme::Tokens;
-use crate::vector_ui::{enabled_stroke_width, paint_gesture, selected_live};
+use crate::vector_ui::{enabled_stroke_width, paint_gesture, selected_component_subpath, selected_live};
 
 fn solid(color: [f32; 4]) -> photocraft_doc::Fill {
     photocraft_doc::Fill::Solid(photocraft_doc::Color::rgba(color[0], color[1], color[2], color[3]))
@@ -29,11 +29,16 @@ fn selected_shape(app: &PhotocraftApp) -> Option<SelectedShape> {
     let layer = st.active_layer?;
     match &st.doc.layer(layer)?.content {
         LayerContent::Shape(sh) => {
-            let (component, live) = match selected_live(app, layer, sh) {
+            let (live_target, live) = match selected_live(app, layer, sh) {
                 Some((component, live)) => (component, Some(live)),
                 None => (None, None),
             };
-            Some(SelectedShape { doc: st.doc.id, layer, fill: sh.fill.clone(), stroke: sh.stroke.clone(), live, component })
+            let component = live_target.or_else(|| selected_component_subpath(app, layer, sh));
+            let (fill, stroke) = match component.and_then(|idx| sh.component_index_of_subpath(idx)).and_then(|ci| sh.component_style_at(ci)) {
+                Some(style) => (style.fill.clone(), style.stroke.clone()),
+                None => (sh.fill.clone(), sh.stroke.clone()),
+            };
+            Some(SelectedShape { doc: st.doc.id, layer, fill, stroke, live, component })
         }
         _ => None,
     }
@@ -69,7 +74,12 @@ pub(crate) fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool
     let style = stroke.as_ref().map_or_else(|| o.shape_stroke.clone(), crate::shape_stroke_ui::StrokeOptions::from);
     let gesture_key = ui.scope_id().with("shape-options-paint-gesture");
     let gesture = paint_gesture(ui, gesture_key);
-    let key = |k: &str| target.as_ref().map(|s| format!("shape-options-{:?}-{}-{k}:{}:{gesture}", s.doc, s.layer.0, gesture_key.value()));
+    let key = |k: &str| {
+        target.as_ref().map(|s| {
+            let component_key = s.component.map_or(usize::MAX, |c| c);
+            format!("shape-options-{:?}-{}-{component_key}-{k}:{}:{gesture}", s.doc, s.layer.0, gesture_key.value())
+        })
+    };
     let mut edit: Option<Value> = None;
     let (mut fill_color, mut stroke_color) = (None, None);
     if paint {

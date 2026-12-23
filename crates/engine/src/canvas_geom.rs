@@ -212,6 +212,14 @@ pub(crate) fn transform_layer_geometry(l: &mut Layer, a: &Affine, content: bool,
             if let Some(st) = &mut sh.stroke {
                 map_fill(a, &mut st.paint);
             }
+            for style in sh.component_styles.iter_mut().flatten() {
+                if let Some(f) = &mut style.fill {
+                    map_fill(a, f);
+                }
+                if let Some(st) = &mut style.stroke {
+                    map_fill(a, &mut st.paint);
+                }
+            }
             if content {
                 crate::vector_cmds::transform_shape(sh, a);
             }

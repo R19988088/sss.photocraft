@@ -21,6 +21,7 @@ pub(crate) struct Preview {
     revision: u64,
     dialog: u64,
     layer: LayerId,
+    component: Option<usize>,
     color: Color,
     shown: Arc<Document>,
     key: u64,
@@ -42,21 +43,27 @@ impl Paint {
     }
 }
 
-/// The paint `which` of shape layer `layer`: `Some(None)` when the shape has none (No Color),
-/// `None` when the layer is gone or not a shape.
-fn paint_of(doc: &Document, layer: LayerId, which: Paint) -> Option<Option<Fill>> {
+/// The paint `which` of shape layer `layer` (of subpath `component`, if one is selected):
+/// `Some(None)` when the shape has none (No Color), `None` when the layer is gone or not a shape.
+fn paint_of(doc: &Document, layer: LayerId, which: Paint, component: Option<usize>) -> Option<Option<Fill>> {
     match &doc.layer(layer)?.content {
-        LayerContent::Shape(sh) => Some(match which {
-            Paint::Fill => sh.fill.clone(),
-            Paint::Stroke => sh.stroke.as_ref().filter(|s| s.width > 0.0).map(|s| s.paint.clone()),
-        }),
+        LayerContent::Shape(sh) => {
+            let ci = component.and_then(|idx| sh.component_index_of_subpath(idx));
+            let style = ci.and_then(|ci| sh.component_style_at(ci));
+            Some(match which {
+                Paint::Fill => style.map(|s| s.fill.clone()).unwrap_or_else(|| sh.fill.clone()),
+                Paint::Stroke => style
+                    .map(|s| s.stroke.as_ref().filter(|s| s.width > 0.0).map(|s| s.paint.clone()))
+                    .unwrap_or_else(|| sh.stroke.as_ref().filter(|s| s.width > 0.0).map(|s| s.paint.clone())),
+            })
+        }
         _ => None,
     }
 }
 
 /// The solid fill colour of shape layer `layer`, if it has one (not a gradient, pattern or none).
 fn solid_fill(doc: &Document, layer: LayerId) -> Option<Color> {
-    match paint_of(doc, layer, Paint::Fill)? {
+    match paint_of(doc, layer, Paint::Fill, None)? {
         Some(Fill::Solid(c)) => Some(c),
         _ => None,
     }
@@ -85,13 +92,22 @@ pub(crate) fn open_paint(app: &mut PhotocraftApp, which: Paint, layer: Option<La
     }
     let mut params = json!({"which": which.key(), "tool": tool});
     let mut start = Color::rgba(fallback[0], fallback[1], fallback[2], fallback[3]);
+    let mut selected = None;
     if let Some(layer) = layer {
         let st = app.session.active()?;
-        if let Some(Fill::Solid(c)) = paint_of(&st.doc, layer, which)? {
+        let component = st.doc.layer(layer).and_then(|l| match &l.content {
+            LayerContent::Shape(sh) => crate::vector_ui::selected_component_subpath(app, layer, sh),
+            _ => None,
+        });
+        selected = component;
+        if let Some(Fill::Solid(c)) = paint_of(&st.doc, layer, which, component)? {
             start = c;
         }
         params["layer"] = json!(layer.0);
         params["document"] = json!(st.doc.id.0);
+        if let Some(component) = component {
+            params["component"] = json!(component);
+        }
     }
     params["alpha"] = json!(if start.alpha.is_finite() { start.alpha.clamp(0.0, 1.0) } else { 1.0 });
     let label = match which {
@@ -102,7 +118,7 @@ pub(crate) fn open_paint(app: &mut PhotocraftApp, which: Paint, layer: Option<La
     if let Some(d) = app.ui.dialog_mut(id) {
         d.fields.insert(MARKER.into(), json!(true));
         // A paint that isn't solid yet changes on OK even with the colour it opened on.
-        let solid = layer.is_some_and(|l| app.session.active().and_then(|st| paint_of(&st.doc, l, which)).is_some_and(|p| matches!(p, Some(Fill::Solid(_)))));
+        let solid = layer.is_some_and(|l| app.session.active().and_then(|st| paint_of(&st.doc, l, which, selected)).is_some_and(|p| matches!(p, Some(Fill::Solid(_)))));
         d.fields.insert("__shapePaintSolid".into(), json!(solid || layer.is_none()));
     }
     Some(id)
@@ -138,7 +154,8 @@ fn target(app: &PhotocraftApp, f: &Map<String, Value>, idx: Option<usize>) -> Re
     if params.get("document").and_then(Value::as_u64) != Some(st.doc.id.0) {
         return Err("the target document is no longer active".into());
     }
-    let paint = paint_of(&st.doc, layer, which(f)).ok_or("the target layer is no longer a shape")?;
+    let component = params.get("component").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
+    let paint = paint_of(&st.doc, layer, which(f), component).ok_or("the target layer is no longer a shape")?;
     // The thumbnail's picker (no popover `tool` flag) edits a solid fill only, as it opened on one.
     if params.get("tool").is_none() && !matches!(paint, Some(Fill::Solid(_))) {
         return Err("the target shape layer no longer has a solid colour fill".into());
@@ -181,6 +198,11 @@ fn edit_paint(app: &mut PhotocraftApp, f: &Map<String, Value>, layer: LayerId, w
     if solid && f.get("color") == f.get("__orig") {
         return Ok(json!({"layer": layer.0, "unchanged": true}));
     }
+    let component = f
+        .get("__params")
+        .and_then(|p| p.get("component"))
+        .and_then(Value::as_u64)
+        .and_then(|i| usize::try_from(i).ok());
     let paint = match which {
         Paint::Fill => json!(rgba),
         Paint::Stroke => {
@@ -189,7 +211,9 @@ fn edit_paint(app: &mut PhotocraftApp, f: &Map<String, Value>, layer: LayerId, w
                 .active()
                 .and_then(|st| st.doc.layer(layer))
                 .and_then(|l| match &l.content {
-                    LayerContent::Shape(sh) => sh.stroke.as_ref().map(|s| s.width),
+                    LayerContent::Shape(sh) => component
+                        .and_then(|idx| sh.component_index_of_subpath(idx))
+                        .map_or_else(|| sh.stroke.as_ref().map(|s| s.width), |ci| sh.stroke_for_component(ci).map(|s| s.width)),
                     _ => None,
                 })
                 .unwrap_or(0.0);
@@ -197,6 +221,9 @@ fn edit_paint(app: &mut PhotocraftApp, f: &Map<String, Value>, layer: LayerId, w
         }
     };
     let mut p = json!({"layer": layer.0});
+    if let Some(component) = component {
+        p["component"] = json!(component);
+    }
     p[which.key()] = paint;
     app.run(COMMAND, p)
 }
@@ -215,6 +242,12 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> Option<(Arc<Do
         return None;
     }
     let layer = target(app, &d.fields, Some(idx)).ok()??;
+    let component = d
+        .fields
+        .get("__params")
+        .and_then(|p| p.get("component"))
+        .and_then(Value::as_u64)
+        .and_then(|i| usize::try_from(i).ok());
     let color = picked(&d.fields)?;
     let which = which(&d.fields);
     let st = app.session.documents().get(idx)?;
@@ -223,17 +256,32 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> Option<(Arc<Do
         && p.revision == st.revision
         && p.dialog == d.id
         && p.layer == layer
+        && p.component == component
         && p.color == color
     {
         return Some((p.shown.clone(), p.key));
     }
     let mut doc = (*st.doc).clone();
     if let LayerContent::Shape(sh) = &mut doc.layer_mut(layer)?.content {
-        match which {
-            Paint::Fill => sh.fill = Some(Fill::Solid(color)),
+        let ci = component.and_then(|idx| sh.component_index_of_subpath(idx));
+        match (ci, which) {
+            // A component-specific preview edits a copy of its effective paint, then writes it back.
+            (Some(ci), Paint::Fill) => {
+                let mut style = sh.effective_component_style(ci);
+                style.fill = Some(Fill::Solid(color));
+                sh.set_component_style(ci, style);
+            }
+            (Some(ci), Paint::Stroke) => {
+                let mut style = sh.effective_component_style(ci);
+                let stroke = style.stroke.get_or_insert_with(Default::default);
+                stroke.width = crate::vector_ui::enabled_stroke_width(stroke.width);
+                stroke.paint = Fill::Solid(color);
+                sh.set_component_style(ci, style);
+            }
+            (None, Paint::Fill) => sh.fill = Some(Fill::Solid(color)),
             // A stroke that is off (none, or 0 px) previews as OK makes it: on, at its enabled
             // width, with `shape.edit`'s default style when the shape has none.
-            Paint::Stroke => {
+            (None, Paint::Stroke) => {
                 let stroke = sh.stroke.get_or_insert_with(Default::default);
                 stroke.width = crate::vector_ui::enabled_stroke_width(stroke.width);
                 stroke.paint = Fill::Solid(color);
@@ -243,12 +291,13 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> Option<(Arc<Do
     }
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     (st.doc.id.0, st.revision, d.id, layer.0, which.key()).hash(&mut hash);
+    component.hash(&mut hash);
     for component in color.c.into_iter().chain([color.alpha]) {
         component.to_bits().hash(&mut hash);
     }
     let key = (1 << 46) | (hash.finish() & ((1 << 40) - 1));
     let shown = Arc::new(photocraft_engine::mode_cmds::display_document(&doc).unwrap_or(doc));
-    app.shape_fill_preview = Some(Preview { document: st.doc.id, revision: st.revision, dialog: d.id, layer, color, shown: shown.clone(), key });
+    app.shape_fill_preview = Some(Preview { document: st.doc.id, revision: st.revision, dialog: d.id, layer, component, color, shown: shown.clone(), key });
     Some((shown, key))
 }
 

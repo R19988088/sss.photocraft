@@ -52,6 +52,9 @@ pub(super) fn paste_shape_fill(s: &mut Session, p: &Value) -> Result<Value> {
     let id = layer_id(s, p)?;
     with_shape(s, id, "Paste Fill", |shape, _| {
         shape.fill = Some(fill);
+        for style in shape.component_styles.iter_mut().flatten() {
+            style.fill = shape.fill.clone();
+        }
         Ok(())
     })?;
     shape_info(s, id)
@@ -62,6 +65,9 @@ pub(super) fn paste_shape_stroke(s: &mut Session, p: &Value) -> Result<Value> {
     let id = layer_id(s, p)?;
     with_shape(s, id, "Paste Complete Stroke", |shape, _| {
         shape.stroke = Some(stroke);
+        for style in shape.component_styles.iter_mut().flatten() {
+            style.stroke = shape.stroke.clone();
+        }
         Ok(())
     })?;
     shape_info(s, id)
@@ -383,6 +389,7 @@ pub(crate) fn map_shape(sh: &mut ShapeLayer, h: Option<&photocraft_algo::transfo
     sh.path = map_path(&sh.path, h, warp)?;
     sh.live = None;
     sh.component_live.clear();
+    sh.reconcile_component_styles();
     sh.psd_raw = None;
     Ok(())
 }
@@ -400,6 +407,7 @@ pub(super) fn shape_info(s: &Session, id: LayerId) -> Result<Value> {
         "path": path_json(&sh.path),
         "fill": sh.fill.as_ref().map(fill_json),
         "stroke": sh.stroke.as_ref().map(stroke_json),
+        "componentStyles": serde_json::to_value(&sh.component_styles).unwrap_or(Value::Null),
         "live": sh.live.as_ref().map(live_json),
         "kind": sh.live.as_ref().map_or("path", live_kind),
         "bounds": bounds,
@@ -459,7 +467,24 @@ pub(super) fn shape_create(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(target) = p.get("addTo").and_then(Value::as_u64) {
         let op = p.get("op").and_then(Value::as_str).map_or(Some(PathOp::Combine), op_from).ok_or_else(|| bad(CMD, "unknown `op`"))?;
         let id = LayerId(target);
+        let has_paint = p.get("fill").is_some() || p.get("stroke").is_some();
+        let fg = s.tools.foreground;
+        let fgc = Color::rgba(fg[0], fg[1], fg[2], fg[3]);
         with_shape(s, id, "Add Shape", |sh, _| {
+            let new_style = if has_paint {
+                Some(photocraft_doc::ShapeComponentStyle {
+                    fill: match p.get("fill") {
+                        Some(v) => parse_fill(v).map_err(|e| bad(CMD, e))?,
+                        None => sh.fill.clone(),
+                    },
+                    stroke: match p.get("stroke") {
+                        Some(v) => parse_stroke(v, sh.stroke.clone(), fgc).map_err(|e| bad(CMD, e))?,
+                        None => sh.stroke.clone(),
+                    },
+                })
+            } else {
+                None
+            };
             // The layer turns compound: keep the existing single live shape as component 0 and
             // record the added shape alongside it, so each component stays live-editable.
             if sh.component_live.is_empty() {
@@ -476,6 +501,12 @@ pub(super) fn shape_create(s: &mut Session, p: &Value) -> Result<Value> {
             if sh.component_live.len() != sh.path.subpaths.len() {
                 sh.component_live.resize(sh.path.subpaths.len(), None);
             }
+            let old_components = sh.path.components().len();
+            if new_style.is_some() || !sh.component_styles.is_empty() {
+                if sh.component_styles.len() != old_components {
+                    sh.component_styles.resize(old_components, None);
+                }
+            }
             let single_live = (path.subpaths.len() == 1).then(|| live.clone()).flatten();
             for (i, mut sp) in path.subpaths.into_iter().enumerate() {
                 // A subpath joined to the one before it (a custom shape's hole, already one
@@ -485,6 +516,16 @@ pub(super) fn shape_create(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 sh.path.subpaths.push(sp);
                 sh.component_live.push(if i == 0 { single_live.clone() } else { None });
+            }
+            if !sh.component_styles.is_empty() || new_style.is_some() {
+                let total = sh.path.components().len();
+                sh.component_styles.resize(total, None);
+                if let Some(style) = new_style {
+                    let start = old_components.min(total);
+                    for slot in sh.component_styles.iter_mut().skip(start) {
+                        *slot = Some(style.clone());
+                    }
+                }
             }
             sh.live = None;
             sh.psd_raw = None;
@@ -590,6 +631,7 @@ pub(super) fn shape_edit(s: &mut Session, p: &Value) -> Result<Value> {
             sh.path = parse_path(v).map_err(|e| bad(CMD, e))?;
             sh.live = None;
             sh.component_live.clear();
+            sh.component_styles.clear();
             sh.psd_raw = None;
         }
         let geom_keys = [
@@ -672,11 +714,45 @@ pub(super) fn shape_edit(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(r) = p.get("fillRule").and_then(Value::as_str) {
             sh.path.fill_rule = if r.eq_ignore_ascii_case("evenodd") { FillRule::EvenOdd } else { FillRule::NonZero };
         }
+        sh.reconcile_component_styles();
+        if let Some(idx) = component
+            && idx >= sh.path.subpaths.len()
+        {
+            return Err(bad(CMD, "no such component"));
+        }
+        let target_component = component.map(|idx| sh.component_index_of_subpath(idx).ok_or_else(|| bad(CMD, "no such component"))).transpose()?;
         if let Some(v) = p.get("fill") {
-            sh.fill = parse_fill(v).map_err(|e| bad(CMD, e))?;
+            let fill = parse_fill(v).map_err(|e| bad(CMD, e))?;
+            match target_component {
+                Some(ci) => {
+                    let mut style = sh.effective_component_style(ci);
+                    style.fill = fill;
+                    sh.set_component_style(ci, style);
+                }
+                None => {
+                    sh.fill = fill;
+                    for style in sh.component_styles.iter_mut().flatten() {
+                        style.fill = sh.fill.clone();
+                    }
+                }
+            }
         }
         if let Some(v) = p.get("stroke") {
-            sh.stroke = parse_stroke(v, sh.stroke.clone(), fgc).map_err(|e| bad(CMD, e))?;
+            match target_component {
+                Some(ci) => {
+                    let base = sh.stroke_for_component(ci).cloned();
+                    let stroke = parse_stroke(v, base, fgc).map_err(|e| bad(CMD, e))?;
+                    let mut style = sh.effective_component_style(ci);
+                    style.stroke = stroke;
+                    sh.set_component_style(ci, style);
+                }
+                None => {
+                    sh.stroke = parse_stroke(v, sh.stroke.clone(), fgc).map_err(|e| bad(CMD, e))?;
+                    for style in sh.component_styles.iter_mut().flatten() {
+                        style.stroke = sh.stroke.clone();
+                    }
+                }
+            }
         }
         if let Some(n) = name {
             layer.name = n;
@@ -724,6 +800,7 @@ fn bake_components(sh: &mut ShapeLayer, tol: f64) -> Result<()> {
     sh.path = bake_path(&sh.path, tol)?;
     sh.live = None;
     sh.component_live.clear();
+    sh.component_styles.clear();
     sh.psd_raw = None;
     Ok(())
 }
@@ -783,12 +860,25 @@ fn merge_shape_layers(s: &mut Session, ids: &[LayerId], op: Option<PathOp>, labe
         }
     }
     s.edit(label, |doc, active| {
+        let keep_style = match doc.layer(keep).ok_or(EngineError::NoLayer(keep))?.content {
+            LayerContent::Shape(ref sh) => (sh.fill.clone(), sh.stroke.clone()),
+            _ => return Err(EngineError::Other(format!("layer {} is not a shape layer", keep.0))),
+        };
         let mut path: Option<Path> = None;
+        let mut styles: Vec<Option<photocraft_doc::ShapeComponentStyle>> = Vec::new();
         for id in ids {
             let l = doc.layer(*id).ok_or(EngineError::NoLayer(*id))?;
             let LayerContent::Shape(sh) = &l.content else {
                 return Err(EngineError::Other(format!("layer {} is not a shape layer", id.0)));
             };
+            for ci in 0..sh.path.components().len() {
+                let style = photocraft_doc::ShapeComponentStyle {
+                    fill: sh.fill_for_component(ci).cloned(),
+                    stroke: sh.stroke_for_component(ci).cloned(),
+                };
+                let differs = style.fill != keep_style.0 || style.stroke != keep_style.1;
+                styles.push(differs.then_some(style));
+            }
             let Some(acc) = path.as_mut() else {
                 path = Some(sh.path.clone());
                 continue;
@@ -809,7 +899,10 @@ fn merge_shape_layers(s: &mut Session, ids: &[LayerId], op: Option<PathOp>, labe
         let LayerContent::Shape(sh) = &mut l.content else {
             return Err(EngineError::Other(format!("layer {} is not a shape layer", keep.0)));
         };
-        let mut merged = ShapeLayer { path, live: None, component_live: Vec::new(), psd_raw: None, cache: None, ..sh.clone() };
+        let mut merged = ShapeLayer { path, live: None, component_live: Vec::new(), component_styles: Vec::new(), psd_raw: None, cache: None, ..sh.clone() };
+        if styles.len() == merged.path.components().len() && styles.iter().any(Option::is_some) {
+            merged.component_styles = styles;
+        }
         if let Some(tol) = bake {
             bake_components(&mut merged, tol)?;
         }

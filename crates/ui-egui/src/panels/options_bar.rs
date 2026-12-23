@@ -995,17 +995,15 @@ fn whole_percent_field(ui: &mut egui::Ui, label: &str, value: &mut f32, range: s
 }
 
 /// The options bar's 混合 field (Brush, Smudge and Mixer Brush): one percentage that scales both
-/// the mixing (混色) and blur (模糊) curve strengths together, proportionally. A brush saved
-/// without a 混合 parameter of its own first takes the reference screenshot's state.
+/// the mixing (混色) and blur (模糊) curve strengths together, proportionally. A brush without a
+/// 混合 parameter of its own is a closed switch (0 %), not a state inherited from the previous
+/// brush; raising the percentage switches 混合 on for that brush.
 fn blend_field(ui: &mut egui::Ui, b: &mut BrushSettings, width: f32) -> egui::Response {
-    if !b.mix_settings.has_blend_parameter() {
-        b.mix_settings.apply_screenshot_blend_fallback();
-    }
     opt_label(ui, tl!("Blend"));
-    let mut percent = (b.mix_settings.blend_amount() * 100.0).round();
+    let mut percent = (b.mix_settings.blend_display_amount() * 100.0).round();
     let r = widgets::value_field_named(ui, "Blend", &mut percent, 0.0..=100.0, "%", width);
     if r.changed() {
-        b.mix_settings.blend = percent.round().clamp(0.0, 100.0) / 100.0;
+        b.mix_settings.set_blend_from_options(percent);
     }
     r
 }

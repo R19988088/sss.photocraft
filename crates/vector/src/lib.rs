@@ -569,6 +569,24 @@ impl FillCoverage {
     }
 }
 
+/// One independently painted vector shape component in a multi-colour shape layer.
+pub struct CompiledPart {
+    fill: Option<Box<CompiledShape>>,
+    stroke: Option<Box<CompiledShape>>,
+    op: PathOp,
+}
+
+fn source_over(o: &mut [f32; 4], s: &[f32; 4], sa: f32) {
+    let da = o[3];
+    let a = sa + da * (1.0 - sa);
+    if a > 0.0 {
+        for k in 0..3 {
+            o[k] = (s[k] * sa + o[k] * da * (1.0 - sa)) / a;
+        }
+    }
+    o[3] = a;
+}
+
 /// Everything needed to render a shape layer, compiled once.
 pub struct CompiledShape {
     fill: Option<(FillCoverage, Paint)>,
@@ -576,6 +594,9 @@ pub struct CompiledShape {
     /// Fill area used to clip inside/outside strokes.
     align: Option<(Rasterizer, bool)>,
     bounds: Option<Rect>,
+    /// Non-empty when the layer carries per-component paint overrides; each component is compiled
+    /// as its own fill/stroke and combined with its path operation.
+    parts: Vec<CompiledPart>,
 }
 
 impl CompiledShape {
@@ -589,10 +610,17 @@ impl CompiledShape {
     /// out in `gradient_frame`: measuring a shape beyond the canvas it is drawn in.
     pub fn with_frames(shape: &ShapeLayer, tol: f64, coverage: Rect, gradient_frame: Rect) -> Self {
         let pb = shape.path.control_bounds().unwrap_or((0.0, 0.0, 0.0, 0.0));
+        if shape.has_component_styles() && !shape.path.subpaths.is_empty() {
+            return Self::compile_components(shape, tol, coverage, gradient_frame, pb);
+        }
+        Self::compile_leaf(shape, tol, coverage, gradient_frame, pb)
+    }
+
+    fn compile_leaf(shape: &ShapeLayer, tol: f64, coverage: Rect, gradient_frame: Rect, pb: (f64, f64, f64, f64)) -> Self {
         let g = gradient_frame;
         let cb = (f64::from(g.x0), f64::from(g.y0), f64::from(g.x1), f64::from(g.y1));
         let area = fill_rasterizer(&shape.path, tol);
-        let mut bounds = None;
+        let mut bounds: Option<Rect> = None;
         let fill = shape.fill.as_ref().map(|f| {
             let coverage = FillCoverage::new(shape, &area, coverage);
             bounds = coverage.bounds();
@@ -618,7 +646,64 @@ impl CompiledShape {
         if shape.path.inverted && shape.fill.is_some() {
             bounds = Some(Rect::new(i32::MIN / 4, i32::MIN / 4, i32::MAX / 4, i32::MAX / 4));
         }
-        CompiledShape { fill, stroke, align, bounds }
+        CompiledShape { fill, stroke, align, bounds, parts: Vec::new() }
+    }
+
+    fn compile_components(shape: &ShapeLayer, tol: f64, coverage: Rect, gradient_frame: Rect, pb: (f64, f64, f64, f64)) -> Self {
+        let components = shape.path.components();
+        let mut bounds: Option<Rect> = None;
+        let mut parts = Vec::with_capacity(components.len());
+        for (index, range) in components.iter().enumerate() {
+            let (fill, stroke) = match shape.component_style_at(index) {
+                Some(style) => (style.fill.clone(), style.stroke.clone()),
+                None => (shape.fill.clone(), shape.stroke.clone()),
+            };
+            if fill.is_none() && stroke.as_ref().is_none_or(|s| s.width <= 0.0 || s.opacity <= 0.0) {
+                continue;
+            }
+            let mut subpaths = shape.path.subpaths[range.clone()].to_vec();
+            if let Some(first) = subpaths.first_mut() {
+                first.op = photocraft_doc::PathOp::Combine;
+            }
+            let component_path = Path { subpaths, fill_rule: shape.path.fill_rule, inverted: shape.path.inverted && components.len() == 1 };
+            let base = ShapeLayer {
+                path: component_path,
+                fill,
+                stroke,
+                component_styles: Vec::new(),
+                live: None,
+                component_live: Vec::new(),
+                cache: None,
+                psd_raw: None,
+                density: shape.density,
+                feather: shape.feather,
+            };
+            let fill_compiled = base.fill.as_ref().map(|_| {
+                let fill_only = ShapeLayer { stroke: None, ..base.clone() };
+                Box::new(Self::compile_leaf(&fill_only, tol, coverage, gradient_frame, pb))
+            });
+            let stroke_compiled = base.stroke.as_ref().filter(|s| s.width > 0.0 && s.opacity > 0.0).map(|_| {
+                let stroke_only = ShapeLayer { fill: None, ..base.clone() };
+                Box::new(Self::compile_leaf(&stroke_only, tol, coverage, gradient_frame, pb))
+            });
+            let mut part_bounds: Option<Rect> = None;
+            for b in [fill_compiled.as_ref().and_then(|c| c.bounds), stroke_compiled.as_ref().and_then(|c| c.bounds)].into_iter().flatten() {
+                part_bounds = Some(match part_bounds {
+                    Some(a) => a.union(&b),
+                    None => b,
+                });
+            }
+            bounds = match (bounds, part_bounds) {
+                (Some(a), Some(b)) => Some(a.union(&b)),
+                (a, b) => a.or(b),
+            };
+            parts.push(CompiledPart {
+                fill: fill_compiled,
+                stroke: stroke_compiled,
+                op: shape.path.effective_op(range.start),
+            });
+        }
+        CompiledShape { fill: None, stroke: None, align: None, bounds, parts }
     }
 
     /// Pixel bounds of the rendering (`None` = nothing visible).
@@ -626,8 +711,54 @@ impl CompiledShape {
         self.bounds
     }
 
+    fn render_parts_rgba(&self, rect: Rect) -> Vec<[f32; 4]> {
+        let n = rect.width() as usize * rect.height() as usize;
+        let mut out = vec![[0.0f32; 4]; n];
+        for part in &self.parts {
+            if let Some(fill) = &part.fill {
+                let src = fill.render_rgba(rect);
+                for (o, s) in out.iter_mut().zip(&src) {
+                    let sa = s[3];
+                    if sa <= 0.0 && part.op != photocraft_doc::PathOp::Combine {
+                        continue;
+                    }
+                    match part.op {
+                        photocraft_doc::PathOp::Subtract => o[3] *= 1.0 - sa.clamp(0.0, 1.0),
+                        photocraft_doc::PathOp::Intersect => o[3] *= sa.clamp(0.0, 1.0),
+                        photocraft_doc::PathOp::Exclude => {
+                            let da = o[3];
+                            let add = sa * (1.0 - da);
+                            let keep = da * (1.0 - sa);
+                            let a = add + keep;
+                            if a > 0.0 {
+                                for k in 0..3 {
+                                    o[k] = (s[k] * add + o[k] * keep) / a;
+                                }
+                            }
+                            o[3] = a;
+                        }
+                        _ => source_over(o, s, sa),
+                    }
+                }
+            }
+            if let Some(stroke) = &part.stroke {
+                let src = stroke.render_rgba(rect);
+                for (o, s) in out.iter_mut().zip(&src) {
+                    let sa = s[3];
+                    if sa > 0.0 {
+                        source_over(o, s, sa);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Straight RGBA for every pixel of `rect`.
     pub fn render_rgba(&self, rect: Rect) -> Vec<[f32; 4]> {
+        if !self.parts.is_empty() {
+            return self.render_parts_rgba(rect);
+        }
         let n = rect.width() as usize * rect.height() as usize;
         let mut out = vec![[0.0f32; 4]; n];
         let w = rect.width() as usize;
@@ -657,14 +788,7 @@ impl CompiledShape {
                 let (x, y) = ((rect.x0 + (i % w) as i32) as f64 + 0.5, (rect.y0 + (i / w) as i32) as f64 + 0.5);
                 let s = paint.at(x, y);
                 let sa = s[3] * c * opacity;
-                let da = o[3];
-                let a = sa + da * (1.0 - sa);
-                if a > 0.0 {
-                    for k in 0..3 {
-                        o[k] = (s[k] * sa + o[k] * da * (1.0 - sa)) / a;
-                    }
-                }
-                o[3] = a;
+                source_over(o, &s, sa);
             }
         }
         out

@@ -24,11 +24,6 @@ pub enum MixAlgorithm {
 /// together, proportionally (1 = 100 %, both curves act at their own full strength).
 pub const MIX_BLEND_MAX: f32 = 1.0;
 
-/// The 混合 section state of the reference screenshot, used temporarily for brushes that have no
-/// mix configuration of their own: v1, Mixing ticked with this four-point curve, Blur unticked
-/// on a flat zero curve. Points measured from the screenshot's graph (pressure 0..1 × strength).
-pub const MIX_FALLBACK_CURVE: [[f32; 2]; 4] = [[0.0, 0.15], [0.17, 0.57], [0.55, 0.44], [1.0, 0.0]];
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BrushMixSettings {
@@ -101,27 +96,22 @@ impl BrushMixSettings {
         self.enabled || self.mix_pressure_curve.is_some() || self.blur_pressure_curve.is_some()
     }
 
-    /// Temporarily applies the reference screenshot's 混合 strength state to a brush that has no
-    /// mix parameter yet: the section on, v1, Mixing ticked with [`MIX_FALLBACK_CURVE`], Blur
-    /// unticked on a flat zero curve, and the 混合 master at 100 %. Returns whether it changed.
-    pub fn apply_screenshot_blend_fallback(&mut self) -> bool {
-        if self.has_blend_parameter() {
-            return false;
+    /// The 混合 amount the options bar shows: a brush with no 混合 parameter of its own (or one
+    /// whose 混合 switch is off) reads as a closed switch — 0 %, never a state taken over from the
+    /// previous brush.
+    pub fn blend_display_amount(&self) -> f32 {
+        if self.enabled { self.blend_amount() } else { 0.0 }
+    }
+
+    /// Applies the percentage the options bar's 混合 field was edited to: stores it and, raised
+    /// above zero, switches 混合 on for this brush. A closed switch stays closed at 0 %, and no
+    /// curve is invented — the brush keeps its own curves, if any.
+    pub fn set_blend_from_options(&mut self, percent: f32) {
+        let amount = percent.round().clamp(0.0, 100.0) / 100.0;
+        self.blend = amount;
+        if amount > 0.0 {
+            self.enabled = true;
         }
-        self.enabled = true;
-        self.algorithm = MixAlgorithm::V1;
-        self.mix_pressure_curve = Some(crate::pigment_material::SignedCurve {
-            points: MIX_FALLBACK_CURVE,
-            enabled: true,
-            absolute: false,
-        });
-        self.blur_pressure_curve = Some(crate::pigment_material::SignedCurve {
-            points: [[0.0, 0.0], [1.0 / 3.0, 0.0], [2.0 / 3.0, 0.0], [1.0, 0.0]],
-            enabled: false,
-            absolute: false,
-        });
-        self.blend = MIX_BLEND_MAX;
-        true
     }
 }
 

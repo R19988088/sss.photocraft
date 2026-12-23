@@ -1164,34 +1164,34 @@ impl Default for ColorAttributes {
 }
 impl ColorAttributes {
     /// Apply both independent attributes to the same brush and destination after normal painting.
-    /// The normal result owns alpha; coverage is the effect's alpha rather than output alpha.
+    /// The normal result owns alpha; `source_alpha` is the effective source alpha (coverage ×
+    /// paint alpha; the mixing lane passes its stroke coverage once).
     ///
-    /// Port of C3's `c2BrushAttributeComposite` in straight RGBA (the paint surface this engine
-    /// composites in):
-    /// - a transparent destination has no backdrop to blend against: the attribute falls back to
-    ///   the plain normal result and fades in with the destination alpha (`dst_a`), instead of
-    ///   treating transparent black as the destination colour (which darkened soft edges and
-    ///   turned Multiply on a new layer black);
-    /// - the blend result is clamped between destination and brush colour while coverage is low
-    ///   (`covered = smoothstep(0.75, 0.98, coverage)`), so brighten-family modes cannot burn a
-    ///   halo brighter than both ends along a soft edge;
-    /// - both attributes start from `normal` and read the same destination / brush pair;
-    /// - the monotone brighten family (`Lighten / Screen / ColorDodge / LinearDodge`) never ends
-    ///   below the destination colour, whatever the strength or coverage.
-    pub fn composite(&self, normal: [f32; 4], destination: [f32; 4], source: [f32; 4], coverage: f32) -> [f32; 4] {
-        if !self.enabled || coverage <= 0.0001 || normal[3] <= 0.5 / 255.0 {
+    /// Each attribute is a real W3C source-over composite of the source laid over the
+    /// destination with the attribute's blend function:
+    ///
+    /// `ao = as + ab(1 - as)`
+    ///
+    /// `Co = ((1 - as)·ab·Cb + (1 - ab)·as·Cs + as·ab·B(Cb, Cs)) / ao`
+    ///
+    /// This is the same formula as `photocraft_color::blend::composite`. There is no
+    /// per-channel clamp, coverage gate, `dst_a` fade or brighten floor: an opaque backdrop
+    /// blends smoothly from `Cb` to `B(Cb, Cs)` by `as`; a transparent backdrop reduces to the
+    /// plain source colour (`Cs`), so every attribute is naturally a no-op on a new layer; a
+    /// partial backdrop fades between the two by its alpha. Both attributes read the same
+    /// destination / source pair and are mixed main then secondary by their strengths.
+    pub fn composite(&self, normal: [f32; 4], destination: [f32; 4], source: [f32; 4], source_alpha: f32) -> [f32; 4] {
+        let as_ = source_alpha.clamp(0.0, 1.0);
+        if !self.enabled || as_ <= 0.0001 {
             return normal;
         }
-        let cov = coverage.clamp(0.0, 1.0);
-        let dst_a = destination[3].clamp(0.0, 1.0);
-        let has_backdrop = dst_a > 1.0 / 255.0;
+        let ab = destination[3].clamp(0.0, 1.0);
+        let ao = as_ + ab * (1.0 - as_);
+        if ao <= 0.0 {
+            return normal;
+        }
         let brush = [source[0].clamp(0.0, 1.0), source[1].clamp(0.0, 1.0), source[2].clamp(0.0, 1.0)];
-        let dst =
-            if has_backdrop { [destination[0].clamp(0.0, 1.0), destination[1].clamp(0.0, 1.0), destination[2].clamp(0.0, 1.0)] } else { brush };
-        let low: [f32; 3] = std::array::from_fn(|i| dst[i].min(brush[i]));
-        let high: [f32; 3] = std::array::from_fn(|i| dst[i].max(brush[i]));
-        let t = ((cov - 0.75) / (0.98 - 0.75)).clamp(0.0, 1.0);
-        let covered = t * t * (3.0 - 2.0 * t);
+        let dst = [destination[0].clamp(0.0, 1.0), destination[1].clamp(0.0, 1.0), destination[2].clamp(0.0, 1.0)];
         let mut out = normal;
         for (mode, strength) in [(self.blend, self.blend_strength), (self.color, self.color_strength)] {
             if mode == crate::AttributeMode::Off {
@@ -1201,20 +1201,10 @@ impl ColorAttributes {
             if strength <= 0.0 {
                 continue;
             }
-            let natural = mode.blend(dst, brush);
+            let blended = mode.blend(dst, brush);
             for i in 0..3 {
-                let clamped = natural[i].clamp(low[i], high[i]);
-                let blended = clamped + (natural[i] - clamped) * covered;
-                // Opaque backdrop: the blend grows with coverage. A partial backdrop (or none)
-                // fades the attribute in with `dst_a` so a transparent layer stays plain normal.
-                let value = dst[i] + (blended - dst[i]) * cov;
-                let value = normal[i] + (value - normal[i]) * dst_a;
-                out[i] += (value - out[i]) * strength;
-            }
-            if has_backdrop && mode.is_brighten() {
-                for i in 0..3 {
-                    out[i] = out[i].max(dst[i]);
-                }
+                let full = ((1.0 - as_) * ab * dst[i] + (1.0 - ab) * as_ * brush[i] + as_ * ab * blended[i]) / ao;
+                out[i] += (full - out[i]) * strength;
             }
         }
         for v in &mut out[..3] {

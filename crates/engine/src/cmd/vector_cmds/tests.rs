@@ -331,6 +331,50 @@ fn shape_add_to_with_path_ops() {
 }
 
 #[test]
+fn shape_components_keep_independent_fill() {
+    let mut s = session(100, 100, 8);
+    let id = s.execute("shape.create", json!({"kind": "rect", "rect": [0, 0, 50, 50], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("shape.create", json!({"kind": "rect", "rect": [50, 0, 50, 50], "addTo": id, "fill": "#0000ff"})).unwrap();
+    let sh = shape(&s, id);
+    assert_eq!(sh.component_styles.len(), 2);
+    assert!(matches!(sh.fill_for_component(0), Some(Fill::Solid(c)) if c.c[0] > 0.9 && c.c[2] < 0.1));
+    assert!(matches!(sh.fill_for_component(1), Some(Fill::Solid(c)) if c.c[2] > 0.9 && c.c[0] < 0.1));
+
+    let px = |x: i32, y: i32, sh: &ShapeLayer| {
+        let c = sh.cache.as_ref().unwrap();
+        let fmt = c.format();
+        let p = c.read_region(photocraft_geom::Rect { x0: x, y0: y, x1: x + 1, y1: y + 1 });
+        photocraft_raster::to_rgba(&fmt, &p)
+    };
+    let p = px(10, 10, &sh);
+    assert!(p[0] > 0.9 && p[2] < 0.1, "component 0 is red: {p:?}");
+    let p = px(60, 10, &sh);
+    assert!(p[2] > 0.9 && p[0] < 0.1, "component 1 is blue: {p:?}");
+
+    let info = s.execute("shape.info", json!({"layer": id})).unwrap();
+    assert_eq!(info["componentStyles"].as_array().unwrap().len(), 2);
+
+    // Editing one component only changes that component's fill.
+    s.execute("shape.edit", json!({"layer": id, "component": 1, "fill": "#00ff00"})).unwrap();
+    let sh = shape(&s, id);
+    assert!(matches!(sh.fill_for_component(0), Some(Fill::Solid(c)) if c.c[0] > 0.9 && c.c[1] < 0.1));
+    assert!(matches!(sh.fill_for_component(1), Some(Fill::Solid(c)) if c.c[1] > 0.9 && c.c[0] < 0.1));
+    let p = px(60, 10, &sh);
+    assert!(p[1] > 0.9 && p[0] < 0.1, "component 1 is green: {p:?}");
+
+    // A layer-wide fill edit updates the base and every component override together.
+    s.execute("shape.edit", json!({"layer": id, "fill": "#ffff00"})).unwrap();
+    let sh = shape(&s, id);
+    for i in 0..2 {
+        assert!(matches!(sh.fill_for_component(i), Some(Fill::Solid(c)) if c.c[0] > 0.9 && c.c[1] > 0.9 && c.c[2] < 0.1), "component {i}");
+    }
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(matches!(shape(&s, id).fill_for_component(1), Some(Fill::Solid(c)) if c.c[1] > 0.9 && c.c[0] < 0.1));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(matches!(shape(&s, id).fill_for_component(1), Some(Fill::Solid(c)) if c.c[2] > 0.9 && c.c[0] < 0.1));
+}
+
+#[test]
 fn shape_rasterize_keeps_pixels() {
     let mut s = session(64, 64, 16);
     let id = s.execute("shape.create", json!({"kind": "ellipse", "rect": [4, 4, 40, 30]})).unwrap()["layer"].as_u64().unwrap();
