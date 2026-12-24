@@ -894,9 +894,9 @@ fn gradient_map_picker_offers_the_gradient_library() {
         [("Blue 03", vec![(0.0, [0x00, 0xb4, 0xd8]), (1.0, [0x03, 0x04, 0x5e])]), ("My Teal", vec![(0.0, [0x00, 0x80, 0x80]), (1.0, [0xff, 0xee, 0x00])])]
     {
         let before = steps(&h);
-        // The picker sits right of its "Preset:" label.
-        let preset = label_rect(&h, "Preset:").expect("the preset picker");
-        click(&mut h, Pos2::new(preset.right() + 60.0, preset.center().y));
+        // The preset combo is right-aligned in the shared label/control column.
+        let preset = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Preset:").rect();
+        click(&mut h, preset.center());
         let item = h.query_by_label(name).unwrap_or_else(|| panic!("`{name}` in the picker")).rect();
         click(&mut h, item.center());
         h.run_steps(4);
@@ -906,8 +906,20 @@ fn gradient_map_picker_offers_the_gradient_library() {
 }
 
 fn import_gradients_from_picker(h: &mut Harness<'_, PhotocraftApp>) {
-    let preset = label_rect(h, "Preset:").unwrap();
-    click(h, Pos2::new(preset.right() + 60.0, preset.center().y));
+    // Properties behind the modal also hosts a Gradient Map editor with a "Preset:" combo; the
+// dialog is drawn last, so take the last matching combo.
+    let combo = h
+        .query_all_by_role(egui::accesskit::Role::ComboBox)
+        .filter(|n| n.accesskit_node().label().as_deref() == Some("Preset:"))
+        .last()
+        .or_else(|| {
+            h.query_all_by_role(egui::accesskit::Role::ComboBox)
+                .filter(|n| n.accesskit_node().label().is_none())
+                .last()
+        })
+        .expect("the gradient preset picker");
+    combo.click();
+    h.run_steps(3);
     h.get_by_label("Gradient Preset Options").click();
     h.run_steps(2);
     h.get_by_label("Import .GRD").click();
@@ -1015,43 +1027,23 @@ fn doc_on_screen(h: &Harness<'_, PhotocraftApp>, x: f32, y: f32) -> Pos2 {
     xf.to_screen(x, y)
 }
 
-/// UI-217-15 (#3110, #3116): the Properties panel of a Curves or Levels layer has the Set
-/// Black/Neutral Gray/White Point eyedroppers. With Set White Point armed, a click on the image
-/// makes that pixel white as one history step (sampled below the layer), and Esc disarms the
-/// picker.
+/// Curves / Levels Properties are compact panel editors: the channel eyedroppers belong to the
+/// dialog only and are not shown above the graph or histogram in Properties.
 #[test]
-fn curves_properties_white_point_eyedropper_edits_the_layer() {
-    properties_white_point_eyedropper_edits_the_layer("curves");
+fn curves_properties_has_no_channel_eyedroppers() {
+    properties_has_no_channel_eyedroppers("curves");
 }
 
 #[test]
-fn levels_properties_white_point_eyedropper_edits_the_layer() {
-    properties_white_point_eyedropper_edits_the_layer("levels");
+fn levels_properties_has_no_channel_eyedroppers() {
+    properties_has_no_channel_eyedroppers("levels");
 }
 
-fn properties_white_point_eyedropper_edits_the_layer(kind: &str) {
-    let mut h = app_harness(kind, "rgb", 8);
-    let (_, before) = layer(&h);
-    let steps = h.state().session.active().unwrap().history.past_len();
-    h.get_by_label("Set White Point").click();
-    h.run_steps(2);
-    assert!(crate::layer_picker::armed(h.state()).is_some(), "armed from the Properties panel");
-    // The left half is #6a3020: the white point moves to it, so it composites white.
-    let at = doc_on_screen(&h, 10.0, 10.0);
-    click(&mut h, at);
-    let pixel = |h: &mut Harness<'_, PhotocraftApp>| -> Vec<f32> {
-        serde_json::from_value(h.state_mut().run("document.pixel", json!({"x": 10, "y": 10})).unwrap()).unwrap()
-    };
-    let px = pixel(&mut h);
-    assert!(px.iter().take(3).all(|v| *v > 0.99), "{kind}: {px:?}");
-    assert_ne!(layer(&h).1, before, "{kind}: the layer changed");
-    assert_eq!(h.state().session.active().unwrap().history.past_len(), steps + 1, "{kind}: one history step");
-    assert!(crate::layer_picker::armed(h.state()).is_some(), "stays armed for another click");
-    h.key_press(egui::Key::Escape);
-    h.run_steps(2);
-    assert!(h.state().ui.layer_picker.is_none(), "Esc disarms");
-    h.state_mut().run("edit.undo", json!({})).unwrap();
-    assert_eq!(layer(&h).1, before);
+fn properties_has_no_channel_eyedroppers(kind: &str) {
+    let h = app_harness(kind, "rgb", 8);
+    assert!(h.query_all_by_label("Set White Point").next().is_none(), "{kind}: no Set White Point control");
+    assert!(h.query_all_by_label("Set Black Point").next().is_none(), "{kind}: no Set Black Point control");
+    assert!(h.query_all_by_label("Set Neutral Gray Point").next().is_none(), "{kind}: no neutral eyedropper");
 }
 
 /// A bare `kind` editor over `params`, as the Properties panel and the dialog host it.

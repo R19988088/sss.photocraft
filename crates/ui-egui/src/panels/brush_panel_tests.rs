@@ -1,7 +1,7 @@
 use egui::vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use photocraft_engine::paint::{Control, GrayTile, Pattern, PatternStyle, TipShape};
+use photocraft_engine::paint::{BrushPreset, Control, GrayTile, Pattern, PatternStyle, StoredTile, TipShape};
 
 use super::*;
 
@@ -1447,92 +1447,252 @@ fn the_list_boxes_toggle_their_sections_without_changing_the_pane() {
     }
 }
 
-/// The Brush Tip Shape grid in the primary lane switches the whole preset: the click sends the
-/// same `tools.setBrush { preset }` command the Brushes panel sends, so every section — Color Mode
-/// included — comes from the picked preset instead of inheriting the previous brush's values.
+fn pattern_tile(seed: u32) -> GrayTile {
+    GrayTile::from_fn(4, 4, |x, y| if (x + y + seed) % 3 == 0 { 0.85 } else { 0.15 })
+}
+
+fn stored_tile(key: &str, g: &GrayTile) -> StoredTile {
+    StoredTile { key: key.to_string(), width: g.width, height: g.height, preview: std::sync::Arc::new(g.clone()), full: None }
+}
+
+fn test_preset(name: &str, tip: TipShape, size: f32) -> BrushPreset {
+    BrushPreset {
+        id: format!("test:{name}"),
+        name: name.to_string(),
+        brush: BrushSettings { tip, size, ..Default::default() },
+        builtin: false,
+        group: String::new(),
+        folder: Vec::new(),
+        captures: Default::default(),
+    }
+}
+
+fn harness_with_presets(section: usize, presets: Vec<BrushPreset>) -> Harness<'static, PhotocraftApp> {
+    let mut app = app();
+    app.session.tools.presets = presets;
+    app.ui.panels.brush_settings = true;
+    app.ui.brush_tab = 0;
+    app.ui.brush_section = section;
+    let mut h = Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+        |ui, app: &mut PhotocraftApp| {
+            let ctx = ui.ctx().clone();
+            if !ctx.fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                return;
+            }
+            window(app, &ctx);
+        },
+        app,
+    );
+    PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+    h.run_steps(4);
+    h
+}
+
 #[test]
-fn tip_grid_switches_the_whole_preset_and_resets_color_attributes() {
+fn tip_patterns_dedupe_by_content_not_by_name() {
+    let g1 = pattern_tile(1);
+    let mut g2 = g1.clone();
+    let mut data = g2.data.to_vec();
+    data[0] = data[0].wrapping_add(1);
+    g2.data = data.into();
+    let key1 = photocraft_engine::preset_store::tip_hash(&g1);
+    assert_ne!(key1, photocraft_engine::preset_store::tip_hash(&g2));
+    let presets = vec![
+        test_preset("Round A", TipShape::Round, 10.0),
+        test_preset("Stored 1", TipShape::Stored(stored_tile(&key1, &g1)), 20.0),
+        test_preset("Round B", TipShape::Round, 30.0),
+        test_preset("Stored 2", TipShape::Stored(stored_tile(&key1, &g1)), 40.0),
+        test_preset("Sampled same", TipShape::Sampled(g1.clone()), 50.0),
+        test_preset("Stored 3", TipShape::Stored(stored_tile(&key1, &g1)), 60.0),
+        test_preset("Different", TipShape::Sampled(g2.clone()), 70.0),
+    ];
+    let entries = crate::brush_sections::dedupe_tip_patterns(&presets);
+    assert_eq!(entries.len(), 3, "Round + one shared bitmap + one different bitmap");
+    assert_eq!(entries[0].key, "Round");
+    assert_eq!(entries[0].label, "Round A");
+    assert_eq!(entries[0].count, 2);
+    assert_eq!(entries[1].key, key1, "Stored and Sampled records share the content hash");
+    assert_eq!(entries[1].label, "Stored 1");
+    assert_eq!(entries[1].count, 4);
+    assert_eq!(entries[2].label, "Different");
+    assert_eq!(entries[2].count, 1);
+    assert!(matches!(&entries[1].pattern, TipShape::Stored(_)), "the first record supplies the representative pattern");
+    assert_eq!(crate::brush_sections::pattern_key(&TipShape::Round), "Round");
+    assert_eq!(crate::brush_sections::pattern_key(&TipShape::Sampled(g1)), key1);
+}
+
+/// Clicking a tip pattern changes only the working brush's `tip`; it never switches presets or
+/// imports size / hardness / color attributes / dynamics from the preset that contributed it.
+#[test]
+fn tip_grid_only_applies_the_pattern_and_keeps_every_other_setting() {
     use egui_kittest::kittest::Queryable;
-    let mut h = harness(0, 0);
-    // Non-default colour attributes on the current brush.
-    h.state_mut()
-        .run(
-            "tools.setBrush",
-            json!({ "brush": { "colorAttributes": { "enabled": true, "blend": "multiply", "blendStrength": 0.6, "color": "screen", "colorStrength": 0.4 } } }),
-        )
-        .unwrap();
+    let target_tile = pattern_tile(2);
+    let target = TipShape::Sampled(target_tile.clone());
+    let h = &mut harness_with_presets(
+        0,
+        vec![
+            test_preset("Round A", TipShape::Round, 120.0),
+            test_preset("Star", target.clone(), 298.0),
+            test_preset("Star Copy", target.clone(), 111.0),
+        ],
+    );
+    let mut before = h.state().session.tools.brush.clone();
+    before.color_attributes.enabled = true;
+    before.color_attributes.blend = paint::AttributeMode::Multiply;
+    before.color_attributes.blend_strength = 0.6;
+    before.color_dynamics.enabled = true;
+    before.color_dynamics.hue_jitter = 0.2;
+    before.size = 50.0;
+    before.hardness = 0.33;
+    before.angle = 17.0;
+    before.roundness = 0.6;
+    before.spacing = 0.42;
+    before.texture.enabled = true;
+    before.shape_dynamics.enabled = true;
+    before.scattering.enabled = true;
+    h.state_mut().session.tools.brush = before.clone();
+    h.state_mut().session.tools.current_preset = Some("Round A".into());
     h.run_steps(2);
-    assert!(h.state().session.tools.brush.color_attributes.enabled);
-    let target = h.state().session.tools.presets.iter().find(|p| p.name == "Soft Round").unwrap().brush.clone();
     let n = h.state().session.journal.len();
-    h.get_by_label("Soft Round").click();
+    h.get_by_label("Star").click();
     h.run_steps(3);
     let journal = &h.state().session.journal;
     assert_eq!(journal.len(), n + 1, "{:?}", &journal[n..]);
     assert_eq!(journal[n].0, "tools.setBrush");
-    assert_eq!(journal[n].1["preset"], json!("Soft Round"));
-    assert!(journal[n].1.get("brush").is_none(), "no partial brush patch: {:?}", journal[n].1);
-    assert!(journal[n].1.get("coalesce").is_none(), "{:?}", journal[n].1);
-    assert!(!journal[n..].iter().any(|(id, _)| id == "brush.presets.setCurrent"), "the tip grid switches presets with one whole-preset command");
+    assert!(journal[n].1.get("preset").is_none(), "no whole-preset switch: {:?}", journal[n].1);
+    assert!(!journal[n..].iter().any(|(id, _)| id == "brush.presets.setCurrent"));
+    let patch = journal[n].1["brush"].as_object().expect("brush patch object");
+    assert!(patch.contains_key("tip"), "{patch:?}");
+    for unchanged in ["size", "hardness", "angle", "roundness", "spacing", "colorAttributes", "colorDynamics", "texture", "shapeDynamics", "scattering"] {
+        assert!(!patch.contains_key(unchanged), "{unchanged} must not be part of the tip click patch: {patch:?}");
+    }
     let tools = &h.state().session.tools;
-    assert_eq!(tools.current_preset.as_deref(), Some("Soft Round"));
-    assert_eq!(tools.brush.color_attributes, paint::ColorAttributes::default());
-    assert_eq!(tools.brush.color_dynamics, paint::ColorDynamics::default());
-    assert_eq!(tools.brush.size, target.size);
-    assert_eq!(tools.brush.hardness, target.hardness);
+    assert_eq!(tools.current_preset.as_deref(), Some("Round A"), "clicking a pattern does not switch presets");
+    assert_eq!(tools.brush.tip, target);
+    assert_eq!(tools.brush.size, 50.0);
+    assert_eq!(tools.brush.hardness, 0.33);
+    assert_eq!(tools.brush.angle, 17.0);
+    assert_eq!(tools.brush.roundness, 0.6);
+    assert_eq!(tools.brush.spacing, 0.42);
+    assert_eq!(tools.brush.color_attributes, before.color_attributes);
+    assert_eq!(tools.brush.color_dynamics, before.color_dynamics);
+    assert_eq!(tools.brush.texture, before.texture);
+    assert_eq!(tools.brush.shape_dynamics, before.shape_dynamics);
+    assert_eq!(tools.brush.scattering, before.scattering);
 }
 
-/// A preset that carries its own Color Mode settings applies them when picked in the tip grid.
+/// A colored, differently-sized duplicate of the same artwork contributes no extra cell and never
+/// leaks its color attributes; clicking the single shared cell is a no-op when its pattern is
+/// already current. `current_preset` naming the second duplicate still highlights by pattern key.
 #[test]
-fn tip_grid_applies_the_picked_presets_color_attributes() {
+fn tip_grid_dedupes_colored_duplicates_and_skips_the_current_pattern() {
     use egui_kittest::kittest::Queryable;
-    let mut h = harness(0, 0);
-    let mut colored = h.state().session.tools.presets.iter().find(|p| p.name == "Hard Round").unwrap().clone();
-    colored.id = "user:color-first".into();
-    colored.name = "Color First".into();
-    colored.builtin = false;
+    let tile = pattern_tile(3);
+    let mut colored = test_preset("Color Star", TipShape::Sampled(tile.clone()), 200.0);
     colored.brush.color_attributes.enabled = true;
     colored.brush.color_attributes.blend = paint::AttributeMode::Multiply;
-    colored.brush.color_attributes.blend_strength = 0.5;
-    h.state_mut().session.tools.presets.insert(0, colored);
+    colored.brush.color_attributes.blend_strength = 0.55;
+    colored.brush.color_dynamics.hue_jitter = 0.4;
+    let h = &mut harness_with_presets(
+        0,
+        vec![
+            test_preset("Plain Star", TipShape::Sampled(tile.clone()), 60.0),
+            colored,
+            test_preset("Round A", TipShape::Round, 90.0),
+        ],
+    );
+    assert!(h.query_by_label("Color Star").is_none(), "same artwork must not create a second cell");
+    assert_eq!(h.query_all_by_label("Plain Star").count(), 1);
+    let mut before = h.state().session.tools.brush.clone();
+    before.tip = TipShape::Sampled(tile.clone());
+    h.state_mut().session.tools.brush = before.clone();
+    h.state_mut().session.tools.current_preset = Some("Color Star".into());
     h.run_steps(2);
-    h.get_by_label("Color First").click();
+    let n = h.state().session.journal.len();
+    h.get_by_label("Plain Star").click();
     h.run_steps(3);
+    assert_eq!(h.state().session.journal.len(), n, "clicking the already-current pattern emits no command");
     let tools = &h.state().session.tools;
-    assert!(tools.brush.color_attributes.enabled);
-    assert_eq!(tools.brush.color_attributes.blend, paint::AttributeMode::Multiply);
-    assert_eq!(tools.brush.color_attributes.blend_strength, 0.5);
-    assert_eq!(tools.current_preset.as_deref(), Some("Color First"));
+    assert_eq!(tools.current_preset.as_deref(), Some("Color Star"));
+    assert_eq!(tools.brush.color_attributes, before.color_attributes);
+    assert_eq!(tools.brush.color_dynamics, before.color_dynamics);
+    assert_eq!(tools.brush.size, before.size);
 }
 
-/// The secondary lane's tip grid only copies the tip fields into the secondary brush: the primary
-/// brush, its colour attributes and the current preset stay untouched.
+/// Clicking an artwork clears the triangle/square overrides that would otherwise take precedence
+/// over the selected `TipShape` when rendering.
+#[test]
+fn tip_grid_clears_triangle_and_square_when_applying_artwork() {
+    use egui_kittest::kittest::Queryable;
+    let target = TipShape::Sampled(pattern_tile(4));
+    let h = &mut harness_with_presets(0, vec![test_preset("Round A", TipShape::Round, 20.0), test_preset("Leaf", target.clone(), 80.0)]);
+    let mut before = h.state().session.tools.brush.clone();
+    before.triangle = true;
+    before.square = true;
+    before.size = 44.0;
+    h.state_mut().session.tools.brush = before;
+    h.run_steps(2);
+    let n = h.state().session.journal.len();
+    h.get_by_label("Leaf").click();
+    h.run_steps(3);
+    let journal = &h.state().session.journal;
+    assert_eq!(journal.len(), n + 1, "{:?}", &journal[n..]);
+    assert_eq!(journal[n].0, "tools.setBrush");
+    let patch = &journal[n].1["brush"];
+    assert_eq!(patch["triangle"], json!(false), "{patch:?}");
+    assert_eq!(patch["square"], json!(false), "{patch:?}");
+    assert!(patch.get("tip").is_some(), "{patch:?}");
+    assert!(patch.get("size").is_none(), "size stays untouched: {patch:?}");
+    let tools = &h.state().session.tools;
+    assert_eq!(tools.brush.tip, target);
+    assert!(!tools.brush.triangle && !tools.brush.square);
+    assert_eq!(tools.brush.size, 44.0);
+}
+
+/// The secondary lane's tip grid changes only the secondary artwork: its own size/hardness stay
+/// as they were, the primary brush and `current_preset` remain untouched, and no preset command is
+/// sent.
 #[test]
 fn secondary_lane_tip_grid_only_changes_the_secondary_tip() {
     use egui_kittest::kittest::Queryable;
-    let mut h = harness(0, 0);
-    h.state_mut()
-        .run(
-            "tools.setBrush",
-            json!({ "brush": { "colorAttributes": { "enabled": true, "blend": "multiply", "blendStrength": 0.6 }, "dualBrush": { "enabled": true, "size": 20.0 } } }),
-        )
-        .unwrap();
-    let primary_color = h.state().session.tools.brush.color_attributes.clone();
-    let primary_size = h.state().session.tools.brush.size;
+    let target = TipShape::Sampled(pattern_tile(5));
+    let h = &mut harness_with_presets(
+        0,
+        vec![test_preset("Round A", TipShape::Round, 20.0), test_preset("Secondary Leaf", target.clone(), 298.0)],
+    );
+    let mut base = h.state().session.tools.brush.clone();
+    base.color_attributes.enabled = true;
+    base.color_attributes.blend = paint::AttributeMode::Multiply;
+    base.dual_brush.enabled = true;
+    base.dual_brush.size = 20.0;
+    base.dual_brush.hardness = 0.7;
+    base.size = 50.0;
+    h.state_mut().session.tools.brush = base;
+    h.state_mut().session.tools.current_preset = Some("Round A".into());
     h.state_mut().ui.brush_lane = 1;
     h.run_steps(2);
+    let primary_before = h.state().session.tools.brush.clone();
     let n = h.state().session.journal.len();
-    h.get_by_label("Soft Round").click();
+    h.get_by_label("Secondary Leaf").click();
     h.run_steps(3);
     let journal = &h.state().session.journal;
     assert_eq!(journal.len(), n + 1, "{:?}", &journal[n..]);
     assert_eq!(journal[n].0, "tools.setBrush");
     assert!(journal[n].1.get("preset").is_none(), "the secondary lane never switches presets: {:?}", journal[n].1);
-    assert!(journal[n].1.get("brush").and_then(|b| b.get("dualBrush")).is_some(), "{:?}", journal[n].1);
+    assert!(!journal[n..].iter().any(|(id, _)| id == "brush.presets.setCurrent"));
+    let patch = journal[n].1["brush"].as_object().expect("brush patch object");
+    assert!(patch.contains_key("dualBrush"), "{patch:?}");
+    for unchanged in ["size", "tip", "hardness", "angle", "roundness", "spacing", "colorAttributes"] {
+        assert!(!patch.contains_key(unchanged), "primary brush field {unchanged} must stay untouched: {patch:?}");
+    }
     let tools = &h.state().session.tools;
-    assert_eq!(tools.current_preset, None);
-    assert_eq!(tools.brush.color_attributes, primary_color);
-    assert_eq!(tools.brush.size, primary_size);
-    let soft = tools.presets.iter().find(|p| p.name == "Soft Round").unwrap().brush.size;
-    assert_eq!(tools.brush.dual_brush.size, soft, "the secondary tip took the picked preset's size");
+    assert_eq!(tools.current_preset.as_deref(), Some("Round A"));
+    assert_eq!(tools.brush.size, primary_before.size);
+    assert_eq!(tools.brush.tip, primary_before.tip);
+    assert_eq!(tools.brush.color_attributes, primary_before.color_attributes);
+    assert_eq!(tools.brush.dual_brush.tip, target);
+    assert_eq!(tools.brush.dual_brush.size, 20.0, "secondary size keeps its own value");
+    assert_eq!(tools.brush.dual_brush.hardness, 0.7, "secondary hardness keeps its own value");
+    let soft_size = 298.0;
+    assert_ne!(tools.brush.dual_brush.size, soft_size);
 }

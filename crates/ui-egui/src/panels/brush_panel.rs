@@ -439,9 +439,9 @@ fn settings_lane(app: &mut PhotocraftApp, ui: &mut egui::Ui, width: f32) {
             ui.set_width(lane_width);
             egui::ScrollArea::vertical().id_salt(("brush-section", section)).max_height(lane_height).auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_width(controls_width);
-                // A section that's off shows its options greyed out (Photoshop). In the primary lane
-                // a tip picked in the grid switches the whole preset (see below); the secondary
-                // lane only copies the tip fields — the dynamics sections stay.
+                // A section that's off shows its options greyed out (Photoshop). Both lanes edit
+                // their working copy in place; the Tip grid writes only the tip artwork and its
+                // mutually exclusive triangle/square overrides, never any other preset parameter.
                 ui.add_enabled_ui(on, |ui| {
                     if secondary && section == 0 {
                         widgets::checkbox(ui, &mut secondary_flip, tl!("Flip"));
@@ -451,18 +451,8 @@ fn settings_lane(app: &mut PhotocraftApp, ui: &mut egui::Ui, width: f32) {
                         &mut b,
                         section,
                         &app.session.tools.presets,
-                        app.session.tools.current_preset.as_deref(),
                         &app.session.tools.canvas_presets,
-                        secondary,
-                    )
-                })
-                .inner
-                .inspect(|name| {
-                    if !secondary {
-                        // Switching presets is one whole-preset command (the Brushes panel sends the
-                        // same one): every section — Color Mode included — comes from the preset.
-                        run_or_status(app, "tools.setBrush", json!({ "preset": name }));
-                    }
+                    );
                 });
             });
         });

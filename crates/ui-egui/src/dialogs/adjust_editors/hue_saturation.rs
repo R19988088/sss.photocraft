@@ -128,11 +128,12 @@ pub(super) fn hue_saturation(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) ->
     if colorize {
         range = 0;
     }
-    ui.horizontal(|ui| {
+    widgets::field_row(ui, tl!("Range"), widgets::FIELD_ROW_CONTROL_W, |ui| {
         let opts: Vec<(usize, &str)> = std::iter::once((0, tl!("Master"))).chain(RANGE_LABELS.iter().enumerate().map(|(i, l)| (i + 1, *l))).collect();
-        ui.add_enabled_ui(!colorize, |ui| widgets::dropdown(ui, &format!("{range_id:?}"), tl!("Range"), &mut range, &opts, 120.0));
+        ui.add_enabled_ui(!colorize, |ui| {
+            widgets::dropdown(ui, &format!("{range_id:?}"), tl!("Range"), &mut range, &opts, widgets::FIELD_ROW_CONTROL_W)
+        });
     });
-    ui.add_space(crate::theme::ROW_GAP);
     ui.data_mut(|d| d.insert_temp(range_id, range));
     let mut e = Edit::default();
     if range == 0 {

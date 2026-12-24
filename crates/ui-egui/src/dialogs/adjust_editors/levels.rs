@@ -73,14 +73,23 @@ pub(crate) fn levels_drag(ctx: &egui::Context, mem: egui::Id) -> Option<u8> {
 pub(super) fn levels(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
     let t = Tokens::get(ui.ctx());
     let channels = editor_channels(cx, space_of(v));
+    let w = ui.available_width().min((ui.clip_rect().right() - ui.cursor().left()).max(0.0));
     let mut ch = 0;
     let mut auto = false;
-    ui.horizontal(|ui| {
-        ch = editor_channel_picker(ui, cx.mem.with("levels-ch"), &channels);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            auto = widgets::secondary_button(ui, tl!("Auto"), 0.0).clicked();
-        });
-    });
+    {
+        // Channel tabs share the row with Auto, which stays flush with the content rail's right edge.
+        let auto_w = 52.0;
+        let tabs_w = (w - auto_w - 8.0).max(120.0);
+        let (row, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
+        let left = egui::Rect::from_min_size(row.min, vec2(tabs_w, row.height()));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(left));
+        ch = editor_channel_picker(&mut child, cx.mem.with("levels-ch"), &channels, tabs_w);
+        let right = egui::Rect::from_min_max(pos2(row.left() + w - auto_w, row.top()), row.right_bottom());
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        auto = widgets::secondary_button(&mut child, tl!("Auto"), 0.0).clicked();
+        ui.data_mut(|d| d.insert_temp(cx.mem.with("levels-channel-row"), row));
+    }
+    ui.add_space(4.0);
     let (chan, _, hist_i) = channels.get(ch).cloned().unwrap_or((ToneChannel { key: "", label: "" }, String::new(), 0));
     let mut l = read_levels(v, chan.key);
     let mut e = Edit::default();
@@ -93,11 +102,8 @@ pub(super) fn levels(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
         changed = true;
         e.commit = true;
     }
-    let w = ui.available_width().min(300.0);
-    ui.add_space(4.0);
-    // Histogram.
+    // Histogram stretches across the same content rail as the channel row and field rows.
     let (hr, _) = ui.allocate_exact_size(vec2(w, 110.0), Sense::hover());
-    let hr = hr.shrink2(vec2(6.0, 0.0));
     let p = ui.painter_at(hr.expand(1.0));
     p.rect_filled(hr, 0.0, t.field);
     if let Some(h) = &cx.hist {
@@ -170,17 +176,10 @@ pub(super) fn levels(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
     });
     // Output levels.
     ui.add_space(4.0);
-    if cx.label_indent > 0.0 {
-        ui.horizontal(|ui| {
-            ui.add_space(cx.label_indent);
-            label(ui, tl!("Output Levels:"));
-        });
-    } else {
-        label(ui, tl!("Output Levels:"));
-    }
+    label(ui, tl!("Output Levels:"));
     ui.add_space(4.0);
     let (ob_r, _) = ui.allocate_exact_size(vec2(w, 10.0), Sense::hover());
-    gradient_bar(ui.painter(), ob_r.shrink2(vec2(6.0, 0.0)), Color32::BLACK, bar_color(&chan, &t), false);
+    gradient_bar(ui.painter(), ob_r, Color32::BLACK, bar_color(&chan, &t), false);
     let (or, oresp) = ui.allocate_exact_size(vec2(w, 14.0), Sense::click_and_drag());
     let otrack = or.shrink2(vec2(6.0, 0.0));
     let oxpos = |val: f32| otrack.left() + val / 255.0 * otrack.width();
@@ -209,25 +208,29 @@ pub(super) fn levels(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
     handle(&op, oxpos(l[3]), or.top() + 2.0, Color32::BLACK, t.text_dim);
     handle(&op, oxpos(l[4]), or.top() + 2.0, Color32::WHITE, t.text_dim);
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        let fw = ((w - 8.0) / 3.0).min(widgets::VALUE_ROW_FIELD_W);
-        let (mut a, mut c) = (l[3], l[4]);
-        let ra = widgets::value_field(ui, &mut a, 0.0..=255.0, "", fw).accessible_name(tl!("Black"));
-        // Black at the row's left edge, White flush with its right edge, matching the input row.
-        ui.add_space((w - 2.0 * fw).max(0.0));
-        let rc = widgets::value_field(ui, &mut c, 0.0..=255.0, "", fw).accessible_name(tl!("White"));
-        if ra.changed() {
-            l[3] = a.round();
-        }
-        if rc.changed() {
-            l[4] = c.round();
-        }
-        for r in [&ra, &rc] {
-            changed |= r.changed();
-            e.add(Edit::of(r));
-        }
-    });
+    let output_row = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let fw = ((w - 8.0) / 3.0).min(widgets::VALUE_ROW_FIELD_W);
+            let (mut a, mut c) = (l[3], l[4]);
+            let ra = widgets::value_field(ui, &mut a, 0.0..=255.0, "", fw).accessible_name(tl!("Black"));
+            // Black at the row's left edge, White flush with its right edge, matching the input row.
+            ui.add_space((w - 2.0 * fw).max(0.0));
+            let rc = widgets::value_field(ui, &mut c, 0.0..=255.0, "", fw).accessible_name(tl!("White"));
+            if ra.changed() {
+                l[3] = a.round();
+            }
+            if rc.changed() {
+                l[4] = c.round();
+            }
+            for r in [&ra, &rc] {
+                changed |= r.changed();
+                e.add(Edit::of(r));
+            }
+        })
+        .response
+        .rect;
+    ui.data_mut(|d| d.insert_temp(cx.mem.with("levels-rail"), (hr, sr, output_row)));
     if changed {
         write_levels(v, chan.key, &l);
         e.changed = true;

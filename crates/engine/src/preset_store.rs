@@ -236,7 +236,7 @@ impl PresetBackend for DirBackend {
 // ------------------------------------------------------------------ tips
 
 /// Content hash of a tip (32 hex digits); the tip file's name.
-pub(crate) fn tip_hash(t: &GrayTile) -> String {
+pub fn tip_hash(t: &GrayTile) -> String {
     let mut h = blake3::Hasher::new();
     h.update(&t.width.to_le_bytes());
     h.update(&t.height.to_le_bytes());

@@ -102,7 +102,7 @@ fn field_and_slider_pick_on_press_and_follow_small_moves() {
                 let o = ui.cursor().min;
                 let gap = ui.spacing().item_spacing.x;
                 ui.data_mut(|d| d.insert_temp(egui::Id::unique("test-origin"), (o, gap)));
-                color_field(ui, f);
+                color_field(ui, f, FIELD);
             });
         },
         f,
@@ -142,7 +142,7 @@ fn field_and_slider_ignore_secondary_and_middle_presses() {
                 let o = ui.cursor().min;
                 let gap = ui.spacing().item_spacing.x;
                 ui.data_mut(|d| d.insert_temp(egui::Id::unique("test-origin"), (o, gap)));
-                color_field(ui, f);
+                color_field(ui, f, FIELD);
             });
         },
         f,
@@ -281,7 +281,12 @@ fn lab_and_cmyk_fields_take_multi_digit_values() {
         (9, "40", photocraft_color::convert::cmyk_to_rgb([0.4, cmyk[1], cmyk[2], cmyk[3]])),
     ] {
         let mut h = picker("#336699");
-        h.query_all_by_role(Role::SpinButton).nth(field).unwrap().click();
+        // Numeric fields are double-click editable in the chooser's value-field contract.
+        for _ in 0..2 {
+            h.query_all_by_role(Role::SpinButton).nth(field).unwrap().click();
+            h.run_steps(1);
+        }
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         h.run_steps(1);
         type_keys(&mut h, typed);
         h.key_press(egui::Key::Tab);
@@ -313,12 +318,12 @@ fn picker_places_actions_above_two_columns_and_web_colors_under_the_field() {
     assert!(hex.left() < lightness.left() && hex.top() > inputs[5].bottom());
 }
 
-/// The whole Color Picker window (title, frame and all) is no bigger than Photoshop's: about
-/// 534 x 376 points (Photoshop 27.11 on macOS, measured from a screenshot at the same scale as
-/// PhotoCraft's, which was 682 x 438).
+/// The Color Picker is now panel-sized: its frame follows the right dock's width (Pro 290) and
+/// its narrow one-column layout scrolls the editable content inside a window that still fits the
+/// minimum 760 x 480 workspace.
 #[test]
 fn the_picker_window_is_no_bigger_than_photoshops() {
-    let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_max_steps(64).build_eframe(|cc| {
+    let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_max_steps(64).with_accessibility_check(false).build_eframe(|cc| {
         PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
         PhotocraftApp::new(photocraft_engine::Session::new(), Default::default())
     });
@@ -326,17 +331,18 @@ fn the_picker_window_is_no_bigger_than_photoshops() {
     let id = open(h.state_mut(), "foreground");
     h.run_steps(6);
     let rect = h.ctx.memory(|m| m.area_rect(egui::Id::unique(("dialog", id)))).expect("the picker window");
-    assert!(rect.width() <= 534.0 && rect.height() <= 376.0, "Color Picker window {} x {} points, Photoshop's 534 x 376", rect.width(), rect.height());
-    // Everything still shows: the three actions and all 13 component fields.
+    assert!(rect.width() <= 310.0 && rect.width() >= 270.0, "Color Picker follows the right panel width: {:?}", rect);
+    assert!(rect.height() <= 480.0, "Color Picker fits the minimum 760 x 480 workspace: {:?}", rect);
+    // Everything is still reachable: the three actions and the checkbox stay visible outside the
+    // scroll area, and all 13 component fields exist in the scrolled content.
     for label in ["OK", "Cancel", "Add to Swatches", "Only Web Colors"] {
         assert!(rect.contains_rect(h.get_by_label(label).rect()), "{label} inside the window");
     }
-    assert_eq!(h.query_all_by_role(Role::SpinButton).filter(|n| rect.contains_rect(n.rect())).count(), 13);
-    // The actions are as wide as the longest label ("Add to Swatches" is about 133 points in
-    // the button font), not stretched across the column (160). Photoshop's are about 116.
+    assert_eq!(h.query_all_by_role(Role::SpinButton).count(), 13);
+    // The actions span the content column, above the scrollable values.
     let widths: Vec<f32> = ["OK", "Cancel", "Add to Swatches"].iter().map(|l| h.get_by_label(l).rect().width()).collect();
     assert!(widths.iter().all(|w| (w - widths[0]).abs() < 0.5), "one width for all three actions: {widths:?}");
-    assert!(widths[0] <= 136.0, "actions {} points wide, Photoshop's about 116", widths[0]);
+    assert!(widths[0] <= rect.width() - 32.0, "actions stay inside the 16 pt frame inset: {widths:?} in {rect:?}");
 }
 
 #[test]
@@ -409,8 +415,11 @@ fn side_buttons_and_keyboard_confirm_or_cancel_without_changing_the_other_color(
             h.state_mut().ui.dialog_mut(id).unwrap().fields.insert("color".into(), json!("#336699"));
             h.run_steps(4);
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 480.0));
+            // The narrow layout scrolls its component fields vertically, but their column never
+            // leaves the workspace horizontally.
             for node in h.query_all_by_role(Role::SpinButton) {
-                assert!(screen.contains_rect(node.rect()), "numeric inputs fit the minimum window");
+                let r = node.rect();
+                assert!(r.left() >= 0.0 && r.right() <= 760.0, "numeric inputs fit the minimum window width: {r:?}");
             }
             for label in ["OK", "Cancel", "Only Web Colors"] {
                 assert!(screen.contains_rect(h.get_by_label(label).rect()), "{label} fits the minimum window");

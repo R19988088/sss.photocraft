@@ -102,13 +102,8 @@ pub fn properties_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
 }
 
 fn adjustment_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj: &photocraft_doc::Adjustment) {
-    // Keep the scope reachable before tall editors and within a compact dock (#5231).
-    // Adjustment layers affect the stack by default; clipping limits them to their base.
-    if let Some(mut clip) = app.session.active().and_then(|s| s.doc.layer(id).map(|l| l.clipped))
-        && widgets::toggle(ui, &mut clip, tl!("Clip to layer below")).changed()
-    {
-        let _ = app.run("layer.setProps", json!({"layer": id.0, "clipped": clip}));
-    }
+    // Clipping is edited from the Layers panel / menu / shortcut, not from every adjustment
+    // layer's Properties panel: the top row stays clean and goes straight into the editor.
     ui.add_space(8.0);
     crate::adjust_editors::layer_editor(app, ui, id, adj);
     ui.add_space(8.0);

@@ -274,7 +274,8 @@ fn curves_dialog_fits_its_graph_and_controls() {
                 let window = h.ctx.memory(|m| m.area_rect(egui::Id::unique(("dialog", id)))).unwrap();
                 let graph = h.ctx.data(|d| d.get_temp::<egui::Rect>(dialog_mem("curves").with("curves-graph"))).unwrap();
                 assert!(window.right() - graph.right() < 40.0, "blank right column: window {window:?}, graph {graph:?}");
-                assert!(graph.width() > 270.0, "keep the graph usable: {graph:?}");
+                assert!(graph.width() > 190.0, "keep the graph usable: {graph:?}");
+                assert!((graph.width() - graph.height()).abs() < 1.0, "graph stays square: {graph:?}");
                 assert!(window.contains_rect(graph));
                 for label in ["Channel:", "Input:", "Output:", "Preview", "OK", "Cancel"] {
                     // A caption and the field it names share the label; any of them is the control.
@@ -286,8 +287,9 @@ fn curves_dialog_fits_its_graph_and_controls() {
     }
 }
 
-/// #8984: the Curves dialog has a resize grip; its graph grows with the dialog, the controls
-/// stay inside it, and it reopens at the size it was left at.
+/// Curves is resizable vertically only: its width is locked to the right panel column, so a
+/// sideways drag changes nothing, a downward drag makes the dialog taller, and the dialog reopens
+/// at the height it was left at.
 #[test]
 fn curves_dialog_resizes_with_its_graph_and_reopens_at_that_size() {
     let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1100.0)).build_ui_state(|ui, app| crate::dialogs::show(app, ui.ctx()), app_with_image());
@@ -297,8 +299,9 @@ fn curves_dialog_resizes_with_its_graph_and_reopens_at_that_size() {
     let id = open(h.state_mut(), "image.adjustments.curves").unwrap();
     h.run_steps(4);
     let (opened, small) = (window(&h, id), graph(&h));
-    assert!(small.width() > 270.0 && small.width() < 300.0, "opens at the 300-point graph: {small:?}");
-    // Drag the grip (bottom-right corner) 300 points right and 200 down.
+    assert!(small.width() > 190.0 && small.width() < 300.0, "opens at the panel-sized graph: {small:?}");
+    assert!((small.width() - small.height()).abs() < 1.0, "still square: {small:?}");
+    // Drag the grip 300 points right (ignored: the width is locked) and 200 down.
     let corner = opened.max - egui::vec2(12.0, 12.0);
     let by = egui::vec2(300.0, 200.0);
     h.event(egui::Event::PointerMoved(corner));
@@ -312,22 +315,24 @@ fn curves_dialog_resizes_with_its_graph_and_reopens_at_that_size() {
     h.event(egui::Event::PointerButton { pos: corner + by, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
     h.run_steps(6);
     let (wide, big) = (window(&h, id), graph(&h));
-    assert!(big.width() > small.width() + 250.0, "the graph follows the dialog: {small:?} → {big:?}");
+    assert!((wide.width() - opened.width()).abs() < 1.0, "width stays on the right panel column: {:?} → {:?}", opened, wide);
+    assert!(wide.height() > opened.height() + 100.0, "the dialog can still grow taller: {:?} → {:?}", opened, wide);
     assert!((big.width() - big.height()).abs() < 1.0, "still square: {big:?}");
+    assert!((big.width() - small.width()).abs() < 1.0, "graph size follows the locked width: {small:?} → {big:?}");
     assert!(wide.contains_rect(big) && wide.right() - big.right() < 40.0, "no blank column: window {wide:?}, graph {big:?}");
     for label in ["Channel:", "Input:", "Output:", "Preview", "OK", "Cancel"] {
         for node in h.get_all_by_label(crate::i18n::t(label)) {
             assert!(wide.contains_rect(node.rect()), "{label} label and control stay inside the window");
         }
     }
-    // Cancel, open again: the size it was left at.
+    // Cancel, open again: the height it was left at.
     h.get_by_label("Cancel").click();
     h.run_steps(3);
     assert!(h.state().ui.dialogs.is_empty());
     let again = open(h.state_mut(), "image.adjustments.curves").unwrap();
     h.run_steps(4);
-    assert!((graph(&h).width() - big.width()).abs() < 2.0, "reopened at {:?}, left at {big:?}", graph(&h));
-    assert!((window(&h, again).width() - wide.width()).abs() < 2.0);
+    assert!((window(&h, again).height() - wide.height()).abs() < 2.0, "reopened at the height left: {:?} vs {wide:?}", window(&h, again));
+    assert!((window(&h, again).width() - wide.width()).abs() < 2.0, "and the same locked width");
 }
 
 /// #8984: however tall the graph's width would make it, the dialog still fits the window.
@@ -875,8 +880,20 @@ fn curves_harness(app: PhotocraftApp) -> Harness<'static, PhotocraftApp> {
     h
 }
 
-/// The Channel popup's selected value (its option labels are what it shows).
+/// The channel row's visible choices: equal-width segmented tabs (or the fallback dropdown's
+/// value) picked out by the saved channel-row geometry.
 fn popup_channels(h: &mut Harness<'static, PhotocraftApp>) -> Vec<String> {
+    let Some((row, _, _)) = h.ctx.data(|d| d.get_temp::<(egui::Rect, egui::Rect, egui::Rect)>(dialog_mem("curves").with("curves-rail"))) else {
+        return Vec::new();
+    };
+    let tabs: Vec<String> = h
+        .get_all_by_role(egui::accesskit::Role::Button)
+        .filter(|n| row.expand(1.0).contains(n.rect().center()))
+        .filter_map(|n| n.accesskit_node().label().map(|s| s.to_string()))
+        .collect();
+    if !tabs.is_empty() {
+        return tabs;
+    }
     h.query_all_by_role(egui::accesskit::Role::ComboBox).filter_map(|n| n.value().map(|s| s.to_string())).collect()
 }
 #[test]

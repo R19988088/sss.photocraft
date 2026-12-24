@@ -84,9 +84,8 @@ pub(super) fn brightness_contrast(ui: &mut egui::Ui, v: &mut Value) -> Edit {
 
 pub(super) fn threshold(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
     let t = Tokens::get(ui.ctx());
-    let w = ui.available_width().min(300.0);
+    let w = ui.available_width().min((ui.clip_rect().right() - ui.cursor().left()).max(0.0));
     let (hr, _) = ui.allocate_exact_size(vec2(w, 90.0), Sense::hover());
-    let hr = hr.shrink2(vec2(6.0, 0.0));
     let p = ui.painter_at(hr.expand(1.0));
     p.rect_filled(hr, 0.0, t.field);
     if let Some(h) = &cx.hist {

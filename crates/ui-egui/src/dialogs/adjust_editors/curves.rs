@@ -63,28 +63,69 @@ pub(super) fn editor_channels(cx: &EditorCx, space: ToneSpace) -> Vec<(ToneChann
     channels.iter().enumerate().map(|(i, c)| (*c, tl!(c.label).to_owned(), i)).collect()
 }
 
-pub(super) fn editor_channel_picker(ui: &mut egui::Ui, id: egui::Id, channels: &[(ToneChannel, String, usize)]) -> usize {
-    let options: Vec<_> = channels.iter().enumerate().map(|(i, (_, name, _))| (i, name.as_str())).collect();
-    channel_picker_opts(ui, id, &options, tl!("Channel:"), false)
+/// Short labels for the standard tone channels; partial channel selections keep their own names.
+fn short_channel_labels(channels: &[(ToneChannel, String, usize)]) -> Vec<String> {
+    let keys: Vec<&str> = channels.iter().map(|(c, _, _)| c.key).collect();
+    match keys.as_slice() {
+        ["", "red", "green", "blue"] => ["RGB", "R", "G", "B"].map(str::to_string).to_vec(),
+        ["", "cyan", "magenta", "yellow", "black"] => ["CMYK", "C", "M", "Y", "K"].map(str::to_string).to_vec(),
+        ["lightness", "a", "b"] => ["L", "a", "b"].map(str::to_string).to_vec(),
+        _ => channels.iter().map(|(_, name, _)| name.clone()).collect(),
+    }
 }
 
-/// The popup, with `translate` for whether the built-in labels follow the interface language;
-/// a user-typed channel name is shown exactly as entered (#5335).
-fn channel_picker_opts(ui: &mut egui::Ui, id: egui::Id, opts: &[(usize, &str)], text: &str, translate: bool) -> usize {
+/// The channel selector: equal-width segmented tabs filling the content rail (RGB / R / G / B),
+/// falling back to a right-aligned 150 pt dropdown when labels or a very narrow rail need it.
+pub(super) fn editor_channel_picker(ui: &mut egui::Ui, id: egui::Id, channels: &[(ToneChannel, String, usize)], width: f32) -> usize {
+    let t = Tokens::get(ui.ctx());
     let mut ch: usize = ui.data(|d| d.get_temp(id)).unwrap_or(0);
-    if ch >= opts.len() {
+    if ch >= channels.len() {
         ch = 0;
     }
-    ui.horizontal(|ui| {
-        label(ui, text);
-        let width = if opts.len() == 1 { 160.0 } else { 110.0 };
-        let key = format!("{id:?}-ch");
-        if translate {
-            widgets::dropdown(ui, &key, text, &mut ch, opts, width);
-        } else {
-            widgets::dropdown_literal(ui, &key, text, &mut ch, opts, width);
+    ui.data_mut(|d| d.insert_temp(id, ch));
+    let width = width.max(80.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
+    ui.data_mut(|d| d.insert_temp(id.with("row-rect"), rect));
+    let text = tl!("Channel:");
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let text_w = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text_dim).size().x;
+    let label_w = text_w(text);
+    ui.painter().text(pos2(rect.left(), rect.center().y), egui::Align2::LEFT_CENTER, text, font.clone(), t.text_dim);
+    let label_rect = Rect::from_min_size(pos2(rect.left(), rect.top()), vec2(label_w, rect.height()));
+    ui.interact(label_rect, id.with("channel-label"), Sense::hover())
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    let labels = short_channel_labels(channels);
+    let n = channels.len();
+    const GAP: f32 = 4.0;
+    let tabs_left = rect.left() + label_w + 8.0;
+    let tabs_w = (rect.right() - tabs_left).max(0.0);
+    let seg_w = if n > 0 { (tabs_w - GAP * (n.saturating_sub(1)) as f32) / n as f32 } else { 0.0 };
+    let widest = labels.iter().map(|s| text_w(s)).fold(0.0_f32, f32::max);
+    let segmented = n > 0 && seg_w >= 34.0 && widest + 10.0 <= seg_w;
+    if segmented {
+        for (i, name) in labels.iter().enumerate() {
+            let r = Rect::from_min_size(pos2(tabs_left + i as f32 * (seg_w + GAP), rect.top()), vec2(seg_w, rect.height()));
+            let resp = ui.interact(r, id.with(("tone-tab", i)), Sense::click());
+            let selected = i == ch;
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, name));
+            if selected {
+                ui.painter().rect_filled(r, 3.0, t.accent_soft);
+                ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, t.accent), StrokeKind::Inside);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(r, 3.0, t.hover);
+            }
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, name, font.clone(), if selected { t.text } else { t.text_dim });
+            if resp.clicked() {
+                ch = i;
+            }
         }
-    });
+    } else {
+        let options: Vec<_> = channels.iter().enumerate().map(|(i, (_, name, _))| (i, name.as_str())).collect();
+        let key = format!("{id:?}-ch");
+        let dropdown_rect = Rect::from_min_max(pos2(tabs_left, rect.top()), rect.right_bottom());
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(dropdown_rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        widgets::dropdown_literal(&mut child, &key, text, &mut ch, &options, 150.0_f32.min(tabs_w.max(40.0)));
+    }
     ui.data_mut(|d| d.insert_temp(id, ch));
     ch
 }
@@ -172,7 +213,7 @@ fn cached_curve_line(ctx: &egui::Context, id: egui::Id, points: &[[f32; 2]], gra
 
 /// The room left on screen for the Curves dialog's other rows (title, channel and mode, Input and
 /// Output, eyedroppers, buttons) when its graph is as tall as it can be.
-const CURVES_CHROME: f32 = 360.0;
+const CURVES_CHROME: f32 = 340.0;
 
 /// The smallest and the default largest side of the Curves graph: 300 points was the fixed
 /// size until #8984.
@@ -192,9 +233,26 @@ pub(crate) fn curve_side_max(ctx: &egui::Context) -> f32 {
     (ctx.content_rect().height() - CURVES_CHROME).max(CURVE_SIDE.1)
 }
 
+/// Horizontal room reserved beside the square graph for the vertical value bar (8 pt + 3 pt gap).
+const CURVE_SIDE_BAR: f32 = 11.0;
+
+/// The square curve graph inside the block returned by [`curve_block_size`].
+fn curve_square(side: f32) -> f32 {
+    (side - 2.0 * CURVE_GRAPH_PADDING - CURVE_SIDE_BAR).max(1.0)
+}
+
+/// The whole graph block: vertical value bar, gap and the 1:1 square. Centred horizontally in
+/// the content rail whenever the square is capped below the rail's width.
+fn curve_block_size(side: f32) -> egui::Vec2 {
+    let square = curve_square(side);
+    vec2(CURVE_SIDE_BAR + square, CURVE_GRAPH_PADDING + square + 4.0 + 8.0)
+}
+
 pub(super) fn curve_graph(full: Rect, side: f32) -> Rect {
-    let base = Rect::from_min_size(full.min + vec2(14.0, 0.0), vec2(side - 14.0, side - 14.0));
-    Rect::from_min_max(base.min + vec2(CURVE_GRAPH_PADDING, CURVE_GRAPH_PADDING), base.max - vec2(CURVE_GRAPH_PADDING, CURVE_GRAPH_PADDING))
+    let sq = curve_square(side);
+    let block_w = CURVE_SIDE_BAR + sq;
+    let block_left = full.left() + ((full.width() - block_w) * 0.5).max(0.0);
+    Rect::from_min_size(pos2(block_left + CURVE_SIDE_BAR, full.top() + CURVE_GRAPH_PADDING), vec2(sq, sq))
 }
 
 pub(crate) fn read_curve(v: &Value, key: &str) -> Vec<[f32; 2]> {
@@ -354,7 +412,11 @@ pub(super) fn curves(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
     if cx.dialog {
         select_channel_by_key(ui, cx.mem.with("curves-ch"), channels.len());
     }
-    let ch = editor_channel_picker(ui, cx.mem.with("curves-ch"), &channels);
+    let avail = ui.available_width();
+    let rail_w = if avail.is_finite() { avail.max(CURVE_SIDE.0) } else { CURVE_SIDE.1 };
+    let ch_id = cx.mem.with("curves-ch");
+    let ch = editor_channel_picker(ui, ch_id, &channels, rail_w);
+    let channel_row = ui.data(|d| d.get_temp::<Rect>(ch_id.with("row-rect"))).unwrap_or(ui.max_rect());
     if ch != st.channel {
         st = CurveUi { channel: ch, ..Default::default() };
     }
@@ -363,15 +425,48 @@ pub(super) fn curves(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
     let overlay_others = isolated.is_none();
     let tinted = isolated.is_some_and(|c| c.tint) || (isolated.is_none_or(|c| c.components.is_some()) && ch != 0);
     let key = curve_key(&chan);
-    let mut e = curves_mode_row(ui, v, key, cx);
+    let mut e = if cx.dialog { curves_mode_row(ui, v, key, cx) } else { Edit::default() };
+    let side = curve_side(ui).min(rail_w);
+    ui.add_space(4.0);
+    let (full, resp) = ui.allocate_exact_size(vec2(rail_w, curve_block_size(side).y), Sense::click_and_drag());
+    let graph = curve_graph(full, side);
+    ui.data_mut(|d| d.insert_temp(cx.mem.with("curves-graph"), graph));
+    // Properties has no top mode row: the curve's right-click menu keeps points / pencil /
+    // smooth available without spending vertical space above the graph.
+    if !cx.dialog {
+        let mut menu_mode: Option<bool> = None;
+        let mut menu_smooth = false;
+        let menu_pencil = v.get("pencil").and_then(Value::as_bool).unwrap_or(false);
+        resp.context_menu(|ui| {
+            if ui.button(tl!("Edit points to modify the curve")).clicked() {
+                menu_mode = Some(false);
+                ui.close();
+            }
+            if ui.button(tl!("Draw to modify the curve")).clicked() {
+                menu_mode = Some(true);
+                ui.close();
+            }
+            let smooth_label = crate::i18n::tr_ctx(crate::i18n::current(), "curves", "Smooth");
+            if ui.add_enabled(menu_pencil, egui::Button::new(smooth_label)).clicked() {
+                menu_smooth = true;
+                ui.close();
+            }
+        });
+        if let Some(use_pencil) = menu_mode
+            && set_editor_pencil(v, use_pencil, cx)
+        {
+            e.add(Edit::discrete(true));
+        }
+        if menu_smooth {
+            let mut m = read_map(v, key);
+            adjust_params::smooth_curve_map(&mut m);
+            write_map(v, key, &m);
+            e.add(Edit::discrete(true));
+        }
+    }
     let pencil = v.get("pencil").and_then(Value::as_bool).unwrap_or(false);
     let mut pts = read_curve(v, key);
     let mut map = read_map(v, key);
-    let side = curve_side(ui);
-    ui.add_space(4.0);
-    let (full, resp) = ui.allocate_exact_size(vec2(side, side + 14.0), Sense::click_and_drag());
-    let graph = curve_graph(full, side);
-    ui.data_mut(|d| d.insert_temp(cx.mem.with("curves-graph"), graph));
     let to_scr = |q: [f32; 2]| pos2(graph.left() + q[0] / 255.0 * graph.width(), graph.bottom() - q[1] / 255.0 * graph.height());
     let mut changed = false;
     let mut drawn = false;
@@ -422,7 +517,7 @@ pub(super) fn curves(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
         StrokeKind::Outside,
     );
     let hbar = Rect::from_min_max(pos2(graph.left(), graph.bottom() + 4.0), pos2(graph.right(), graph.bottom() + 12.0));
-    let vbar = Rect::from_min_max(pos2(full.left(), graph.top()), pos2(full.left() + 8.0, graph.bottom()));
+    let vbar = Rect::from_min_max(pos2(graph.left() - CURVE_SIDE_BAR, graph.top()), pos2(graph.left() - 3.0, graph.bottom()));
     gradient_bar(&p, hbar, Color32::BLACK, bar_color(&chan, &t), false);
     gradient_bar(&p, vbar, Color32::BLACK, bar_color(&chan, &t), true);
     let draw_curve = |key: &str, pts: &[[f32; 2]], color: Color32, width: f32| {
@@ -467,10 +562,11 @@ pub(super) fn curves(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
         }
     }
 
-    // Input / Output of the selected point, one 24 pt row: the standard paired fields (74 pt
-    // wide when the panel has room, otherwise 64 pt), right-aligned to the panel's content edge.
+    // Input / Output of the selected point, one 24 pt row on the same content rail as the
+    // channel tabs and the graph: the standard paired fields (74 pt wide when the rail has
+    // room, otherwise 64 / 52 pt), with Input flush left and Output flush right.
     ui.add_space(4.0);
-    let row_w = ui.available_width();
+    let row_w = rail_w;
     let font = egui::TextStyle::Body.resolve(ui.style());
     let text_w = |s: String| ui.painter().layout_no_wrap(s, font.clone(), t.text_dim).size().x;
     let labels_w = text_w(tl!("Input:").to_owned()) + text_w(tl!("Output:").to_owned());
@@ -486,12 +582,15 @@ pub(super) fn curves(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
     let (mut vi, mut vo) = i.map_or((0.0, 0.0), |i| (pts[i][0], pts[i][1]));
     let mut ri = None;
     let mut ro = None;
-    ui.allocate_ui_with_layout(vec2(row_w, 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ro = Some(ui.add_enabled_ui(i.is_some(), |ui| widgets::value_field(ui, &mut vo, 0.0..=255.0, "", fw).accessible_name(tl!("Output:"))).inner);
-        label(ui, tl!("Output:"));
-        ri = Some(ui.add_enabled_ui(i.is_some(), |ui| widgets::value_field(ui, &mut vi, 0.0..=255.0, "", fw).accessible_name(tl!("Input:"))).inner);
-        label(ui, tl!("Input:"));
-    });
+    let input_row = ui
+        .allocate_ui_with_layout(vec2(row_w, 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ro = Some(ui.add_enabled_ui(i.is_some(), |ui| widgets::value_field(ui, &mut vo, 0.0..=255.0, "", fw).accessible_name(tl!("Output:"))).inner);
+            label(ui, tl!("Output:"));
+            ri = Some(ui.add_enabled_ui(i.is_some(), |ui| widgets::value_field(ui, &mut vi, 0.0..=255.0, "", fw).accessible_name(tl!("Input:"))).inner);
+            label(ui, tl!("Input:"));
+        })
+        .response
+        .rect;
     let (Some(ri), Some(ro)) = (ri, ro) else { panic!("curves Input/Output row lays out both fields") };
     if let Some(i) = i
         && (ri.changed() || ro.changed())
@@ -503,14 +602,14 @@ pub(super) fn curves(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
     if ri.drag_stopped() || ro.drag_stopped() {
         e.commit = true;
     }
-    ui.add_space(4.0);
-    let t2 = Tokens::get(ui.ctx());
-    let hint = if pencil {
-        crate::i18n::fmt(tl!("Drag to draw the curve · {key}-click draws a straight line"), &[("key", &crate::shortcuts::pretty("Shift"))])
-    } else {
-        crate::i18n::fmt(tl!("Click to add a point · drag off or {key}-click or Delete to remove"), &[("key", &crate::shortcuts::pretty("Cmd"))])
-    };
-    ui.label(RichText::new(hint).color(t2.text_faint).size(11.0));
+    // Geometry hook for the rail-alignment tests: channel row, full graph allocation and the
+    // Input/Output row.
+    ui.data_mut(|d| {
+        d.insert_temp(
+            cx.mem.with("curves-rail"),
+            (channel_row, full, input_row),
+        )
+    });
     ui.data_mut(|d| d.insert_temp(state_id, st));
     if drawn {
         write_map(v, key, &map);

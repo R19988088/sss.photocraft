@@ -176,7 +176,7 @@ fn color_picker_has_inset_content_and_actions_at_the_right_edge() {
         assert!((cancel.right() - ok.right()).abs() < 1.0);
         assert!(frame.right() - ok.right() >= 16.0, "buttons retain the window's padding");
         assert!(web.left() - frame.left() >= 16.0, "checkbox has comfortable left padding");
-        assert!(frame.bottom() - web.bottom() >= 16.0, "checkbox has comfortable bottom padding");
+        assert!(frame.bottom() - web.bottom() >= 16.0, "checkbox has comfortable bottom spacing: frame {frame:?}, web {web:?}");
         assert!(title.top() - frame.top() >= 16.0, "title has top padding");
         assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(frame), "padded picker fits {size:?}: {frame:?}");
         // A click anywhere inside the added margin must stay out of the canvas eyedropper.
@@ -572,7 +572,7 @@ fn german_color_picker_fits_its_actions_and_translates_the_title() {
     let frame = rects(&h.ctx)[0];
     for label in ["OK", "Cancel", "Add to Swatches"] {
         let r = h.get_by_label(&text(label)).rect();
-        assert!(r.left() > swatch.right(), "{label} must stay beside the swatches: {r:?}, {swatch:?}");
+        assert!(r.left() >= swatch.left(), "{label} spans the panel-width picker below the swatches: {r:?}, {swatch:?}");
         assert!((r.right() - title.right()).abs() < 1.0, "{label} aligns with the title edge");
     }
     assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 480.0)).contains_rect(frame), "{frame:?}");

@@ -118,9 +118,6 @@ pub fn layer_editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj
         label_indent: crate::widgets::PROPERTIES_ROW_INDENT,
         isolated_curve: None,
     };
-    if matches!(kind, "levels" | "curves") {
-        crate::layer_picker::controls(app, ui, id);
-    }
     let e = editor(ui, kind, &mut values, &cx);
     if e.import_gradients {
         crate::preset_files_ui::import_gradients_dialog(app);

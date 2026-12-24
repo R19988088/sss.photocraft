@@ -1386,7 +1386,15 @@ pub fn brush_patch(old: &BrushSettings, new: &BrushSettings) -> Value {
             _ => (a != b).then(|| b.clone()),
         }
     }
-    diff(&light_json(old, new), &light_json(new, old)).unwrap_or_else(|| json!({}))
+    let mut patch = diff(&light_json(old, new), &light_json(new, old)).unwrap_or_else(|| json!({}));
+    // `square` skips serialising when false, so clearing a Block brush is invisible to the
+    // JSON diff above: state the new value explicitly or the engine keeps the stale `true`.
+    if old.square != new.square
+        && let Some(obj) = patch.as_object_mut()
+    {
+        obj.insert("square".into(), json!(new.square));
+    }
+    patch
 }
 
 /// Journal hook ([`Session::execute`]): consecutive `tools.setBrush` calls with the same

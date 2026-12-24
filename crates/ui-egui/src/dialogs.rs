@@ -569,6 +569,36 @@ fn ok_label(d: &Dialog) -> &'static str {
     }
 }
 
+/// Dialog inner width matching the right-hand panel column (Properties / Layers). Applies to
+/// adjustment, filter and color dialogs; compact prompts, export/web, prefs, file pickers and the
+/// dedicated full-window workspaces keep their own sizing.
+fn panel_dialog_inner(app: &PhotocraftApp, ctx: &egui::Context, fields: &serde_json::Map<String, Value>, color_picker: bool) -> Option<f32> {
+    let color_range = crate::color_range_ui::owns(fields);
+    let adjust = crate::adjust_dialog::owns(fields);
+    let filter = fields.get("__filter").and_then(Value::as_bool) == Some(true);
+    if !(color_picker || color_range || adjust || filter) {
+        return None;
+    }
+    let special = fields.contains_key("__compact")
+        || fields.contains_key("__export")
+        || fields.contains_key("__web")
+        || crate::prefs_ui::is_preferences(fields)
+        || crate::duplicate_layer_ui::owns(fields)
+        || crate::file_ui::dialog_width(fields).is_some()
+        || crate::blur_pins::owns(fields)
+        || crate::guide_layout_ui::owns(fields)
+        || crate::brush_preset_dialog::owns(fields)
+        || crate::brush_share_dialog::owns(fields)
+        || crate::color_table_ui::owns(fields);
+    if special {
+        return None;
+    }
+    let dock = crate::panels::panel_docking::panel_dock_width(app);
+    let outer = dock.min((ctx.content_rect().width() - 48.0).max(220.0)).max(220.0);
+    let pad = if color_picker { 32.0 } else { ctx.global_style().spacing.menu_margin.sum().x };
+    Some((outer - pad).max(160.0))
+}
+
 /// The widest a dialog grows when its body names no width of its own.
 fn default_max_width(d: &Dialog, compact: bool, curves: bool, about_tabs: bool, available: f32) -> f32 {
     if d.kind == DialogKind::NewDocument {
@@ -642,11 +672,23 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
         let web = fields.contains_key("__web");
         let web_popup_open = web && egui::Popup::is_any_open(ctx);
         let resizable = resizable_dialog(&fields);
+        let panel_inner = panel_dialog_inner(app, ctx, &fields, color_picker);
         // Curves reopens at the size it was left at (#8984).
         let remembered = if is_curves(&fields) { ctx.data_mut(|m| m.get_persisted::<egui::Vec2>(size_id(place))) } else { None };
         let resize = resizable.map(|size| {
-            let min = resizable_min(&fields);
-            (remembered.unwrap_or(size), min, resizable_max(ctx, &fields, min))
+            let mut min = resizable_min(&fields);
+            let mut max = resizable_max(ctx, &fields, min);
+            let mut open = remembered.unwrap_or(size);
+            if is_curves(&fields) {
+                if let Some(inner) = panel_inner {
+                    // The curve dialog's width tracks the right panel column; only its height is
+                    // meant to be dragged.
+                    open.x = inner;
+                    min.x = inner;
+                    max.x = inner;
+                }
+            }
+            (open, min, max)
         });
         let mut given = None;
         let fixed = (d.kind == DialogKind::LayerStyle)
@@ -660,24 +702,30 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
             let compact = d.fields.contains_key("__compact");
             // The curve editor's graph is as wide as the dialog lets it be (#5113, #8984).
             let curves = is_curves(&fields);
-            if !compact {
-                ui.set_min_width(if curves { 300.0 } else { 380.0 });
-            }
             // A resizable dialog's contents fill its resizable area (#7420), the others the window.
             let room = if resizable.is_some() { available.x } else { (ctx.content_rect().width() - 48.0).max(380.0) };
             let wide = crate::prefs_ui::width(&d.fields, room);
-            if let Some(w) = wide {
-                ui.set_min_width(w.min(460.0));
+            if let Some(inner) = panel_inner {
+                // Adjustment / filter / color dialogs share the right panel column's width.
+                ui.set_min_width(inner);
+                ui.set_max_width(inner);
+            } else {
+                if !compact {
+                    ui.set_min_width(if curves { 300.0 } else { 380.0 });
+                }
+                if let Some(w) = wide {
+                    ui.set_min_width(w.min(460.0));
+                }
+                // The About window: room for the contributor table, the same width on every tab.
+                let about_tabs = d.kind == DialogKind::About && d.fields.get("systemInfo").and_then(Value::as_bool) != Some(true);
+                if about_tabs {
+                    ui.set_min_width(700.0);
+                }
+                if d.kind == DialogKind::NewDocument {
+                    ui.set_min_width(800.0);
+                }
+                ui.set_max_width(wide.unwrap_or_else(|| default_max_width(&d, compact, curves, about_tabs, available.x)));
             }
-            if d.kind == DialogKind::NewDocument {
-                ui.set_min_width(800.0);
-            }
-            // The About window: room for the contributor table, the same width on every tab.
-            let about_tabs = d.kind == DialogKind::About && d.fields.get("systemInfo").and_then(Value::as_bool) != Some(true);
-            if about_tabs {
-                ui.set_min_width(700.0);
-            }
-            ui.set_max_width(wide.unwrap_or_else(|| default_max_width(&d, compact, curves, about_tabs, available.x)));
             if web || fixed.is_some() {
                 ui.set_max_width(available.x);
                 ui.set_min_size(available);
@@ -691,7 +739,7 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 ui.set_min_width(360.0);
                 ui.set_max_width(360.0);
             }
-            if color_picker {
+            if color_picker && panel_inner.is_none() {
                 ui.set_width(crate::color_picker_ui::content_width(ui));
             }
             let label = egui::Label::new(egui::RichText::new(&title).font(crate::theme::semibold(15.0))).selectable(false);
@@ -771,7 +819,7 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
         // squeezed into a small window is kept for a larger one.
         if let (false, true, Some(size), Some((opened, _, max))) = (sizing, is_curves(&fields), given.filter(|g| g.is_finite()), resize)
             && size != opened.min(max)
-            && size.x < max.x - 0.5
+            && (size.x < max.x - 0.5 || panel_inner.is_some())
             && size.y < max.y - 0.5
             && remembered != Some(size)
         {

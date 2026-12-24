@@ -454,15 +454,121 @@ const VALUE_W: f32 = 42.0;
 
 /// Draw the picker and its top-right actions. `Some(true)` confirms, `Some(false)` cancels.
 pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) -> Option<bool> {
-    ui.set_width(content_width(ui));
+    // Fill whatever width the dialog host gives us: the right panel column's width when opened
+    // as a panel-sized dialog, or the legacy CONTENT_WIDTH when opened standalone.
+    let width = ui.available_width().clamp(200.0, 560.0);
+    ui.set_width(width);
     ui.spacing_mut().item_spacing.y = 4.0;
+    if width < 420.0 {
+        // Narrow panel column: the editable content scrolls inside the height the window leaves,
+        // while OK / Cancel / Add to Swatches stay outside the scroll area so they are always
+        // reachable even in a short 760 × 480 window.
+        let screen_id = ui.scope_id().with("screen-color");
+        ui.vertical(|ui| {
+            let max_h = (ui.ctx().content_rect().height() - 250.0).clamp(140.0, 250.0);
+            egui::ScrollArea::vertical().id_salt("color-picker-scroll").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                ui.set_width(width);
+                picker_content(ui, f, width, true, screen_id);
+            });
+            ui.add_space(8.0);
+            buttons(ui, f, width)
+        })
+        .inner
+    } else {
+        picker_body(ui, f, width)
+    }
+}
+
+/// The editable half of the narrow picker: field, options, swatches and component fields.
+fn color_hex_row(ui: &mut egui::Ui, f: &mut Map<String, Value>, rgb: [f32; 3]) -> Option<([f32; 3], Keep)> {
+    let t = Tokens::get(ui.ctx());
+    let mut edit = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(egui::RichText::new("#").color(t.text_dim));
+        // While the field has focus it shows what is being typed, not the colour: rebuilding it
+        // from the colour every frame would throw away every keystroke until six valid digits were in.
+        let id = ui.scope_id().with("cp-hex");
+        crate::field_tab::register(ui.ctx(), id);
+        if !f.contains_key("__focused") {
+            f.insert("__focused".into(), json!(true));
+            crate::field_tab::focus(ui.ctx(), id);
+            let current_hex = hex(rgb);
+            crate::field_tab::select_all(ui.ctx(), id, current_hex.trim_start_matches('#'));
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        let focused = ui.memory(|m| m.has_focus(id));
+        let pasted = if focused { take_hex_paste(ui) } else { None };
+        let typing = if focused { ui.data(|d| d.get_temp::<String>(id)) } else { None };
+        // Drop stale typing when another path (web snap, field drag, Current) changed `color`.
+        let shown = hex(rgb);
+        let mut h = match pasted {
+            Some(c) => hex(c).trim_start_matches('#').to_ascii_uppercase(),
+            None => match typing {
+                Some(t) if parse_hex(&t).is_none() || parse_hex(&t).map(hex).as_deref() == Some(shown.as_str()) => t,
+                _ => shown.trim_start_matches('#').to_ascii_uppercase(),
+            },
+        };
+        let r = crate::widgets::text_field_ex(ui, id, &mut h, "", 64.0, true, Some(6)).accessible_name(tl!("Color"));
+        if let Some(c) = pasted {
+            edit = Some((c, Keep::Nothing));
+        }
+        if r.gained_focus() {
+            crate::field_tab::select_all(ui.ctx(), id, &h);
+        }
+        if r.has_focus() {
+            ui.data_mut(|d| d.insert_temp(id, h.clone()));
+        } else {
+            ui.data_mut(|d| d.remove::<String>(id));
+        }
+        if r.changed()
+            && let Some(c) = parse_hex(&h)
+        {
+            edit = Some((c, Keep::Nothing));
+        }
+    });
+    edit
+}
+
+fn picker_content(ui: &mut egui::Ui, f: &mut Map<String, Value>, width: f32, narrow: bool, screen_id: egui::Id) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    let side = if narrow { (width - 24.0 - 18.0).clamp(120.0, 140.0) } else { FIELD };
+    // The colour field and its value strip are drawn side by side by `color_field`.
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        color_field(ui, f, side);
+    });
+    ui.add_space(8.0);
+    if narrow
+        && let Some((c, keep)) = color_hex_row(ui, f, current(f).rgb)
+    {
+        set_rgb(f, c, keep);
+    }
+    let mut web = f.get("__webOnly").and_then(Value::as_bool).unwrap_or(false);
+    if widgets::checkbox(ui, &mut web, tl!("Only Web Colors")).changed() {
+        f.insert("__webOnly".into(), json!(web));
+        set_rgb(f, current(f).rgb, Keep::Nothing);
+    }
+    ui.add_space(4.0);
+    if let Some(rgb) = crate::screen_picker::button(ui, screen_id) {
+        set_rgb(f, rgb, Keep::Nothing);
+    }
+    ui.add_space(8.0);
+    swatches(ui, f);
+    ui.add_space(8.0);
+    let mode = f.get("__mode").and_then(Value::as_str).unwrap_or("h").to_string();
+    fields(ui, f, &mode, &current(f), !narrow);
+}
+
+fn picker_body(ui: &mut egui::Ui, f: &mut Map<String, Value>, width: f32) -> Option<bool> {
     let mut outcome = None;
+    let button_width = widgets::button_width(ui, &[tl!("OK"), tl!("Cancel"), tl!("Add to Swatches")]).max(96.0);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
         ui.vertical(|ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                color_field(ui, f);
+                color_field(ui, f, FIELD);
             });
             ui.add_space(8.0);
             let mut web = f.get("__webOnly").and_then(Value::as_bool).unwrap_or(false);
@@ -480,40 +586,45 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) -> Option<bool> {
         ui.vertical(|ui| {
             ui.horizontal_top(|ui| {
                 swatches(ui, f);
-                // As wide as the longest label, at the right edge like Photoshop's.
-                let button_width = widgets::button_width(ui, &[tl!("OK"), tl!("Cancel"), tl!("Add to Swatches")]).max(96.0);
                 ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-                    if widgets::primary_button(ui, tl!("OK"), button_width).clicked() {
-                        outcome = Some(true);
-                    }
-                    ui.add_space(4.0);
-                    if widgets::secondary_button(ui, tl!("Cancel"), button_width).clicked() {
-                        outcome = Some(false);
-                    }
-                    ui.add_space(4.0);
-                    // Handled by the dialog host, which has the app (`take_add_swatch`).
-                    if widgets::secondary_button(ui, tl!("Add to Swatches"), button_width).clicked() {
-                        f.insert("__addSwatch".into(), json!(true));
-                    }
+                    outcome = buttons(ui, f, button_width);
                 });
             });
             ui.add_space(4.0);
             let mode = f.get("__mode").and_then(Value::as_str).unwrap_or("h").to_string();
-            fields(ui, f, &mode, &current(f));
+            fields(ui, f, &mode, &current(f), true);
         });
     });
+    let _ = width;
+    outcome
+}
+
+fn buttons(ui: &mut egui::Ui, f: &mut Map<String, Value>, button_width: f32) -> Option<bool> {
+    let mut outcome = None;
+    if widgets::primary_button(ui, tl!("OK"), button_width).clicked() {
+        outcome = Some(true);
+    }
+    ui.add_space(4.0);
+    if widgets::secondary_button(ui, tl!("Cancel"), button_width).clicked() {
+        outcome = Some(false);
+    }
+    ui.add_space(4.0);
+    // Handled by the dialog host, which has the app (`take_add_swatch`).
+    if widgets::secondary_button(ui, tl!("Add to Swatches"), button_width).clicked() {
+        f.insert("__addSwatch".into(), json!(true));
+    }
     outcome
 }
 
 /// The Color Picker's colour field and component slider, editing the colour in f.
-fn color_field(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
+fn color_field(ui: &mut egui::Ui, f: &mut Map<String, Value>, side: f32) {
     let t = Tokens::get(ui.ctx());
     let mode = f.get("__mode").and_then(Value::as_str).unwrap_or("h").to_string();
     let now = current(f);
     let (rgb, hsv, lab) = (now.rgb, now.hsv, now.lab);
     let (fx, fy, fz) = locate(&mode, hsv, rgb, lab);
     // Colour field.
-    let (field, resp) = ui.allocate_exact_size(vec2(FIELD, FIELD), Sense::click_and_drag());
+    let (field, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click_and_drag());
     let web_only = f.get("__webOnly").and_then(Value::as_bool).unwrap_or(false);
     // Only Web Colors bands the field to the 216 web-safe colours, as in Photoshop (#4107).
     let mesh = |rect: Rect, color: &dyn Fn(f32, f32) -> [f32; 3]| {
@@ -539,7 +650,7 @@ fn color_field(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
         set_rgb(f, c, keep);
     }
     // Component slider (hue runs 360° at the top to 0° at the bottom, like Photoshop).
-    let (strip, sresp) = ui.allocate_exact_size(vec2(18.0, FIELD), Sense::click_and_drag());
+    let (strip, sresp) = ui.allocate_exact_size(vec2(18.0, side), Sense::click_and_drag());
     ui.painter().add(mesh(strip, &|_, y| slider_color(&mode, 1.0 - y, hsv, rgb, lab)));
     let sy = strip.top() + (1.0 - fz) * strip.height();
     for (x, dir) in [(strip.left() - 1.0, 1.0f32), (strip.right() + 1.0, -1.0)] {
@@ -646,7 +757,7 @@ fn radio(ui: &mut egui::Ui, on: bool, label: &str) -> bool {
 }
 
 /// Component radios and numeric fields: HSB, RGB, Lab, CMYK and hex.
-fn fields(ui: &mut egui::Ui, f: &mut Map<String, Value>, mode: &str, now: &Components) {
+fn fields(ui: &mut egui::Ui, f: &mut Map<String, Value>, mode: &str, now: &Components, show_hex: bool) {
     let t = Tokens::get(ui.ctx());
     let &Components { rgb, hsv, lab, cmyk } = now;
     let mut edit: Option<([f32; 3], Keep)> = None;
@@ -685,50 +796,9 @@ fn fields(ui: &mut egui::Ui, f: &mut Map<String, Value>, mode: &str, now: &Compo
                     }
                 }
             });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(egui::RichText::new("#").color(t.text_dim));
-                // While the field has focus it shows what is being typed, not the colour: rebuilding it from
-                // the colour every frame would throw away every keystroke until six valid digits were in.
-                let id = ui.scope_id().with("cp-hex");
-                crate::field_tab::register(ui.ctx(), id);
-                if !f.contains_key("__focused") {
-                    f.insert("__focused".into(), json!(true));
-                    crate::field_tab::focus(ui.ctx(), id);
-                    let current_hex = hex(rgb);
-                    crate::field_tab::select_all(ui.ctx(), id, current_hex.trim_start_matches('#'));
-                    ui.memory_mut(|m| m.request_focus(id));
-                }
-                let focused = ui.memory(|m| m.has_focus(id));
-                let pasted = if focused { take_hex_paste(ui) } else { None };
-                let typing = if focused { ui.data(|d| d.get_temp::<String>(id)) } else { None };
-                // Drop stale typing when another path (web snap, field drag, Current) changed `color`.
-                let shown = hex(rgb);
-                let mut h = match pasted {
-                    Some(c) => hex(c).trim_start_matches('#').to_ascii_uppercase(),
-                    None => match typing {
-                        Some(t) if parse_hex(&t).is_none() || parse_hex(&t).map(hex).as_deref() == Some(shown.as_str()) => t,
-                        _ => shown.trim_start_matches('#').to_ascii_uppercase(),
-                    },
-                };
-                let r = crate::widgets::text_field_ex(ui, id, &mut h, "", 64.0, true, Some(6)).accessible_name(tl!("Color"));
-                if let Some(c) = pasted {
-                    edit = Some((c, Keep::Nothing));
-                }
-                if r.gained_focus() {
-                    crate::field_tab::select_all(ui.ctx(), id, &h);
-                }
-                if r.has_focus() {
-                    ui.data_mut(|d| d.insert_temp(id, h.clone()));
-                } else {
-                    ui.data_mut(|d| d.remove::<String>(id));
-                }
-                if r.changed()
-                    && let Some(c) = parse_hex(&h)
-                {
-                    edit = Some((c, Keep::Nothing));
-                }
-            });
+            if show_hex && let Some(edit_hex) = color_hex_row(ui, f, rgb) {
+                edit = Some(edit_hex);
+            }
         });
         egui::Grid::new("cp-lab-cmyk").min_row_height(0.0).num_columns(4).spacing([4.0, 2.0]).show(ui, |ui| {
             for (i, (v, range)) in [(lab[0], 0.0..=100.0), (lab[1], -128.0..=127.0), (lab[2], -128.0..=127.0)].into_iter().enumerate() {

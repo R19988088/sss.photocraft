@@ -862,6 +862,33 @@ const RESULT_FROM: &str = "__resultFrom";
 /// Replace Color's Result swatch (#6278), as in Photoshop: the sampled colour after the Hue,
 /// Saturation and Lightness shift. Picking a Result in its Color Picker sets the three sliders so
 /// the sampled colour becomes it.
+/// A labelled row whose controls form a compact group flush with the content rail's right edge.
+/// When the rail is too narrow for label + group on one line (e.g. Replace Color's hex, three
+/// eyedroppers and swatch), the group moves to its own line instead of overflowing or leaving a
+/// dead horizontal gap.
+fn color_control_row(ui: &mut egui::Ui, name: &str, mut group: impl FnMut(&mut egui::Ui) -> bool) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let mut clicked = false;
+    if ui.available_width() >= 242.0 {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(name).color(t.text_dim));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                clicked = group(ui);
+            });
+        });
+    } else {
+        ui.vertical(|ui| {
+            ui.label(egui::RichText::new(name).color(t.text_dim));
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    clicked = group(ui);
+                });
+            });
+        });
+    }
+    clicked
+}
+
 fn replace_color_result(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
     use photocraft_algo::tone;
     let t = Tokens::get(ui.ctx());
@@ -881,13 +908,10 @@ fn replace_color_result(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
     let rgb = tone::replace_color_result(from, num("hue"), num("saturation"), num("lightness"));
     let bytes = rgb.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
     let name = tl!("Result");
-    let mut clicked = false;
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(name).color(t.text_dim));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            clicked = crate::widgets::color_swatch_button(ui, egui::Color32::from_rgb(bytes[0], bytes[1], bytes[2]), name).clicked();
-            ui.label(egui::RichText::new(crate::color_picker_ui::hex(rgb)).color(t.text_dim).monospace());
-        });
+    let clicked = color_control_row(ui, name, |ui| {
+        let clicked = crate::widgets::color_swatch_button(ui, egui::Color32::from_rgb(bytes[0], bytes[1], bytes[2]), name).clicked();
+        ui.label(egui::RichText::new(crate::color_picker_ui::hex(rgb)).color(t.text_dim).monospace());
+        clicked
     });
     if clicked {
         let hex = json!(crate::color_picker_ui::hex(rgb));
@@ -1064,8 +1088,7 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
                 f.insert(p.key, json!((v * scale).round() / scale));
             }
             Kind::Choice { options, default } => {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(label(&p.key)).color(t.text_dim));
+                crate::widgets::field_row(ui, &label(&p.key), 150.0, |ui| {
                     let initial = default.as_deref().or_else(|| options.first().map(String::as_str)).unwrap_or("");
                     let mut cur = f.get(&p.key).and_then(Value::as_str).unwrap_or(initial).to_string();
                     let labels: Vec<String> = options.iter().map(|o| choice_label(o)).collect();
@@ -1121,7 +1144,7 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
                             opts.push((cur.clone(), gone_name.as_str()));
                         }
                     }
-                    crate::widgets::dropdown(ui, &format!("flt-{cmd}-{}", p.key), &label(&p.key), &mut cur, &opts, 170.0);
+                    crate::widgets::dropdown(ui, &format!("flt-{cmd}-{}", p.key), &label(&p.key), &mut cur, &opts, 150.0);
                     if folder_lut {
                         cur = pick_folder_lut(f, cur, was_folder);
                     }
@@ -1162,9 +1185,8 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
                 let mut sel = cur.to_string();
                 let mut opts: Vec<(String, &str)> = vec![("-1".to_string(), tl!("None"))];
                 opts.extend(names.iter().enumerate().map(|(i, n)| (i.to_string(), n.as_str())));
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(label(&p.key)).color(t.text_dim));
-                    crate::widgets::dropdown(ui, &format!("flt-{cmd}-{}", p.key), &label(&p.key), &mut sel, &opts, 170.0);
+                crate::widgets::field_row(ui, &label(&p.key), 150.0, |ui| {
+                    crate::widgets::dropdown(ui, &format!("flt-{cmd}-{}", p.key), &label(&p.key), &mut sel, &opts, 150.0);
                 });
                 match sel.parse::<i64>() {
                     Ok(i) if i >= 0 => f.insert(p.key, json!(i)),
@@ -1194,33 +1216,30 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
                 let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
                 let bytes = rgb.map(q);
                 let name = label(&p.key);
-                let mut clicked = false;
                 let eyedropper = cmd == REPLACE_COLOR && p.key == "color";
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(&name).color(t.text_dim));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // PhotoCraft's Color Picker, as everywhere else (#2144).
-                        clicked = crate::widgets::color_swatch_button(ui, egui::Color32::from_rgb(bytes[0], bytes[1], bytes[2]), &name).clicked();
-                        if eyedropper {
-                            // Photoshop's three eyedroppers (#6280), right to left here: Subtract
-                            // from Sample, Add to Sample, Eyedropper. Clicking the chosen one again
-                            // puts it away.
-                            let armed = f.get(COLOR_EYEDROPPER).and_then(Value::as_bool).unwrap_or(false);
-                            let tool = f.get("__tool").and_then(Value::as_str).unwrap_or("sample").to_string();
-                            for (id, badge, label) in [
-                                ("subtract", "−", tl!("Subtract from Sample")),
-                                ("add", "+", tl!("Add to Sample")),
-                                ("sample", "", tl!("Pick Color From Image")),
-                            ] {
-                                let on = armed && tool == id;
-                                if crate::color_range_ui::eyedropper(ui, badge, on, label).clicked() {
-                                    f.insert(COLOR_EYEDROPPER.into(), json!(!on));
-                                    f.insert("__tool".into(), json!(id));
-                                }
+                let clicked = color_control_row(ui, &name, |ui| {
+                    // PhotoCraft's Color Picker, as everywhere else (#2144).
+                    let clicked = crate::widgets::color_swatch_button(ui, egui::Color32::from_rgb(bytes[0], bytes[1], bytes[2]), &name).clicked();
+                    if eyedropper {
+                        // Photoshop's three eyedroppers (#6280), right to left here: Subtract
+                        // from Sample, Add to Sample, Eyedropper. Clicking the chosen one again
+                        // puts it away.
+                        let armed = f.get(COLOR_EYEDROPPER).and_then(Value::as_bool).unwrap_or(false);
+                        let tool = f.get("__tool").and_then(Value::as_str).unwrap_or("sample").to_string();
+                        for (id, badge, label) in [
+                            ("subtract", "−", tl!("Subtract from Sample")),
+                            ("add", "+", tl!("Add to Sample")),
+                            ("sample", "", tl!("Pick Color From Image")),
+                        ] {
+                            let on = armed && tool == id;
+                            if crate::color_range_ui::eyedropper(ui, badge, on, label).clicked() {
+                                f.insert(COLOR_EYEDROPPER.into(), json!(!on));
+                                f.insert("__tool".into(), json!(id));
                             }
                         }
-                        ui.label(egui::RichText::new(crate::color_picker_ui::hex(rgb)).color(t.text_dim).monospace());
-                    });
+                    }
+                    ui.label(egui::RichText::new(crate::color_picker_ui::hex(rgb)).color(t.text_dim).monospace());
+                    clicked
                 });
                 if set.is_none() && default.is_some() {
                     f.insert(p.key.clone(), json!(crate::color_picker_ui::hex(rgb)));

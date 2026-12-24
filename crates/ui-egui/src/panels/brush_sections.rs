@@ -469,20 +469,63 @@ fn stacked_field(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::op
     widgets::value_field_integer_named(ui, label, value, range, suffix, col).changed()
 }
 
-/// The tip a preset contributes to a tip grid: (shape, size, hardness, angle, roundness, spacing).
-pub fn preset_tip(p: &BrushPreset) -> (&TipShape, f32, f32, f32, f32, f32) {
-    let b = &p.brush;
-    (&b.tip, b.size, b.hardness, b.angle, b.roundness, b.spacing)
-}
-
 /// Thumbnails show relative size: small tips are drawn smaller (down to 30 %), 40 px and up fill the cell.
 pub fn thumb_scale(size: f32) -> f32 {
     (size / 40.0).clamp(0.3, 1.0)
 }
 
-/// Photoshop's scrolling grid of preset tips with their sizes; `highlight` is the selected
-/// preset (by identity: look-alike duplicates must stay distinct). Returns the clicked index.
-fn tip_grid(ui: &mut egui::Ui, id: &str, presets: &[BrushPreset], highlight: Option<usize>) -> Option<usize> {
+/// One unique tip artwork shown in the Tip grid. `pattern` is exactly what the grid writes into
+/// the working brush's `tip`; `label` only names the first preset that contributed it.
+#[derive(Clone)]
+pub(crate) struct TipPatternEntry {
+    pub key: String,
+    pub pattern: TipShape,
+    pub label: String,
+    pub count: usize,
+}
+
+/// Content key for a tip artwork, shared with the preset store's on-disk tile names.
+pub(crate) fn pattern_key(tip: &TipShape) -> String {
+    match tip {
+        TipShape::Round => "Round".to_string(),
+        TipShape::Stored(r) => r.key.clone(),
+        TipShape::Sampled(g) => photocraft_engine::preset_store::tip_hash(g),
+    }
+}
+
+/// Collapse presets to unique tip artworks, keeping the order and name of the first occurrence.
+pub(crate) fn dedupe_tip_patterns(presets: &[BrushPreset]) -> Vec<TipPatternEntry> {
+    let mut out: Vec<TipPatternEntry> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for preset in presets {
+        let key = pattern_key(&preset.brush.tip);
+        if let Some(&i) = index.get(&key) {
+            out[i].count += 1;
+            continue;
+        }
+        index.insert(key.clone(), out.len());
+        out.push(TipPatternEntry { key, pattern: preset.brush.tip.clone(), label: preset.name.clone(), count: 1 });
+    }
+    out
+}
+
+/// Cache the deduplicated grid on egui's temp store; any change to the preset count invalidates it.
+fn cached_tip_patterns(ctx: &egui::Context, presets: &[BrushPreset]) -> Vec<TipPatternEntry> {
+    let id = egui::Id::new("brush-tip-pattern-grid-cache");
+    if let Some((len, entries)) = ctx.data(|d| d.get_temp::<(usize, Vec<TipPatternEntry>)>(id)) {
+        if len == presets.len() {
+            return entries;
+        }
+    }
+    let entries = dedupe_tip_patterns(presets);
+    ctx.data_mut(|d| d.insert_temp(id, (presets.len(), entries.clone())));
+    entries
+}
+
+/// Photoshop's scrolling grid of unique tip artworks; `highlight` is the current tip's content
+/// key, so any preset (or hand-edited brush) using the same artwork highlights the same cell.
+/// Returns the clicked index into `entries`.
+fn tip_grid(ui: &mut egui::Ui, id: &str, entries: &[TipPatternEntry], highlight: Option<&str>) -> Option<usize> {
     let t = Tokens::get(ui.ctx());
     let mut clicked = None;
     let frame = egui::Frame::NONE.fill(t.field).stroke(Stroke::new(1.0, t.field_border)).corner_radius(t.radius_sm as u8).inner_margin(egui::Margin::same(3));
@@ -496,31 +539,33 @@ fn tip_grid(ui: &mut egui::Ui, id: &str, presets: &[BrushPreset], highlight: Opt
             let cell_w = ((ui.available_width() - 8.0 - 4.0 * GAP) / 5.0).floor().max(30.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-                for (i, p) in presets.iter().enumerate() {
+                for (i, entry) in entries.iter().enumerate() {
                     let (cell, resp) = ui.allocate_exact_size(vec2(cell_w, 50.0), Sense::click());
                     if !ui.is_rect_visible(cell) {
                         continue;
                     }
-                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &p.name));
-                    if highlight == Some(i) {
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &entry.label));
+                    if highlight.is_some_and(|key| key == entry.key) {
                         ui.painter().rect_filled(cell, 3.0, t.accent_soft);
                         ui.painter().rect_stroke(cell, 3.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
                     } else if resp.hovered() {
                         ui.painter().rect_filled(cell, 3.0, t.hover);
                     }
-                    let (_, size, _, _, _, _) = preset_tip(p);
-                    let tex = brush_preview::tip_texture(ui.ctx(), &format!("{id}:{}", p.name), &p.brush, 34, t.text);
-                    let side = 34.0_f32.min(cell_w - 6.0);
-                    let ir = egui::Rect::from_center_size(pos2(cell.center().x, cell.top() + 20.0), vec2(side, side) * thumb_scale(size));
-                    ui.painter().image(tex.id(), ir, egui::Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
-                    ui.painter().text(
-                        pos2(cell.center().x, cell.bottom() - 6.0),
-                        egui::Align2::CENTER_CENTER,
-                        format!("{}", size.round() as i64),
-                        egui::FontId::proportional(9.5),
-                        t.text_dim,
+                    // Thumbnail only the artwork, with neutral shape parameters so no preset's
+                    // hardness / angle / roundness / flip leaks into the picture. Every cell uses
+                    // the same scale; clicking no longer carries any preset size.
+                    let tex = brush_preview::tip_texture_shaped(
+                        ui.ctx(),
+                        &format!("{id}:{}", entry.key),
+                        &entry.pattern,
+                        (1.0, 0.0, 1.0),
+                        34,
+                        t.text,
                     );
-                    if resp.on_hover_text(&p.name).clicked() {
+                    let side = 34.0_f32.min(cell_w - 6.0);
+                    let ir = egui::Rect::from_center_size(cell.center(), vec2(side, side));
+                    ui.painter().image(tex.id(), ir, egui::Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                    if resp.on_hover_text(&entry.label).clicked() {
                         clicked = Some(i);
                     }
                 }
@@ -531,28 +576,20 @@ fn tip_grid(ui: &mut egui::Ui, id: &str, presets: &[BrushPreset], highlight: Opt
     clicked
 }
 
-/// The Brush Tip Shape section: the tip grid and the tip's own controls. Picking a tip in the
-/// primary lane switches the whole preset — the caller receives the clicked preset's name and
-/// applies it with `tools.setBrush { preset }`, the same command the Brushes panel sends, so every
-/// section (Color Mode, dynamics, …) comes from that preset. The secondary lane
-/// (`copy_tip == true`) only copies the tip fields into the working brush; the dynamics sections
-/// stay as they are. The clicked preset's name is returned so the caller can switch presets (by
-/// identity: look-alike duplicates stay distinct; the engine can't infer it from the brush).
-fn tip_shape(ui: &mut egui::Ui, b: &mut BrushSettings, presets: &[BrushPreset], current: Option<&str>, copy_tip: bool) -> Option<String> {
-    let highlight = current.and_then(|n| presets.iter().position(|p| p.name.eq_ignore_ascii_case(n)));
-    if let Some(p) = tip_grid(ui, "brush-tip-grid", presets, highlight).and_then(|i| presets.get(i)) {
-        if copy_tip {
-            let (pt, ps, ph, pa, pr, psp) = preset_tip(p);
-            b.tip = pt.clone();
-            b.triangle = p.brush.triangle;
-            b.c3_tip_math = p.brush.c3_tip_math;
-            b.size = ps;
-            b.hardness = ph;
-            b.angle = pa;
-            b.roundness = pr;
-            b.spacing = psp;
+/// The Brush Tip Shape section: the tip grid and the tip's own controls. Picking a tip in either
+/// lane writes only the artwork into that lane's `tip` (clearing the mutually exclusive triangle /
+/// square overrides); every other brush parameter and the current preset stay untouched.
+fn tip_shape(ui: &mut egui::Ui, b: &mut BrushSettings, presets: &[BrushPreset]) {
+    let entries = cached_tip_patterns(ui.ctx(), presets);
+    let current_key = pattern_key(&b.tip);
+    if let Some(entry) = tip_grid(ui, "brush-tip-grid", &entries, Some(&current_key)).and_then(|i| entries.get(i)) {
+        if entry.key != current_key {
+            b.tip = entry.pattern.clone();
+            // Triangle and square take precedence over TipShape when rendering; clear them so the
+            // picked artwork is what actually paints. They are mode switches, not preset settings.
+            b.triangle = false;
+            b.square = false;
         }
-        return Some(p.name.clone());
     }
     let mut shape = if b.triangle {
         1u8
@@ -626,7 +663,6 @@ fn tip_shape(ui: &mut egui::Ui, b: &mut BrushSettings, presets: &[BrushPreset], 
     if b.scattering.spacing_jitter != old_jitter {
         b.scattering.enabled = true;
     }
-    None
 }
 
 fn shape_dynamics(ui: &mut egui::Ui, b: &mut BrushSettings) {
@@ -1044,12 +1080,10 @@ fn wet_settings(ui: &mut egui::Ui, settings: &mut Option<WetEdgeSettings>) {
     }
 }
 
-/// Controls for section `i` (see [`crate::brush_panel::SECTIONS`]). `presets` feed the tip grids.
-/// Returns the name of a preset picked in the Brush Tip Shape grid; the caller switches to it
-/// (primary lane: `tools.setBrush { preset }`; secondary lane: the tip fields were already copied
-/// into `b`).
-pub fn section_body(ui: &mut egui::Ui, b: &mut BrushSettings, i: usize, presets: &[BrushPreset], current: Option<&str>) -> Option<String> {
-    section_body_with_canvas(ui, b, i, presets, current, &[], true)
+/// Controls for section `i` (see [`crate::brush_panel::SECTIONS`]). `presets` feed the Tip grid;
+/// clicking a pattern edits `b` in place (only the artwork, never other preset values).
+pub fn section_body(ui: &mut egui::Ui, b: &mut BrushSettings, i: usize, presets: &[BrushPreset]) {
+    section_body_with_canvas(ui, b, i, presets, &[])
 }
 
 /// Keep the hidden legacy `pressure_*` shortcuts in step with the visible Control dropdowns:
@@ -1073,16 +1107,17 @@ pub(crate) fn section_body_with_canvas(
     b: &mut BrushSettings,
     i: usize,
     presets: &[BrushPreset],
-    current: Option<&str>,
     _canvases: &[paint::canvas_material::CanvasPreset],
-    copy_tip: bool,
-) -> Option<String> {
+) {
     let t = Tokens::get(ui.ctx());
     let note = |ui: &mut egui::Ui, s: &str| {
         ui.label(RichText::new(s).color(t.text_faint).font(theme::medium(11.5)));
     };
     match i {
-        0 => return tip_shape(ui, b, presets, current, copy_tip),
+        0 => {
+            tip_shape(ui, b, presets);
+            return;
+        }
         1 => {
             let old = b.clone();
             parameter(ui, "brush-size-ctl", tl!("Size"), &mut b.size, &mut b.shape_dynamics.size, 1.0..=MAX_BRUSH_SIZE, false, false, true);
@@ -1131,7 +1166,6 @@ pub(crate) fn section_body_with_canvas(
         7 => pigment_settings(ui, &mut b.pigment, true),
         _ => note(ui, ""),
     }
-    None
 }
 
 fn signed_curve(ui: &mut egui::Ui, id: &str, curve: &mut Option<paint::pigment_material::SignedCurve>, maximum: f32, minimum: f32, control: Control) {
@@ -1503,7 +1537,7 @@ mod tests {
                     ready = true;
                     return;
                 }
-                section_body(ui, b, section, &[], None);
+                section_body(ui, b, section, &[]);
             },
             b,
         );
@@ -1779,7 +1813,7 @@ mod tests {
                         ready = true;
                         return;
                     }
-                    section_body(ui, b, 0, &[], None);
+                    section_body(ui, b, 0, &[]);
                 },
                 b,
             );

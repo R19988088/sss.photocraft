@@ -176,11 +176,10 @@ pub(super) fn gradient_map(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> E
     // Photoshop's gradient picker: the same library as the Gradient tool and Gradients panel
     // (built-in groups and the user's own), Foreground/Background resolved to the current colours.
     let [fg, bg] = cx.swatches.map(|c| [c[0], c[1], c[2], 1.0]);
-    ui.horizontal(|ui| {
-        label(ui, tl!("Preset:"));
+    widgets::field_row(ui, tl!("Preset:"), widgets::FIELD_ROW_CONTROL_W, |ui| {
         let mut picked = None;
         let (press, close) = crate::press_menu::PressCombo::before(ui, cx.mem.with("gm-preset"));
-        let width = ui.available_width().min(190.0);
+        let width = widgets::FIELD_ROW_CONTROL_W;
         let combo = widgets::combo_list(ui, cx.mem.with("gm-preset"), tl!("Custom"), width, close, |ui| {
             let gear = crate::icons::button(ui, "settings", 24.0, false, tl!("Gradient Preset Options"));
             egui::containers::menu::SubMenu::new().show(ui, &gear, |ui| {

@@ -175,6 +175,37 @@ pub(crate) fn dock_metrics(app: &PhotocraftApp) -> DockMetrics {
     }
 }
 
+/// Width of the right-hand panel column that owns Properties / Layers, used by filter and
+/// adjustment dialogs so their frame matches the panel the user is already looking at.
+/// Falls back to the column's saved expanded width while collapsed to icons, then the theme
+/// default, so a collapsed or empty dock never squeezes a dialog to the 36-point icon rail.
+pub(crate) fn panel_dock_width(app: &PhotocraftApp) -> f32 {
+    let layout = match &app.ui.docking {
+        Some(workspace) => workspace.layout.clone(),
+        None => legacy(app),
+    };
+    if let Some(Node::Dock { columns, .. }) = layout.root.as_ref().and_then(end_dock_node) {
+        if let Some(column) = columns
+            .iter()
+            .find(|c| c.groups.iter().any(|g| g.panels.iter().any(|p| p == "properties" || p == "layers")))
+        {
+            if !column.iconic && column.width >= 120.0 {
+                return column.width;
+            }
+            if column.width >= 120.0 {
+                return column.width;
+            }
+        }
+        if !columns.iter().all(|c| c.iconic) {
+            let width: f32 = columns.iter().map(display_width).sum();
+            if width >= 120.0 {
+                return width;
+            }
+        }
+    }
+    default_width(app.ui.theme.is_pro())
+}
+
 /// The end dock's displayed width (tests).
 #[cfg(test)]
 pub(crate) fn dock_width(app: &PhotocraftApp) -> f32 {

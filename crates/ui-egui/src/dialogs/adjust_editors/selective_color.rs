@@ -47,10 +47,16 @@ pub(super) fn selective_color(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -
     }
     let range = selected_range(ui, v, cx);
     let mut picked = range;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(tl!("Colors")).color(t.text_dim));
+    widgets::field_row(ui, tl!("Colors"), widgets::FIELD_ROW_CONTROL_W, |ui| {
         let opts: Vec<(usize, &str)> = RANGE_LABELS.iter().copied().enumerate().collect();
-        widgets::dropdown(ui, &format!("selc-colors-{:x}", cx.mem.value()), tl!("Color"), &mut picked, &opts, 150.0);
+        widgets::dropdown(
+            ui,
+            &format!("selc-colors-{:x}", cx.mem.value()),
+            tl!("Color"),
+            &mut picked,
+            &opts,
+            widgets::FIELD_ROW_CONTROL_W,
+        );
     });
     if picked != range {
         let picked = picked.min(RANGES.len() - 1);
