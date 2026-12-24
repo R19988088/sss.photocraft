@@ -145,13 +145,15 @@ fn harness(app: PhotocraftApp) -> Harness<'static, PhotocraftApp> {
     h
 }
 
-/// 绑定预设后槽按钮显示真实笔刷名，宽度按名字宽的 150% 留；点击真实名字仍切到对应槽。
+/// 绑定预设后槽按钮显示真实笔刷名；每个槽宽度固定为 6 个中文字符 + 左右 8px 内边距，
+/// 不随预设名长短变化；点击真实名字仍切到对应槽。
 #[test]
-fn bound_slots_show_the_real_brush_name_with_150_percent_width() {
+fn bound_slots_show_the_real_brush_name_in_a_fixed_six_character_slot() {
     let mut placeholder_app = app();
     placeholder_app.ui.tool_slots = Default::default();
     let placeholder_h = harness(placeholder_app);
-    let placeholder_width: f32 = placeholder_h.ctx.data(|d| d.get_temp(egui::Id::new(("tool-slots-float", "bar-content")))).unwrap();
+    let placeholder_width: f32 =
+        placeholder_h.ctx.data(|d| d.get_temp(egui::Id::new(("tool-slots-float", "bar-content")))).unwrap();
 
     let mut app = app();
     let (a, b) = preset_names(&app);
@@ -163,11 +165,10 @@ fn bound_slots_show_the_real_brush_name_with_150_percent_width() {
 
     let mut h = harness(app);
     let width: f32 = h.ctx.data(|d| d.get_temp(egui::Id::new(("tool-slots-float", "bar-content")))).unwrap();
-    assert!(width > placeholder_width, "named slots take the room of their names: {width} vs {placeholder_width}");
-    let font = egui::FontId::proportional(12.0);
-    let color = egui::Color32::WHITE;
-    let name_width = h.ctx.fonts_mut(|f| f.layout_no_wrap(a.clone(), font.clone(), color).size().x);
-    assert!(width - placeholder_width >= (name_width * 1.5 - 56.0) - 1.0, "slot width is 150% of the name width");
+    assert!((width - placeholder_width).abs() < 0.5, "slots have a fixed width regardless of names: {width} vs {placeholder_width}");
+    let slot_rect = h.query_all_by_label(&a).next().expect("the bound slot shows its preset name").rect();
+    let expected = 6.0 * 12.0 + 16.0;
+    assert!((slot_rect.width() - expected).abs() < 0.5, "slot width = six Chinese chars + 2×8px padding: {}", slot_rect.width());
 
     h.get_by_label(&b).click();
     h.run_steps(2);

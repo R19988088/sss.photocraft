@@ -7,7 +7,7 @@
 //! 槽位状态属于界面，随 preferences 里的 `toolSlots` 持久化；原有的各工具选项栏
 //! （options bar）与各工具的 `tool_brushes` 记忆保持不变。
 
-use egui::{Align2, FontId, Sense, Stroke, StrokeKind, Vec2};
+use egui::{FontId, Sense, Stroke, StrokeKind, Vec2};
 use photocraft_engine::BrushSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,9 +21,12 @@ pub const BRUSH_SLOTS: usize = 5;
 /// 浮动工具条的内容高度。
 pub const HEIGHT: f32 = 42.0;
 const SLOT_H: f32 = 26.0;
-const SLOT_W: f32 = 56.0;
-/// 绑定预设的槽按预设名宽的 150% 留宽。
-const NAME_WIDTH_SCALE: f32 = 1.5;
+/// 每个槽固定为 6 个中文字的宽度（另加左右内边距），过长的预设名截断并显示省略号。
+const SLOT_CHARS: usize = 6;
+const NAME_FONT_SIZE: f32 = 12.0;
+const SLOT_PAD_X: f32 = 8.0;
+/// 每个槽的固定宽度：6 个中文字符（每个 12px）+ 左右各 8px 内边距。
+const SLOT_W: f32 = SLOT_CHARS as f32 * NAME_FONT_SIZE + 2.0 * SLOT_PAD_X;
 const ICON_BOX: f32 = 24.0;
 const CONTENT_WIDTH_KEY: &str = "tool-slots-float";
 
@@ -340,23 +343,17 @@ fn group(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens, tool: Tool) {
     }
     for i in 0..ToolSlots::slot_count(tool) {
         let label = slot_text(app, tool, i);
-        let bound = bound_preset_name(app, tool, i).is_some();
         let selected = active_tool && active_index == i;
         let tip = slot_tip(app, tool, i);
-        if slot_button(ui, t, &label, bound, selected, &tip).clicked() {
+        if slot_button(ui, t, &label, selected, &tip).clicked() {
             activate(app, tool, i);
         }
     }
 }
 
-fn slot_button(ui: &mut egui::Ui, t: &Tokens, label: &str, bound: bool, selected: bool, tip: &str) -> egui::Response {
-    let font = FontId::proportional(12.0);
-    let width = if bound {
-        (ui.painter().layout_no_wrap(label.to_owned(), font.clone(), t.text).size().x * NAME_WIDTH_SCALE).max(SLOT_W)
-    } else {
-        SLOT_W
-    };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, SLOT_H), Sense::click());
+fn slot_button(ui: &mut egui::Ui, t: &Tokens, label: &str, selected: bool, tip: &str) -> egui::Response {
+    let font = FontId::proportional(NAME_FONT_SIZE);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(SLOT_W, SLOT_H), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label));
     let corner = t.radius_sm.min(6.0);
     if selected {
@@ -369,7 +366,16 @@ fn slot_button(ui: &mut egui::Ui, t: &Tokens, label: &str, bound: bool, selected
         ui.painter().rect_stroke(rect, corner, Stroke::new(1.0, t.card_border), StrokeKind::Inside);
     }
     let color = if selected { t.accent_text } else { t.text };
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, font, color);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(label, 0.0, egui::text::TextFormat { font_id: font, color, ..Default::default() });
+    job.wrap = egui::text::TextWrapping {
+        max_width: SLOT_W - 2.0 * SLOT_PAD_X,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
     if tip == label { resp } else { resp.on_hover_text(tip) }
 }
 
