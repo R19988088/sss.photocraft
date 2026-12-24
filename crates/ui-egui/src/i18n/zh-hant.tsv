@@ -3225,7 +3225,6 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	On your computer	在您的電腦上
 	New file	新增檔案
 	Learn	學習
-	Folder	資料夾
 	Choose folder…	選擇資料夾…
 	Choose a folder to show in the calendar	選擇要在日曆中顯示的資料夾
 	No files in this folder	此資料夾中沒有可顯示的檔案
@@ -3564,3 +3563,80 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Click to expand	點擊展開
 	Tip Preview Size	筆尖預覽尺寸
 	Brush {n}	筆刷 {n}
+	This type layer must be rasterized before proceeding. Its text will no longer be editable. Rasterize the type?	必須先點陣化此文字圖層才能繼續，點陣化後文字將無法再編輯。要點陣化文字嗎？
+	This shape layer must be rasterized before proceeding. It will no longer be editable as a shape. Rasterize the shape?	必須先點陣化此形狀圖層才能繼續，點陣化後它不再是可編輯的形狀。要點陣化形狀嗎？
+	This smart object must be rasterized before proceeding. Edit Contents will no longer be available. Rasterize the smart object?	必須先點陣化此智慧型物件才能繼續，點陣化後將無法再使用「編輯內容」。要點陣化智慧型物件嗎？
+	This fill layer must be rasterized before proceeding. Its fill content will no longer be editable. Rasterize the layer?	必須先點陣化此填色圖層才能繼續，點陣化後填色內容將無法再編輯。要點陣化圖層嗎？
+	Could not use the {tool} because the target layer is hidden.	無法使用{tool}，因為目標圖層處於隱藏狀態。
+	Could not use the {tool} because the layer is locked.	無法使用{tool}，因為圖層已鎖定。
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	無法使用{tool}，因為不合併群組就無法編輯群組內的像素。
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	只有 SSSP 專案能保留此圖層：PSD 沒有網點調整
+	Nothing to paste: the clipboard holds no image	沒有可貼上的內容：剪貼簿中沒有影像
+	This adjustment ({key}) is kept as imported and can't be edited yet.	此調整（{key}）依匯入時的原樣保留，暫時無法編輯。
+	No custom shape "{name}": pick one in the options bar or Window › Shapes	沒有自訂形狀「{name}」：請在選項列或「視窗 › 形狀」中選擇一個
+	Could not straighten the layer because the target layer is hidden.	無法拉直圖層，因為目標圖層處於隱藏狀態。
+	Could not encode the brush preset pack	無法編碼筆刷預設集
+	(none)	(無)
+	Added swatch {name}	已新增色板 {name}
+	Adjust how much the source color can be modified	調整可修改來源顏色的程度
+	Adjust how strictly the source structure is preserved	調整保留來源結構的嚴格程度
+	An integer between -180 ° and 180 ° is required. Closest value inserted.	需要 -180° 到 180° 之間的整數。已插入最接近的值。
+	An integer between 0 and 10 is required. Closest value inserted.	需要 0 到 10 之間的整數。已插入最接近的值。
+	An integer between 1 and 7 is required. Closest value inserted.	需要 1 到 7 之間的整數。已插入最接近的值。
+	An integer between 1% and 100% is required. Closest value inserted.	需要 1% 到 100% 之間的整數。已插入最接近的值。
+	Anchor Point	錨點
+	Anchor Smooth	錨點平滑
+	Apply {option}: {state}	套用 {option}：{state}
+	Brush group	筆刷群組
+	Brush presets menu	筆刷預設集選單
+	CMYK…	CMYK…
+	Clone source set at {x}, {y}	仿製來源已設於 {x}, {y}
+	Close preview	關閉預覽
+	Color Jitter	色彩抖動
+	Color management: {error}	色彩管理：{error}
+	Control by pen pressure requires the use of a pressure sensitive tablet	由壓感筆控制需要搭配支援壓感的繪圖板使用
+	Couldn't open {name}: {error}	無法開啟 {name}：{error}
+	D	D
+	Data Set: {name}  ({index}/{total})	資料集：{name}（{index}/{total}）
+	Desaturate Preview	去色預覽
+	Drive	磁碟機
+	Esc or click outside to close	按 Esc 或按一下外部以關閉
+	Export ({n})	匯出 ({n})
+	Export All	全部匯出
+	Exported presets to {path}	已匯出預設集至 {path}
+	Format: {format} · {n} presets	格式：{format} · {n} 個預設集
+	Free space	可用空間
+	Group: {group}	群組：{group}
+	Guide	參考線
+	Image tip as a new brush preset	將影像筆尖設為新筆刷預設集
+	Import ({n})	匯入 ({n})
+	Import All	全部匯入
+	Imported brush {preset} from {file}	已從 {file} 匯入筆刷 {preset}
+	Importing {what} from {file}…	正在從 {file} 匯入{what}…
+	In use	使用中
+	Interlace	交錯
+	Line Art…	線稿…
+	Link corners	連結轉角
+	Next brush group	下一個筆刷群組
+	No brush presets to share	沒有可分享的筆刷預設集
+	No brush presets were found in this file	此檔案中找不到筆刷預設集
+	Open Recent is unavailable on the web	網頁版無法使用「最近開啟」
+	Opened {url}	已開啟 {url}
+	Page	頁面
+	Platform: {os} {arch}	平台：{os} {arch}
+	Preferences saved	偏好設定已儲存
+	Previous brush group	上一個筆刷群組
+	Ran script {name}	已執行指令碼 {name}
+	Reconstructs the field under the brush instead of warping it	重建筆刷下方的場，而非對其進行變形
+	Select Across Layers	跨圖層選取
+	Select at least one preset to export	請至少選取一個要匯出的預設集
+	Select at least one preset to import	請至少選取一個要匯入的預設集
+	Share	分享
+	Startup	啟動
+	Stroke Smoothing	筆畫平滑
+	Stroke alignment	筆畫對齊
+	low	低
+	{index} of {total}	第 {index} 個，共 {total} 個
+	{label} is not available: {reason}	{label}無法使用：{reason}
+	{message} (notes: {n}; {warning})	{message}（備註：{n}；{warning}）
+	{verb} {mask} {layer}	{verb} {mask} {layer}

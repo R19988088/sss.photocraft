@@ -4649,3 +4649,10 @@ shape	Appearance	Apparence
 	Shrinkwrap Canvas on Save	Réduire le canevas au contenu à l'enregistrement
 	Move Toolbar to the Right	Déplacer la barre d'outils à droite
 	Move Toolbar to the Left	Déplacer la barre d'outils à gauche
+	Could not use the {tool} because the target layer is hidden.	Impossible d’utiliser {tool}, car le calque cible est masqué.
+	Could not use the {tool} because the layer is locked.	Impossible d’utiliser {tool}, car le calque est verrouillé.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	Impossible d’utiliser {tool}, car les pixels d’un groupe ne peuvent pas être modifiés sans fusionner le groupe.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Seul un projet SSSP conserve ce calque : le PSD n’a pas de réglage de demi-teintes
+	No pixels are selected.	Aucun pixel n’est sélectionné.
+	Could not straighten the layer because the target layer is hidden.	Impossible de redresser le calque, car le calque cible est masqué.
+	Could not encode the brush preset pack	Impossible d’encoder le pack de préréglages de pinceau

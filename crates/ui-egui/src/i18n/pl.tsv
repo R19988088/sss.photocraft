@@ -4246,3 +4246,17 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Shrinkwrap Canvas on Save	Przytnij płótno do zawartości przy zapisie
 	Move Toolbar to the Right	Przenieś pasek narzędzi w prawo
 	Move Toolbar to the Left	Przenieś pasek narzędzi w lewo
+	This type layer must be rasterized before proceeding. Its text will no longer be editable. Rasterize the type?	Ta warstwa tekstowa musi zostać zrasteryzowana przed kontynuowaniem. Tekstu nie będzie można dalej edytować. Zrastrować tekst?
+	This shape layer must be rasterized before proceeding. It will no longer be editable as a shape. Rasterize the shape?	Ta warstwa kształtu musi zostać zrasteryzowana przed kontynuowaniem. Nie będzie jej można dalej edytować jako kształtu. Zrastrować kształt?
+	This smart object must be rasterized before proceeding. Edit Contents will no longer be available. Rasterize the smart object?	Ten obiekt inteligentny musi zostać zrasteryzowany przed kontynuowaniem. Edytowanie zawartości nie będzie już dostępne. Zrastrować obiekt inteligentny?
+	This fill layer must be rasterized before proceeding. Its fill content will no longer be editable. Rasterize the layer?	Ta warstwa wypełnienia musi zostać zrasteryzowana przed kontynuowaniem. Wypełnienia nie będzie można dalej edytować. Zrastrować warstwę?
+	Could not use the {tool} because the target layer is hidden.	Nie można użyć {tool}, ponieważ warstwa docelowa jest ukryta.
+	Could not use the {tool} because the layer is locked.	Nie można użyć {tool}, ponieważ warstwa jest zablokowana.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	Nie można użyć {tool}, ponieważ pikseli w grupie nie można edytować bez scalenia grupy.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Tylko projekt SSSP zachowuje tę warstwę: PSD nie ma korekty półtonów
+	No pixels are selected.	Nie zaznaczono żadnych pikseli.
+	Nothing to paste: the clipboard holds no image	Nie ma czego wkleić: schowek nie zawiera obrazu
+	This adjustment ({key}) is kept as imported and can't be edited yet.	Ta korekta ({key}) pozostaje w stanie z importu i nie można jej jeszcze edytować.
+	No custom shape "{name}": pick one in the options bar or Window › Shapes	Brak własnego kształtu „{name}”: wybierz go na pasku opcji lub w menu Okno › Kształty
+	Could not straighten the layer because the target layer is hidden.	Nie można wyprostować warstwy, ponieważ warstwa docelowa jest ukryta.
+	Could not encode the brush preset pack	Nie można zakodować pakietu ustawień wstępnych pędzla

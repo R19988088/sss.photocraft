@@ -2131,7 +2131,7 @@ fn mixer_drag_shows_actual_mixed_paint_before_release_and_alt_never_paints() {
     tool_event(&mut app, ToolEvent::Move { x: 35.0, y: 30.0, pressure: 1.0 }, egui::Modifiers::NONE);
     tool_event(&mut app, ToolEvent::Up { x: 35.0, y: 30.0 }, egui::Modifiers::NONE);
     assert!(app.drag.is_none());
-    assert!(app.session.tools.mixer.spatial.is_some());
+    assert!(app.session.tools.mixer.reservoir.is_some());
     assert!(std::sync::Arc::ptr_eq(&before, &app.session.active().unwrap().doc));
     app.run("brush.mixer.load", json!({})).unwrap();
     tool_event(&mut app, ToolEvent::Down { x: 20.0, y: 30.0, pressure: 1.0 }, egui::Modifiers::NONE);
@@ -2317,10 +2317,10 @@ fn mixer_alt_with_a_held_temporary_tool_does_not_load_paint() {
     let alt = egui::Modifiers { alt: true, ..Default::default() };
     tool_event(&mut app, ToolEvent::Down { x: 30.0, y: 30.0, pressure: 1.0 }, alt);
     tool_event(&mut app, ToolEvent::Up { x: 30.0, y: 30.0 }, alt);
-    assert!(app.session.tools.mixer.spatial.is_none(), "the held Move tool doesn't sample");
+    assert!(app.session.tools.mixer.reservoir.is_none(), "the held Move tool doesn't sample");
     app.tool_override = None;
     tool_event(&mut app, ToolEvent::Down { x: 30.0, y: 30.0, pressure: 1.0 }, alt);
-    assert!(app.session.tools.mixer.spatial.is_some(), "⌥ with the Mixer Brush itself samples");
+    assert!(app.session.tools.mixer.reservoir.is_some(), "⌥ with the Mixer Brush itself samples");
 }
 
 #[test]

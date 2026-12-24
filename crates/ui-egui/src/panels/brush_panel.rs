@@ -439,11 +439,9 @@ fn settings_lane(app: &mut PhotocraftApp, ui: &mut egui::Ui, width: f32) {
             ui.set_width(lane_width);
             egui::ScrollArea::vertical().id_salt(("brush-section", section)).max_height(lane_height).auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_width(controls_width);
-                // A section that's off shows its options greyed out (Photoshop). A tip picked in
-                // the grid copies the tip fields only — the dynamics sections stay (Photoshop).
-                // The picked preset is recorded by name (`brush.presets.setCurrent`, identity, so
-                // look-alike duplicates stay distinct), since the engine can't infer it from the
-                // brush afterwards.
+                // A section that's off shows its options greyed out (Photoshop). In the primary lane
+                // a tip picked in the grid switches the whole preset (see below); the secondary
+                // lane only copies the tip fields — the dynamics sections stay.
                 ui.add_enabled_ui(on, |ui| {
                     if secondary && section == 0 {
                         widgets::checkbox(ui, &mut secondary_flip, tl!("Flip"));
@@ -455,12 +453,15 @@ fn settings_lane(app: &mut PhotocraftApp, ui: &mut egui::Ui, width: f32) {
                         &app.session.tools.presets,
                         app.session.tools.current_preset.as_deref(),
                         &app.session.tools.canvas_presets,
+                        secondary,
                     )
                 })
                 .inner
                 .inspect(|name| {
                     if !secondary {
-                        run_or_status(app, "brush.presets.setCurrent", json!({ "name": name }));
+                        // Switching presets is one whole-preset command (the Brushes panel sends the
+                        // same one): every section — Color Mode included — comes from the preset.
+                        run_or_status(app, "tools.setBrush", json!({ "preset": name }));
                     }
                 });
             });

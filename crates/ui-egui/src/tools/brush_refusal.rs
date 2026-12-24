@@ -27,7 +27,7 @@ pub fn tool_name(tool: Tool) -> Option<&'static str> {
 pub fn alert(app: &PhotocraftApp, tool: Tool, hidden: bool) -> Option<String> {
     let name = tool_name(tool)?;
     let template = if hidden {
-        HIDDEN
+        tl!(HIDDEN)
     } else {
         let st = app.session.active()?;
         let layer = st.active_layer.and_then(|id| st.doc.layer(id))?;
@@ -35,14 +35,14 @@ pub fn alert(app: &PhotocraftApp, tool: Tool, hidden: bool) -> Option<String> {
             return None;
         }
         if layer.is_group() {
-            GROUP
+            tl!(GROUP)
         } else if st.doc.effective_locks(layer.id).all {
-            LOCKED
+            tl!(LOCKED)
         } else {
             return None;
         }
     };
-    Some(crate::i18n::fmt(tl!(template), &[("tool", name)]))
+    Some(crate::i18n::fmt(template, &[("tool", name)]))
 }
 
 /// Opens the alert: ordinary dialog state, listed by `ui.inspect` and closed by `ui.dialog.confirm`.

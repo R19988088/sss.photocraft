@@ -501,6 +501,7 @@ fn tip_grid(ui: &mut egui::Ui, id: &str, presets: &[BrushPreset], highlight: Opt
                     if !ui.is_rect_visible(cell) {
                         continue;
                     }
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &p.name));
                     if highlight == Some(i) {
                         ui.painter().rect_filled(cell, 3.0, t.accent_soft);
                         ui.painter().rect_stroke(cell, 3.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
@@ -530,23 +531,27 @@ fn tip_grid(ui: &mut egui::Ui, id: &str, presets: &[BrushPreset], highlight: Opt
     clicked
 }
 
-/// The Brush Tip Shape section: the tip grid and the tip's own controls. Picking a tip copies the
-/// tip fields only — the dynamics sections stay as they are (Photoshop). The clicked preset's name
-/// is returned so the caller can mark it current with `brush.presets.setCurrent` (by identity:
-/// look-alike duplicates stay distinct; the engine can't infer it from the brush). The tip fields
-/// are also copied into the working brush so this frame's controls start from them.
-fn tip_shape(ui: &mut egui::Ui, b: &mut BrushSettings, presets: &[BrushPreset], current: Option<&str>) -> Option<String> {
+/// The Brush Tip Shape section: the tip grid and the tip's own controls. Picking a tip in the
+/// primary lane switches the whole preset — the caller receives the clicked preset's name and
+/// applies it with `tools.setBrush { preset }`, the same command the Brushes panel sends, so every
+/// section (Color Mode, dynamics, …) comes from that preset. The secondary lane
+/// (`copy_tip == true`) only copies the tip fields into the working brush; the dynamics sections
+/// stay as they are. The clicked preset's name is returned so the caller can switch presets (by
+/// identity: look-alike duplicates stay distinct; the engine can't infer it from the brush).
+fn tip_shape(ui: &mut egui::Ui, b: &mut BrushSettings, presets: &[BrushPreset], current: Option<&str>, copy_tip: bool) -> Option<String> {
     let highlight = current.and_then(|n| presets.iter().position(|p| p.name.eq_ignore_ascii_case(n)));
     if let Some(p) = tip_grid(ui, "brush-tip-grid", presets, highlight).and_then(|i| presets.get(i)) {
-        let (pt, ps, ph, pa, pr, psp) = preset_tip(p);
-        b.tip = pt.clone();
-        b.triangle = p.brush.triangle;
-        b.c3_tip_math = p.brush.c3_tip_math;
-        b.size = ps;
-        b.hardness = ph;
-        b.angle = pa;
-        b.roundness = pr;
-        b.spacing = psp;
+        if copy_tip {
+            let (pt, ps, ph, pa, pr, psp) = preset_tip(p);
+            b.tip = pt.clone();
+            b.triangle = p.brush.triangle;
+            b.c3_tip_math = p.brush.c3_tip_math;
+            b.size = ps;
+            b.hardness = ph;
+            b.angle = pa;
+            b.roundness = pr;
+            b.spacing = psp;
+        }
         return Some(p.name.clone());
     }
     let mut shape = if b.triangle {
@@ -1040,10 +1045,11 @@ fn wet_settings(ui: &mut egui::Ui, settings: &mut Option<WetEdgeSettings>) {
 }
 
 /// Controls for section `i` (see [`crate::brush_panel::SECTIONS`]). `presets` feed the tip grids.
-/// Returns the name of a preset whose tip was picked in the Brush Tip Shape grid, for
-/// `brush.presets.setCurrent`.
+/// Returns the name of a preset picked in the Brush Tip Shape grid; the caller switches to it
+/// (primary lane: `tools.setBrush { preset }`; secondary lane: the tip fields were already copied
+/// into `b`).
 pub fn section_body(ui: &mut egui::Ui, b: &mut BrushSettings, i: usize, presets: &[BrushPreset], current: Option<&str>) -> Option<String> {
-    section_body_with_canvas(ui, b, i, presets, current, &[])
+    section_body_with_canvas(ui, b, i, presets, current, &[], true)
 }
 
 /// Keep the hidden legacy `pressure_*` shortcuts in step with the visible Control dropdowns:
@@ -1069,13 +1075,14 @@ pub(crate) fn section_body_with_canvas(
     presets: &[BrushPreset],
     current: Option<&str>,
     _canvases: &[paint::canvas_material::CanvasPreset],
+    copy_tip: bool,
 ) -> Option<String> {
     let t = Tokens::get(ui.ctx());
     let note = |ui: &mut egui::Ui, s: &str| {
         ui.label(RichText::new(s).color(t.text_faint).font(theme::medium(11.5)));
     };
     match i {
-        0 => return tip_shape(ui, b, presets, current),
+        0 => return tip_shape(ui, b, presets, current, copy_tip),
         1 => {
             let old = b.clone();
             parameter(ui, "brush-size-ctl", tl!("Size"), &mut b.size, &mut b.shape_dynamics.size, 1.0..=MAX_BRUSH_SIZE, false, false, true);

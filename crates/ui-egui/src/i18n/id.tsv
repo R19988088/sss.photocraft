@@ -3655,3 +3655,17 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 # RAW Develop feature labels
 	RAW Develop	Pengembangan RAW
 	RAW Develop Filter	Filter Pengembangan RAW
+	This type layer must be rasterized before proceeding. Its text will no longer be editable. Rasterize the type?	Lapisan teks ini harus dirasterisasi sebelum melanjutkan. Teksnya tidak akan bisa diedit lagi. Rasterisasi teks?
+	This shape layer must be rasterized before proceeding. It will no longer be editable as a shape. Rasterize the shape?	Lapisan bentuk ini harus dirasterisasi sebelum melanjutkan. Bentuknya tidak akan bisa diedit lagi sebagai bentuk. Rasterisasi bentuk?
+	This smart object must be rasterized before proceeding. Edit Contents will no longer be available. Rasterize the smart object?	Objek pintar ini harus dirasterisasi sebelum melanjutkan. Edit Konten tidak akan tersedia lagi. Rasterisasi objek pintar?
+	This fill layer must be rasterized before proceeding. Its fill content will no longer be editable. Rasterize the layer?	Lapisan isian ini harus dirasterisasi sebelum melanjutkan. Konten isiannya tidak akan bisa diedit lagi. Rasterisasi lapisan?
+	Could not use the {tool} because the target layer is hidden.	Tidak dapat menggunakan {tool} karena lapisan target tersembunyi.
+	Could not use the {tool} because the layer is locked.	Tidak dapat menggunakan {tool} karena lapisan terkunci.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	Tidak dapat menggunakan {tool} karena piksel dalam grup tidak dapat diedit tanpa menggabungkan grup.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Hanya proyek SSSP yang menyimpan lapisan ini: PSD tidak memiliki penyesuaian halftone
+	No pixels are selected.	Tidak ada piksel yang dipilih.
+	Nothing to paste: the clipboard holds no image	Tidak ada yang bisa ditempel: papan klip tidak berisi gambar
+	This adjustment ({key}) is kept as imported and can't be edited yet.	Penyesuaian ini ({key}) disimpan seperti saat diimpor dan belum dapat diedit.
+	No custom shape "{name}": pick one in the options bar or Window › Shapes	Tidak ada bentuk kustom "{name}": pilih salah satu di bilah opsi atau Jendela › Bentuk
+	Could not straighten the layer because the target layer is hidden.	Tidak dapat meluruskan lapisan karena lapisan target tersembunyi.
+	Could not encode the brush preset pack	Tidak dapat mengodekan paket preset kuas

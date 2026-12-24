@@ -3283,7 +3283,6 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	On your computer	在您的计算机上
 	New file	新建文件
 	Learn	学习
-	Folder	文件夹
 	Choose folder…	选择文件夹…
 	Choose a folder to show in the calendar	选择要在日历中显示的文件夹
 	No files in this folder	此文件夹中没有可显示的文件
@@ -3722,3 +3721,49 @@ mixerBrush	Very Wet, Heavy Mix	非常潮湿，深混合
 	Select Across Layers	跨层选择
 	Tip Preview Size	笔尖预览尺寸
 	Brush {n}	笔刷 {n}
+	This type layer must be rasterized before proceeding. Its text will no longer be editable. Rasterize the type?	必须先栅格化此文字图层才能继续，栅格化后文字将无法再编辑。要栅格化文字吗？
+	This shape layer must be rasterized before proceeding. It will no longer be editable as a shape. Rasterize the shape?	必须先栅格化此形状图层才能继续，栅格化后它不再是可编辑的形状。要栅格化形状吗？
+	This smart object must be rasterized before proceeding. Edit Contents will no longer be available. Rasterize the smart object?	必须先栅格化此智能对象才能继续，栅格化后将无法再使用“编辑内容”。要栅格化智能对象吗？
+	This fill layer must be rasterized before proceeding. Its fill content will no longer be editable. Rasterize the layer?	必须先栅格化此填充图层才能继续，栅格化后填充内容将无法再编辑。要栅格化图层吗？
+	Could not use the {tool} because the target layer is hidden.	无法使用{tool}，因为目标图层处于隐藏状态。
+	Could not use the {tool} because the layer is locked.	无法使用{tool}，因为图层已锁定。
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	无法使用{tool}，因为不合并组就无法编辑组内的像素。
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	只有 SSSP 项目能保留此图层：PSD 没有网点调整
+	Nothing to paste: the clipboard holds no image	没有可粘贴的内容：剪贴板中没有图像
+	This adjustment ({key}) is kept as imported and can't be edited yet.	此调整（{key}）按导入时的原样保留，暂时无法编辑。
+	No custom shape "{name}": pick one in the options bar or Window › Shapes	没有自定义形状“{name}”：请在选项栏或“窗口 › 形状”中选择一个
+	Could not straighten the layer because the target layer is hidden.	无法拉直图层，因为目标图层处于隐藏状态。
+	Could not encode the brush preset pack	无法编码画笔预设包
+	(none)	(无)
+	Added swatch {name}	已添加色板 {name}
+	Adjust how much the source color can be modified	调整可修改源颜色的程度
+	Adjust how strictly the source structure is preserved	调整保留源结构的严格程度
+	An integer between -180 ° and 180 ° is required. Closest value inserted.	需要 -180° 到 180° 之间的整数。已插入最接近的值。
+	An integer between 0 and 10 is required. Closest value inserted.	需要 0 到 10 之间的整数。已插入最接近的值。
+	An integer between 1 and 7 is required. Closest value inserted.	需要 1 到 7 之间的整数。已插入最接近的值。
+	An integer between 1% and 100% is required. Closest value inserted.	需要 1% 到 100% 之间的整数。已插入最接近的值。
+	Apply {option}: {state}	应用 {option}：{state}
+	CMYK…	CMYK…
+	Clone source set at {x}, {y}	仿制源已设置在 {x}, {y}
+	Color Jitter	颜色抖动
+	Color management: {error}	色彩管理：{error}
+	Control by pen pressure requires the use of a pressure sensitive tablet	由压感笔控制需要配合支持压感的数位板使用
+	D	D
+	Data Set: {name}  ({index}/{total})	数据集：{name}（{index}/{total}）
+	Desaturate Preview	去色预览
+	Exported presets to {path}	已导出预设到 {path}
+	Imported brush {preset} from {file}	已从 {file} 导入画笔 {preset}
+	Importing {what} from {file}…	正在从 {file} 导入{what}…
+	Interlace	交错
+	Line Art…	线稿…
+	Open Recent is unavailable on the web	网页版无法使用“最近打开”
+	Opened {url}	已打开 {url}
+	Platform: {os} {arch}	平台：{os} {arch}
+	Preferences saved	首选项已保存
+	Ran script {name}	已运行脚本 {name}
+	Reconstructs the field under the brush instead of warping it	重建画笔下方的场，而不是对其进行变形
+	low	低
+	{index} of {total}	第 {index} 个，共 {total} 个
+	{label} is not available: {reason}	{label}不可用：{reason}
+	{message} (notes: {n}; {warning})	{message}（说明：{n}；{warning}）
+	{verb} {mask} {layer}	{verb} {mask} {layer}

@@ -4274,3 +4274,10 @@ navigator	Zoom	பெரிதாக்கல்
 
 # RAW Develop feature labels
 	Saved RAW Develop settings to {file}	RAW உருவாக்க அமைப்புகள் {file} இல் சேமிக்கப்பட்டன
+	Could not use the {tool} because the target layer is hidden.	இலக்கு அடுக்கு மறைக்கப்பட்டுள்ளதால் {tool} ஐப் பயன்படுத்த முடியவில்லை.
+	Could not use the {tool} because the layer is locked.	அடுக்கு பூட்டப்பட்டுள்ளதால் {tool} ஐப் பயன்படுத்த முடியவில்லை.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	குழுவை இணைக்காமல் குழுவின் பிக்சல்களைத் திருத்த முடியாததால் {tool} ஐப் பயன்படுத்த முடியவில்லை.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	SSSP திட்டம் மட்டுமே இந்த அடுக்கை வைத்திருக்கும்: PSD இல் ஹாஃப்டோன் சரிசெய்தல் இல்லை
+	No pixels are selected.	எந்த பிக்சலும் தேர்ந்தெடுக்கப்படவில்லை.
+	Could not straighten the layer because the target layer is hidden.	இலக்கு அடுக்கு மறைக்கப்பட்டுள்ளதால் அடுக்கை நேராக்க முடியவில்லை.
+	Could not encode the brush preset pack	தூரிகை முன்னமைவுத் தொகுப்பை குறியாக்க முடியவில்லை

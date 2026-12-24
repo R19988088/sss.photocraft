@@ -36,10 +36,14 @@ language manually there.
 Keep English source keys, contexts, command IDs, placeholders and escapes intact.
 Retain the trailing `…` on commands that open a dialog. Missing translations use
 the framework's English fallback. User-supplied names and document data are not
-translated. Product names and technology names such as PhotoCraft, ArtCraft,
-OpenType, RGB, CMYK and Lab retain their spelling. Status messages, errors and
-automation output remain English as described in [UI design](ui-design.md#localisation);
-complete catalog coverage does not claim those strings are translated.
+translated; the UI boundary (`DialogKind::Error`, status bar, notification cards, command
+errors) translates English source text at draw time and falls back to the source when the
+catalog lacks a key. CLI, MCP and automation output remain English as described in
+[UI design](ui-design.md#localisation), so scripts keep stable command IDs and English
+results; UI prompts are localised independently of that channel. `cargo xtask i18n-coverage
+--strict` exits non-zero if any `complete_menus` language misses a `PROMPT_KEYS` entry (`hi`
+is excluded as intentionally incomplete), and the `prompt_keys_are_translated_in_every_complete_language`
+test guards the same list.
 
 ## Terminology
 

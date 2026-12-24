@@ -4811,3 +4811,10 @@ shape	Appearance	Оформление
 	Shrinkwrap Canvas on Save	Уменьшать холст до содержимого при сохранении
 	Move Toolbar to the Right	Переместить панель инструментов вправо
 	Move Toolbar to the Left	Переместить панель инструментов влево
+	Could not use the {tool} because the target layer is hidden.	Не удалось использовать {tool}, так как целевой слой скрыт.
+	Could not use the {tool} because the layer is locked.	Не удалось использовать {tool}, так как слой заблокирован.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	Не удалось использовать {tool}, так как пиксели внутри группы нельзя редактировать без объединения группы.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Только проект SSSP сохраняет этот слой: в PSD нет коррекции полутонов
+	No pixels are selected.	Пиксели не выделены.
+	Could not straighten the layer because the target layer is hidden.	Не удалось выпрямить слой, так как целевой слой скрыт.
+	Could not encode the brush preset pack	Не удалось закодировать пакет пресетов кисти

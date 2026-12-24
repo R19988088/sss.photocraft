@@ -4772,3 +4772,10 @@ cameraRaw	White Balance: As Shot	สมดุลแสงขาว: เท่า
 
 # RAW Develop feature labels
 	Saved RAW Develop settings to {file}	บันทึกการตั้งค่าการปรับแต่ง RAW ไปยัง {file} แล้ว
+	Could not use the {tool} because the target layer is hidden.	ไม่สามารถใช้ {tool} ได้ เนื่องจากเลเยอร์เป้าหมายถูกซ่อนอยู่
+	Could not use the {tool} because the layer is locked.	ไม่สามารถใช้ {tool} ได้ เนื่องจากเลเยอร์ถูกล็อก
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	ไม่สามารถใช้ {tool} ได้ เนื่องจากไม่สามารถแก้ไขพิกเซลในกลุ่มได้หากไม่รวมกลุ่ม
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	เฉพาะโปรเจกต์ SSSP เท่านั้นที่เก็บเลเยอร์นี้ไว้: PSD ไม่มีการปรับแบบฮาล์ฟโทน
+	No pixels are selected.	ไม่ได้เลือกพิกเซลใด
+	Could not straighten the layer because the target layer is hidden.	ไม่สามารถทำให้เลเยอร์ตรงได้ เนื่องจากเลเยอร์เป้าหมายถูกซ่อนอยู่
+	Could not encode the brush preset pack	ไม่สามารถเข้ารหัสแพ็กพรีเซ็ตแปรงได้

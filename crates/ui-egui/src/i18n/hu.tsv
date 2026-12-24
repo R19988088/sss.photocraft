@@ -4535,3 +4535,10 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Shrinkwrap Canvas on Save	Vászon összehúzása a tartalomra mentéskor
 	Move Toolbar to the Right	Eszköztár áthelyezése jobbra
 	Move Toolbar to the Left	Eszköztár áthelyezése balra
+	Could not use the {tool} because the target layer is hidden.	A(z) {tool} nem használható, mert a célréteg rejtett.
+	Could not use the {tool} because the layer is locked.	A(z) {tool} nem használható, mert a réteg zárolt.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	A(z) {tool} nem használható, mert a csoportban lévő képpontok a csoport egyesítése nélkül nem szerkeszthetők.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Csak SSSP-projekt őrzi meg ezt a réteget: a PSD nem támogatja a féltónus-beállítást
+	No pixels are selected.	Nincs kijelölt képpont.
+	Could not straighten the layer because the target layer is hidden.	A réteg nem egyenesíthető ki, mert a célréteg rejtett.
+	Could not encode the brush preset pack	Nem sikerült kódolni az ecset-beállításcsomagot

@@ -4382,3 +4382,17 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Shrinkwrap Canvas on Save	Canvas bij opslaan verkleinen tot de inhoud
 	Move Toolbar to the Right	Werkbalk naar rechts verplaatsen
 	Move Toolbar to the Left	Werkbalk naar links verplaatsen
+	This type layer must be rasterized before proceeding. Its text will no longer be editable. Rasterize the type?	Deze tekstlaag moet worden gerasterd om verder te gaan. De tekst kan daarna niet meer worden bewerkt. Tekst rasteren?
+	This shape layer must be rasterized before proceeding. It will no longer be editable as a shape. Rasterize the shape?	Deze vormlaag moet worden gerasterd om verder te gaan. De vorm kan daarna niet meer worden bewerkt. Vorm rasteren?
+	This smart object must be rasterized before proceeding. Edit Contents will no longer be available. Rasterize the smart object?	Dit slimme object moet worden gerasterd om verder te gaan. Inhoud bewerken is daarna niet meer beschikbaar. Slim object rasteren?
+	This fill layer must be rasterized before proceeding. Its fill content will no longer be editable. Rasterize the layer?	Deze opvullaag moet worden gerasterd om verder te gaan. De opvulling kan daarna niet meer worden bewerkt. Laag rasteren?
+	Could not use the {tool} because the target layer is hidden.	Kan {tool} niet gebruiken omdat de doellaag is verborgen.
+	Could not use the {tool} because the layer is locked.	Kan {tool} niet gebruiken omdat de laag is vergrendeld.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	Kan {tool} niet gebruiken omdat pixels in een groep niet kunnen worden bewerkt zonder de groep samen te voegen.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Alleen een SSSP-project behoudt deze laag: PSD kent geen halftooncorrectie
+	No pixels are selected.	Er zijn geen pixels geselecteerd.
+	Nothing to paste: the clipboard holds no image	Niets om te plakken: het klembord bevat geen afbeelding
+	This adjustment ({key}) is kept as imported and can't be edited yet.	Deze aanpassing ({key}) blijft zoals geïmporteerd en kan nog niet worden bewerkt.
+	No custom shape "{name}": pick one in the options bar or Window › Shapes	Geen aangepaste vorm "{name}": kies er een in de optiebalk of in Venster › Vormen
+	Could not straighten the layer because the target layer is hidden.	Kan de laag niet rechtzetten omdat de doellaag is verborgen.
+	Could not encode the brush preset pack	Kan het penseelpresetpakket niet coderen

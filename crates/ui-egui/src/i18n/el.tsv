@@ -4330,3 +4330,17 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Shrinkwrap Canvas on Save	Σμίκρυνση καμβά στο περιεχόμενο κατά την αποθήκευση
 	Move Toolbar to the Right	Μετακίνηση γραμμής εργαλείων δεξιά
 	Move Toolbar to the Left	Μετακίνηση γραμμής εργαλείων αριστερά
+	This type layer must be rasterized before proceeding. Its text will no longer be editable. Rasterize the type?	Αυτό το επίπεδο κειμένου πρέπει να ραστεροποιηθεί πριν συνεχίσετε. Το κείμενο δεν θα μπορεί πλέον να επεξεργαστεί. Ραστεροποίηση κειμένου;
+	This shape layer must be rasterized before proceeding. It will no longer be editable as a shape. Rasterize the shape?	Αυτό το επίπεδο σχήματος πρέπει να ραστεροποιηθεί πριν συνεχίσετε. Δεν θα μπορεί πλέον να επεξεργαστεί ως σχήμα. Ραστεροποίηση σχήματος;
+	This smart object must be rasterized before proceeding. Edit Contents will no longer be available. Rasterize the smart object?	Αυτό το έξυπνο αντικείμενο πρέπει να ραστεροποιηθεί πριν συνεχίσετε. Η Επεξεργασία περιεχομένου δεν θα είναι πλέον διαθέσιμη. Ραστεροποίηση έξυπνου αντικειμένου;
+	This fill layer must be rasterized before proceeding. Its fill content will no longer be editable. Rasterize the layer?	Αυτό το επίπεδο γεμίσματος πρέπει να ραστεροποιηθεί πριν συνεχίσετε. Το περιεχόμενο γεμίσματος δεν θα μπορεί πλέον να επεξεργαστεί. Ραστεροποίηση επιπέδου;
+	Could not use the {tool} because the target layer is hidden.	Δεν ήταν δυνατή η χρήση του {tool} επειδή το επίπεδο-στόχος είναι κρυφό.
+	Could not use the {tool} because the layer is locked.	Δεν ήταν δυνατή η χρήση του {tool} επειδή το επίπεδο είναι κλειδωμένο.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	Δεν ήταν δυνατή η χρήση του {tool} επειδή τα εικονοστοιχεία σε μια ομάδα δεν μπορούν να επεξεργαστούν χωρίς συγχώνευση της ομάδας.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Μόνο ένα έργο SSSP διατηρεί αυτό το επίπεδο: το PSD δεν έχει ρύθμιση ημίτονων
+	No pixels are selected.	Δεν έχει επιλεγεί κανένα εικονοστοιχείο.
+	Nothing to paste: the clipboard holds no image	Τίποτα για επικόλληση: το πρόχειρο δεν περιέχει εικόνα
+	This adjustment ({key}) is kept as imported and can't be edited yet.	Αυτή η προσαρμογή ({key}) διατηρείται όπως εισήχθη και δεν μπορεί ακόμη να επεξεργαστεί.
+	No custom shape "{name}": pick one in the options bar or Window › Shapes	Δεν υπάρχει προσαρμοσμένο σχήμα "{name}": επιλέξτε ένα στη γραμμή επιλογών ή στο Παράθυρο › Σχήματα
+	Could not straighten the layer because the target layer is hidden.	Δεν ήταν δυνατή η ευθυγράμμιση του επιπέδου επειδή το επίπεδο-στόχος είναι κρυφό.
+	Could not encode the brush preset pack	Δεν ήταν δυνατή η κωδικοποίηση του πακέτου προεπιλογών πινέλου

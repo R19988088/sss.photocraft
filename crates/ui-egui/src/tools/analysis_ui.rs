@@ -568,12 +568,12 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
             // layer locked in place (#12033).
             let straighten = app.session.is_enabled("image.analysis.straightenLayer");
             if ui.add_enabled_ui(straighten, |ui| crate::widgets::secondary_button(ui, tl!("Straighten Layer"), 0.0)).inner.clicked() {
-                let hidden = photocraft_engine::analysis_cmds::STRAIGHTEN_HIDDEN_ERROR;
+                use photocraft_engine::analysis_cmds::STRAIGHTEN_HIDDEN_ERROR;
                 if let Err(why) = app.run("image.analysis.straightenLayer", json!({})) {
                     // A hidden target layer keeps the button on and answers the click with the
                     // reference's alert (its message and an OK button), changing nothing (#12033).
-                    if why == hidden {
-                        app.ui.open_dialog(DialogKind::Error, json!({"message": tl!(hidden)}).as_object().cloned().unwrap_or_default());
+                    if why == STRAIGHTEN_HIDDEN_ERROR {
+                        app.ui.open_dialog(DialogKind::Error, json!({"message": tl!(STRAIGHTEN_HIDDEN_ERROR)}).as_object().cloned().unwrap_or_default());
                     }
                     // Every other refusal goes to the status line, as the eraser tools do. What the
                     // command itself answered is reported there by `PhotocraftApp::run`, but a
@@ -871,8 +871,7 @@ fn notes_panel(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 sel = sel.map(|i| (i + 1) % n);
                 navigated = true;
             }
-            let template = "{index} of {total}";
-            let position = crate::i18n::fmt(tl!(template), &[("index", &sel.map_or(0, |i| i + 1).to_string()), ("total", &n.to_string())]);
+            let position = crate::i18n::fmt(tl!("{index} of {total}"), &[("index", &sel.map_or(0, |i| i + 1).to_string()), ("total", &n.to_string())]);
             ui.label(RichText::new(position).color(t.text_dim).size(11.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add_enabled_ui(sel.is_some(), |ui| crate::icons::button(ui, "trash", 22.0, false, tl!("Delete note"))).inner.clicked() {

@@ -199,7 +199,7 @@ impl PhotocraftApp {
                 }
             }
             Err(e) => {
-                self.ui.status = e.clone();
+                self.ui.status = crate::i18n::t(e).to_string();
                 self.ui.status_error = true;
             }
         }

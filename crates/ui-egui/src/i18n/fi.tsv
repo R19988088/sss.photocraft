@@ -4831,3 +4831,10 @@ cameraRaw	White Balance: As Shot	Valkotasapaino: kuvauksen mukainen
 
 # RAW Develop feature labels
 	Saved RAW Develop settings to {file}	RAW-kehityksen asetukset tallennettu tiedostoon {file}
+	Could not use the {tool} because the target layer is hidden.	Työkalua {tool} ei voitu käyttää, koska kohdekerros on piilotettu.
+	Could not use the {tool} because the layer is locked.	Työkalua {tool} ei voitu käyttää, koska kerros on lukittu.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	Työkalua {tool} ei voitu käyttää, koska ryhmän pikseleitä ei voi muokata yhdistämättä ryhmää.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Vain SSSP-projekti säilyttää tämän kerroksen: PSD:ssä ei ole rasteripisteiden säätöä
+	No pixels are selected.	Pikseleitä ei ole valittu.
+	Could not straighten the layer because the target layer is hidden.	Kerrosta ei voitu suoristaa, koska kohdekerros on piilotettu.
+	Could not encode the brush preset pack	Pensaan esiasetuspakettia ei voitu koodata

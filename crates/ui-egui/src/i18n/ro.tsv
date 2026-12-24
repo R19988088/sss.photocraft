@@ -4615,3 +4615,10 @@ navigator	Zoom	Zoom
 
 # RAW Develop feature labels
 	Saved RAW Develop settings to {file}	Setările de developare RAW au fost salvate în {file}
+	Could not use the {tool} because the target layer is hidden.	Nu s-a putut folosi {tool} deoarece stratul țintă este ascuns.
+	Could not use the {tool} because the layer is locked.	Nu s-a putut folosi {tool} deoarece stratul este blocat.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	Nu s-a putut folosi {tool} deoarece pixelii dintr-un grup nu pot fi editați fără a fuziona grupul.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Doar un proiect SSSP păstrează acest strat: PSD nu are ajustare de semiton
+	No pixels are selected.	Nu este selectat niciun pixel.
+	Could not straighten the layer because the target layer is hidden.	Nu s-a putut îndrepta stratul deoarece stratul țintă este ascuns.
+	Could not encode the brush preset pack	Nu s-a putut codifica pachetul de presetări pentru pensulă

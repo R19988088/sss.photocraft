@@ -4541,3 +4541,16 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 @plural	{what}: {n} Image Assets output failed|{what}: {n} Image Assets outputs failed	{what}：{n} 個の画像アセットの出力に失敗しました
 @plural	{what}: {n} file failed|{what}: {n} files failed	{what}：{n} 個のファイルに失敗しました
 	Tip Preview Size	筆先プレビューサイズ
+	This type layer must be rasterized before proceeding. Its text will no longer be editable. Rasterize the type?	続行するには、この文字レイヤーをラスタライズする必要があります。テキストは編集できなくなります。文字をラスタライズしますか？
+	This shape layer must be rasterized before proceeding. It will no longer be editable as a shape. Rasterize the shape?	続行するには、このシェイプレイヤーをラスタライズする必要があります。シェイプとして編集できなくなります。シェイプをラスタライズしますか？
+	This smart object must be rasterized before proceeding. Edit Contents will no longer be available. Rasterize the smart object?	続行するには、このスマートオブジェクトをラスタライズする必要があります。［コンテンツを編集］は使用できなくなります。スマートオブジェクトをラスタライズしますか？
+	This fill layer must be rasterized before proceeding. Its fill content will no longer be editable. Rasterize the layer?	続行するには、この塗りつぶしレイヤーをラスタライズする必要があります。塗りつぶしの内容は編集できなくなります。レイヤーをラスタライズしますか？
+	Could not use the {tool} because the target layer is hidden.	対象レイヤーが非表示のため、{tool}を使用できませんでした。
+	Could not use the {tool} because the layer is locked.	レイヤーがロックされているため、{tool}を使用できませんでした。
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	グループを結合しないとグループ内のピクセルを編集できないため、{tool}を使用できませんでした。
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	SSSP プロジェクトでのみ、このレイヤーを保持できます。PSD には網点調整はありません
+	Nothing to paste: the clipboard holds no image	貼り付ける内容がありません: クリップボードに画像がありません
+	This adjustment ({key}) is kept as imported and can't be edited yet.	この調整（{key}）はインポートしたままの状態で保持され、まだ編集できません。
+	No custom shape "{name}": pick one in the options bar or Window › Shapes	カスタムシェイプ「{name}」がありません: オプションバーまたは［ウィンドウ › シェイプ］で選択してください
+	Could not straighten the layer because the target layer is hidden.	対象レイヤーが非表示のため、レイヤーをまっすぐにできませんでした。
+	Could not encode the brush preset pack	ブラシプリセットパックをエンコードできませんでした

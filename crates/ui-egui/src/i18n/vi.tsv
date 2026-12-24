@@ -4134,3 +4134,17 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Shrinkwrap Canvas on Save	Thu nhỏ vùng vẽ theo nội dung khi lưu
 	Move Toolbar to the Right	Di chuyển thanh công cụ sang phải
 	Move Toolbar to the Left	Di chuyển thanh công cụ sang trái
+	This type layer must be rasterized before proceeding. Its text will no longer be editable. Rasterize the type?	Phải rasterize lớp văn bản này trước khi tiếp tục. Văn bản sẽ không thể chỉnh sửa nữa. Rasterize văn bản?
+	This shape layer must be rasterized before proceeding. It will no longer be editable as a shape. Rasterize the shape?	Phải rasterize lớp hình dạng này trước khi tiếp tục. Nó sẽ không thể chỉnh sửa dưới dạng hình dạng nữa. Rasterize hình dạng?
+	This smart object must be rasterized before proceeding. Edit Contents will no longer be available. Rasterize the smart object?	Phải rasterize đối tượng thông minh này trước khi tiếp tục. Chỉnh sửa nội dung sẽ không còn khả dụng. Rasterize đối tượng thông minh?
+	This fill layer must be rasterized before proceeding. Its fill content will no longer be editable. Rasterize the layer?	Phải rasterize lớp tô màu này trước khi tiếp tục. Nội dung tô màu sẽ không thể chỉnh sửa nữa. Rasterize lớp?
+	Could not use the {tool} because the target layer is hidden.	Không thể dùng {tool} vì lớp đích đang bị ẩn.
+	Could not use the {tool} because the layer is locked.	Không thể dùng {tool} vì lớp đã bị khóa.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	Không thể dùng {tool} vì không thể chỉnh sửa điểm ảnh trong nhóm mà không hợp nhất nhóm.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Chỉ dự án SSSP mới giữ được lớp này: PSD không có điều chỉnh bán sắc
+	No pixels are selected.	Không có điểm ảnh nào được chọn.
+	Nothing to paste: the clipboard holds no image	Không có gì để dán: bộ nhớ tạm không chứa hình ảnh
+	This adjustment ({key}) is kept as imported and can't be edited yet.	Điều chỉnh này ({key}) được giữ nguyên như khi nhập và chưa thể chỉnh sửa.
+	No custom shape "{name}": pick one in the options bar or Window › Shapes	Không có hình dạng tùy chỉnh "{name}": hãy chọn một hình trong thanh tùy chọn hoặc trong Cửa sổ › Hình dạng
+	Could not straighten the layer because the target layer is hidden.	Không thể làm thẳng lớp vì lớp đích đang bị ẩn.
+	Could not encode the brush preset pack	Không thể mã hóa gói cài sẵn cọ

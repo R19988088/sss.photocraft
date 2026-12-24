@@ -1446,3 +1446,93 @@ fn the_list_boxes_toggle_their_sections_without_changing_the_pane() {
         assert_eq!(h.state().ui.brush_section, 0, "{box_label} does not change the selected pane");
     }
 }
+
+/// The Brush Tip Shape grid in the primary lane switches the whole preset: the click sends the
+/// same `tools.setBrush { preset }` command the Brushes panel sends, so every section — Color Mode
+/// included — comes from the picked preset instead of inheriting the previous brush's values.
+#[test]
+fn tip_grid_switches_the_whole_preset_and_resets_color_attributes() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(0, 0);
+    // Non-default colour attributes on the current brush.
+    h.state_mut()
+        .run(
+            "tools.setBrush",
+            json!({ "brush": { "colorAttributes": { "enabled": true, "blend": "multiply", "blendStrength": 0.6, "color": "screen", "colorStrength": 0.4 } } }),
+        )
+        .unwrap();
+    h.run_steps(2);
+    assert!(h.state().session.tools.brush.color_attributes.enabled);
+    let target = h.state().session.tools.presets.iter().find(|p| p.name == "Soft Round").unwrap().brush.clone();
+    let n = h.state().session.journal.len();
+    h.get_by_label("Soft Round").click();
+    h.run_steps(3);
+    let journal = &h.state().session.journal;
+    assert_eq!(journal.len(), n + 1, "{:?}", &journal[n..]);
+    assert_eq!(journal[n].0, "tools.setBrush");
+    assert_eq!(journal[n].1["preset"], json!("Soft Round"));
+    assert!(journal[n].1.get("brush").is_none(), "no partial brush patch: {:?}", journal[n].1);
+    assert!(journal[n].1.get("coalesce").is_none(), "{:?}", journal[n].1);
+    assert!(!journal[n..].iter().any(|(id, _)| id == "brush.presets.setCurrent"), "the tip grid switches presets with one whole-preset command");
+    let tools = &h.state().session.tools;
+    assert_eq!(tools.current_preset.as_deref(), Some("Soft Round"));
+    assert_eq!(tools.brush.color_attributes, paint::ColorAttributes::default());
+    assert_eq!(tools.brush.color_dynamics, paint::ColorDynamics::default());
+    assert_eq!(tools.brush.size, target.size);
+    assert_eq!(tools.brush.hardness, target.hardness);
+}
+
+/// A preset that carries its own Color Mode settings applies them when picked in the tip grid.
+#[test]
+fn tip_grid_applies_the_picked_presets_color_attributes() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(0, 0);
+    let mut colored = h.state().session.tools.presets.iter().find(|p| p.name == "Hard Round").unwrap().clone();
+    colored.id = "user:color-first".into();
+    colored.name = "Color First".into();
+    colored.builtin = false;
+    colored.brush.color_attributes.enabled = true;
+    colored.brush.color_attributes.blend = paint::AttributeMode::Multiply;
+    colored.brush.color_attributes.blend_strength = 0.5;
+    h.state_mut().session.tools.presets.insert(0, colored);
+    h.run_steps(2);
+    h.get_by_label("Color First").click();
+    h.run_steps(3);
+    let tools = &h.state().session.tools;
+    assert!(tools.brush.color_attributes.enabled);
+    assert_eq!(tools.brush.color_attributes.blend, paint::AttributeMode::Multiply);
+    assert_eq!(tools.brush.color_attributes.blend_strength, 0.5);
+    assert_eq!(tools.current_preset.as_deref(), Some("Color First"));
+}
+
+/// The secondary lane's tip grid only copies the tip fields into the secondary brush: the primary
+/// brush, its colour attributes and the current preset stay untouched.
+#[test]
+fn secondary_lane_tip_grid_only_changes_the_secondary_tip() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(0, 0);
+    h.state_mut()
+        .run(
+            "tools.setBrush",
+            json!({ "brush": { "colorAttributes": { "enabled": true, "blend": "multiply", "blendStrength": 0.6 }, "dualBrush": { "enabled": true, "size": 20.0 } } }),
+        )
+        .unwrap();
+    let primary_color = h.state().session.tools.brush.color_attributes.clone();
+    let primary_size = h.state().session.tools.brush.size;
+    h.state_mut().ui.brush_lane = 1;
+    h.run_steps(2);
+    let n = h.state().session.journal.len();
+    h.get_by_label("Soft Round").click();
+    h.run_steps(3);
+    let journal = &h.state().session.journal;
+    assert_eq!(journal.len(), n + 1, "{:?}", &journal[n..]);
+    assert_eq!(journal[n].0, "tools.setBrush");
+    assert!(journal[n].1.get("preset").is_none(), "the secondary lane never switches presets: {:?}", journal[n].1);
+    assert!(journal[n].1.get("brush").and_then(|b| b.get("dualBrush")).is_some(), "{:?}", journal[n].1);
+    let tools = &h.state().session.tools;
+    assert_eq!(tools.current_preset, None);
+    assert_eq!(tools.brush.color_attributes, primary_color);
+    assert_eq!(tools.brush.size, primary_size);
+    let soft = tools.presets.iter().find(|p| p.name == "Soft Round").unwrap().brush.size;
+    assert_eq!(tools.brush.dual_brush.size, soft, "the secondary tip took the picked preset's size");
+}

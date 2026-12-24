@@ -12,9 +12,13 @@ struct Key {
 struct Language {
     code: String,
     catalog: Option<PathBuf>,
+    /// Mirrors `LangInfo::complete_menus`: a complete language is expected to carry every prompt key.
+    complete: bool,
 }
 
-pub fn run(root: &Path) -> Result<(), String> {
+/// Reports UI translation coverage. With `strict`, the prompt keys in
+/// `crates/ui-egui/src/i18n/prompt_keys.rs` must be translated in every `complete_menus` language.
+pub fn run(root: &Path, strict: bool) -> Result<(), String> {
     let i18n_dir = root.join("crates/ui-egui/src/i18n");
     let registry_path = root.join("crates/ui-egui/src/i18n.rs");
     let registry = fs::read_to_string(&registry_path).map_err(|e| format!("{}: {e}", registry_path.display()))?;
@@ -43,15 +47,60 @@ pub fn run(root: &Path) -> Result<(), String> {
     if english_keys.is_empty() {
         return Err("no source-derived English UI translation keys were found".into());
     }
-    print!("{}", format_report(&languages, &english_keys, &translations));
+    let prompt_keys = prompt_key_list(&root.join("crates/ui-egui/src/i18n/prompt_keys.rs"))?;
+    print!("{}", format_report(&languages, &english_keys, &translations, &prompt_keys));
+    if strict {
+        let missing = strict_prompt_gaps(&languages, &translations, &prompt_keys);
+        if !missing.is_empty() {
+            return Err(format!("{} complete language(s) miss prompt keys:\n{missing}", missing.lines().count()));
+        }
+    }
     Ok(())
+}
+
+/// Per language, the `PROMPT_KEYS` sources that a `complete_menus` catalog lacks.
+fn strict_prompt_gaps(languages: &[Language], translations: &BTreeMap<String, BTreeSet<Key>>, prompt_keys: &BTreeSet<Key>) -> String {
+    let mut report = String::new();
+    let empty = BTreeSet::new();
+    for language in languages.iter().filter(|language| language.code != "en" && language.complete) {
+        let translated = translations.get(&language.code).unwrap_or(&empty);
+        let missing: Vec<&Key> = prompt_keys.difference(translated).collect();
+        if missing.is_empty() {
+            continue;
+        }
+        report.push_str(&format!("{}: {} missing\n", language.code, missing.len()));
+        for key in missing {
+            let source = escape_line(&key.source);
+            if key.context.is_empty() {
+                report.push_str(&format!("    {source}\n"));
+            } else {
+                report.push_str(&format!("    [{}] {source}\n", escape_line(&key.context)));
+            }
+        }
+    }
+    report
+}
+
+/// The English sources listed in `PROMPT_KEYS` (`crates/ui-egui/src/i18n/prompt_keys.rs`).
+fn prompt_key_list(path: &Path) -> Result<BTreeSet<Key>, String> {
+    if !path.exists() {
+        return Ok(BTreeSet::new());
+    }
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let list = text
+        .split("pub const PROMPT_KEYS")
+        .nth(1)
+        .and_then(|rest| rest.split("];").next())
+        .ok_or_else(|| format!("{}: could not find `pub const PROMPT_KEYS … ];`", path.display()))?;
+    Ok(quoted_strings(list).into_iter().map(|source| Key { context: String::new(), source }).collect())
 }
 
 fn source_keys(root: &Path) -> Result<BTreeSet<Key>, String> {
     let ui_sources = source_files(&root.join("crates/ui-egui/src"))?;
     let engine_sources = source_files(&root.join("crates/engine/src"))?;
-    let mut keys = tl_keys(&ui_sources);
+    let mut keys = tl_keys_with(&ui_sources, &const_glossary(&ui_sources, &engine_sources));
     keys.extend(plural_keys(&ui_sources));
+    keys.extend(tr_ctx_keys(&ui_sources));
 
     let catalog_path = root.join("crates/ui-egui/src/menu_catalog.rs");
     let catalog = fs::read_to_string(&catalog_path).map_err(|e| format!("{}: {e}", catalog_path.display()))?;
@@ -63,7 +112,7 @@ fn source_keys(root: &Path) -> Result<BTreeSet<Key>, String> {
     Ok(keys)
 }
 
-fn format_report(languages: &[Language], english_keys: &BTreeSet<Key>, translations: &BTreeMap<String, BTreeSet<Key>>) -> String {
+fn format_report(languages: &[Language], english_keys: &BTreeSet<Key>, translations: &BTreeMap<String, BTreeSet<Key>>, prompt_keys: &BTreeSet<Key>) -> String {
     let mut report = String::from("UI translation coverage (translated source keys / source keys)\n");
     report.push_str(&format!("{:<12} {:>12} {:>9}\n", "language", "translated", "coverage"));
     for language in languages {
@@ -71,6 +120,20 @@ fn format_report(languages: &[Language], english_keys: &BTreeSet<Key>, translati
             if language.code == "en" { english_keys.len() } else { translations.get(&language.code).map_or(0, |keys| keys.intersection(english_keys).count()) };
         let coverage = 100.0 * translated as f64 / english_keys.len() as f64;
         report.push_str(&format!("{:<12} {:>5}/{:<6} {:>8.2}%\n", language.code, translated, english_keys.len(), coverage));
+    }
+    report.push_str(&format!("\nPrompt keys (PROMPT_KEYS: must be translated in all complete_menus languages): {} keys\n", prompt_keys.len()));
+    for language in languages.iter().filter(|language| language.code != "en") {
+        let empty = BTreeSet::new();
+        let translated = translations.get(&language.code).unwrap_or(&empty);
+        let missing = prompt_keys.difference(translated).count();
+        let state = if missing == 0 {
+            "ok".to_string()
+        } else if language.complete {
+            format!("{missing} missing")
+        } else {
+            format!("{missing} missing (incomplete language)")
+        };
+        report.push_str(&format!("{:<12} {state}\n", language.code));
     }
     report.push_str("\nMissing translations (shown in English until translated)\n");
     for language in languages.iter().filter(|language| language.code != "en") {
@@ -130,7 +193,8 @@ fn registered_languages(source: &str) -> Result<Vec<Language>, String> {
             }
             Some(path.to_path_buf())
         };
-        languages.push(Language { code, catalog });
+        let complete = block.find("complete_menus:").is_some_and(|at| block.get(at + "complete_menus:".len()..).is_some_and(|rest| rest.trim_start().starts_with("true")));
+        languages.push(Language { code, catalog, complete });
     }
     if !languages.iter().any(|language| language.code == "en") {
         return Err("LANGUAGES registry does not contain English (`en`)".into());
@@ -174,9 +238,16 @@ fn source_files(root: &Path) -> Result<Vec<(PathBuf, String)>, String> {
 }
 
 fn tl_keys(sources: &[(PathBuf, String)]) -> BTreeSet<Key> {
+    tl_keys_with(sources, &BTreeMap::new())
+}
+
+/// `tl!("…")` literals plus `tl!(NAME)` / `tl!(&NAME)` whose name is bound to a literal string:
+/// in the same file (`const`, `static` or `let`) or, for `const`/`static`, in another file of
+/// `glossary` when every definition agrees (`const_glossary`).
+fn tl_keys_with(sources: &[(PathBuf, String)], glossary: &BTreeMap<String, Option<String>>) -> BTreeSet<Key> {
     let mut keys = BTreeSet::new();
     for (path, source) in sources {
-        if path.ends_with("ui-egui/src/i18n.rs") {
+        if path.ends_with("ui-egui/src/i18n.rs") || path.ends_with("ui-egui/src/i18n/prompt_keys.rs") {
             continue;
         }
         let code = without_test_modules(source);
@@ -195,6 +266,156 @@ fn tl_keys(sources: &[(PathBuf, String)]) -> BTreeSet<Key> {
                 }
             }
         }
+        // `tl!(NAME)` / `tl!(&NAME)` bound to a literal string.
+        let bindings = string_bindings(&code);
+        let mut rest = code.as_str();
+        while let Some(at) = rest.find("tl!(") {
+            rest = rest.get(at + 4..).unwrap_or("");
+            let Some(end) = call_end(rest) else { break };
+            if let Some(arg) = rest.get(..end)
+                && !arg.trim_start().starts_with('"')
+            {
+                let name = arg.trim().trim_start_matches('&').trim();
+                if is_identifier(name) {
+                    let resolved = match bindings.get(name) {
+                        Some(bound) => bound.clone(),
+                        None => glossary.get(name).and_then(|value| value.clone()),
+                    };
+                    if let Some(source) = resolved {
+                        keys.insert(Key { context: String::new(), source });
+                    }
+                }
+            }
+            rest = rest.get(end + 1..).unwrap_or("");
+        }
+    }
+    keys
+}
+
+fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Literal strings bound to a name in one file: `const NAME: &str = "…"`, `static NAME: … = "…"`,
+/// and `let NAME = "…"` / `let NAME: &str = "…"`. A name bound to different strings maps to `None`,
+/// so an ambiguous binding is never guessed.
+fn string_bindings(code: &str) -> BTreeMap<String, Option<String>> {
+    bindings_from(code, true)
+}
+
+/// `const` and `static` string bindings only, for the cross-file glossary.
+fn const_bindings(code: &str) -> BTreeMap<String, Option<String>> {
+    bindings_from(code, false)
+}
+
+fn bindings_from(code: &str, lets: bool) -> BTreeMap<String, Option<String>> {
+    let mut bindings: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut keywords: Vec<&str> = vec!["const ", "static "];
+    if lets {
+        keywords.push("let ");
+    }
+    for keyword in keywords {
+        let mut rest = code;
+        while let Some(at) = rest.find(keyword) {
+            let after = rest.get(at + keyword.len()..).unwrap_or("");
+            rest = after;
+            let trimmed = after.trim_start();
+            let name_len = trimmed.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(trimmed.len());
+            let (name, tail) = trimmed.split_at(name_len);
+            if name.is_empty() {
+                continue;
+            }
+            let tail = tail.trim_start();
+            let rhs = if let Some(after_colon) = tail.strip_prefix(':') {
+                let Some(eq) = after_colon.find('=') else { continue };
+                if after_colon.get(..eq).is_some_and(|t| t.contains(';')) {
+                    continue;
+                }
+                after_colon.get(eq + 1..).unwrap_or("")
+            } else if let Some(after_eq) = tail.strip_prefix('=') {
+                after_eq
+            } else {
+                continue;
+            };
+            let Some(semi) = rhs.find(';') else { continue };
+            let Some(value) = single_string_literal(rhs.get(..semi).unwrap_or("").trim()) else { continue };
+            match bindings.get(name) {
+                None => {
+                    bindings.insert(name.to_string(), Some(value));
+                }
+                Some(Some(existing)) if *existing != value => {
+                    bindings.insert(name.to_string(), None);
+                }
+                _ => {}
+            }
+        }
+    }
+    bindings
+}
+
+/// Exactly one string literal, with no other code around it (`"…"`, not `"a" + "b"` or `"a".into()`).
+fn single_string_literal(rhs: &str) -> Option<String> {
+    if !(rhs.starts_with('"') && rhs.ends_with('"')) {
+        return None;
+    }
+    let bytes = rhs.as_bytes();
+    let mut end = 1;
+    while end < bytes.len() && !(bytes[end] == b'"' && bytes[end - 1] != b'\\') {
+        end += 1;
+    }
+    if end != bytes.len() - 1 {
+        return None;
+    }
+    match quoted_strings(rhs).as_slice() {
+        [only] => Some(only.clone()),
+        _ => None,
+    }
+}
+
+/// `const NAME: &str = "…"` / `static NAME: &str = "…"` values across `ui` and `engine` sources; a
+/// name defined with different strings maps to `None` and is not used.
+fn const_glossary(ui: &[(PathBuf, String)], engine: &[(PathBuf, String)]) -> BTreeMap<String, Option<String>> {
+    let mut glossary: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for (_, source) in ui.iter().chain(engine.iter()) {
+        let code = without_test_modules(source);
+        for (name, value) in const_bindings(&code) {
+            match (glossary.get(&name), value) {
+                (None, value) => {
+                    glossary.insert(name, value);
+                }
+                (Some(Some(existing)), Some(value)) if *existing != value => {
+                    glossary.insert(name, None);
+                }
+                _ => {}
+            }
+        }
+    }
+    glossary
+}
+
+/// `tr_ctx(lang, "context", "source")` calls whose source is a literal. The plain source is the
+/// key: `tr_ctx` falls back to `tr(source)` in a language without a contextual row, so every
+/// language needs at least the plain translation (`parse_catalog` keeps contextual overrides).
+fn tr_ctx_keys(sources: &[(PathBuf, String)]) -> BTreeSet<Key> {
+    let mut keys = BTreeSet::new();
+    for (path, source) in sources {
+        if path.ends_with("ui-egui/src/i18n.rs") || path.ends_with("ui-egui/src/i18n/prompt_keys.rs") {
+            continue;
+        }
+        let code = without_test_modules(source);
+        let mut rest = code.as_str();
+        while let Some(at) = rest.find("tr_ctx(") {
+            rest = rest.get(at + "tr_ctx(".len()..).unwrap_or("");
+            let Some(end) = call_end(rest) else { break };
+            if let Some(args) = rest.get(..end) {
+                let args = split_arguments(args);
+                if let Some(source) = args.get(2).and_then(|arg| quoted_strings(arg).first().cloned()) {
+                    keys.insert(Key { context: String::new(), source });
+                }
+            }
+            rest = rest.get(end + 1..).unwrap_or("");
+        }
     }
     keys
 }
@@ -206,16 +427,29 @@ fn plural_keys(sources: &[(PathBuf, String)]) -> BTreeSet<Key> {
             continue;
         }
         let code = without_test_modules(source);
+        let bindings = string_bindings(&code);
         let mut rest = code.as_str();
         while let Some(at) = rest.find("trn(") {
             rest = rest.get(at + 4..).unwrap_or("");
             let Some(end) = call_end(rest) else { break };
-            let args = rest.get(..end).unwrap_or("");
-            // `trn(lang, n, one, other)`: the forms are the last two literals, so a string in the
-            // count expression (`r["files"].len()`) is not mistaken for one.
-            let forms = quoted_strings(args);
-            if let [.., one, other] = forms.as_slice() {
-                keys.insert(Key { context: "@plural".into(), source: format!("{one}|{other}") });
+            let args = split_arguments(rest.get(..end).unwrap_or(""));
+            // `trn(lang, n, one, other)`: the forms are the last two arguments, literal strings or
+            // names bound to a literal in this file, so a string in the count expression
+            // (`r["files"].len()`) is not mistaken for one.
+            if let [.., one, other] = args.as_slice() {
+                let resolve = |arg: &str| -> Option<String> {
+                    let arg = arg.trim().trim_start_matches('&').trim();
+                    if arg.starts_with('"') {
+                        quoted_strings(arg).first().cloned()
+                    } else if is_identifier(arg) {
+                        bindings.get(arg).and_then(|value| value.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let (Some(one), Some(other)) = (resolve(one), resolve(other)) {
+                    keys.insert(Key { context: "@plural".into(), source: format!("{one}|{other}") });
+                }
             }
             rest = rest.get(end + 1..).unwrap_or("");
         }
@@ -543,9 +777,9 @@ mod tests {
     fn registered_languages_and_report_are_stable() {
         let registry = r#"
             pub static LANGUAGES: [LangInfo; 3] = [
-                LangInfo { code: "zh", source: catalog!("zh") },
-                LangInfo { code: "en", source: b"" },
-                LangInfo { code: "fr", source: catalog!("fr") },
+                LangInfo { code: "zh", source: catalog!("zh"), complete_menus: true, catalog: OnceLock::new() },
+                LangInfo { code: "en", source: b"", complete_menus: false, catalog: OnceLock::new() },
+                LangInfo { code: "fr", source: catalog!("fr"), complete_menus: true, catalog: OnceLock::new() },
             ];
             impl LangInfo {}
         "#;
@@ -561,13 +795,21 @@ mod tests {
             ("fr".to_string(), BTreeSet::from([Key { context: String::new(), source: "Open".into() }])),
             ("zh".to_string(), english_keys.clone()),
         ]);
+        let prompt_keys = BTreeSet::from([
+            Key { context: String::new(), source: "Open".into() },
+            Key { context: "@plural".into(), source: "{n} layer|{n} layers".into() },
+        ]);
         assert_eq!(
-            format_report(&languages, &english_keys, &translations),
+            format_report(&languages, &english_keys, &translations, &prompt_keys),
             "UI translation coverage (translated source keys / source keys)\n\
              language       translated  coverage\n\
              en               3/3        100.00%\n\
              fr               1/3         33.33%\n\
              zh               3/3        100.00%\n\
+             \n\
+             Prompt keys (PROMPT_KEYS: must be translated in all complete_menus languages): 2 keys\n\
+             fr           1 missing\n\
+             zh           ok\n\
              \n\
              Missing translations (shown in English until translated)\n\
              fr: 2 missing\n\
@@ -575,6 +817,104 @@ mod tests {
              \x20   [@plural] {n} layer|{n} layers\n\
              zh: none missing\n"
         );
+        assert_eq!(
+            strict_prompt_gaps(&languages, &translations, &prompt_keys),
+            "fr: 1 missing\n    [@plural] {n} layer|{n} layers\n"
+        );
+    }
+
+    #[test]
+    fn tl_keys_resolve_same_file_const_prompts() {
+        let sources = vec![(
+            PathBuf::from("ui.rs"),
+            r#"
+            pub const HIDDEN: &str = "Could not use the {tool} because the layer is hidden.";
+            const OTHER: &str = "Other prompt";
+            fn f(template: &str) -> String {
+                let _ = tl!(HIDDEN);
+                let _ = tl!(&OTHER);
+                let _ = tl!(template);
+                tl!("Inline")
+            }
+            "#
+            .into(),
+        )];
+        let keys = tl_keys(&sources);
+        assert_eq!(
+            keys,
+            BTreeSet::from([
+                Key { context: String::new(), source: "Could not use the {tool} because the layer is hidden.".into() },
+                Key { context: String::new(), source: "Other prompt".into() },
+                Key { context: String::new(), source: "Inline".into() },
+            ])
+        );
+    }
+
+    #[test]
+    fn tr_ctx_keys_require_the_plain_fallback_of_literal_calls() {
+        let sources = vec![(
+            PathBuf::from("ui.rs"),
+            r#"tr_ctx(lang, "layers", "Fill"); tr_ctx(lang, "mixerBrush", label); tr_ctx(lang, "cameraRaw", self.name());"#.into(),
+        )];
+        assert_eq!(tr_ctx_keys(&sources), known_keys(&["Fill"]));
+    }
+
+    #[test]
+    fn literal_let_bindings_and_cross_file_consts_resolve_tl_names() {
+        let sources = vec![(
+            PathBuf::from("ui.rs"),
+            r#"
+            fn f() {
+                let template = "Step {step} is waiting";
+                let ambiguous = if x { "A" } else { "B" };
+                tl!(template);
+                tl!(ambiguous);
+                tl!(SHARED_ALERT);
+                tl!(CONFLICT);
+            }
+            "#
+            .into(),
+        ), (
+            PathBuf::from("engine.rs"),
+            r#"
+            pub const SHARED_ALERT: &str = "Could not do it.";
+            pub const CONFLICT: &str = "One";
+            "#
+            .into(),
+        ), (
+            PathBuf::from("other.rs"),
+            r#"pub const CONFLICT: &str = "Two";"#.into(),
+        )];
+        let glossary = const_glossary(&sources, &sources);
+        let keys = tl_keys_with(&sources, &glossary);
+        assert_eq!(keys, known_keys(&["Step {step} is waiting", "Could not do it."]));
+    }
+
+    #[test]
+    fn plural_forms_resolve_names_bound_to_literals() {
+        let sources = vec![(
+            PathBuf::from("ui.rs"),
+            r#"
+            fn f(lang: Lang, n: u64) {
+                let one = "Exported {n} brush to {file}";
+                let other = "Exported {n} brushes to {file}";
+                trn(lang, n, one, other);
+            }
+            "#
+            .into(),
+        )];
+        assert!(plural_keys(&sources).contains(&Key { context: "@plural".into(), source: "Exported {n} brush to {file}|Exported {n} brushes to {file}".into() }));
+    }
+
+    #[test]
+    fn prompt_keys_come_from_the_rust_array() {
+        let dir = std::env::temp_dir().join(format!("photocraft-i18n-coverage-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("prompt_keys.rs");
+        let _ = fs::write(&path, "//! doc\npub const PROMPT_KEYS: &[&str] = &[\n    \"Open\",\n    \"Save {file}\",\n];\nconst OTHER: &str = \"Ignored\";\n");
+        assert_eq!(prompt_key_list(&path), Ok(known_keys(&["Open", "Save {file}"])));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(prompt_key_list(&dir.join("missing.rs")), Ok(BTreeSet::new()));
     }
 
     #[test]

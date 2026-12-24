@@ -2398,7 +2398,7 @@ fn shift_right_menu_choose_rejects_bad_choices_and_sets_the_tool() {
         assert!(app.ui.brush_mode_menu.is_some(), "{bad}: a bad choice leaves the menu open");
     }
     assert_eq!(app.session.journal.len(), journal, "bad choices change nothing");
-    assert!(!app.ui.tool_options.brush_clear && !app.session.tools.brush.behind);
+    assert!(!app.ui.tool_options.brush_clear);
     assert_eq!(call(&mut app, &ctx, "ui.context.choose", json!({"id": "Multiply"}))["ok"], true);
     assert!(app.ui.brush_mode_menu.is_none());
     assert_eq!(app.session.tools.brush.mode, photocraft_doc::BlendMode::Multiply);

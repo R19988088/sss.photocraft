@@ -22,6 +22,7 @@
 
 mod casing;
 mod catalog;
+pub mod prompt_keys;
 mod system;
 
 #[cfg(test)]

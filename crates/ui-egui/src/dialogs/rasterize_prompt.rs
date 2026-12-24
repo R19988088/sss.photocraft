@@ -64,6 +64,19 @@ impl Kind {
         }
     }
 
+    /// The question as displayed: [`Kind::message`] translated into the current language. The
+    /// literals here are the extraction keys of `cargo xtask i18n-coverage`; `message()` stays the
+    /// English snapshot for the control channel (`ui.inspect`).
+    pub fn message_text(self) -> &'static str {
+        match self {
+            Kind::Type => tl!("This type layer must be rasterized before proceeding. Its text will no longer be editable. Rasterize the type?"),
+            Kind::Shape => tl!("This shape layer must be rasterized before proceeding. It will no longer be editable as a shape. Rasterize the shape?"),
+            // As measured in the reference application (#11899): lower-case "smart object".
+            Kind::SmartObject => tl!("This smart object must be rasterized before proceeding. Edit Contents will no longer be available. Rasterize the smart object?"),
+            Kind::Fill => tl!("This fill layer must be rasterized before proceeding. Its fill content will no longer be editable. Rasterize the layer?"),
+        }
+    }
+
     fn from_key(k: &str) -> Option<Kind> {
         Kind::ALL.into_iter().find(|x| x.key() == k)
     }
@@ -192,11 +205,17 @@ pub fn owns(fields: &Map<String, Value>) -> bool {
 pub fn body(ui: &mut egui::Ui, f: &Map<String, Value>) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let text = f.get("message").and_then(Value::as_str).unwrap_or("This layer must be rasterized before proceeding.");
+    // A prompt opened here draws its kind's translation, so the dialog keeps the English `message`
+    // snapshot for the control channel and still follows the catalog on screen.
+    let shown = match f.get(MARK).and_then(Value::as_str).and_then(Kind::from_key) {
+        Some(kind) => kind.message_text(),
+        None => tl!(text),
+    };
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
         let (r, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
         crate::icons::paint(ui, r, "triangle-alert", 30.0, t.warning);
-        ui.add(egui::Label::new(egui::RichText::new(tl!(text)).color(t.text).size(13.0)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(shown).color(t.text).size(13.0)).wrap());
     });
 }
 

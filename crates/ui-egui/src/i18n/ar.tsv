@@ -3625,3 +3625,16 @@ curves	Smooth	تنعيم
 	Saved RAW Develop settings to {file}	تم حفظ إعدادات معالجة RAW في {file}
 	RAW Develop	معالجة RAW
 	RAW Develop Filter	مرشح معالجة RAW
+	This type layer must be rasterized before proceeding. Its text will no longer be editable. Rasterize the type?	يجب تحويل طبقة النص هذه إلى نقاط قبل المتابعة. لن يُمكن تحرير النص بعد ذلك. هل تريد تحويل النص إلى نقاط؟
+	This shape layer must be rasterized before proceeding. It will no longer be editable as a shape. Rasterize the shape?	يجب تحويل طبقة الشكل هذه إلى نقاط قبل المتابعة. لن يُمكن تحريرها كشكل بعد ذلك. هل تريد تحويل الشكل إلى نقاط؟
+	This smart object must be rasterized before proceeding. Edit Contents will no longer be available. Rasterize the smart object?	يجب تحويل هذا الكائن الذكي إلى نقاط قبل المتابعة. لن يكون تحرير المحتوى متاحًا بعد ذلك. هل تريد تحويل الكائن الذكي إلى نقاط؟
+	This fill layer must be rasterized before proceeding. Its fill content will no longer be editable. Rasterize the layer?	يجب تحويل طبقة التعبئة هذه إلى نقاط قبل المتابعة. لن يُمكن تحرير محتوى التعبئة بعد ذلك. هل تريد تحويل الطبقة إلى نقاط؟
+	Could not use the {tool} because the target layer is hidden.	تعذّر استخدام {tool} لأن الطبقة الهدف مخفية.
+	Could not use the {tool} because the layer is locked.	تعذّر استخدام {tool} لأن الطبقة مقفلة.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	تعذّر استخدام {tool} لأنه لا يمكن تحرير وحدات البكسل داخل مجموعة دون دمج المجموعة.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	مشروع SSSP فقط يحتفظ بهذه الطبقة: لا يحتوي PSD على ضبط التدرج النصفي
+	No pixels are selected.	لم يتم تحديد أي وحدات بكسل.
+	This adjustment ({key}) is kept as imported and can't be edited yet.	يُحتفظ بهذا الضبط ({key}) كما استُورد ولا يمكن تحريره بعد.
+	No custom shape "{name}": pick one in the options bar or Window › Shapes	لا يوجد شكل مخصص "{name}": اختر شكلًا من شريط الخيارات أو من نافذة › الأشكال
+	Could not straighten the layer because the target layer is hidden.	تعذّر تقويم الطبقة لأن الطبقة الهدف مخفية.
+	Could not encode the brush preset pack	تعذّر ترميز حزمة إعدادات الفرشاة

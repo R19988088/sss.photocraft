@@ -193,7 +193,7 @@ pub(crate) fn paint_bucket_cursor(app: &mut PhotocraftApp, painter: &egui::Paint
                 }
                 ctx.data_mut(|data| data.insert_temp(id, error.clone()));
             }
-            app.ui.status = error;
+            app.ui.status = crate::i18n::t(&error).to_string();
             app.ui.status_error = true;
             egui::CursorIcon::Default
         }

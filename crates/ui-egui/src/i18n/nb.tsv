@@ -4830,3 +4830,10 @@ cameraRaw	White Balance: As Shot	Hvitbalanse: som fotografert
 
 # RAW Develop feature labels
 	Saved RAW Develop settings to {file}	RAW-fremkallingsinnstillinger lagret i {file}
+	Could not use the {tool} because the target layer is hidden.	Kunne ikke bruke {tool} fordi mållaget er skjult.
+	Could not use the {tool} because the layer is locked.	Kunne ikke bruke {tool} fordi laget er låst.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	Kunne ikke bruke {tool} fordi piksler i en gruppe ikke kan redigeres uten å slå sammen gruppen.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Bare et SSSP-prosjekt beholder dette laget: PSD har ingen halvtonejustering
+	No pixels are selected.	Ingen piksler er merket.
+	Could not straighten the layer because the target layer is hidden.	Kunne ikke rette opp laget fordi mållaget er skjult.
+	Could not encode the brush preset pack	Kunne ikke kode penselpreset-pakken

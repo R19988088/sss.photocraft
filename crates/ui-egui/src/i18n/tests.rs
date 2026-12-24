@@ -531,6 +531,26 @@ fn packed_lines_unpack_and_bad_references_are_errors() {
 }
 
 /// Every bundled catalog is well-formed and consistent with its sources.
+/// Every user-facing prompt in [`prompt_keys::PROMPT_KEYS`] is translated in every
+/// `complete_menus` language; the failure names every language and key still missing so they can
+/// be filled in one pass. `hi` is the deliberately incomplete catalog and is not checked. The
+/// same list is enforced by `cargo xtask i18n-coverage --strict`.
+#[test]
+fn prompt_keys_are_translated_in_every_complete_language() {
+    let mut missing = Vec::new();
+    for language in LANGUAGES.iter().filter(|l| l.complete_menus) {
+        let (entries, errors) = parse_entries(&language.text());
+        assert!(errors.is_empty(), "{}: {errors:?}", language.code);
+        let have: std::collections::HashSet<&str> = entries.iter().filter(|(ctx, _, _)| ctx.is_empty()).map(|(_, src, _)| src.as_str()).collect();
+        for key in prompt_keys::PROMPT_KEYS {
+            if !have.contains(key) {
+                missing.push(format!("{}: {key}", language.code));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{} prompt key(s) missing from complete languages:\n{}", missing.len(), missing.join("\n"));
+}
+
 #[test]
 fn bundled_catalogs_are_consistent() {
     for l in &LANGUAGES {

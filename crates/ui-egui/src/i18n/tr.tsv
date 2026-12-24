@@ -4359,3 +4359,17 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Shrinkwrap Canvas on Save	Kaydederken Tuvali İçeriğe Göre Küçült
 	Move Toolbar to the Right	Araç çubuğunu sağa taşı
 	Move Toolbar to the Left	Araç çubuğunu sola taşı
+	This type layer must be rasterized before proceeding. Its text will no longer be editable. Rasterize the type?	Devam etmeden önce bu metin katmanı rasterleştirilmelidir. Metin artık düzenlenemeyecek. Metin rasterleştirilsin mi?
+	This shape layer must be rasterized before proceeding. It will no longer be editable as a shape. Rasterize the shape?	Devam etmeden önce bu şekil katmanı rasterleştirilmelidir. Artık şekil olarak düzenlenemeyecek. Şekil rasterleştirilsin mi?
+	This smart object must be rasterized before proceeding. Edit Contents will no longer be available. Rasterize the smart object?	Devam etmeden önce bu akıllı nesne rasterleştirilmelidir. İçeriği Düzenle artık kullanılamayacak. Akıllı nesne rasterleştirilsin mi?
+	This fill layer must be rasterized before proceeding. Its fill content will no longer be editable. Rasterize the layer?	Devam etmeden önce bu dolgu katmanı rasterleştirilmelidir. Dolgu içeriği artık düzenlenemeyecek. Katman rasterleştirilsin mi?
+	Could not use the {tool} because the target layer is hidden.	Hedef katman gizli olduğu için {tool} kullanılamadı.
+	Could not use the {tool} because the layer is locked.	Katman kilitli olduğu için {tool} kullanılamadı.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	Grup birleştirilmeden gruptaki pikseller düzenlenemediği için {tool} kullanılamadı.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Bu katmanı yalnızca bir SSSP projesi korur: PSD'de yarım ton ayarı yok
+	No pixels are selected.	Hiçbir piksel seçili değil.
+	Nothing to paste: the clipboard holds no image	Yapıştırılacak şey yok: pano görüntü içermiyor
+	This adjustment ({key}) is kept as imported and can't be edited yet.	Bu ayar ({key}) içe aktarıldığı gibi korunur ve henüz düzenlenemez.
+	No custom shape "{name}": pick one in the options bar or Window › Shapes	"{name}" özel şekli yok: seçenekler çubuğundan veya Pencere › Şekiller'den birini seçin
+	Could not straighten the layer because the target layer is hidden.	Hedef katman gizli olduğu için katman düzeltilemedi.
+	Could not encode the brush preset pack	Fırça ön ayar paketi kodlanamadı

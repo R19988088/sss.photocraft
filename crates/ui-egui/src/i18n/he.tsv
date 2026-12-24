@@ -4573,3 +4573,10 @@ navigator	Zoom	תקריב
 
 # RAW Develop feature labels
 	Saved RAW Develop settings to {file}	הגדרות פיתוח RAW נשמרו ב־{file}
+	Could not use the {tool} because the target layer is hidden.	לא ניתן להשתמש ב-{tool} כי שכבת היעד מוסתרת.
+	Could not use the {tool} because the layer is locked.	לא ניתן להשתמש ב-{tool} כי השכבה נעולה.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	לא ניתן להשתמש ב-{tool} כי לא ניתן לערוך פיקסלים בקבוצה בלי למזג את הקבוצה.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	רק פרויקט SSSP שומר על השכבה הזו: ל-PSD אין כוונון רשת
+	No pixels are selected.	לא נבחרו פיקסלים.
+	Could not straighten the layer because the target layer is hidden.	לא ניתן ליישר את השכבה כי שכבת היעד מוסתרת.
+	Could not encode the brush preset pack	לא ניתן לקודד את חבילת הגדרות המברשות

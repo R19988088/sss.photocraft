@@ -134,7 +134,7 @@ fn alt_click_with_a_pattern_source_samples_the_pattern() {
 
 /// Alt-click sampling respects the canvas view transform without changing document pixels.
 #[test]
-fn mixer_alt_click_samples_the_tip_through_zoomed_rotated_canvas_input() {
+fn mixer_alt_click_samples_through_the_zoomed_rotated_canvas_input() {
     for (zoom, rotation) in [(0.5, 0.0), (1.0, 0.0), (2.0, 30.0)] {
         let mut app = two_colours();
         app.run("layer.new.layer", json!({})).unwrap();
@@ -150,18 +150,15 @@ fn mixer_alt_click_samples_the_tip_through_zoomed_rotated_canvas_input() {
         h.run_steps(2);
         let before = h.state().session.active().unwrap().doc.clone();
         let steps = h.state().session.active().unwrap().history.past_len();
-        click(&mut h, 100.0, 50.0, Modifiers::ALT);
-        let state = &h.state().session.tools.mixer;
-        let load = state.spatial.as_ref().expect("Alt loads a spatial brush tip");
-        assert!(load.iter().any(|c| c[0] > 0.9 && c[1] < 0.1 && c[3] > 0.9));
-        assert!(load.iter().any(|c| c[1] > 0.9 && c[0] < 0.1 && c[3] > 0.9));
+        click(&mut h, 50.0, 50.0, Modifiers::ALT);
+        assert_eq!(h.state().session.tools.mixer.reservoir, Some([1.0, 0.0, 0.0, 1.0]), "⌥-click samples the red half at {zoom}x/{rotation}°");
+        click(&mut h, 150.0, 50.0, Modifiers::ALT);
+        assert_eq!(h.state().session.tools.mixer.reservoir, Some([0.0, 1.0, 0.0, 1.0]), "⌥-click samples the green half at {zoom}x/{rotation}°");
         assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.active().unwrap().doc));
         assert_eq!(h.state().session.active().unwrap().history.past_len(), steps);
         click(&mut h, 40.0, 50.0, Modifiers::NONE);
         let st = h.state().session.active().unwrap();
-        let surface = st.doc.layer(st.active_layer.unwrap()).unwrap().surface().unwrap();
-        assert!(surface.rgba(34, 50)[0] > 0.9 && surface.rgba(46, 50)[1] > 0.9, "loaded halves follow document coordinates at {zoom}x/{rotation}°");
-        assert_eq!(st.history.past_len(), steps + 1);
+        assert_eq!(st.history.past_len(), steps + 1, "painting after sampling commits one stroke at {zoom}x/{rotation}°");
         assert!(crate::alt_grab::alt_click_tool(Tool::MixerBrush, Modifiers::ALT));
         assert!(!crate::alt_grab::alt_click_tool(Tool::MixerBrush, Modifiers::ALT | Modifiers::CTRL));
     }

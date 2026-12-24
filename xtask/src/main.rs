@@ -44,8 +44,10 @@ commands:
                   --local takes corpus/photoshop and corpus/gimp from the photocraft-corpus authoring clone
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
   parity          Photoshop menu parity; rewrites docs/parity-checklist.md
-  i18n-coverage   report UI translation coverage and the missing strings per registered language
-                  (the last `ci` step; it never fails)
+  i18n-coverage [--strict]
+                  report UI translation coverage and the missing strings per registered language
+                  (the last `ci` step; it never fails unless --strict is given, which fails when a
+                  complete_menus language lacks a prompt key listed in i18n/prompt_keys.rs)
   perf [--quick] [--update-baseline] [--threshold PCT] [--bench NAME]... [--skip-build] [--reuse]
                   run the release benches, merge them by scenario id into target/perf/results.json,
                   check perf/budgets.toml and perf/baseline.json (non-zero on a broken budget or regression)
@@ -72,7 +74,7 @@ fn main() -> ExitCode {
         Some("test-corpus") => corpus::test_cmd(&rest),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
         Some("parity") => cmd_parity(),
-        Some("i18n-coverage") => i18n_coverage::run(&root()),
+        Some("i18n-coverage") => i18n_coverage::run(&root(), rest.contains(&"--strict")),
         Some("perf") => perf::run(&root(), &rest),
         Some("scorecard") => scorecard::run(&root(), &rest),
         Some("version") => version::run(&root(), &rest),
@@ -300,7 +302,7 @@ fn cmd_ci() -> Result<(), String> {
             "i18n",
             Box::new(|| {
                 // Lists missing translations for the log; a missing string shows in English, so it never fails CI.
-                if let Err(e) = i18n_coverage::run(&root()) {
+                if let Err(e) = i18n_coverage::run(&root(), false) {
                     eprintln!("warning: i18n coverage report failed: {e}");
                 }
                 Ok(())

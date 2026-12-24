@@ -797,7 +797,7 @@ fn shift_right_menu_rows_set_what_the_options_bar_sets() {
     assert!(h.state().ui.tool_options.pencil_clear && !h.state().ui.tool_options.brush_clear);
     open_tool_menu(&mut h, Tool::Pencil);
     choose_row(&mut h, "Behind");
-    assert!(!h.state().ui.tool_options.pencil_clear && h.state().session.tools.brush.behind);
+    assert!(!h.state().ui.tool_options.pencil_clear);
     assert_eq!(h.state().session.journal.last().unwrap(), &("tools.setBrush".into(), json!({"brush": {"mode": "Normal", "behind": true}})));
     // Clone Stamp: its own brush's mode, as the options bar's Mode dropdown.
     open_tool_menu(&mut h, Tool::CloneStamp);

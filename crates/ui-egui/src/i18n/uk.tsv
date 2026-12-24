@@ -4339,3 +4339,13 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Shrinkwrap Canvas on Save	Зменшувати полотно до вмісту під час збереження
 	Move Toolbar to the Right	Перемістити панель інструментів праворуч
 	Move Toolbar to the Left	Перемістити панель інструментів ліворуч
+	Could not use the {tool} because the target layer is hidden.	Не вдалося використати {tool}, оскільки цільовий шар приховано.
+	Could not use the {tool} because the layer is locked.	Не вдалося використати {tool}, оскільки шар заблоковано.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	Не вдалося використати {tool}, оскільки пікселі в групі не можна редагувати без об'єднання групи.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Лише проєкт SSSP зберігає цей шар: у PSD немає коригування півтонів
+	No pixels are selected.	Пікселі не вибрано.
+	Nothing to paste: the clipboard holds no image	Немає що вставити: у буфері обміну немає зображення
+	This adjustment ({key}) is kept as imported and can't be edited yet.	Це коригування ({key}) збережено як імпортоване, його поки не можна редагувати.
+	No custom shape "{name}": pick one in the options bar or Window › Shapes	Немає довільної фігури "{name}": виберіть її на панелі параметрів або в меню «Вікно › Фігури»
+	Could not straighten the layer because the target layer is hidden.	Не вдалося випрямити шар, оскільки цільовий шар приховано.
+	Could not encode the brush preset pack	Не вдалося закодувати пакет пресетів пензля

@@ -4646,3 +4646,10 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 
 # RAW Develop feature labels
 	Saved RAW Develop settings to {file}	Postavke RAW obrade sačuvane u {file}
+	Could not use the {tool} because the target layer is hidden.	Nije moguće koristiti {tool} jer je ciljni sloj skriven.
+	Could not use the {tool} because the layer is locked.	Nije moguće koristiti {tool} jer je sloj zaključan.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	Nije moguće koristiti {tool} jer se pikseli u grupi ne mogu uređivati bez spajanja grupe.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Samo SSSP projekat čuva ovaj sloj: PSD nema podešavanje polutonova
+	No pixels are selected.	Nisu odabrani pikseli.
+	Could not straighten the layer because the target layer is hidden.	Nije moguće ispraviti sloj jer je ciljni sloj skriven.
+	Could not encode the brush preset pack	Nije moguće kodirati paket postavki kista

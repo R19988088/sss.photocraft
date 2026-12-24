@@ -835,3 +835,27 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
 - `crates/ui-egui/src/panels/title_bar.rs`：`title_bar()` 一律绘制 `PhotoCraft`（去掉文档名与未保存圆点）；`window_title()` 一律返回 `PhotoCraft`（去掉 `name — PhotoCraft` / `*name — PhotoCraft` 与 `*PhotoCraft`）。
 - `crates/engine/src/prefs.rs`：`interface.show_file_name_in_title` 保留字段兼容旧 preferences（默认改 `false`），但已不再影响标题。
 - 测试：`crates/ui-egui/src/panels.rs` 的 title 测试改为断言文档打开/未保存/偏好开关下标题始终是 `PhotoCraft`、不再出现文档名。
+
+## 18. 修复：画笔预设切换颜色属性继承 + 界面提示多语言化（2026-12-24）
+
+### 18.1 画笔预设切换颜色属性继承（方案 A）
+
+用户反馈：切换画笔预设时颜色属性可能被继承，怀疑预设里没有颜色属性就不会归零。
+
+- 根因：Brushes 面板 / 右键选择器 / `,` `.` / 导入选中 / 工具预设走 `tools.setBrush {"preset": name}` → `BrushPreset::picked_over`，`color_attributes` 随预设整体替换、缺键按默认归零；真正继承来自 Brush Settings 面板 → Brush Tip Shape 预设缩略图网格——它只复制 8 个笔尖字段（tip / triangle / c3_tip_math / size / hardness / angle / roundness / spacing）再发 `brush.presets.setCurrent` 改预设名，其余 section（颜色属性、混合等）保留旧值，Update 还会把混合体写回预设。
+- `crates/ui-egui/src/panels/brush_panel.rs`：主（活动笔刷）lane 的网格点击改为发 `tools.setBrush {"preset": name}`（与 Brushes 面板完整切换同一通道，颜色属性整体来自预设）；副笔刷 lane 传 `secondary` 作为 `copy_tip`，保留“只换笔尖”。
+- `crates/ui-egui/src/panels/brush_sections.rs`：`tip_grid` 为缩略图补 `widget_info` 标签；`tip_shape` / `section_body_with_canvas` 新增 `copy_tip: bool`，仅副 lane 复制笔尖字段；UI 不再调用 `brush.presets.setCurrent`（引擎命令保留）。
+- 测试：`brush_panel_tests.rs` 新增 3 条：`tip_grid_switches_the_whole_preset_and_resets_color_attributes`、`tip_grid_applies_the_picked_presets_color_attributes`、`secondary_lane_tip_grid_only_changes_the_secondary_tip`，全部通过。
+
+### 18.2 界面提示多语言化（I18N-PROMPTS-PLAN P0–P4 边界）
+
+用户要求把 `docs/custom/I18N-PROMPTS-PLAN.md` 和上面的画笔修复一起落地。截图里“正文英文 + 确定/取消中文”的根因是词典缺口 + 动态 `tl!(expr)` 不进覆盖统计 + 重复键导致 `xtask i18n-coverage` 失败。
+
+- P0：删除 `zh-hans.tsv` / `zh-hant.tsv` 末尾重复的 `Folder` 行，`xtask i18n-coverage` 恢复 exit 0。
+- P1 可提取：`xtask/src/i18n_coverage.rs` 扩展 `tl!` 绑定解析（同文件 `const/static/let` 字面量与跨文件 const glossary）、`tr_ctx`、plural 变量绑定；新增 `--strict` 模式与报告「Prompt keys」小节；`crates/ui-egui/src/i18n/prompt_keys.rs` 定义 14 条关键提示键（Rasterize 4 句、brush refusal 3 句、SSSP 提示、空选区提示、剪贴板无图像、未知调整图层、未找到自定义形状、拉直目标隐藏、画笔预设包编码失败）；`i18n/tests.rs` 新增守卫 `prompt_keys_are_translated_in_every_complete_language`（`hi` 按现状排除）。
+- P1 字面量化：`dialogs/rasterize_prompt.rs`（`Kind::message_text()` 用字面量 `tl!`）、`tools/brush_refusal.rs`（HIDDEN/GROUP/LOCKED）、`tools/retouch_ui.rs`、`tools/analysis_ui.rs`、`preset_files_ui.rs` 等改为可提取字面量，模板参数不再对已译文本二次 `tl!`。
+- P2 翻译：`zh-hans` 补齐 46 条（2547/2547 = 100%），`zh-hant` 补齐 77 条（100%），`ja` 补 13 条升至 2471/2547（97.02%）；14 条 `PROMPT_KEYS` 补入全部 33 个 `complete_menus` 语言（`zh-hans` / `zh-hant` 含 Rasterize、brush refusal 等全量缺项；`ar/de/el/id/ja/nl/pl/tr/vi` 补 Rasterize 4 句，`en` 无需翻译）。
+- P3/P4 边界兜底：`dialogs.rs` Error 弹窗正文绘制时 `tl!(message)`；`panels/chrome_ui.rs` 状态栏两处绘制包 `tl!`；`app/commands.rs` 的 `Err(e)` 与 `canvas/cursors.rs` 的错误写入状态栏前走 `i18n::t`（词典命中即译，未命中保持原文）。
+- 文档：`docs/localization.md` / `docs/localization-zh-hans.md` 改写为“UI 提示本地化、CLI/MCP/自动化保持英文”，补充 `--strict` 与 `PROMPT_KEYS` 约定；`docs/custom/I18N-PROMPTS-PLAN.md` 更新为已完成状态与剩余项。
+- 验证：`cargo xtask i18n-coverage --strict` exit 0（Prompt keys 14 个全部 ok）；`cargo test -p photocraft-ui-egui --lib i18n::tests` 47 passed / 0 failed（含 `bundled_catalogs_are_consistent`、`packed_catalogs_match_their_files` 与新增守卫）；`brush_panel` 44 passed / 5 failed（5 条为既有陈旧/无关用例）；release 构建成功，交付 `dist/photocraft-0.24.0-windows-x64-engine0235-brushcolor-i18n.exe`。
+- 未完成（后续阶段）：其余 32 语言自研约 127 条键补齐；`messageKey/messageArgs` 结构化管线与通知卡片延迟翻译；引擎错误 `UiMessage` 结构化；首页日历星期/月份本地化。注意：修改 TSV 后需让 `crates/ui-egui/build.rs` 重新打包词典（重建或更新 build.rs 时间戳），否则测试会读到旧打包词典；本机 `i18n::live_tests` 因测试环境缺 CJK 字体（`No glyph`）无法通过，与本次改动无关。

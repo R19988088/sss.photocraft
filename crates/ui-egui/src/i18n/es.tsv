@@ -4528,3 +4528,10 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Shrinkwrap Canvas on Save	Reducir el lienzo al contenido al guardar
 	Move Toolbar to the Right	Mover la barra de herramientas a la derecha
 	Move Toolbar to the Left	Mover la barra de herramientas a la izquierda
+	Could not use the {tool} because the target layer is hidden.	No se pudo usar {tool} porque la capa de destino está oculta.
+	Could not use the {tool} because the layer is locked.	No se pudo usar {tool} porque la capa está bloqueada.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	No se pudo usar {tool} porque los píxeles de un grupo no se pueden editar sin combinar el grupo.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Solo un proyecto SSSP conserva esta capa: el PSD no tiene ajuste de semitonos
+	No pixels are selected.	No hay píxeles seleccionados.
+	Could not straighten the layer because the target layer is hidden.	No se pudo enderezar la capa porque la capa de destino está oculta.
+	Could not encode the brush preset pack	No se pudo codificar el paquete de preajustes de pincel

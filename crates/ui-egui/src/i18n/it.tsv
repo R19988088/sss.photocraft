@@ -4725,3 +4725,10 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Shrinkwrap Canvas on Save	Riduci il quadro al contenuto al salvataggio
 	Move Toolbar to the Right	Sposta la barra degli strumenti a destra
 	Move Toolbar to the Left	Sposta la barra degli strumenti a sinistra
+	Could not use the {tool} because the target layer is hidden.	Impossibile usare {tool} perché il livello di destinazione è nascosto.
+	Could not use the {tool} because the layer is locked.	Impossibile usare {tool} perché il livello è bloccato.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	Impossibile usare {tool} perché i pixel in un gruppo non possono essere modificati senza unire il gruppo.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Solo un progetto SSSP conserva questo livello: il PSD non ha regolazione della mezzatinta
+	No pixels are selected.	Nessun pixel selezionato.
+	Could not straighten the layer because the target layer is hidden.	Impossibile raddrizzare il livello perché il livello di destinazione è nascosto.
+	Could not encode the brush preset pack	Impossibile codificare il pacchetto di preimpostazioni del pennello

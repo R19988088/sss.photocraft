@@ -4204,3 +4204,10 @@ shape	Appearance	화면 모양
 	Shrinkwrap Canvas on Save	저장 시 캔버스를 내용에 맞게 축소
 	Move Toolbar to the Right	도구 모음을 오른쪽으로 이동
 	Move Toolbar to the Left	도구 모음을 왼쪽으로 이동
+	Could not use the {tool} because the target layer is hidden.	대상 레이어가 숨겨져 있어 {tool} 사용이 불가능합니다.
+	Could not use the {tool} because the layer is locked.	레이어가 잠겨 있어 {tool} 사용이 불가능합니다.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	그룹을 병합하지 않고는 그룹 안의 픽셀을 편집할 수 없어 {tool} 사용이 불가능합니다.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	SSSP 프로젝트에서만 이 레이어를 유지합니다: PSD에는 망점 조정이 없습니다
+	No pixels are selected.	선택된 픽셀이 없습니다.
+	Could not straighten the layer because the target layer is hidden.	대상 레이어가 숨겨져 있어 레이어를 똑바로 만들 수 없습니다.
+	Could not encode the brush preset pack	브러시 프리셋 팩을 인코딩할 수 없습니다

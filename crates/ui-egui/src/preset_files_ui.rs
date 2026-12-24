@@ -149,8 +149,7 @@ pub(crate) fn run_import(app: &mut PhotocraftApp, cmd: &str, what: &str, stem: &
         // A background import (#210): `jobs_ui` reports the count when it lands.
         if r.get("pending").and_then(Value::as_bool) == Some(true) {
             app.ui.status_error = false;
-            let template = "Importing {what} from {file}…";
-            app.ui.status = crate::i18n::fmt(tl!(template), &[("what", tl!(what)), ("file", stem)]);
+            app.ui.status = crate::i18n::fmt(tl!("Importing {what} from {file}…"), &[("what", tl!(what)), ("file", stem)]);
             return;
         }
         let n = r.get("count").and_then(Value::as_u64).unwrap_or(0);
@@ -169,10 +168,7 @@ pub(crate) fn run_import(app: &mut PhotocraftApp, cmd: &str, what: &str, stem: &
             _ => imported,
         };
         app.ui.status = match warnings.first() {
-            Some(warning) => {
-                let template = "{message} (notes: {n}; {warning})";
-                crate::i18n::fmt(tl!(template), &[("message", &imported), ("n", &warnings.len().to_string()), ("warning", warning)])
-            }
+            Some(warning) => crate::i18n::fmt(tl!("{message} (notes: {n}; {warning})"), &[("message", &imported), ("n", &warnings.len().to_string()), ("warning", warning)]),
             None => imported,
         };
         if what == "brushes" {

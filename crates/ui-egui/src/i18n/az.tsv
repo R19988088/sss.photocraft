@@ -4632,3 +4632,10 @@ smartSvg	SVG editor opened. Save the SVG to update this Smart Object.	SVG redakt
 
 # RAW Develop feature labels
 	Saved RAW Develop settings to {file}	RAW emalı ayarları {file} faylında saxlanıldı
+	Could not use the {tool} because the target layer is hidden.	Hədəf qat gizli olduğu üçün {tool} istifadə edilə bilmədi.
+	Could not use the {tool} because the layer is locked.	Qat kilidləndiyi üçün {tool} istifadə edilə bilmədi.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	Qrupu birləşdirmədən qrupdakı pikselləri redaktə etmək mümkün olmadığı üçün {tool} istifadə edilə bilmədi.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Bu qatı yalnızca SSSP layihəsi saxlayır: PSD-də yarımton tənzimləməsi yoxdur
+	No pixels are selected.	Heç bir piksel seçilməyib.
+	Could not straighten the layer because the target layer is hidden.	Hədəf qat gizli olduğu üçün qat düzəldilə bilmədi.
+	Could not encode the brush preset pack	Fırça hazır ayarlar paketini kodlaşdırmaq mümkün olmadı

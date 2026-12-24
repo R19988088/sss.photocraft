@@ -4573,3 +4573,10 @@ navigator	Zoom	زوم
 
 # RAW Develop feature labels
 	Saved RAW Develop settings to {file}	RAW ڈیولپمنٹ کی ترتیبات {file} میں محفوظ ہو گئیں
+	Could not use the {tool} because the target layer is hidden.	{tool} استعمال نہیں کیا جا سکا کیونکہ ہدف لیئر چھپی ہوئی ہے۔
+	Could not use the {tool} because the layer is locked.	{tool} استعمال نہیں کیا جا سکا کیونکہ لیئر لاک ہے۔
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	{tool} استعمال نہیں کیا جا سکا کیونکہ گروپ کو ضم کیے بغیر گروپ کے پکسلز ایڈٹ نہیں کیے جا سکتے۔
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	صرف SSSP پروجیکٹ ہی یہ لیئر رکھتا ہے: PSD میں ہاف ٹون ایڈجسٹمنٹ نہیں ہے
+	No pixels are selected.	کوئی پکسل منتخب نہیں ہے۔
+	Could not straighten the layer because the target layer is hidden.	لیئر کو سیدھا نہیں کیا جا سکا کیونکہ ہدف لیئر چھپی ہوئی ہے۔
+	Could not encode the brush preset pack	برش پریسیٹ پیک انکوڈ نہیں کیا جا سکا

@@ -795,9 +795,11 @@ mod dialog {
         super::super::set_clipboard(&mut f, 640, 360);
         set_fields(&mut h, f);
         // Recent lists the Clipboard card first, then the default sizes.
-        click_at(&mut h, preset_title_at(&h, "A4"));
+        let a4 = preset_title_at(&h, "A4");
+        click_at(&mut h, a4);
         assert_eq!(fields(&h).get("__preset").and_then(|v| v.as_str()), Some("A4"));
-        click_at(&mut h, preset_title_at(&h, super::super::CLIPBOARD));
+        let clipboard = preset_title_at(&h, super::super::CLIPBOARD);
+        click_at(&mut h, clipboard);
         assert_eq!(fields(&h).get("__preset").and_then(|v| v.as_str()), Some(super::super::CLIPBOARD));
         enter(&mut h);
         assert_eq!(created(&h), (640, 360, 72.0));
@@ -809,7 +811,8 @@ mod dialog {
         type_into(&mut h, 0, "512");
         pick_category(&mut h, "Photo");
         // The first card ("Landscape, 6 x 4") is at the top-left of the grid.
-        click_at(&mut h, preset_title_at(&h, "Landscape, 6 x 4"));
+        let landscape = preset_title_at(&h, "Landscape, 6 x 4");
+        click_at(&mut h, landscape);
         assert_eq!(fields(&h).get("__preset").and_then(|v| v.as_str()), Some("Landscape, 6 x 4"));
         enter(&mut h);
         assert_eq!(created(&h), (1800, 1200, 300.0));

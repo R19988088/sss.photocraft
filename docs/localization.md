@@ -54,8 +54,21 @@ mode names, and generated preference labels. A string a catalog lacks shows in E
 that list as its last step without failing. Vietnamese (`vi`) is
 selectable, resolves regional tags such as `vi-VN`, and covers all current stable localization
 keys. `complete_menus` remains false while generated/dynamic long-tail labels are still under
-review. This does not include every engine error or status message: those remain English, as do
-automation command IDs and user-provided document, layer and preset names.
+review.
+
+User-facing prompts are tracked separately from menu labels: dialog bodies, tool refusals,
+status-bar text and notification cards are translated at draw time through the UI boundary
+(`crates/ui-egui/src/i18n/prompt_keys.rs` lists the critical prompt keys). A catalog that
+lacks a prompt key still falls back to English. `cargo xtask i18n-coverage --strict` fails
+when any `complete_menus` language is missing a `PROMPT_KEYS` entry, and the
+`prompt_keys_are_translated_in_every_complete_language` test guards the same set. Hindi (`hi`)
+is intentionally incomplete and is excluded from the strict prompt check.
+
+Automation command IDs, CLI/MCP output and user-provided document, layer and preset names
+remain English; engine errors reach the UI as English source text, and the UI boundary
+translates them when a catalog has the matching key. New user-visible text must call
+`tl!`/`trn` on a literal (or a `const` literal) at the point where it is defined, never on a
+formatted runtime string, so the coverage extractor and the prompt guard can see it.
 
 UI search and access-key comparisons use locale-aware dotted/dotless I rules for Azerbaijani
 and Turkish. English command aliases remain searchable using English casing. See the

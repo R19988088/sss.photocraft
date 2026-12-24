@@ -252,7 +252,7 @@ fn status_message(app: &PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let (r, _) = ui.allocate_exact_size(vec2(17.0, 16.0), Sense::hover());
     ui.painter().line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0, t.separator));
     let is_err = app.ui.status_error || app.ui.status.starts_with("Couldn");
-    ui.label(RichText::new(&app.ui.status).color(if is_err { t.warning } else { t.text_faint }));
+    ui.label(RichText::new(tl!(&app.ui.status)).color(if is_err { t.warning } else { t.text_faint }));
 }
 
 /// The latest status message as a plain one-line label: the floating status bar keeps only the
@@ -263,7 +263,7 @@ pub(crate) fn status_message_label(app: &PhotocraftApp, ui: &mut egui::Ui, t: &T
         return;
     }
     let is_err = app.ui.status_error || app.ui.status.starts_with("Couldn");
-    ui.add(egui::Label::new(RichText::new(&app.ui.status).color(if is_err { t.warning } else { t.text_faint })).truncate());
+    ui.add(egui::Label::new(RichText::new(tl!(&app.ui.status)).color(if is_err { t.warning } else { t.text_faint })).truncate());
 }
 
 /// Home button at the very start of Photoshop 2026's options bar: toggles the Home (start)

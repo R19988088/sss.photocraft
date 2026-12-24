@@ -4372,3 +4372,10 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Shrinkwrap Canvas on Save	Při uložení zmenšit plátno na obsah
 	Move Toolbar to the Right	Přesunout panel nástrojů doprava
 	Move Toolbar to the Left	Přesunout panel nástrojů doleva
+	Could not use the {tool} because the target layer is hidden.	Nelze použít {tool}, protože je cílová vrstva skrytá.
+	Could not use the {tool} because the layer is locked.	Nelze použít {tool}, protože je vrstva uzamčená.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	Nelze použít {tool}, protože pixely ve skupině nelze upravovat bez sloučení skupiny.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Tuto vrstvu zachová pouze projekt SSSP: PSD nemá úpravu polotónů
+	No pixels are selected.	Nejsou vybrány žádné pixely.
+	Could not straighten the layer because the target layer is hidden.	Vrstvu nelze narovnat, protože je cílová vrstva skrytá.
+	Could not encode the brush preset pack	Nepodařilo se zakódovat balíček přednastavení štětce

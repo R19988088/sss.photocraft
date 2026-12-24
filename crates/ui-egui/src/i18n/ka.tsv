@@ -4716,3 +4716,10 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 
 # RAW Develop feature labels
 	Saved RAW Develop settings to {file}	RAW დამუშავების პარამეტრები შენახულია {file}-ში
+	Could not use the {tool} because the target layer is hidden.	{tool} ვერ გამოვიყენეთ, რადგან სამიზნე ფენა დამალულია.
+	Could not use the {tool} because the layer is locked.	{tool} ვერ გამოვიყენეთ, რადგან ფენა დაბლოკილია.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	{tool} ვერ გამოვიყენეთ, რადგან ჯგუფში არსებული პიქსელების რედაქტირება ჯგუფის გაერთიანების გარეშე შეუძლებელია.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	მხოლოდ SSSP პროექტი ინახავს ამ ფენას: PSD-ს არ აქვს ნახევარტონის კორექცია
+	No pixels are selected.	არცერთი პიქსელი არ არის არჩეული.
+	Could not straighten the layer because the target layer is hidden.	ფენის გასწორება ვერ მოხერხდა, რადგან სამიზნე ფენა დამალულია.
+	Could not encode the brush preset pack	ფუნჯის წინასწარ დაყენებების პაკეტის კოდირება ვერ მოხერხდა

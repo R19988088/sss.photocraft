@@ -3671,3 +3671,16 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 # RAW Develop feature labels
 	RAW Develop	RAW-Entwicklung
 	RAW Develop Filter	RAW-Entwicklungsfilter
+	This type layer must be rasterized before proceeding. Its text will no longer be editable. Rasterize the type?	Diese Textebene muss vor dem Fortfahren gerastert werden. Der Text kann danach nicht mehr bearbeitet werden. Text rasterisieren?
+	This shape layer must be rasterized before proceeding. It will no longer be editable as a shape. Rasterize the shape?	Diese Formebene muss vor dem Fortfahren gerastert werden. Sie kann danach nicht mehr als Form bearbeitet werden. Form rasterisieren?
+	This smart object must be rasterized before proceeding. Edit Contents will no longer be available. Rasterize the smart object?	Dieses intelligente Objekt muss vor dem Fortfahren gerastert werden. „Inhalt bearbeiten“ ist danach nicht mehr verfügbar. Intelligentes Objekt rasterisieren?
+	This fill layer must be rasterized before proceeding. Its fill content will no longer be editable. Rasterize the layer?	Diese Füllebene muss vor dem Fortfahren gerastert werden. Ihr Füllinhalt kann danach nicht mehr bearbeitet werden. Ebene rasterisieren?
+	Could not use the {tool} because the target layer is hidden.	{tool} konnte nicht verwendet werden, da die Zielebene ausgeblendet ist.
+	Could not use the {tool} because the layer is locked.	{tool} konnte nicht verwendet werden, da die Ebene gesperrt ist.
+	Could not use the {tool} because the pixels in a group cannot be edited without merging the group.	{tool} konnte nicht verwendet werden, da Pixel in einer Gruppe ohne Zusammenführen der Gruppe nicht bearbeitet werden können.
+	Only an SSSP project keeps this layer: PSD has no 网点 adjustment	Nur ein SSSP-Projekt behält diese Ebene: PSD hat keine Halbtonpunkt-Anpassung
+	No pixels are selected.	Es sind keine Pixel ausgewählt.
+	This adjustment ({key}) is kept as imported and can't be edited yet.	Diese Anpassung ({key}) bleibt wie importiert erhalten und kann noch nicht bearbeitet werden.
+	No custom shape "{name}": pick one in the options bar or Window › Shapes	Keine benutzerdefinierte Form „{name}“: Wählen Sie eine in der Optionsleiste oder unter Fenster › Formen
+	Could not straighten the layer because the target layer is hidden.	Die Ebene konnte nicht geradegerückt werden, da die Zielebene ausgeblendet ist.
+	Could not encode the brush preset pack	Das Pinselvoreinstellungspaket konnte nicht kodiert werden

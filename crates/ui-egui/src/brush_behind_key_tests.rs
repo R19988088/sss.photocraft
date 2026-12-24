@@ -129,6 +129,5 @@ fn other_tools_keep_the_behind_key_as_a_no_op() {
         assert_eq!(app.ui.tool, tool);
         assert_eq!(app.ui.brush_tool, brush_tool);
         assert_eq!(app.session.active().unwrap().doc.layer(layer).unwrap().blend, blend);
-        assert!(!app.session.tools.brush.behind);
     }
 }

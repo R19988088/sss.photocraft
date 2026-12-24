@@ -627,8 +627,7 @@ pub fn set_source(app: &mut PhotocraftApp, x: f64, y: f64) {
     app.ui.clone_source = Some([x.round(), y.round()]);
     app.ui.clone_offset = None;
     let _ = app.run("cloneSource.set", json!({"source": [x.round(), y.round()]}));
-    let template = "Clone source set at {x}, {y}";
-    app.ui.status = crate::i18n::fmt(tl!(template), &[("x", &format!("{x:.0}")), ("y", &format!("{y:.0}"))]);
+    app.ui.status = crate::i18n::fmt(tl!("Clone source set at {x}, {y}"), &[("x", &format!("{x:.0}")), ("y", &format!("{y:.0}"))]);
     app.ui.status_error = false;
 }
 
@@ -671,13 +670,14 @@ const COLOR_TIP: &str = "Adjust how much the source color can be modified";
 /// Structure or Color on the Content-Aware Move bar (#12193): a whole-number field and a slider
 /// popup. A typed value outside `lo..=hi` becomes the closest value; returns true once the field
 /// is left, so the caller opens the alert. A scrub stops at the end without an alert.
+/// `tip` is already translated by the caller (the hover text, not a source key).
 fn cam_integer_popup(ui: &mut egui::Ui, id: &str, name: &str, value: &mut f32, lo: f32, hi: f32, tip: &str) -> bool {
     *value = if value.is_finite() { value.round().clamp(lo, hi) } else { lo };
     let draft_id = ui.make_persistent_id(egui::IdSalt::new(id)).with("typed");
     let draft = ui.ctx().data(|d| d.get_temp::<(f32, f32)>(draft_id));
     let mut typed = draft.filter(|(_, stored)| *stored == *value).map_or(*value, |(typed, _)| typed);
     // Wide range so a typed 99 reaches here unclamped. The caption just before this names the field.
-    let r = crate::widgets::value_field(ui, &mut typed, -1.0e9..=1.0e9, "", 40.0).on_hover_text(tl!(tip));
+    let r = crate::widgets::value_field(ui, &mut typed, -1.0e9..=1.0e9, "", 40.0).on_hover_text(tip);
     let out_id = r.id.with("out-of-range");
     if r.gained_focus() {
         ui.ctx().data_mut(|d| d.remove_temp::<bool>(out_id));
@@ -701,10 +701,11 @@ fn cam_integer_popup(ui: &mut egui::Ui, id: &str, name: &str, value: &mut f32, l
 }
 
 /// The ▾ beside a Content-Aware Move amount: its pop-up slider snaps to whole numbers in `lo..=hi`.
+/// `tip` is the already translated hover text.
 fn cam_amount_slider(ui: &mut egui::Ui, name: &str, value: &mut f32, lo: f32, hi: f32, tip: &str) {
     let (rect, resp) = ui.allocate_exact_size(vec2(14.0, 22.0), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
-    let resp = resp.on_hover_text(tl!(tip));
+    let resp = resp.on_hover_text(tip);
     let popup = egui::Popup::from_toggle_button_response(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     let open = popup.is_open();
     if resp.hovered() || open {
@@ -728,8 +729,9 @@ fn cam_amount_slider(ui: &mut egui::Ui, name: &str, value: &mut f32, lo: f32, hi
     });
 }
 
+/// `message` is the already translated alert text.
 fn open_cam_range_alert(app: &mut PhotocraftApp, message: &str) {
-    let message = tl!(message).to_owned();
+    let message = message.to_owned();
     let shown =
         app.ui.dialogs.iter().any(|d| d.kind == crate::state::DialogKind::Error && d.fields.get("message").and_then(|m| m.as_str()) == Some(message.as_str()));
     if !shown {
@@ -751,12 +753,12 @@ fn content_aware_move_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             mode.on_hover_text(tl!("Choose a remix mode"));
         }
         opt(ui, tl!("Structure:"));
-        if cam_integer_popup(ui, "cam-structure", "Structure", &mut app.ui.tool_options.cam_structure, 1.0, 7.0, STRUCTURE_TIP) {
-            open_cam_range_alert(app, STRUCTURE_RANGE_ALERT);
+        if cam_integer_popup(ui, "cam-structure", "Structure", &mut app.ui.tool_options.cam_structure, 1.0, 7.0, tl!(STRUCTURE_TIP)) {
+            open_cam_range_alert(app, tl!(STRUCTURE_RANGE_ALERT));
         }
         opt(ui, tl!("Color:"));
-        if cam_integer_popup(ui, "cam-color", "Color", &mut app.ui.tool_options.cam_color, 0.0, 10.0, COLOR_TIP) {
-            open_cam_range_alert(app, COLOR_RANGE_ALERT);
+        if cam_integer_popup(ui, "cam-color", "Color", &mut app.ui.tool_options.cam_color, 0.0, 10.0, tl!(COLOR_TIP)) {
+            open_cam_range_alert(app, tl!(COLOR_RANGE_ALERT));
         }
         crate::widgets::checkbox(ui, &mut app.ui.tool_options.sample_all.content_aware_move, tl!("Sample All Layers"))
             .on_hover_text(tl!("Enable to remix all layers"));
