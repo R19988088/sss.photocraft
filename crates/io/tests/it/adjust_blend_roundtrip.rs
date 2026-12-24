@@ -141,7 +141,9 @@ fn adjustments() -> Vec<(Adjustment, bool)> {
             // C3's CMYK screen print and line art also have no PSD block (`adjust_map::write`
             // writes nothing for them and the export warns), so they stay out of the list too.
             | Adjustment::CmykScreenPrint { .. }
-            | Adjustment::LineArt { .. } => {}
+            | Adjustment::LineArt { .. }
+            | Adjustment::ChromaticAberration { .. }
+            | Adjustment::Details { .. } => {}
         }
     }
     all

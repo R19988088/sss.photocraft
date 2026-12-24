@@ -3767,3 +3767,6 @@ mixerBrush	Very Wet, Heavy Mix	非常潮湿，深混合
 	{label} is not available: {reason}	{label}不可用：{reason}
 	{message} (notes: {n}; {warning})	{message}（说明：{n}；{warning}）
 	{verb} {mask} {layer}	{verb} {mask} {layer}
+	Details…	细节…
+	Structure	结构
+	Center Weight	中心

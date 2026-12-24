@@ -3640,3 +3640,6 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	{label} is not available: {reason}	{label}無法使用：{reason}
 	{message} (notes: {n}; {warning})	{message}（備註：{n}；{warning}）
 	{verb} {mask} {layer}	{verb} {mask} {layer}
+	Details…	細節…
+	Structure	結構
+	Center Weight	中心

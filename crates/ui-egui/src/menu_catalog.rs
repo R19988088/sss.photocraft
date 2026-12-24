@@ -205,6 +205,7 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&["Image", "Adjustments"], "Halftone…", None, "image.adjustments.halftone"),
     (&["Image", "Adjustments"], "CMYK…", None, "image.adjustments.cmykScreenPrint"),
     (&["Image", "Adjustments"], "Line Art…", None, "image.adjustments.lineArt"),
+    (&["Image", "Adjustments"], "Details…", None, "image.adjustments.details"),
     (&["Image", "Adjustments"], "---", None, "---"),
     (&["Image", "Adjustments"], "Shadows/Highlights…", None, "image.adjustments.shadowsHighlights"),
     (&["Image", "Adjustments"], "HDR Toning…", None, "image.adjustments.hdrToning"),
@@ -323,6 +324,7 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&["Layer", "New Adjustment Layer"], "Halftone…", None, "layer.newAdjustmentLayer.halftone"),
     (&["Layer", "New Adjustment Layer"], "CMYK…", None, "layer.newAdjustmentLayer.cmykScreenPrint"),
     (&["Layer", "New Adjustment Layer"], "Line Art…", None, "layer.newAdjustmentLayer.lineArt"),
+    (&["Layer", "New Adjustment Layer"], "Details…", None, "layer.newAdjustmentLayer.details"),
     (&["Layer"], "Layer Content Options…", None, "layer.layerContentOptions"),
     (&["Layer"], "---", None, "---"),
     (&["Layer", "Layer Mask"], "Reveal All", None, "layer.layerMask.revealAll"),
@@ -828,5 +830,7 @@ pub fn is_sssp_only(id: &str) -> bool {
             | "image.adjustments.cmykScreenPrint"
             | "layer.newAdjustmentLayer.lineArt"
             | "image.adjustments.lineArt"
+            | "layer.newAdjustmentLayer.details"
+            | "image.adjustments.details"
     )
 }

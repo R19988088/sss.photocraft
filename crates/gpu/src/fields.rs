@@ -1,16 +1,17 @@
-//! Line art's field: C3's `maxDiff` cache (`C2AdjustmentGPU.ensureLineArtField`).
+//! Neighbour-reading adjustments' cached fields: line art's `maxDiff` (`C2AdjustmentGPU.ensureLineArtField`)
+//! and 细节's adjusted result field.
 //!
-//! C3 computes the edge amount once per ROI into a texture keyed by
-//! `(upstream, revision, origin, size, canvas, thickness, background)`, then every appearance
-//! slider (intensity, sharpness, zones, colour, blend) is a pointwise read of that texture
-//! (`webApplyLineArtField`). Two things follow, and both matter for the chunked compositor:
+//! C3 computes the neighbour work once per ROI into a texture keyed by
+//! `(upstream, revision, origin, size, canvas, parameters)`, then every appearance
+//! slider (for line art: intensity, sharpness, zones, colour, blend) is a pointwise read of that
+//! texture. Two things follow, and both matter for the chunked compositor:
 //!
 //! - no chunk boundary can cut a pixel's neighbours, because the read never leaves the pixel;
-//! - dragging the sliders costs one `textureLoad`, not a ring of up to 440 samples per pixel.
+//! - dragging the sliders costs one `textureLoad`, not a ring of taps per pixel.
 //!
 //! The field only covers the drawn region (C3 does the same for its ROI fields), so a render of
 //! one screen never pays for the whole canvas. A document too large for one field texture falls
-//! back to the per-chunk ring pass (`fs_adjust_near`), which clamps to the canvas.
+//! back to the per-chunk pass (`fs_adjust_near`).
 
 use photocraft_doc::Document;
 use photocraft_geom::Rect;
@@ -18,7 +19,7 @@ use photocraft_geom::Rect;
 use crate::consts::STRIDE;
 use crate::convert::{W, words};
 use crate::kit::{texture_group, uniform_group};
-use crate::plan::FieldSpec;
+use crate::plan::{FieldKind, FieldSpec};
 use crate::textures::{CachedField, Tex};
 use crate::{F, I, Kernel, Plan, U};
 
@@ -56,7 +57,7 @@ impl super::Compositor {
             // it rebuilt the field on every appearance-slider tick — a ring of hundreds of taps
             // per pixel each frame, which is what made the panel unusable.)
             let reusable = if changed.is_none_or(|ch| ch >= spec.layer_index) {
-                cached.iter().position(|f| matches!(f, Some(f) if f.layer_index == spec.layer_index && f.thickness == spec.thickness && f.rect == spec.rect))
+                cached.iter().position(|f| matches!(f, Some(f) if f.layer_index == spec.layer_index && f.kind == spec.kind && f.rect == spec.rect))
             } else {
                 None
             };
@@ -80,37 +81,83 @@ impl super::Compositor {
         let log = std::env::var_os("PHOTOCRAFT_STAGE_LOG").is_some();
         let t_all = std::time::Instant::now();
         // The backdrop: every root layer below the adjustment, composited for the field's rect
-        // (which already covers the ring's reach around the drawn region).
+        // (which already covers the neighbours' reach around the drawn region).
         let mut below = doc.clone();
         below.layers.truncate(spec.layer_index);
         let buf = photocraft_compose::render(&below, spec.rect);
         let t_cpu = t_all.elapsed().as_secs_f64() * 1000.0;
         let (w, h) = (spec.rect.width(), spec.rect.height());
-        // C3's `c2LineArtFieldKernel` on the GPU (`fs_line_field`): one pass over the region
-        // instead of a ring of up to 440 taps per pixel on the CPU, which cost close to half a
-        // second at the default thickness (measured) — the whole canvas froze on every stroke
-        // drawn below the adjustment. Adapters that can't render to a float target keep the CPU
-        // field, uploaded as R32F (`case 29` reads `.r` either way).
-        let gpu = self.kit.pipelines.contains_key(&(Kernel::LineField, self.acc_format));
+        let canvas = doc.bounds();
+        let kernel = match spec.kind {
+            FieldKind::LineArt { .. } => Kernel::LineField,
+            FieldKind::Details { .. } => Kernel::DetailsField,
+        };
+        // Fields run as one GPU pass over the region. Adapters that can't render to a float target
+        // keep the CPU field, uploaded as a float texture (`case 29`/`case 31` read it either way).
+        let gpu = self.kit.pipelines.contains_key(&(kernel, self.acc_format));
         let tex = if gpu {
-            let field = Tex::new(device, "pc_line_field", w, h, self.acc_format, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT);
-            self.render_field(device, queue, &buf.px, w, h, &field, spec.thickness);
+            let label = if kernel == Kernel::LineField { "pc_line_field" } else { "pc_details_field" };
+            let field = Tex::new(device, label, w, h, self.acc_format, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT);
+            let op = match spec.kind {
+                FieldKind::LineArt { thickness } => field_op(thickness),
+                FieldKind::Details { sharpness, clarity, dehaze, structure, center } => details_field_op(
+                    &photocraft_compose::adjust::DetailsParams { sharpness, clarity, dehaze, structure, center },
+                    canvas,
+                    spec.rect,
+                ),
+            };
+            self.render_field(device, queue, &buf.px, w, h, &field, kernel, &op, label);
             field
         } else {
-            let field = photocraft_compose::adjust::line_art_field(&buf, spec.thickness);
-            let bytes: Vec<u8> = field.max_diff.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let tex =
-                Tex::new(device, "pc_line_field", w, h, wgpu::TextureFormat::R32Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: &tex.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                &bytes,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
-                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            );
-            tex
+            match spec.kind {
+                FieldKind::LineArt { thickness } => {
+                    let field = photocraft_compose::adjust::line_art_field(&buf, thickness);
+                    let bytes: Vec<u8> = field.max_diff.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let tex = Tex::new(
+                        device,
+                        "pc_line_field",
+                        w,
+                        h,
+                        wgpu::TextureFormat::R32Float,
+                        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    );
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo { texture: &tex.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                        &bytes,
+                        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+                        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    );
+                    tex
+                }
+                FieldKind::Details { sharpness, clarity, dehaze, structure, center } => {
+                    let mut out = buf.clone();
+                    let p = photocraft_compose::adjust::DetailsParams { sharpness, clarity, dehaze, structure, center };
+                    photocraft_compose::adjust::details_in_canvas(&mut out, &p, canvas);
+                    let bytes: &[u8] = bytemuck::cast_slice(&out.px);
+                    let tex = Tex::new(
+                        device,
+                        "pc_details_field",
+                        w,
+                        h,
+                        wgpu::TextureFormat::Rgba32Float,
+                        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    );
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo { texture: &tex.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                        bytes,
+                        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 16), rows_per_image: Some(h) },
+                        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    );
+                    tex
+                }
+            }
         };
         let texel = if self.acc_format == wgpu::TextureFormat::Rgba16Float { 8 } else { 16 };
-        let bytes = u64::from(w) * u64::from(h) * if gpu { texel } else { 4 };
+        let cpu_texel = match spec.kind {
+            FieldKind::LineArt { .. } => 4,
+            FieldKind::Details { .. } => 16,
+        };
+        let bytes = u64::from(w) * u64::from(h) * if gpu { texel } else { cpu_texel };
         if log {
             eprintln!(
                 "[field] {}x{} layers {} gpu {gpu}: cpu backdrop {t_cpu:.1} ms, total {:.1} ms",
@@ -120,16 +167,17 @@ impl super::Compositor {
                 t_all.elapsed().as_secs_f64() * 1000.0
             );
         }
-        (CachedField { layer_index: spec.layer_index, thickness: spec.thickness, rect: spec.rect, texture: tex, bytes }, !gpu)
+        (CachedField { layer_index: spec.layer_index, kind: spec.kind, rect: spec.rect, texture: tex, bytes }, !gpu)
     }
 
-    /// Draw `fs_line_field` over `field`: upload `px` (the region's composited artwork) as the
-    /// pass's `tex_a`, and run the ring with `thickness` in `op.p0.z`.
-    fn render_field(&self, device: &wgpu::Device, queue: &wgpu::Queue, px: &[[f32; 4]], w: u32, h: u32, field: &Tex, thickness: f32) {
-        let src = Tex::new(device, "pc_line_src", w, h, wgpu::TextureFormat::Rgba32Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+    /// Draw a field kernel over `field`: upload `px` (the region's composited artwork) as the
+    /// pass's `tex_a`, and run `kernel` with the `Op` record `op`.
+    #[allow(clippy::too_many_arguments)]
+    fn render_field(&self, device: &wgpu::Device, queue: &wgpu::Queue, px: &[[f32; 4]], w: u32, h: u32, field: &Tex, kernel: Kernel, op: &[u8], label: &str) {
+        let src = Tex::new(device, "pc_field_src", w, h, wgpu::TextureFormat::Rgba32Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         // Rgba32Float texels are exactly `[f32; 4]` little-endian, so the upload borrows the
         // composite instead of converting it byte by byte (that conversion alone cost ~110 ms on a
-        // 1600×1000 region — more than the ring pass it feeds).
+        // 1600×1000 region — more than the pass it feeds).
         let src_bytes: &[u8] = bytemuck::cast_slice(px);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &src.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -140,10 +188,9 @@ impl super::Compositor {
         let mut data = vec![0u8; 2 * STRIDE as usize];
         let chunk = words(&[I(0), I(0), I(w as i32), I(h as i32)]);
         data[..chunk.len()].copy_from_slice(&chunk);
-        let op = field_op(thickness);
-        data[STRIDE as usize..][..op.len()].copy_from_slice(&op);
+        data[STRIDE as usize..][..op.len()].copy_from_slice(op);
         let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pc_line_field_uniforms"),
+            label: Some("pc_field_uniforms"),
             size: data.len() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -153,11 +200,11 @@ impl super::Compositor {
         let mut views: Vec<&wgpu::TextureView> = (0..9).map(|_| &self.kit.dummy).collect();
         views[0] = &src.view;
         let bg1 = texture_group(device, &self.kit.bgl1, &views);
-        let Some(pipeline) = self.kit.pipelines.get(&(Kernel::LineField, self.acc_format)) else { return };
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pc_line_field") });
+        let Some(pipeline) = self.kit.pipelines.get(&(kernel, self.acc_format)) else { return };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("pc_line_field"),
+                label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &field.view,
                     resolve_target: None,
@@ -187,6 +234,22 @@ pub(crate) fn field_op(thickness: f32) -> Vec<u8> {
     v.extend((0..4).map(|_| F(0.0)));
     v.extend([F(0.0), F(0.0), F(thickness), F(photocraft_compose::adjust::line_art_ring_weight_sum(thickness))]);
     v.extend((0..12).map(|_| F(0.0)));
+    v.extend((0..4).map(|_| I(0)));
+    v.extend((0..24).map(|_| F(0.0)));
+    words(&v)
+}
+
+/// The `Op` record of the `fs_details_field` pass: `p0` = sharpness, clarity, dehaze, structure;
+/// `p1` = center, canvas width, canvas height; `p2` = canvas x0, canvas y0, field x0, field y0;
+/// `p3` = field width, field height.
+pub(crate) fn details_field_op(p: &photocraft_compose::adjust::DetailsParams, canvas: Rect, rect: Rect) -> Vec<u8> {
+    let mut v: Vec<W> = vec![I(0), I(0), U(0), U(0), F(1.0), F(0.0), F(1.0), F(1.0)];
+    v.extend((0..8).map(|_| I(0)));
+    v.extend((0..4).map(|_| F(0.0)));
+    v.extend([F(p.sharpness), F(p.clarity), F(p.dehaze), F(p.structure)]);
+    v.extend([F(p.center), F(canvas.width() as f32), F(canvas.height() as f32), F(0.0)]);
+    v.extend([F(canvas.x0 as f32), F(canvas.y0 as f32), F(rect.x0 as f32), F(rect.y0 as f32)]);
+    v.extend([F(rect.width() as f32), F(rect.height() as f32), F(0.0), F(0.0)]);
     v.extend((0..4).map(|_| I(0)));
     v.extend((0..24).map(|_| F(0.0)));
     words(&v)

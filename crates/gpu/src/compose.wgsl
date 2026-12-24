@@ -1291,6 +1291,103 @@ fn sample_near(p: vec2<f32>) -> vec3<f32> {
     return top + (bot - top) * t.y;
 }
 
+// 细节 (compose::adjust::details): nearest-neighbour reads clamped to the canvas rect in op.p3;
+// transparent texels count as black (C3's webSample un-premultiplies them to 0).
+fn details_texel(p: vec2<i32>) -> vec3<f32> {
+    let dims = vec2<i32>(textureDimensions(tex_a));
+    let edge = dims - vec2<i32>(1, 1);
+    let lo = max(near_lo, vec2<i32>(0, 0));
+    let hi = min(near_hi, edge);
+    let q = clamp(p, lo, max(lo, hi));
+    let c = textureLoad(tex_a, q, 0);
+    if (c.a <= 1e-6) { return vec3<f32>(0.0); }
+    return c.rgb;
+}
+
+// C3's 17-tap webSampleBlurredRGB kernel. The weights sum to 1.2, not 1.0 — that is C3's formula.
+fn details_blur(center: vec2<i32>, radius: i32) -> vec3<f32> {
+    let n = max(radius, 1);
+    // WGSL `round` is round-to-even; Rust/Swift `.round()` is round-half-away-from-zero.
+    let f = max(i32(floor(f32(radius) * 1.5 + 0.5)), 1);
+    var s = details_texel(center) * 0.2;
+    s = s + (details_texel(center + vec2<i32>(n, 0)) + details_texel(center - vec2<i32>(n, 0))
+        + details_texel(center + vec2<i32>(0, n)) + details_texel(center - vec2<i32>(0, n))) * 0.1;
+    s = s + (details_texel(center + vec2<i32>(n, n)) + details_texel(center + vec2<i32>(n, -n))
+        + details_texel(center + vec2<i32>(-n, n)) + details_texel(center + vec2<i32>(-n, -n))) * 0.065;
+    s = s + (details_texel(center + vec2<i32>(f, 0)) + details_texel(center - vec2<i32>(f, 0))
+        + details_texel(center + vec2<i32>(0, f)) + details_texel(center - vec2<i32>(0, f))) * 0.055;
+    s = s + (details_texel(center + vec2<i32>(f, f)) + details_texel(center + vec2<i32>(f, -f))
+        + details_texel(center + vec2<i32>(-f, f)) + details_texel(center + vec2<i32>(-f, -f))) * 0.03;
+    return s;
+}
+
+// Pointwise combination of C3's webApplyDetails, shared by the inline `case 31` and the field
+// pass `fs_details_field`. `abs_pos` is the pixel centre in document canvas coordinates.
+fn details_finish(base: vec3<f32>, micro: vec3<f32>, clarity_blur: vec3<f32>, structure_blur: vec3<f32>,
+    sharpness: f32, clarity: f32, dehaze: f32, structure: f32, center_amount: f32,
+    needs_micro: bool, needs_clarity: bool, needs_structure: bool,
+    canvas_size: vec2<f32>, abs_pos: vec2<f32>) -> vec3<f32> {
+    let base_luma = luma709(base);
+    let clarity_detail = select(0.0, base_luma - luma709(clarity_blur), needs_clarity);
+    let structure_detail = select(0.0, base_luma - luma709(structure_blur), needs_structure);
+    var sharp_color_detail = vec3<f32>(0.0);
+    if (needs_micro) {
+        sharp_color_detail = base - micro;
+        sharp_color_detail = sharp_color_detail - vec3<f32>(luma709(sharp_color_detail));
+    }
+    let center = canvas_size * 0.5;
+    let center_dist = length(abs_pos - center) / max(length(center), 1.0);
+    let center_mask = 1.0 - smooth01(0.18, 1.0, center_dist);
+    let center_strength = center_amount * (2.0 * center_mask - 1.0) * 0.9;
+    let center_detail = clarity_detail * center_strength;
+    let dehaze_lift = dehaze * (0.6 - base_luma) * 0.22;
+    let luma_delta = clarity_detail * (clarity * 0.7 + dehaze * 0.18) + structure_detail * (structure * 0.95 + dehaze * 0.24);
+    let target_luma = clamp(base_luma + luma_delta + center_detail + dehaze_lift, 0.0, 1.0);
+    let luma_ratio = target_luma / max(base_luma + 1e-4, 1e-4);
+    let color_contrast = 1.0 + dehaze * 0.08 + clarity * 0.04;
+    var adjusted = base + sharp_color_detail * (sharpness * 0.55);
+    adjusted = ((adjusted - vec3<f32>(base_luma)) * color_contrast + vec3<f32>(base_luma)) * luma_ratio;
+    return clamp(adjusted, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// 细节's result field: the blurs and combination of `case 31` computed over the field rect
+// (already grown by the parameters' reach) so `case 32` reads each pixel pointwise and no chunk
+// boundary cuts a tap. op.p0 = sharpness, clarity, dehaze, structure; op.p1 = center, canvas w,
+// canvas h, _; op.p2 = canvas x0, canvas y0, field x0, field y0; op.p3 = field w, field h, _, _.
+@fragment
+fn fs_details_field(in: VOut) -> @location(0) vec4<f32> {
+    let p = local(in.pos);
+    let dims = vec2<i32>(textureDimensions(tex_a));
+    near_lo = vec2<i32>(0, 0);
+    near_hi = dims - vec2<i32>(1, 1);
+    let sharpness = clamp(op.p0.x, -100.0, 100.0) / 100.0;
+    let clarity = clamp(op.p0.y, -100.0, 100.0) / 100.0;
+    let dehaze = clamp(op.p0.z, -100.0, 100.0) / 100.0;
+    let structure = clamp(op.p0.w, -100.0, 100.0) / 100.0;
+    let center_amount = clamp(op.p1.x, -100.0, 100.0) / 100.0;
+    let canvas_size = vec2<f32>(max(op.p1.y, 1.0), max(op.p1.z, 1.0));
+    let side = min(canvas_size.x, canvas_size.y);
+    let clarity_r = max(i32(floor(side / 512.0 + 0.5)), 1);
+    let structure_r = max(i32(floor(side / 160.0 + 0.5)), clarity_r + 2);
+    let needs_micro = abs(sharpness) > 1e-6;
+    let needs_clarity = abs(clarity) > 1e-6 || abs(dehaze) > 1e-6 || abs(center_amount) > 1e-6;
+    let needs_structure = abs(structure) > 1e-6 || abs(dehaze) > 1e-6;
+    let src = textureLoad(tex_a, p, 0);
+    if (src.a <= 0.0) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    var micro_blur = vec3<f32>(0.0);
+    if (needs_micro) { micro_blur = details_blur(p, 1); }
+    var clarity_blur = vec3<f32>(0.0);
+    if (needs_clarity) {
+        if (clarity_r == 1 && needs_micro) { clarity_blur = micro_blur; } else { clarity_blur = details_blur(p, clarity_r); }
+    }
+    var structure_blur = vec3<f32>(0.0);
+    if (needs_structure) { structure_blur = details_blur(p, structure_r); }
+    let abs_pos = vec2<f32>(op.p2.z + f32(p.x) - op.p2.x + 0.5, op.p2.w + f32(p.y) - op.p2.y + 0.5);
+    let rgb = details_finish(src.rgb, micro_blur, clarity_blur, structure_blur, sharpness, clarity, dehaze, structure,
+        center_amount, needs_micro, needs_clarity, needs_structure, canvas_size, abs_pos);
+    return vec4<f32>(rgb, 1.0);
+}
+
 @fragment
 fn fs_adjust_near(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
@@ -1375,6 +1472,40 @@ fn fs_adjust_near(in: VOut) -> @location(0) vec4<f32> {
             let green_weight = clamp(dynamic_blur * (0.15 + highlight_mask * 0.4), 0.0, 1.0);
             let blue_sample = tap5(blue_at, blur_offset, 2);
             return vec4<f32>(red_sample, mix(base.g, green_tap, green_weight), blue_sample, src.a);
+        }
+        case 31: {                                                          // 细节 (compose::adjust::details)
+            // p0 = sharpness, clarity, dehaze, structure %; p1.x = center %; plane 3 = canvas rect.
+            near_lo = vec2<i32>(i32(op.p3.x), i32(op.p3.y)) - chunk.origin;
+            near_hi = vec2<i32>(i32(op.p3.z) - 1, i32(op.p3.w) - 1) - chunk.origin;
+            let sharpness = clamp(op.p0.x, -100.0, 100.0) / 100.0;
+            let clarity = clamp(op.p0.y, -100.0, 100.0) / 100.0;
+            let dehaze = clamp(op.p0.z, -100.0, 100.0) / 100.0;
+            let structure = clamp(op.p0.w, -100.0, 100.0) / 100.0;
+            let center_amount = clamp(op.p1.x, -100.0, 100.0) / 100.0;
+            let canvas_size = vec2<f32>(max(op.p3.z - op.p3.x, 1.0), max(op.p3.w - op.p3.y, 1.0));
+            let side = min(canvas_size.x, canvas_size.y);
+            let clarity_r = max(i32(floor(side / 512.0 + 0.5)), 1);
+            let structure_r = max(i32(floor(side / 160.0 + 0.5)), clarity_r + 2);
+            let needs_micro = abs(sharpness) > 1e-6;
+            let needs_clarity = abs(clarity) > 1e-6 || abs(dehaze) > 1e-6 || abs(center_amount) > 1e-6;
+            let needs_structure = abs(structure) > 1e-6 || abs(dehaze) > 1e-6;
+            var micro_blur = vec3<f32>(0.0);
+            if (needs_micro) { micro_blur = details_blur(p, 1); }
+            var clarity_blur = vec3<f32>(0.0);
+            if (needs_clarity) {
+                if (clarity_r == 1 && needs_micro) { clarity_blur = micro_blur; } else { clarity_blur = details_blur(p, clarity_r); }
+            }
+            var structure_blur = vec3<f32>(0.0);
+            if (needs_structure) { structure_blur = details_blur(p, structure_r); }
+            let abs_pos = vec2<f32>(f32(chunk.origin.x + p.x - i32(op.p3.x)) + 0.5, f32(chunk.origin.y + p.y - i32(op.p3.y)) + 0.5);
+            let rgb = details_finish(src.rgb, micro_blur, clarity_blur, structure_blur, sharpness, clarity, dehaze, structure,
+                center_amount, needs_micro, needs_clarity, needs_structure, canvas_size, abs_pos);
+            return vec4<f32>(rgb, src.a);
+        }
+        case 32: {                                                          // 细节 from the field
+            // op.p3 = field rect in document pixels; the field already holds the adjusted RGB.
+            let f = doc_px(p) - vec2<i32>(i32(op.p3.x), i32(op.p3.y));
+            return vec4<f32>(textureLoad(field_tex, f, 0).rgb, src.a);
         }
         case 29: {                                                          // Line art from the field
             // (C3's c2LineArtFieldKernel + webApplyLineArtField): p3 = field rect in document

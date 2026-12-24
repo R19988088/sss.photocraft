@@ -56,6 +56,10 @@ pub(crate) struct Ctx<'a> {
     /// Line art's field for this render, shared by all its tiles (C3 builds one field per ROI;
     /// per-tile fields would ink tile edges with a clamped neighbourhood).
     pub(crate) line_field: std::sync::Mutex<Option<(f32, std::sync::Arc<adjust::LineArtField>)>>,
+    /// 细节's precomputed pixel blurs for this render, keyed by root layer index (one entry per
+    /// strip when the region exceeds the field budget). Shared by every tile so taps clamp to
+    /// the document canvas, never to a tile edge.
+    pub(crate) details_fields: std::sync::Mutex<Vec<(usize, std::sync::Arc<adjust::DetailsField>)>>,
     /// The whole-region effect maps of this render's layers wouldn't fit in the effect cache
     /// together ([`fx_over_budget`]), so local ones are clipped to the render rect (#8330).
     pub(crate) fx_over_budget: bool,
@@ -131,6 +135,7 @@ impl<'a> Ctx<'a> {
             fx_maps: Default::default(),
             fx_clip: Default::default(),
             line_field: Default::default(),
+            details_fields: Default::default(),
             fx_over_budget: fx_over_budget(&doc.layers, doc.bounds()),
             layer_keys: Default::default(),
             tone_luts: prepare_tones(&doc.layers, 0),
@@ -158,6 +163,46 @@ impl<'a> Ctx<'a> {
         let buf = crate::render::render(&below, field_rect);
         let field = adjust::line_art_field(&buf, thickness);
         *self.line_field.lock().unwrap_or_else(|e| e.into_inner()) = Some((thickness, std::sync::Arc::new(field)));
+    }
+
+    /// Builds 细节's blurred fields for this render's `rect` once, for every tile and band to
+    /// share. The drawn region is split into strips no larger than the field budget; each strip
+    /// renders the artwork below its layer over `strip.inflate(reach) ∩ canvas` first, so the
+    /// taps inside the strip equal canvas-clamped taps and never see a tile edge.
+    pub(crate) fn set_details_fields(&self, doc: &Document, rect: Rect) {
+        const BUDGET: u64 = 2 << 20;
+        let canvas = doc.bounds();
+        let mut out = Vec::new();
+        for (index, layer) in doc.layers.iter().enumerate() {
+            if !layer.visible {
+                continue;
+            }
+            let LayerContent::Adjustment(a) = &layer.content else { continue };
+            let Some(params) = adjust::details_params(a) else { continue };
+            if params.is_identity() || rect.is_empty() {
+                continue;
+            }
+            let reach = adjust::details_reach(&params, canvas);
+            let width = u64::from(rect.width()).max(1);
+            let max_rows = (BUDGET / width).max(1) as i32;
+            // Prefer strips whose height is a whole number of 256 px render tiles, so a tile
+            // never straddles two fields.
+            let strip_h = if max_rows >= 256 { (max_rows / 256) * 256 } else { max_rows };
+            let mut y = rect.y0;
+            while y < rect.y1 {
+                let out_rect = Rect { x0: rect.x0, y0: y, x1: rect.x1, y1: (y + strip_h).min(rect.y1) };
+                let field_rect = out_rect.inflate(reach).intersect(&canvas);
+                if !field_rect.is_empty() {
+                    let mut below = doc.clone();
+                    below.layers.truncate(index);
+                    let buf = crate::render::render(&below, field_rect);
+                    let field = adjust::details_build_field(&buf, out_rect, &params, canvas);
+                    out.push((index, std::sync::Arc::new(field)));
+                }
+                y += strip_h;
+            }
+        }
+        *self.details_fields.lock().unwrap_or_else(|e| e.into_inner()) = out;
     }
 
     /// Start rendering `rect`: effect maps clipped to the previous rectangle are let go.
@@ -192,6 +237,28 @@ impl<'a> Ctx<'a> {
                 let shared = field.as_ref().and_then(|(t, f)| (*t == *thickness).then_some(&**f));
                 if let Some(params) = adjust::line_art_params(adj) {
                     adjust::line_art_apply_shared(buf, &params, shared);
+                }
+                return;
+            }
+            if let Some(params) = adjust::details_params(adj) {
+                if params.is_identity() {
+                    return;
+                }
+                let index = self.doc.and_then(|d| {
+                    d.layers.iter().position(|l| match &l.content {
+                        LayerContent::Adjustment(a) => std::ptr::eq(a, adj),
+                        _ => false,
+                    })
+                });
+                let field = index.and_then(|i| {
+                    let fields = self.details_fields.lock().unwrap_or_else(|e| e.into_inner());
+                    fields.iter().find(|(idx, f)| *idx == i && f.covers(buf.rect)).map(|(_, f)| f.clone())
+                });
+                match field {
+                    Some(f) => f.apply(buf),
+                    // Nested group children (or regions over the field budget) fall back to the
+                    // buffer's own extent; root layers always have a canvas-clamped field.
+                    None => adjust::details_in_canvas(buf, &params, self.canvas),
                 }
                 return;
             }

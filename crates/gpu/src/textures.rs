@@ -126,10 +126,10 @@ pub(crate) type FxKey = (LayerId, Option<Cell>);
 pub(crate) struct CachedField {
     /// The adjustment layer it belongs to (its backdrop is the layers below this root index).
     pub(crate) layer_index: usize,
-    pub(crate) thickness: f32,
+    pub(crate) kind: crate::plan::FieldKind,
     pub(crate) rect: Rect,
     pub(crate) texture: Tex,
-    /// GPU bytes of the texture (R32F).
+    /// GPU bytes of the texture.
     pub(crate) bytes: u64,
 }
 

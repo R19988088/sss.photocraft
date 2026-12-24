@@ -392,6 +392,28 @@ fn curves(adjustment: &Value) -> Option<Adjustment> {
     })
 }
 
+/// `kind: "details"` (C3's 细节): five percentages under `payload.details`.
+///
+/// C3's decode fills a missing `payload` key with `defaultPayload(for: .details)` (clarity 15,
+/// structure 10); when the payload exists but `details` or one of its fields is missing, those
+/// values decode as 0.
+fn details(adjustment: &Value) -> Option<Adjustment> {
+    let Some(payload) = adjustment.get("payload").filter(|v| v.is_object()) else {
+        return Some(Adjustment::Details { sharpness: 0.0, clarity: 15.0, dehaze: 0.0, structure: 10.0, center: 0.0 });
+    };
+    let Some(d) = payload.get("details").filter(|v| v.is_object()) else {
+        return Some(Adjustment::Details { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0 });
+    };
+    let f = |key: &str| number(d, key).unwrap_or(0.0).clamp(-100.0, 100.0) as f32;
+    Some(Adjustment::Details {
+        sharpness: f("sharpness"),
+        clarity: f("clarity"),
+        dehaze: f("dehaze"),
+        structure: f("structure"),
+        center: f("center"),
+    })
+}
+
 /// `kind: "chromaticAberration"` (C3's 色散): one object under `payload.chromaticAberration`.
 fn chromatic_aberration(adjustment: &Value) -> Option<Adjustment> {
     let payload = adjustment.get("payload")?.get("chromaticAberration")?;
@@ -512,6 +534,7 @@ fn adjustment_layer(layer: &Value, warnings: &mut Vec<String>) -> LayerContent {
             "cmykScreenPrint" => cmyk_screen_print(adjustment),
             "lineArt" => line_art(adjustment),
             "chromaticAberration" => chromatic_aberration(adjustment),
+            "details" => details(adjustment),
             "curves" => curves(adjustment),
             _ => None,
         };
@@ -1587,6 +1610,7 @@ fn new_stack_json(adjustment: &Adjustment) -> Option<Value> {
         .or_else(|| cmyk_screen_json(adjustment))
         .or_else(|| line_art_json(adjustment))
         .or_else(|| chromatic_aberration_json(adjustment))
+        .or_else(|| details_json(adjustment))
         .or_else(|| curves_json(adjustment))
 }
 
@@ -1979,6 +2003,26 @@ fn chromatic_aberration_json(adjustment: &Adjustment) -> Option<Value> {
     }))
 }
 
+/// `details` (细节): C3 keeps its five values under `payload.details`.
+fn details_json(adjustment: &Adjustment) -> Option<Value> {
+    let Adjustment::Details { sharpness, clarity, dehaze, structure, center } = adjustment else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "kind": "details",
+        "payload": {
+            "mode": "details",
+            "details": {
+                "sharpness": sharpness, "clarity": clarity, "dehaze": dehaze,
+                "structure": structure, "center": center,
+            },
+        },
+        "enabledKinds": ["details"],
+        "strengths": {},
+        "processingOrder": ["details"],
+    }))
+}
+
 fn halftone_json(adjustment: &Adjustment) -> Option<Value> {
     let Adjustment::Halftone {
         size,
@@ -2214,6 +2258,17 @@ fn refresh_recorded_stack(recorded: &mut Value, adjustment: &Adjustment) {
         }
     } else if let Some(refreshed) = chromatic_aberration_json(adjustment) {
         recorded["payload"]["chromaticAberration"] = refreshed["payload"]["chromaticAberration"].clone();
+    } else if let Adjustment::Details { .. } = adjustment {
+        if let Some(refreshed) = details_json(adjustment) {
+            if !recorded["payload"].get("details").is_some_and(Value::is_object) {
+                recorded["payload"]["details"] = serde_json::json!({});
+            }
+            merge_fields(
+                &mut recorded["payload"]["details"],
+                &refreshed["payload"]["details"],
+                &["sharpness", "clarity", "dehaze", "structure", "center"],
+            );
+        }
     }
 }
 
@@ -3646,6 +3701,7 @@ mod tests {
             ("CMYK", Adjustment::CmykScreenPrint { dot_size: 60.0, angle: 15.0, cyan: 0.0, magenta: 0.0, yellow: 0.0, black: 0.0 }),
             ("Line", Adjustment::LineArt { intensity: 100.0, sharpness: 100.0, thickness: 13.0, shadows: 24.0, midtones: 32.0, highlights: 90.0, color: [0.0; 3], blend: photocraft_doc::adjust::LineArtBlend::Normal }),
             ("Split", Adjustment::ChromaticAberration { strength: 35.0, edge_sharpen: 40.0, angle: 0.0, corner_boost: 0.0, dynamic_blur: 0.0 }),
+            ("Details", Adjustment::Details { sharpness: -20.0, clarity: 15.0, dehaze: 8.0, structure: 10.0, center: 30.0 }),
             ("PsUnsupported", Adjustment::Unsupported { psd_key: "curv".into(), raw: std::sync::Arc::from(b"not json".as_slice()) }),
         ];
         let mut doc = adjustment_document("BackgroundDummy", adjustments[0].1.clone());
@@ -3831,6 +3887,97 @@ mod tests {
         assert_eq!(stacks[2]["kind"].as_str(), Some("lineArt"));
         assert_eq!(stacks[2]["payload"]["lineArt"]["blendMode"].as_str(), Some("screen"));
         assert_eq!(stacks[2]["payload"]["lineArt"]["thickness"], serde_json::json!(9.0));
+    }
+
+    /// 细节 (`details`): all five values round-trip, missing fields decode as C3 does (zeros),
+    /// a missing payload key falls back to C3's new-layer defaults, and refreshing an edited layer
+    /// keeps the rest of a merged stack intact.
+    #[test]
+    fn details_reads_writes_and_refreshes_like_c3() {
+        let mut project = photocraft_sssp::Project::new_document(20, 20, 16);
+        project.metadata["layers"] = serde_json::json!([
+            {
+                "id": "d1", "name": "细节 1", "type": "adjustment", "visible": true, "opacity": 1.0, "blendMode": "normal",
+                "adjustment": {
+                    "kind": "details", "enabledKinds": ["details"], "strengths": {}, "processingOrder": ["details"],
+                    "payload": { "mode": "details", "details": {
+                        "sharpness": -20, "clarity": 15, "dehaze": 8, "structure": 10, "center": 30
+                    } }
+                }
+            },
+            {
+                "id": "d2", "name": "细节 2", "type": "adjustment", "visible": true, "opacity": 1.0, "blendMode": "normal",
+                "adjustment": {
+                    "kind": "details", "enabledKinds": ["details"], "strengths": {}, "processingOrder": ["details"],
+                    "payload": { "mode": "details" }
+                }
+            },
+            {
+                "id": "d3", "name": "细节 3", "type": "adjustment", "visible": true, "opacity": 1.0, "blendMode": "normal",
+                "adjustment": { "kind": "details", "enabledKinds": ["details"], "strengths": {}, "processingOrder": ["details"] }
+            },
+            {
+                "id": "merged", "name": "细节 合并", "type": "adjustment", "visible": true, "opacity": 1.0, "blendMode": "normal",
+                "adjustment": {
+                    "kind": "chromaticAberration",
+                    "enabledKinds": ["details", "chromaticAberration"],
+                    "strengths": {},
+                    "processingOrder": ["details", "chromaticAberration"],
+                    "payload": {
+                        "details": { "sharpness": 5, "clarity": 12, "dehaze": 0, "structure": 9, "center": 0, "extra": 7 },
+                        "chromaticAberration": { "strength": 62, "edgeSharpen": 18, "angle": -12, "cornerBoost": 250, "dynamicBlur": 40 }
+                    }
+                }
+            }
+        ]);
+        let bytes = photocraft_sssp::write_bytes(&project).expect("write");
+        let mut result = import("details.sssp", &bytes).expect("import");
+
+        let params = |doc: &Document, name: &str| -> (f32, f32, f32, f32, f32) {
+            doc.layers.iter().find_map(|l| match &l.content {
+                LayerContent::Adjustment(Adjustment::Details { sharpness, clarity, dehaze, structure, center }) if l.name == name => {
+                    Some((*sharpness, *clarity, *dehaze, *structure, *center))
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("no details layer {name}: {:?}", result.warnings))
+        };
+        assert_eq!(params(&result.document, "细节 1"), (-20.0, 15.0, 8.0, 10.0, 30.0));
+        assert_eq!(params(&result.document, "细节 2"), (0.0, 0.0, 0.0, 0.0, 0.0));
+        assert_eq!(params(&result.document, "细节 3"), (0.0, 15.0, 0.0, 10.0, 0.0));
+        assert_eq!(params(&result.document, "细节 合并"), (5.0, 12.0, 0.0, 9.0, 0.0));
+        assert!(result.warnings.iter().any(|w| w.contains("2 effects")), "merged panel warning: {:?}", result.warnings);
+
+        // Edit the merged layer: only the five details fields change, the rest stays verbatim.
+        for layer in &mut result.document.layers {
+            if layer.name == "细节 合并"
+                && let LayerContent::Adjustment(Adjustment::Details { sharpness, clarity, .. }) = &mut layer.content
+            {
+                *sharpness = 44.0;
+                *clarity = 66.0;
+            }
+        }
+        let saved = export(&result.document, &photocraft_raster::Interrupt::NONE).expect("export");
+        let project = photocraft_sssp::read_bytes(&saved.bytes).expect("re-read");
+        let layers = project.layers();
+        let d1 = layers.iter().find(|l| l["name"] == "细节 1").expect("细节 1").clone();
+        assert_eq!(d1["adjustment"]["kind"].as_str(), Some("details"));
+        assert_eq!(d1["adjustment"]["enabledKinds"], serde_json::json!(["details"]));
+        assert_eq!(d1["adjustment"]["processingOrder"], serde_json::json!(["details"]));
+        assert_eq!(d1["adjustment"]["strengths"], serde_json::json!({}));
+        assert_eq!(d1["adjustment"]["payload"]["mode"].as_str(), Some("details"));
+        for (key, value) in [("sharpness", -20.0), ("clarity", 15.0), ("dehaze", 8.0), ("structure", 10.0), ("center", 30.0)] {
+            assert_eq!(d1["adjustment"]["payload"]["details"][key].as_f64(), Some(value), "{key}");
+        }
+        let merged = layers.iter().find(|l| l["name"] == "细节 合并").expect("merged").clone();
+        let adj = &merged["adjustment"];
+        assert_eq!(adj["kind"].as_str(), Some("chromaticAberration"), "merged panel title survives");
+        assert_eq!(adj["enabledKinds"], serde_json::json!(["details", "chromaticAberration"]));
+        assert_eq!(adj["processingOrder"], serde_json::json!(["details", "chromaticAberration"]));
+        assert_eq!(adj["payload"]["details"]["sharpness"].as_f64(), Some(44.0));
+        assert_eq!(adj["payload"]["details"]["clarity"].as_f64(), Some(66.0));
+        assert_eq!(adj["payload"]["details"]["extra"].as_f64(), Some(7.0), "unmanaged details fields stay");
+        assert_eq!(adj["payload"]["chromaticAberration"]["strength"].as_f64(), Some(62.0));
+        assert_eq!(adj["payload"]["chromaticAberration"]["dynamicBlur"].as_f64(), Some(40.0));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use super::lower::{
     Paint, adjustment_on_gpu, adjustment_program, check_gradient_stops, gradient_rows, placement, single_content_pass, stroke_widths, style_index,
 };
-use super::types::{Checkpoint, DocCtx, FieldSpec, FxLayer, Kernel, MapRef, MaskUse, Pass, Role, SurfaceRef, TexUse, Unsupported};
+use super::types::{Checkpoint, DocCtx, FieldKind, FieldSpec, FxLayer, Kernel, MapRef, MaskUse, Pass, Role, SurfaceRef, TexUse, Unsupported};
 use super::{Adjustment, BlendMode, Effect, Fill, FxPaint, Glow, Layer, LayerContent, LayerId, Plan, Rect, Slot, Surface, bounds, has_effects};
 
 pub(super) struct Planner<'a> {
@@ -786,9 +786,9 @@ impl<'a> Planner<'a> {
         if let Adjustment::GradientMap { stops, .. } = adj {
             check_gradient_stops(stops)?;
         }
-        // Line art and 色散 read their neighbours, which their own pass (`fs_adjust_near`) samples
+        // Line art, 色散 and 细节 read their neighbours, which their own pass (`fs_adjust_near`) samples
         // from A.
-        let kernel = if matches!(adj, Adjustment::LineArt { .. } | Adjustment::ChromaticAberration { .. }) {
+        let kernel = if matches!(adj, Adjustment::LineArt { .. } | Adjustment::ChromaticAberration { .. } | Adjustment::Details { .. }) {
             Kernel::AdjustNear
         } else {
             Kernel::Adjust
@@ -807,13 +807,48 @@ impl<'a> Planner<'a> {
             // A field texture covers the drawn region in one go; a region too large for one
             // stays on the per-chunk ring pass.
             if crate::fields::field_fits(rect) {
-                let spec = FieldSpec { layer: self.cx.doc.layers[index].id, layer_index: index, thickness: *thickness, rect };
+                let spec = FieldSpec { layer: self.cx.doc.layers[index].id, layer_index: index, kind: FieldKind::LineArt { thickness: *thickness }, rect };
                 let slot = self.fields.iter().position(|f| *f == spec).unwrap_or_else(|| {
                     self.fields.push(spec);
                     self.fields.len() - 1
                 });
                 p.field = Some(slot);
                 p.adjust_kind = 29;
+                params[3] = [rect.x0 as f32, rect.y0 as f32, rect.width() as f32, rect.height() as f32];
+            }
+        }
+        // 细节 reads three 17-tap blurs whose radii reach tens of pixels; like line art, a root
+        // layer gets its whole result field over the drawn region plus reach, so chunk boundaries
+        // never cut its taps and the main pass is a pointwise read.
+        if let (Adjustment::Details { sharpness, clarity, dehaze, structure, center }, Some(index)) = (adj, self.current_layer) {
+            let dp = photocraft_compose::adjust::DetailsParams {
+                sharpness: *sharpness,
+                clarity: *clarity,
+                dehaze: *dehaze,
+                structure: *structure,
+                center: *center,
+            };
+            let radius = photocraft_compose::adjust::details_reach(&dp, self.cx.canvas);
+            let rect = self.cx.region.inflate(radius).intersect(&self.cx.canvas);
+            if crate::fields::field_fits(rect) {
+                let spec = FieldSpec {
+                    layer: self.cx.doc.layers[index].id,
+                    layer_index: index,
+                    kind: FieldKind::Details {
+                        sharpness: dp.sharpness,
+                        clarity: dp.clarity,
+                        dehaze: dp.dehaze,
+                        structure: dp.structure,
+                        center: dp.center,
+                    },
+                    rect,
+                };
+                let slot = self.fields.iter().position(|f| *f == spec).unwrap_or_else(|| {
+                    self.fields.push(spec);
+                    self.fields.len() - 1
+                });
+                p.field = Some(slot);
+                p.adjust_kind = 32; // 细节 from the field (pointwise); 31 is the inline fallback
                 params[3] = [rect.x0 as f32, rect.y0 as f32, rect.width() as f32, rect.height() as f32];
             }
         }

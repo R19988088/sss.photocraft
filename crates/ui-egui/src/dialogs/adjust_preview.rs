@@ -88,6 +88,8 @@ fn keeps_gray(adj: &Adjustment) -> bool {
         Adjustment::HueSaturation { colorize, .. } => !colorize,
         // One screen on the grey tone keeps the document grey; one screen per channel colours it.
         Adjustment::Halftone { color, .. } => !color,
+        // 细节 only scales luma and sharpens chroma: a grey pixel stays grey.
+        Adjustment::Details { .. } => true,
         _ => false,
     }
 }

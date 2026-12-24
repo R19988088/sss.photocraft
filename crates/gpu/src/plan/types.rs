@@ -24,6 +24,10 @@ pub enum Kernel {
     /// rendered once into a texture that `case 29` then reads pointwise. Never planned: the
     /// executor runs it in `fields::build_field`.
     LineField,
+    /// 细节's result field: the 17-tap blurs and pointwise combination of `fs_adjust_near`'s
+    /// `case 31` rendered once into a texture that the main pass then reads pointwise. Never
+    /// planned: the executor runs it in `fields::build_field`.
+    DetailsField,
     AdjMix,
     Lerp,
     /// Effect chain start: the layer at fill opacity, or an opaque copy of a clipping base.
@@ -71,6 +75,7 @@ impl Kernel {
             Kernel::Adjust => "fs_adjust",
             Kernel::AdjustNear => "fs_adjust_near",
             Kernel::LineField => "fs_line_field",
+            Kernel::DetailsField => "fs_details_field",
             Kernel::AdjMix => "fs_adjmix",
             Kernel::Lerp => "fs_lerp",
             Kernel::FxInit => "fs_fxinit",
@@ -108,7 +113,7 @@ impl Kernel {
     }
 
     /// Every kernel with a pipeline.
-    pub const DRAWN: [Kernel; 27] = [
+    pub const DRAWN: [Kernel; 28] = [
         Kernel::Content,
         Kernel::Mask,
         Kernel::Blend,
@@ -119,6 +124,7 @@ impl Kernel {
         Kernel::Adjust,
         Kernel::AdjustNear,
         Kernel::LineField,
+        Kernel::DetailsField,
         Kernel::AdjMix,
         Kernel::Lerp,
         Kernel::FxInit,
@@ -156,8 +162,17 @@ pub struct TexUse<'a> {
     pub surface: SurfaceRef<'a>,
 }
 
-/// A line-art field (`compose::adjust::line_art::field`) the plan asks the compositor to build:
-/// C3's `maxDiff` cache, computed for the drawn region only and uploaded as one texture.
+/// What a cached field computes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FieldKind {
+    /// Line art's edge amount, keyed by thickness.
+    LineArt { thickness: f32 },
+    /// 细节's fully adjusted pixels, keyed by the five parameters.
+    Details { sharpness: f32, clarity: f32, dehaze: f32, structure: f32, center: f32 },
+}
+
+/// A neighbour-reading adjustment's field (line art's `maxDiff` cache or 细节's result) the plan
+/// asks the compositor to build: computed for the drawn region only and uploaded as one texture.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FieldSpec {
     /// The adjustment layer the field describes: its backdrop is every layer below it.
@@ -165,7 +180,7 @@ pub struct FieldSpec {
     /// Where that layer sits in `doc.layers` (root layers only; a nested one falls back to the
     /// per-chunk ring pass, as its backdrop is a group composite).
     pub layer_index: usize,
-    pub thickness: f32,
+    pub kind: FieldKind,
     /// The field's rect in document pixels (the drawn region, grown by the ring and clipped).
     pub rect: Rect,
 }

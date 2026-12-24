@@ -1276,6 +1276,11 @@ fn build() -> Vec<CommandSpec> {
             r##"{"intensity":0..300=100,"sharpness":0..100=100,"thickness":0.1..30=13,"shadows":0..100=24,"midtones":0..100=32,"highlights":0..100=90,"color":"#rrggbb"="#000000","blend":"normal|multiply|screen|overlay"="multiply"} (C3's 线条强化: ink grown along the edges of the layers below, intensity and thickness size it, sharpness narrows the edge it accepts, shadows/midtones/highlights are the tone zones it may touch, blend = how the ink meets the artwork)"##,
         ),
         (
+            "details",
+            "细节…",
+            r##"{"sharpness":-100..100=0,"clarity":-100..100=15,"dehaze":-100..100=0,"structure":-100..100=10,"center":-100..100=0} (C3's 细节: sharpness is a chroma-only micro sharpen, clarity local contrast at a small radius, structure local contrast at a larger radius (both radii follow the shorter canvas side), dehaze lifts haze and adds contrast with both radii, center weights clarity towards the canvas centre; defaults match C3's new layer)"##,
+        ),
+        (
             "halftone",
             "Halftone…",
             r##"{"size":1..200=8,"angle":-180..180=45,"density":0..100=50,"contrast":-100..100=0,"brightness":-100..100=0,"jitter":0..100=0,"shape":"round|diamond|ellipse|square|cross|line"="round","color":bool=false,"preserveWhite":bool=true,"white":0..100=0,"black":0..100=0} (a dot screen over the layers below: size = the screen's period in pixels, angle = screen angle in degrees, density = dot gain in percent (50 prints the tone as it is), brightness negative darkens the dots, jitter wobbles each cell's dot, shape = the dot's shape, color = one screen per channel at its own angle instead of one on the grey tone, preserveWhite keeps near-white pixels untouched, white/black = the white and black tolerances in percent of the tone range: tones that close to white print as bare paper, to black as solid ink)"##,

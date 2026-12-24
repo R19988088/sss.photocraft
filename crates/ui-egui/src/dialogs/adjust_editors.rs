@@ -27,6 +27,7 @@ mod basic;
 mod chromatic_aberration;
 mod cmyk_screen;
 mod curves;
+mod details;
 mod gradient_map;
 mod halftone;
 mod line_art;
@@ -59,7 +60,7 @@ use selective_color::selective_color;
 pub use session::{layer_editor, layer_mem, properties_coalesce, properties_reset, session_start};
 
 /// Kinds edited here (Color Lookup has its own editor in `adjust_ui`; Invert has none).
-pub const KINDS: [&str; 18] = [
+pub const KINDS: [&str; 19] = [
     "brightnessContrast",
     "levels",
     "curves",
@@ -80,6 +81,8 @@ pub const KINDS: [&str; 18] = [
     "lineArt",
     // C3's 色散.
     "chromaticAberration",
+    // C3's 细节.
+    "details",
 ];
 
 pub fn has_editor(kind: &str) -> bool {
@@ -187,6 +190,7 @@ pub fn editor(ui: &mut egui::Ui, kind: &str, v: &mut Value, cx: &EditorCx) -> Ed
         "cmykScreenPrint" => cmyk_screen::cmyk_screen(ui, v, cx),
         "lineArt" => line_art::line_art(ui, v, cx),
         "chromaticAberration" => chromatic_aberration::chromatic_aberration(ui, v, cx),
+        "details" => details::details(ui, v, cx),
         _ => Edit::default(),
     }
 }

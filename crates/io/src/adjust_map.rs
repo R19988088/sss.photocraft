@@ -710,7 +710,8 @@ pub fn write(adj: &Adjustment) -> Vec<([u8; 4], Vec<u8>)> {
         // pixels and settings without an adjustment block.
         | Adjustment::CmykScreenPrint { .. }
         | Adjustment::LineArt { .. }
-        | Adjustment::ChromaticAberration { .. } => {}
+        | Adjustment::ChromaticAberration { .. }
+        | Adjustment::Details { .. } => {}
         Adjustment::Unsupported { psd_key, raw } => {
             let k = psd_key.as_bytes();
             if k.len() == 4 {

@@ -4554,3 +4554,6 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	No custom shape "{name}": pick one in the options bar or Window › Shapes	カスタムシェイプ「{name}」がありません: オプションバーまたは［ウィンドウ › シェイプ］で選択してください
 	Could not straighten the layer because the target layer is hidden.	対象レイヤーが非表示のため、レイヤーをまっすぐにできませんでした。
 	Could not encode the brush preset pack	ブラシプリセットパックをエンコードできませんでした
+	Details…	ディテール…
+	Structure	ストラクチャー
+	Center Weight	センター

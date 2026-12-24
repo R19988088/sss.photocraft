@@ -475,6 +475,21 @@ pub enum Adjustment {
         /// Directional blur in percent (0..=100), stronger in the highlights.
         dynamic_blur: f32,
     },
+    /// C3's 细节 (`details`): micro sharpening, clarity, dehaze, structure and a centre mask. C3
+    /// evaluates `webApplyDetails`; this build evaluates the same formula in
+    /// `photocraft_compose::adjust::details` and in the shader. PSD has no such layer.
+    Details {
+        /// Edge (chroma-only) sharpening in percent (-100..=100).
+        sharpness: f32,
+        /// Local contrast in percent (-100..=100). C3's new-layer default is 15.
+        clarity: f32,
+        /// Haze removal in percent (-100..=100).
+        dehaze: f32,
+        /// Larger-scale local contrast in percent (-100..=100). C3's new-layer default is 10.
+        structure: f32,
+        /// Centre-weighted clarity in percent (-100..=100).
+        center: f32,
+    },
     /// A PSD adjustment we can't evaluate yet; preserved raw for round-trip, shared between
     /// document snapshots (#4535).
     Unsupported {
@@ -506,6 +521,7 @@ impl Adjustment {
             Adjustment::CmykScreenPrint { .. } => "CMYK",
             Adjustment::LineArt { .. } => "线条强化",
             Adjustment::ChromaticAberration { .. } => "色散",
+            Adjustment::Details { .. } => "细节",
             Adjustment::Unsupported { .. } => "Adjustment",
         }
     }

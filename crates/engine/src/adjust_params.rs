@@ -293,6 +293,22 @@ pub fn from_params(kind: &str, p: &Value, base: Option<&Adjustment>, mode: Color
                 blend,
             }
         }
+        "details" => {
+            let defaults = photocraft_compose::adjust::DetailsParams::defaults();
+            let (sh0, cl0, dh0, st0, ce0) = match base {
+                Some(Adjustment::Details { sharpness, clarity, dehaze, structure, center }) => {
+                    (*sharpness, *clarity, *dehaze, *structure, *center)
+                }
+                _ => (defaults.sharpness, defaults.clarity, defaults.dehaze, defaults.structure, defaults.center),
+            };
+            Adjustment::Details {
+                sharpness: r.num("sharpness", sh0, -100.0, 100.0)?,
+                clarity: r.num("clarity", cl0, -100.0, 100.0)?,
+                dehaze: r.num("dehaze", dh0, -100.0, 100.0)?,
+                structure: r.num("structure", st0, -100.0, 100.0)?,
+                center: r.num("center", ce0, -100.0, 100.0)?,
+            }
+        }
         "colorLookup" => crate::adjust_cmds::lookup_from_params(p, base.filter(|b| matches!(b, Adjustment::ColorLookup { .. })))?,
         other => return Err(bad("adjustment", format!("unknown adjustment kind `{other}`"))),
     })
@@ -321,6 +337,12 @@ pub fn to_params(adj: &Adjustment) -> Value {
                 "intensity": intensity, "sharpness": sharpness, "thickness": thickness,
                 "shadows": shadows, "midtones": midtones, "highlights": highlights,
                 "color": hex(*color), "blend": name,
+            })
+        }
+        Adjustment::Details { sharpness, clarity, dehaze, structure, center } => {
+            json!({
+                "sharpness": sharpness, "clarity": clarity, "dehaze": dehaze,
+                "structure": structure, "center": center,
             })
         }
         Adjustment::Invert | Adjustment::Unsupported { .. } => json!({}),

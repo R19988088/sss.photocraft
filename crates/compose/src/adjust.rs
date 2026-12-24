@@ -14,6 +14,7 @@ mod channels;
 mod chromatic_aberration;
 mod cmyk_screen;
 mod color;
+mod details;
 mod halftone;
 mod line_art;
 mod tone;
@@ -21,6 +22,11 @@ mod tone;
 pub use chromatic_aberration::Params as ChromaticAberrationParams;
 pub use cmyk_screen::apply as cmyk_screen_print;
 pub use halftone::{HALFTONE_WHITE_MIN, HalftoneScreen, cell_noise};
+pub use details::{
+    BlurSample as DetailsBlurSample, Field as DetailsField, Params as DetailsParams, apply as details, apply_in_canvas as details_in_canvas,
+    blur_at as details_blur_at, build_field as details_build_field, combine as details_combine, far_radius as details_far_radius,
+    radii as details_radii, reach as details_reach,
+};
 pub use line_art::{
     DEFAULT_HIGHLIGHTS, DEFAULT_INTENSITY, DEFAULT_MIDTONES, DEFAULT_SHADOWS, DEFAULT_SHARPNESS, DEFAULT_THICKNESS, Field as LineArtField, LineArtParams,
     MAX_RADIUS, THICKNESS_MAX, THICKNESS_MIN, apply as line_art, apply_field as line_art_apply_field, apply_shared as line_art_apply_shared,
@@ -40,6 +46,16 @@ pub fn line_art_params(adj: &Adjustment) -> Option<LineArtParams> {
             color: *color,
             blend: *blend,
         }),
+        _ => None,
+    }
+}
+
+/// 细节's parameters, when `adj` is a details adjustment.
+pub fn details_params(adj: &Adjustment) -> Option<DetailsParams> {
+    match adj {
+        Adjustment::Details { sharpness, clarity, dehaze, structure, center } => {
+            Some(DetailsParams { sharpness: *sharpness, clarity: *clarity, dehaze: *dehaze, structure: *structure, center: *center })
+        }
         _ => None,
     }
 }
@@ -359,6 +375,13 @@ fn apply_depth_mode(adj: &Adjustment, buf: &mut Buffer, transfer: Transfer, dept
             // C3's edge-grown ink lines (see `line_art`); it reads the artwork below as its source.
             if let Some(params) = line_art_params(adj) {
                 line_art::apply(buf, &params);
+            }
+        }
+        Adjustment::Details { .. } => {
+            // C3's 细节 (see `details`). The canvas-aware shared-field path lives in `Ctx`; this is
+            // the single-buffer / whole-canvas fallback.
+            if let Some(params) = details_params(adj) {
+                details::apply(buf, &params);
             }
         }
         Adjustment::ColorLookup { lut: Some(table), size, tetrahedral, dither, .. } if lut3d_len(*size).is_some_and(|len| table.len() >= len) => {

@@ -212,6 +212,37 @@ fn line_art_previews_appearance_and_commits_thickness_on_release() {
     assert!(h.state().live_adjust.is_none(), "the release commits rather than previewing");
 }
 
+/// 细节 (details) keeps C3's five sliders and its new-layer defaults (clarity 15, structure 10);
+/// dragging Clarity previews live and commits one history step.
+#[test]
+fn details_editor_shows_five_sliders_and_previews_clarity() {
+    let mut h = app_harness("details", "rgb", 8);
+    let (_, before) = layer(&h);
+    let Adjustment::Details { sharpness, clarity, dehaze, structure, center } = before else { panic!("details layer") };
+    assert_eq!((sharpness, clarity, dehaze, structure, center), (0.0, 15.0, 0.0, 10.0, 0.0));
+    for label in ["Sharpen", "Clarity", "Dehaze", "Structure", "Center Weight"] {
+        assert!(label_rect(&h, label).is_some(), "{label} row");
+    }
+    let steps = h.state().session.active().unwrap().history.past_len();
+    let r = label_rect(&h, "Clarity").expect("Clarity row");
+    let y = r.bottom() + 14.0;
+    let (from, to) = (Pos2::new(r.left() + 40.0, y), Pos2::new(r.left() + 150.0, y));
+    h.hover_at(from);
+    h.run_steps(1);
+    h.drag_at(from);
+    h.run_steps(1);
+    h.hover_at(to);
+    h.run_steps(1);
+    assert!(h.state().live_adjust.is_some(), "clarity previews during the drag");
+    h.drop_at(to);
+    h.run_steps(3);
+    assert!(h.state().live_adjust.is_none(), "clarity ends its preview on release");
+    assert_eq!(h.state().session.active().unwrap().history.past_len(), steps + 1, "one history step for the clarity gesture");
+    let (_, after) = layer(&h);
+    let Adjustment::Details { clarity: changed, .. } = after else { panic!("details layer") };
+    assert_ne!(changed, clarity, "the clarity edit reached the layer");
+}
+
 /// #3264: wheel browsing previews without recording one edit per selected LUT.
 #[test]
 fn color_lookup_picker_cycles_luts_with_the_mouse_wheel() {

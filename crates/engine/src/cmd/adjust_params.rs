@@ -163,6 +163,7 @@ pub fn adjustment_kind(a: &Adjustment) -> &'static str {
         Adjustment::CmykScreenPrint { .. } => "cmykScreenPrint",
         Adjustment::LineArt { .. } => "lineArt",
         Adjustment::ChromaticAberration { .. } => "chromaticAberration",
+        Adjustment::Details { .. } => "details",
         Adjustment::Unsupported { .. } => "unsupported",
         _ => "invert",
     }
