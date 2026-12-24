@@ -859,3 +859,14 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
 - 文档：`docs/localization.md` / `docs/localization-zh-hans.md` 改写为“UI 提示本地化、CLI/MCP/自动化保持英文”，补充 `--strict` 与 `PROMPT_KEYS` 约定；`docs/custom/I18N-PROMPTS-PLAN.md` 更新为已完成状态与剩余项。
 - 验证：`cargo xtask i18n-coverage --strict` exit 0（Prompt keys 14 个全部 ok）；`cargo test -p photocraft-ui-egui --lib i18n::tests` 47 passed / 0 failed（含 `bundled_catalogs_are_consistent`、`packed_catalogs_match_their_files` 与新增守卫）；`brush_panel` 44 passed / 5 failed（5 条为既有陈旧/无关用例）；release 构建成功，交付 `dist/photocraft-0.24.0-windows-x64-engine0235-brushcolor-i18n.exe`。
 - 未完成（后续阶段）：其余 32 语言自研约 127 条键补齐；`messageKey/messageArgs` 结构化管线与通知卡片延迟翻译；引擎错误 `UiMessage` 结构化；首页日历星期/月份本地化。注意：修改 TSV 后需让 `crates/ui-egui/build.rs` 重新打包词典（重建或更新 build.rs 时间戳），否则测试会读到旧打包词典；本机 `i18n::live_tests` 因测试环境缺 CJK 字体（`No glyph`）无法通过，与本次改动无关。
+
+## 19. 移植：C3 调整图层「细节」（`details`，2026-12-24）
+
+按 `docs/custom/DETAILS-ADJUSTMENT-PORT-PLAN.md` 完成 C3 的 `details` 调整层端到端移植（五个参数：`sharpness` / `clarity` / `dehaze` / `structure` / `center`，范围 -100..100，新层默认 clarity 15、structure 10，缺 payload 键回落默认、payload 内缺字段取 0）。
+
+- 文档与引擎：`crates/doc/src/adjust.rs` 新增 `Adjustment::Details`（标签「细节」）；`engine::adjust_params` / `cmd/adjust_params.rs` / `cmd.rs` 的 `ADJ` 表接入 `details`，生成 `layer.newAdjustmentLayer.details` 与 `image.adjustments.details`。
+- 合成（CPU）：`crates/compose/src/adjust/details.rs` 按 C3 `webApplyDetails` 实现 17 点权重和 1.2 的模糊、色度锐化、清晰度/结构/去雾/中心权重；`Ctx::set_details_fields` 在 `render_tiled_with` 瓦片并行前按 2M px 预算与 256 瓦片对齐条带构建共享场，根级细节层与瓦片无关；嵌套组或超预算退回 `details_in_canvas`。
+- GPU：根级细节层由 `fs_details_field` 一次算完整结果场（`FieldKind::Details`，缓存键含五参数），主通道 `case 32` 点读，跨 1024 px CHUNK 与分页均无接缝；嵌套或超预算走 `fs_adjust_near` 的 `case 31` 内联 17-tap（修正 WGSL `round` 偶数舍入与 Rust/Swift 半值远离零的差异）。`planner` / `lower` / `fields` / `textures` / `types` 配套扩展字段类型。
+- SSSP / PSD：`crates/io/src/sssp.rs` 实现 details 导入、导出与 `refresh_recorded_stack` 合并刷新（保留记录栈其它 kind、顺序与未管理字段）；PSD 映射走 no-block 并加入 `adjust_blend_roundtrip` 守卫。
+- UI / i18n：新增 `adjust_editors/details.rs` 五滑杆编辑器；`KINDS` 19、菜单、图层行 SSSP 标记、预览测试样例与 `keeps_gray`（灰度文档保持灰）；`zh-hans` / `zh-hant` / `ja` 追加「Details… / Structure / Center Weight」；`adjust_preview/tests.rs` 将 `chromaticAberration` 补入灰度代理与邻域跳过列表。
+- 验证：`cargo check --workspace` 通过；`photocraft-compose --lib adjust::` 58 passed；`photocraft-io --lib sssp::tests::` 34 passed / 1 ignored；`photocraft-io --test it adjust_blend_roundtrip` 4 passed；`photocraft-engine --test details_adjustment` 2 passed；`photocraft-gpu --test details_parity`（独立对拍 1100×140，跨 chunk + 分页缩限 128）1 passed，且断言字段在 GPU 构建；`photocraft-ui-egui --lib dialogs::adjust_preview::tests` 13 passed。已知环境/既有问题：本机 `photocraft-engine --lib` 与 `photocraft-gpu --test it` 的测试编译存在与细节无关的既有错误；`adjust_editors::ui_tests` 因测试环境缺 CJK 字体（`No glyph for "画"`）连既有 `lineArt` 用例都失败，新增 `details_editor_shows_five_sliders_and_previews_clarity` 未能在本机执行。
