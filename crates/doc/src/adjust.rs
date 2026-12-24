@@ -475,11 +475,11 @@ pub enum Adjustment {
         /// Directional blur in percent (0..=100), stronger in the highlights.
         dynamic_blur: f32,
     },
-    /// C3's 细节 (`details`): micro sharpening, clarity, dehaze, structure and a centre mask. C3
-    /// evaluates `webApplyDetails`; this build evaluates the same formula in
-    /// `photocraft_compose::adjust::details` and in the shader. PSD has no such layer.
+    /// 细节 (`details`): luma-only sharpening, clarity, dehaze, structure and a centre mask.
+    /// Evaluated colour-preservingly in `photocraft_compose::adjust::details` and the GPU shader
+    /// (normalised blurs on luma, single-gain RGB reconstruction). PSD has no such layer.
     Details {
-        /// Edge (chroma-only) sharpening in percent (-100..=100).
+        /// Edge sharpening on luma in percent (-100..=100).
         sharpness: f32,
         /// Local contrast in percent (-100..=100). C3's new-layer default is 15.
         clarity: f32,

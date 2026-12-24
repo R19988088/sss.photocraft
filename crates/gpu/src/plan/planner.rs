@@ -817,30 +817,19 @@ impl<'a> Planner<'a> {
                 params[3] = [rect.x0 as f32, rect.y0 as f32, rect.width() as f32, rect.height() as f32];
             }
         }
-        // 细节 reads three 17-tap blurs whose radii reach tens of pixels; like line art, a root
-        // layer gets its whole result field over the drawn region plus reach, so chunk boundaries
-        // never cut its taps and the main pass is a pointwise read.
-        if let (Adjustment::Details { sharpness, clarity, dehaze, structure, center }, Some(index)) = (adj, self.current_layer) {
-            let dp = photocraft_compose::adjust::DetailsParams {
-                sharpness: *sharpness,
-                clarity: *clarity,
-                dehaze: *dehaze,
-                structure: *structure,
-                center: *center,
-            };
-            let radius = photocraft_compose::adjust::details_reach(&dp, self.cx.canvas);
+        // 细节's field holds parameter-independent luma blurs over the drawn region plus a fixed
+        // canvas-derived margin: sliders only change the pointwise main pass (`case 32`), so
+        // dragging a slider reuses the cached field (`fields_built == 0`) and chunk boundaries
+        // never cut a tap.
+        if let (Adjustment::Details { .. }, Some(index)) = (adj, self.current_layer) {
+            let radius = photocraft_compose::adjust::details_field_margin(self.cx.canvas);
             let rect = self.cx.region.inflate(radius).intersect(&self.cx.canvas);
-            if crate::fields::field_fits(rect) {
+            params[2] = [self.cx.canvas.x0 as f32, self.cx.canvas.y0 as f32, self.cx.canvas.width() as f32, self.cx.canvas.height() as f32];
+            if crate::fields::details_field_fits(rect) {
                 let spec = FieldSpec {
                     layer: self.cx.doc.layers[index].id,
                     layer_index: index,
-                    kind: FieldKind::Details {
-                        sharpness: dp.sharpness,
-                        clarity: dp.clarity,
-                        dehaze: dp.dehaze,
-                        structure: dp.structure,
-                        center: dp.center,
-                    },
+                    kind: FieldKind::Details,
                     rect,
                 };
                 let slot = self.fields.iter().position(|f| *f == spec).unwrap_or_else(|| {

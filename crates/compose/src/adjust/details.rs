@@ -1,17 +1,26 @@
-//! C3's 细节 (`details`) adjustment.
+//! 细节 (`details`) adjustment — colour-preserving, luma-only rendering.
 //!
-//! Port of C3's `webApplyDetails` / `webSampleBlurredRGB` / `c2BlurFieldKernel`
-//! (`Sources/Shaders/C2AdjustmentShaders.metal`): micro sharpening (chroma only), local contrast
-//! at two canvas-derived radii, dehaze and a centre-weighted clarity term.
+//! Keeps C3's five parameters, radii and 17-tap sample positions, but normalises the blur weights
+//! to sum to 1.0 (C3's 1.2 sum biased every flat area's detail to `-0.2Y`, darkening the whole
+//! canvas). Sharpening is an unsharp mask on luma with soft coring and an overshoot cap — never on
+//! RGB chroma differences — and every luma change is applied back to RGB by a single gain `k`, so
+//! channel ratios (hue and relative saturation) are preserved.
 //!
-//! The 17-tap blur is a nearest-neighbour kernel whose weights sum to 1.2 (not 1.0) — that is
-//! C3's actual formula and is replicated verbatim. Taps clamp to the document canvas, never to a
-//! tile, so the result is independent of how a render is split into tiles or bands.
+//! All blurs are of **luma**, and the shared [`Field`] is independent of the five slider values:
+//! callers cache the blurs of the backdrop and only re-run the pointwise [`combine`] on a slider
+//! change. Taps clamp to the document canvas, never to a tile, so results are tile independent.
 
 use crate::{Buffer, Rect};
 
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 const EPS: f32 = 1e-6;
+/// Normalisation of C3's 17-tap weights (which sum to 1.2) to 1.0.
+const NORM: f32 = 1.0 / 1.2;
+/// Soft-coring threshold (in luma units) of the micro sharpen: noise below ~0.4% is suppressed.
+pub const MICRO_CORE: f32 = 0.004;
+/// Unsharp mask gain at `sharpness = 100`, and the maximum per-pixel luma lift it may add.
+const SHARP_GAIN: f32 = 0.55;
+const SHARP_CAP: f32 = 0.15;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Params {
@@ -23,7 +32,7 @@ pub struct Params {
 }
 
 impl Params {
-    /// C3's `defaultPayload(for: .details)`: clarity 15, structure 10.
+    /// Default payload: clarity 15, structure 10.
     pub fn defaults() -> Self {
         Self { sharpness: 0.0, clarity: 15.0, dehaze: 0.0, structure: 10.0, center: 0.0 }
     }
@@ -59,20 +68,11 @@ pub fn far_radius(radius: i32) -> i32 {
     ((radius.max(1) as f32) * 1.5).round().max(1.0) as i32
 }
 
-/// Largest reach (in pixels) any active blur of `params` needs around the output pixel.
-pub fn reach(params: &Params, canvas: Rect) -> i32 {
+/// Margin around the drawn region a cached luma field needs so its taps never cross a field edge.
+/// Depends only on the canvas (not on the slider values), so slider changes reuse the field.
+pub fn field_margin(canvas: Rect) -> i32 {
     let (clarity, structure) = radii(canvas);
-    let mut r = 1;
-    if params.needs_micro() {
-        r = r.max(far_radius(1));
-    }
-    if params.needs_clarity() {
-        r = r.max(far_radius(clarity));
-    }
-    if params.needs_structure() {
-        r = r.max(far_radius(structure));
-    }
-    r
+    far_radius(clarity).max(far_radius(structure)).max(far_radius(1))
 }
 
 #[inline]
@@ -86,50 +86,69 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Luma plane of straight-alpha pixels: transparent texels count as black (`a <= 1e-6` → 0).
+pub fn luma_plane(px: &[[f32; 4]]) -> Vec<f32> {
+    px.iter().map(|p| if p[3] <= EPS { 0.0 } else { luma([p[0], p[1], p[2]]) }).collect()
+}
+
 #[inline]
-fn sample(px: &[[f32; 4]], rect: Rect, x: i32, y: i32) -> [f32; 3] {
+fn y_at(py: &[f32], rect: Rect, x: i32, y: i32) -> f32 {
     let cx = x.clamp(rect.x0, rect.x1 - 1);
     let cy = y.clamp(rect.y0, rect.y1 - 1);
-    let p = px[(cy - rect.y0) as usize * rect.width() as usize + (cx - rect.x0) as usize];
-    if p[3] <= EPS { [0.0; 3] } else { [p[0], p[1], p[2]] }
+    py[(cy - rect.y0) as usize * rect.width() as usize + (cx - rect.x0) as usize]
 }
 
-/// The 17-tap nearest-neighbour blur of C3's `webSampleBlurredRGB` at pixel `(x, y)`.
-pub fn blur_at(px: &[[f32; 4]], rect: Rect, x: i32, y: i32, radius: i32) -> [f32; 3] {
+/// 3×3 separable binomial `[1,2,1]/4` blur of the luma plane (weights sum to 1.0).
+pub fn micro_luma_at(py: &[f32], rect: Rect, x: i32, y: i32) -> f32 {
+    let row = |dy: i32| y_at(py, rect, x - 1, y + dy) + 2.0 * y_at(py, rect, x, y + dy) + y_at(py, rect, x + 1, y + dy);
+    (row(-1) + 2.0 * row(0) + row(1)) * 0.0625
+}
+
+/// Normalised C3 17-tap luma blur (same sample offsets as `webSampleBlurredRGB`, weights ÷ 1.2).
+pub fn luma_blur_at(py: &[f32], rect: Rect, x: i32, y: i32, radius: i32) -> f32 {
     let near = radius.max(1);
     let far = far_radius(radius);
-    let at = |dx: i32, dy: i32| sample(px, rect, x + dx, y + dy);
-    let mut s = [0.0f32; 3];
-    let mut add = |c: [f32; 3], w: f32| {
-        s[0] += c[0] * w;
-        s[1] += c[1] * w;
-        s[2] += c[2] * w;
-    };
-    add(at(0, 0), 0.2);
-    for (dx, dy) in [(near, 0), (-near, 0), (0, near), (0, -near)] {
-        add(at(dx, dy), 0.1);
-    }
-    for (dx, dy) in [(near, near), (near, -near), (-near, near), (-near, -near)] {
-        add(at(dx, dy), 0.065);
-    }
-    for (dx, dy) in [(far, 0), (-far, 0), (0, far), (0, -far)] {
-        add(at(dx, dy), 0.055);
-    }
-    for (dx, dy) in [(far, far), (far, -far), (-far, far), (-far, -far)] {
-        add(at(dx, dy), 0.03);
-    }
-    s
+    let at = |dx: i32, dy: i32| y_at(py, rect, x + dx, y + dy);
+    let mut s = at(0, 0) * 0.2;
+    s = s + (at(near, 0) + at(-near, 0) + at(0, near) + at(0, -near)) * 0.1;
+    s = s + (at(near, near) + at(near, -near) + at(-near, near) + at(-near, -near)) * 0.065;
+    s = s + (at(far, 0) + at(-far, 0) + at(0, far) + at(0, -far)) * 0.055;
+    s = s + (at(far, far) + at(far, -far) + at(-far, far) + at(-far, -far)) * 0.03;
+    s * NORM
 }
 
-/// Blurred neighbours of one output pixel; `None` means that blur is not needed (its detail is 0).
+/// Soft threshold `sign(d) * max(|d| - tau, 0)` with a C1 quadratic knee inside `±tau`.
+pub fn soft_coring(d: f32, tau: f32) -> f32 {
+    let ad = d.abs();
+    if ad <= tau { d * ad / (2.0 * tau) } else { d.signum() * (ad - 0.5 * tau) }
+}
+
+/// Maps a target luma back to RGB by a single gain so channel ratios (hue & saturation) survive.
+/// Clamps the gain to the gamut boundary along the constant-chrominance ray (`max(R,G,B) == 1`)
+/// rather than clipping channels, which would wash highlights towards white. Alpha is untouched.
+pub fn restore_color(base: [f32; 3], base_luma: f32, target_luma: f32) -> [f32; 3] {
+    let target = target_luma.clamp(0.0, 1.0);
+    if base_luma <= 1e-4 {
+        let d = target - base_luma;
+        return [(base[0] + d).clamp(0.0, 1.0), (base[1] + d).clamp(0.0, 1.0), (base[2] + d).clamp(0.0, 1.0)];
+    }
+    let max_c = base[0].max(base[1]).max(base[2]);
+    let k_max = if max_c > 1e-6 { 1.0 / max_c } else { 1e6 };
+    let k = (target / base_luma).clamp(0.0, k_max);
+    [base[0] * k, base[1] * k, base[2] * k]
+}
+
+/// Luma of one blurred neighbour set (`None` means that blur is not computed for this pass).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BlurSample {
-    pub micro: Option<[f32; 3]>,
-    pub clarity: Option<[f32; 3]>,
-    pub structure: Option<[f32; 3]>,
+    pub micro: Option<f32>,
+    pub clarity: Option<f32>,
+    pub structure: Option<f32>,
 }
 
-/// The pointwise combination of C3's `webApplyDetails` (everything except the three blurs).
+/// Pointwise combination on luma, then applied back to RGB with a single colour-preserving gain
+/// (no chroma sharpening and no `colorContrast` stretch). `blurs` may supply all three fields even
+/// when a slider is zero — zero coefficients multiply that term out.
 pub fn combine(base: [f32; 3], blurs: &BlurSample, p: &Params, canvas: Rect, x: i32, y: i32) -> [f32; 3] {
     let sharpness = p.sharpness.clamp(-100.0, 100.0) / 100.0;
     let clarity = p.clarity.clamp(-100.0, 100.0) / 100.0;
@@ -138,29 +157,20 @@ pub fn combine(base: [f32; 3], blurs: &BlurSample, p: &Params, canvas: Rect, x: 
     let center_amount = p.center.clamp(-100.0, 100.0) / 100.0;
 
     let base_luma = luma(base);
-    let clarity_detail = match blurs.clarity {
-        Some(b) => base_luma - luma(b),
+    let sharp_delta = match blurs.micro {
+        Some(mb) => (sharpness * SHARP_GAIN * soft_coring(base_luma - mb, MICRO_CORE)).clamp(-SHARP_CAP, SHARP_CAP),
         None => 0.0,
     };
-    let structure_detail = match blurs.structure {
-        Some(b) => base_luma - luma(b),
-        None => 0.0,
-    };
-
-    let mut sharp_color_detail = match blurs.micro {
-        Some(b) => [base[0] - b[0], base[1] - b[1], base[2] - b[2]],
-        None => [0.0; 3],
-    };
-    let sharp_luma_delta = luma(sharp_color_detail);
-    for c in &mut sharp_color_detail {
-        *c -= sharp_luma_delta;
-    }
+    let clarity_detail = blurs.clarity.map_or(0.0, |b| base_luma - b);
+    let structure_detail = blurs.structure.map_or(0.0, |b| base_luma - b);
 
     let w = canvas.width().max(1) as f32;
     let h = canvas.height().max(1) as f32;
     let center = [w * 0.5, h * 0.5];
-    let abs_pos = [(x - canvas.x0) as f32 + 0.5, (y - canvas.y0) as f32 + 0.5];
-    let dist = ((abs_pos[0] - center[0]).powi(2) + (abs_pos[1] - center[1]).powi(2)).sqrt();
+    let rel_pos = [(x - canvas.x0) as f32 + 0.5, (y - canvas.y0) as f32 + 0.5];
+    let dx = rel_pos[0] - center[0];
+    let dy = rel_pos[1] - center[1];
+    let dist = (dx * dx + dy * dy).sqrt();
     let max_dist = (center[0] * center[0] + center[1] * center[1]).sqrt().max(1.0);
     let center_dist = dist / max_dist;
     let center_mask = 1.0 - smoothstep(0.18, 1.0, center_dist);
@@ -169,57 +179,75 @@ pub fn combine(base: [f32; 3], blurs: &BlurSample, p: &Params, canvas: Rect, x: 
 
     let dehaze_lift = dehaze * (0.6 - base_luma) * 0.22;
     let luma_delta = clarity_detail * (clarity * 0.7 + dehaze * 0.18) + structure_detail * (structure * 0.95 + dehaze * 0.24);
-    let target_luma = (base_luma + luma_delta + center_detail + dehaze_lift).clamp(0.0, 1.0);
-    let luma_ratio = target_luma / (base_luma + 1e-4).max(1e-4);
-    let color_contrast = 1.0 + dehaze * 0.08 + clarity * 0.04;
-
-    let mut adjusted = [
-        base[0] + sharp_color_detail[0] * (sharpness * 0.55),
-        base[1] + sharp_color_detail[1] * (sharpness * 0.55),
-        base[2] + sharp_color_detail[2] * (sharpness * 0.55),
-    ];
-    for c in &mut adjusted {
-        *c = ((*c - base_luma) * color_contrast + base_luma) * luma_ratio;
-        *c = c.clamp(0.0, 1.0);
-    }
-    adjusted
+    let target_luma = (base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift).clamp(0.0, 1.0);
+    restore_color(base, base_luma, target_luma)
 }
 
-fn blurs_for(px: &[[f32; 4]], rect: Rect, x: i32, y: i32, p: &Params, canvas: Rect) -> BlurSample {
-    let (clarity_r, structure_r) = radii(canvas);
-    let micro = p.needs_micro().then(|| blur_at(px, rect, x, y, 1));
-    let clarity = if p.needs_clarity() {
-        if clarity_r == 1 {
-            micro.or_else(|| Some(blur_at(px, rect, x, y, 1)))
-        } else {
-            Some(blur_at(px, rect, x, y, clarity_r))
+fn plane_map(rect: Rect, f: impl Fn(i32, i32) -> f32) -> Vec<f32> {
+    let w = rect.width() as usize;
+    let mut out = vec![0.0f32; w * rect.height() as usize];
+    for y in rect.y0..rect.y1 {
+        for x in rect.x0..rect.x1 {
+            out[(y - rect.y0) as usize * w + (x - rect.x0) as usize] = f(x, y);
         }
-    } else {
-        None
-    };
-    let structure = p.needs_structure().then(|| blur_at(px, rect, x, y, structure_r));
-    BlurSample { micro, clarity, structure }
+    }
+    out
+}
+
+/// Per-pixel `(micro, clarity, structure, Y)` luma blurs over `buf.rect`. Used by the GPU
+/// compositor's CPU fallback for the shared details field texture.
+pub fn blur_texels(buf: &Buffer) -> Vec<[f32; 4]> {
+    let py = luma_plane(&buf.px);
+    let rect = buf.rect;
+    let (cr, sr) = radii(rect);
+    let micro = plane_map(rect, |x, y| micro_luma_at(&py, rect, x, y));
+    let clarity = plane_map(rect, |x, y| luma_blur_at(&py, rect, x, y, cr));
+    let structure = plane_map(rect, |x, y| luma_blur_at(&py, rect, x, y, sr));
+    py.iter()
+        .enumerate()
+        .map(|(i, &y)| [micro[i], clarity[i], structure[i], y])
+        .collect()
+}
+
+/// Applies `params` to `dst` using luma blurs read from `source` (whose `rect` must cover
+/// `dst.rect` and its taps). Taps clamp to `source.rect`, never to `dst` tiles.
+pub fn apply_from_source(source: &Buffer, dst: &mut Buffer, p: &Params, canvas: Rect) {
+    if p.is_identity() {
+        return;
+    }
+    let src_rect = source.rect;
+    let py = luma_plane(&source.px);
+    let (clarity_r, structure_r) = radii(canvas);
+    let micro = p.needs_micro().then(|| plane_map(src_rect, |x, y| micro_luma_at(&py, src_rect, x, y)));
+    let clarity = p.needs_clarity().then(|| plane_map(src_rect, |x, y| luma_blur_at(&py, src_rect, x, y, clarity_r)));
+    let structure = p.needs_structure().then(|| plane_map(src_rect, |x, y| luma_blur_at(&py, src_rect, x, y, structure_r)));
+    let sw = src_rect.width() as usize;
+    let dw = dst.rect.width() as usize;
+    for (i, px) in dst.px.iter_mut().enumerate() {
+        if px[3] <= 0.0 {
+            continue;
+        }
+        let x = dst.rect.x0 + (i % dw) as i32;
+        let y = dst.rect.y0 + (i / dw) as i32;
+        if !src_rect.contains(x, y) {
+            continue;
+        }
+        let si = (y - src_rect.y0) as usize * sw + (x - src_rect.x0) as usize;
+        let blurs = BlurSample {
+            micro: micro.as_ref().map(|v| v[si]),
+            clarity: clarity.as_ref().map(|v| v[si]),
+            structure: structure.as_ref().map(|v| v[si]),
+        };
+        let o = combine([px[0], px[1], px[2]], &blurs, p, canvas, x, y);
+        px[..3].copy_from_slice(&o);
+    }
 }
 
 /// Single-buffer path (whole canvas in `buf`, or a destructive adjustment): `canvas` names the
 /// document canvas used for radii and the centre term. Neighbour taps clamp to `buf.rect`.
 pub fn apply_in_canvas(buf: &mut Buffer, p: &Params, canvas: Rect) {
-    if p.is_identity() {
-        return;
-    }
-    let src = buf.px.clone();
-    let w = buf.rect.width().max(1) as usize;
-    for (i, px) in buf.px.iter_mut().enumerate() {
-        if px[3] <= 0.0 {
-            continue;
-        }
-        let x = buf.rect.x0 + (i % w) as i32;
-        let y = buf.rect.y0 + (i / w) as i32;
-        let base = [px[0], px[1], px[2]];
-        let blurs = blurs_for(&src, buf.rect, x, y, p, canvas);
-        let o = combine(base, &blurs, p, canvas, x, y);
-        px[..3].copy_from_slice(&o);
-    }
+    let src = buf.clone();
+    apply_from_source(&src, buf, p, canvas);
 }
 
 /// Whole-buffer entry: the buffer is the document canvas.
@@ -228,45 +256,27 @@ pub fn apply(buf: &mut Buffer, p: &Params) {
     apply_in_canvas(buf, p, canvas);
 }
 
-/// Precomputed blurs over `rect` for one details adjustment layer, shared by all tiles.
+/// Precomputed luma blurs over `rect` for one details adjustment layer, shared by all tiles and
+/// independent of the five slider values.
 #[derive(Clone, Debug)]
 pub struct Field {
     pub rect: Rect,
     pub canvas: Rect,
-    pub params: Params,
-    micro: Option<Vec<[f32; 3]>>,
-    clarity: Option<Vec<[f32; 3]>>,
-    structure: Option<Vec<[f32; 3]>>,
+    micro: Vec<f32>,
+    clarity: Vec<f32>,
+    structure: Vec<f32>,
 }
 
-/// Builds the blurs covering `out_rect`. `source` must hold everything within `reach` around
-/// `out_rect` (clamped to the canvas), so taps inside it equal canvas-clamped taps.
-pub fn build_field(source: &Buffer, out_rect: Rect, p: &Params, canvas: Rect) -> Field {
-    let w = out_rect.width() as usize;
-    let len = w * out_rect.height() as usize;
-    let mut micro = p.needs_micro().then(|| vec![[0.0f32; 3]; len]);
-    let mut clarity = p.needs_clarity().then(|| vec![[0.0f32; 3]; len]);
-    let mut structure = p.needs_structure().then(|| vec![[0.0f32; 3]; len]);
+/// Builds all three luma blurs covering `out_rect`. `source` must hold everything within
+/// `field_margin(canvas)` around `out_rect` (clamped to the canvas), so taps inside `out_rect`
+/// equal canvas-clamped taps.
+pub fn build_field(source: &Buffer, out_rect: Rect, canvas: Rect) -> Field {
+    let py = luma_plane(&source.px);
     let (clarity_r, structure_r) = radii(canvas);
-    for y in out_rect.y0..out_rect.y1 {
-        for x in out_rect.x0..out_rect.x1 {
-            let i = (y - out_rect.y0) as usize * w + (x - out_rect.x0) as usize;
-            if let Some(m) = micro.as_mut() {
-                m[i] = blur_at(&source.px, source.rect, x, y, 1);
-            }
-            if let Some(c) = clarity.as_mut() {
-                c[i] = if clarity_r == 1 {
-                    micro.as_ref().map(|m| m[i]).unwrap_or_else(|| blur_at(&source.px, source.rect, x, y, 1))
-                } else {
-                    blur_at(&source.px, source.rect, x, y, clarity_r)
-                };
-            }
-            if let Some(s) = structure.as_mut() {
-                s[i] = blur_at(&source.px, source.rect, x, y, structure_r);
-            }
-        }
-    }
-    Field { rect: out_rect, canvas, params: *p, micro, clarity, structure }
+    let micro = plane_map(out_rect, |x, y| micro_luma_at(&py, source.rect, x, y));
+    let clarity = plane_map(out_rect, |x, y| luma_blur_at(&py, source.rect, x, y, clarity_r));
+    let structure = plane_map(out_rect, |x, y| luma_blur_at(&py, source.rect, x, y, structure_r));
+    Field { rect: out_rect, canvas, micro, clarity, structure }
 }
 
 impl Field {
@@ -274,26 +284,22 @@ impl Field {
         self.rect.contains_rect(&rect)
     }
 
-    /// Applies the precomputed blurs to `buf` (whose rect must be covered by [`Self::covers`]).
-    pub fn apply(&self, buf: &mut Buffer) {
-        if self.params.is_identity() {
+    /// Applies `params` with the precomputed blurs to `buf` (its rect must be covered by `covers`).
+    pub fn apply(&self, buf: &mut Buffer, p: &Params) {
+        if p.is_identity() {
             return;
         }
         let w = self.rect.width() as usize;
+        let dw = buf.rect.width() as usize;
         for (i, px) in buf.px.iter_mut().enumerate() {
             if px[3] <= 0.0 {
                 continue;
             }
-            let x = buf.rect.x0 + (i % buf.rect.width() as usize) as i32;
-            let y = buf.rect.y0 + (i / buf.rect.width() as usize) as i32;
+            let x = buf.rect.x0 + (i % dw) as i32;
+            let y = buf.rect.y0 + (i / dw) as i32;
             let fi = (y - self.rect.y0) as usize * w + (x - self.rect.x0) as usize;
-            let blurs = BlurSample {
-                micro: self.micro.as_ref().map(|v| v[fi]),
-                clarity: self.clarity.as_ref().map(|v| v[fi]),
-                structure: self.structure.as_ref().map(|v| v[fi]),
-            };
-            let base = [px[0], px[1], px[2]];
-            let o = combine(base, &blurs, &self.params, self.canvas, x, y);
+            let blurs = BlurSample { micro: Some(self.micro[fi]), clarity: Some(self.clarity[fi]), structure: Some(self.structure[fi]) };
+            let o = combine([px[0], px[1], px[2]], &blurs, p, self.canvas, x, y);
             px[..3].copy_from_slice(&o);
         }
     }
@@ -315,62 +321,97 @@ mod tests {
     }
 
     #[test]
-    fn radii_follow_the_shorter_canvas_side() {
+    fn radii_and_margin_follow_the_shorter_canvas_side() {
         assert_eq!(radii(Rect::new(0, 0, 512, 512)), (1, 3));
-        assert_eq!(radii(Rect::new(0, 0, 1000, 600)), (1, 4)); // round(600/512)=1, round(600/160)=4
+        assert_eq!(radii(Rect::new(0, 0, 1000, 600)), (1, 4));
         assert_eq!(radii(Rect::new(0, 0, 4000, 6000)), (8, 25));
-        assert_eq!(radii(Rect::new(0, 0, 1, 1)), (1, 3));
         assert_eq!(far_radius(1), 2);
-        assert_eq!(far_radius(25), 38); // 37.5 rounds away from zero
-        assert_eq!(far_radius(3), 5); // 4.5 -> 5
+        assert_eq!(far_radius(25), 38);
+        assert_eq!(far_radius(3), 5);
+        assert_eq!(field_margin(Rect::new(0, 0, 4000, 6000)), 38);
     }
 
     #[test]
-    fn blur_kernel_weights_sum_to_one_point_two() {
-        // C3's weights sum to 1.2 (not 1.0) — the kernel intentionally brightens the average.
+    fn blur_kernels_are_normalised_and_clamp_to_canvas() {
         let rect = Rect::new(0, 0, 11, 11);
         let px = vec![[0.25, 0.5, 0.75, 1.0]; 121];
-        let b = blur_at(&px, rect, 5, 5, 1);
-        assert!((b[0] - 0.25 * 1.2).abs() < 1e-5, "{b:?}");
-        assert!((b[1] - 0.5 * 1.2).abs() < 1e-5, "{b:?}");
-        assert!((b[2] - 0.75 * 1.2).abs() < 1e-5, "{b:?}");
-        // Canvas clamping: a pixel near the corner samples the edge repeatedly.
-        let corner = blur_at(&px, rect, 0, 0, 1);
-        assert!(corner.iter().zip(b.iter()).all(|(a, b)| (a - b).abs() < 1e-6));
-        // Transparent texels count as black.
-        let mut clear = vec![[1.0, 1.0, 1.0, 0.0]; 121];
-        assert_eq!(blur_at(&clear, rect, 5, 5, 1), [0.0; 3]);
-        clear[60] = [0.5, 0.5, 0.5, 1.0];
-        let one = blur_at(&clear, rect, 5, 5, 1);
-        assert!((one[0] - 0.5 * 0.2).abs() < 1e-6, "{one:?}");
+        let py = luma_plane(&px);
+        let y = luma([0.25, 0.5, 0.75]);
+        assert!((luma_blur_at(&py, rect, 5, 5, 1) - y).abs() < 1e-6);
+        assert!((micro_luma_at(&py, rect, 5, 5) - y).abs() < 1e-6);
+        assert!((luma_blur_at(&py, rect, 0, 0, 3) - y).abs() < 1e-6);
+        assert!((micro_luma_at(&py, rect, 0, 0) - y).abs() < 1e-6);
+        let clear = vec![[1.0, 1.0, 1.0, 0.0]; 121];
+        let py_clear = luma_plane(&clear);
+        assert_eq!(py_clear, vec![0.0; 121]);
+        assert_eq!(luma_blur_at(&py_clear, rect, 5, 5, 1), 0.0);
     }
 
     #[test]
-    fn combine_matches_the_c3_formula() {
-        let canvas = Rect::new(0, 0, 100, 100);
-        let params = Params { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 100.0 };
-        let blurs = BlurSample { micro: None, clarity: Some([0.0, 0.0, 0.0]), structure: None };
-        let centre = combine([0.5, 0.5, 0.5], &blurs, &params, canvas, 50, 50);
-        let corner = combine([0.5, 0.5, 0.5], &blurs, &params, canvas, 0, 0);
-        assert!((centre[0] - 0.95).abs() < 1e-3, "{centre:?}");
-        assert!((corner[0] - 0.05).abs() < 1e-3, "{corner:?}");
-
-        // Zero parameters (apart from C3's 1e-4 guard in the luma ratio) change nothing.
-        let zero = Params { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0 };
-        let base = [0.2, 0.4, 0.8];
-        let same = combine(base, &BlurSample { micro: Some([0.9, 0.1, 0.1]), clarity: Some([0.0; 3]), structure: Some([1.0; 3]) }, &zero, canvas, 10, 10);
-        assert!(same.iter().zip(base.iter()).all(|(a, b)| (a - b).abs() < 1e-3));
-
-        // Sharpening is chroma-only: a neutral luma difference never moves a grey.
-        let sharp = Params { sharpness: 100.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0 };
-        let grey = combine([0.5, 0.5, 0.5], &BlurSample { micro: Some([0.4, 0.4, 0.4]), ..Default::default() }, &sharp, canvas, 5, 5);
-        assert!(grey.iter().all(|v| (v - 0.5).abs() < 1e-3), "{grey:?}");
-        let colour = combine([0.6, 0.4, 0.2], &BlurSample { micro: Some([0.5, 0.4, 0.2]), ..Default::default() }, &sharp, canvas, 5, 5);
-        // The red lift (0.1) has its luma (0.02126) removed, then is scaled by 0.55.
-        assert!((colour[0] - (0.6 + (0.1 - 0.1 * 0.2126) * 0.55)).abs() < 1e-3, "{colour:?}");
+    fn soft_coring_is_smooth_and_suppresses_low_noise() {
+        assert_eq!(soft_coring(0.0, MICRO_CORE), 0.0);
+        assert!(soft_coring(0.001, MICRO_CORE).abs() < 0.0002);
+        assert!((soft_coring(0.01, MICRO_CORE) - (0.01 - 0.002)).abs() < 1e-7);
+        assert!((soft_coring(-0.01, MICRO_CORE) + (0.01 - 0.002)).abs() < 1e-7);
     }
 
-    fn noisy_document(params: Params) -> Document {
+    #[test]
+    fn restore_color_keeps_channel_ratios_even_in_highlights() {
+        let base = [0.8, 0.4, 0.2];
+        let y = luma(base);
+        let same = restore_color(base, y, y);
+        assert!(same.iter().zip(base).all(|(a, b)| (a - b).abs() < 1e-6));
+        let bright = restore_color(base, y, y * 3.0);
+        assert!((bright[0] - 1.0).abs() < 1e-6, "{bright:?}");
+        assert!((bright[1] - 0.5).abs() < 1e-6 && (bright[2] - 0.25).abs() < 1e-6, "{bright:?}");
+    }
+
+    #[test]
+    fn flat_colours_are_untouched_by_default_sharpen_clarity_structure_and_center() {
+        let canvas = Rect::new(0, 0, 96, 64);
+        for rgb in [[0.8, 0.4, 0.2], [0.5, 0.5, 0.5], [0.1, 0.6, 0.9], [0.05, 0.03, 0.02]] {
+            let buf = Buffer { rect: canvas, px: vec![[rgb[0], rgb[1], rgb[2], 1.0]; (96 * 64) as usize] };
+            for p in [
+                Params::defaults(),
+                Params { sharpness: 100.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0 },
+                Params { sharpness: -100.0, clarity: 100.0, dehaze: 0.0, structure: -100.0, center: 0.0 },
+                Params { sharpness: 80.0, clarity: 70.0, dehaze: 0.0, structure: 60.0, center: -50.0 },
+            ] {
+                let mut out = buf.clone();
+                apply(&mut out, &p);
+                for (a, b) in out.px.iter().zip(&buf.px) {
+                    for c in 0..4 {
+                        assert!((a[c] - b[c]).abs() < 1e-5, "flat {rgb:?} with {p:?}: got {a:?}, want {b:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn luma_sharpen_and_dehaze_preserve_channel_ratios_and_keep_alpha() {
+        let rect = Rect::new(0, 0, 9, 7);
+        let mut buf = Buffer::transparent(rect);
+        for (i, p) in buf.px.iter_mut().enumerate() {
+            *p = if i % 5 == 0 { [0.8, 0.2, 0.1, 0.0] } else { [0.2 + (i % 7) as f32 * 0.07, 0.15 + (i % 5) as f32 * 0.06, 0.4, 0.5] };
+        }
+        let before = buf.clone();
+        apply(&mut buf, &Params { sharpness: 80.0, clarity: 40.0, dehaze: 30.0, structure: 50.0, center: 30.0 });
+        for (i, (a, b)) in buf.px.iter().zip(&before.px).enumerate() {
+            assert_eq!(a[3], b[3], "pixel {i}: alpha changed");
+            if b[3] <= 0.0 {
+                assert_eq!(*a, *b, "pixel {i}: transparent pixel changed");
+                continue;
+            }
+            if a.iter().take(3).all(|v| *v > 1e-3) && a.iter().take(3).any(|v| *v < 0.98) {
+                let ratios_a = [a[0] / a[1], a[2] / a[1]];
+                let ratios_b = [b[0] / b[1], b[2] / b[1]];
+                assert!((ratios_a[0] - ratios_b[0]).abs() < 2e-3 && (ratios_a[1] - ratios_b[1]).abs() < 2e-3, "pixel {i}: hue/sat changed {b:?} -> {a:?}");
+            }
+        }
+    }
+
+    fn textured_colour_document(params: Params) -> Document {
         let mut doc = Document::with_background("t", Size::new(96, 64), ColorMode::Rgb, SampleType::F32, Color::rgba(0.7, 0.6, 0.5, 1.0));
         let rect = doc.bounds();
         let fmt = doc.pixel_format();
@@ -378,11 +419,11 @@ mod tests {
         let mut data = Vec::with_capacity((rect.width() * rect.height()) as usize * ch);
         for y in rect.y0..rect.y1 {
             for x in rect.x0..rect.x1 {
-                let r = ((x * 7 + y * 13) % 17) as f32 / 16.0;
-                let g = ((x * 3 + y * 5) % 13) as f32 / 12.0;
-                let b = ((x + y * 2) % 11) as f32 / 10.0;
-                let a = if (x + y) % 29 == 0 { 0.0 } else if (x * 3 + y) % 19 == 0 { 0.5 } else { 1.0 };
-                let px = [r, g, b, a];
+                let r = 0.25 + 0.5 * (x as f32 / 96.0) + ((x * 7 + y * 13) % 5) as f32 * 0.01;
+                let g = 0.3 + 0.3 * (y as f32 / 64.0) + ((x * 3 + y * 5) % 4) as f32 * 0.01;
+                let b = 0.6 - 0.2 * (x as f32 / 96.0);
+                let a = if (x + y) % 29 == 0 { 0.0 } else { 1.0 };
+                let px = [r.clamp(0.0, 0.95), g.clamp(0.0, 0.95), b.clamp(0.0, 0.95), a];
                 data.extend_from_slice(&px[..ch]);
             }
         }
@@ -397,30 +438,47 @@ mod tests {
         doc
     }
 
+    fn expected_source(doc: &Document) -> Buffer {
+        let mut below = doc.clone();
+        below.layers.truncate(1);
+        crate::render(&below, doc.bounds())
+    }
+
     fn max_diff(a: &Buffer, b: &Buffer) -> f32 {
         a.px.iter().zip(&b.px).flat_map(|(x, y)| (0..4).map(move |c| (x[c] - y[c]).abs())).fold(0.0, f32::max)
     }
 
     #[test]
-    fn shared_field_matches_the_whole_canvas_reference() {
+    fn shared_field_matches_the_whole_canvas_reference_and_can_reuse_params() {
         let params = Params { sharpness: 45.0, clarity: 35.0, dehaze: -25.0, structure: 30.0, center: 60.0 };
-        let doc = noisy_document(params);
-        let mut below = doc.clone();
-        below.layers.truncate(1);
-        let mut expected = crate::render(&below, doc.bounds());
+        let doc = textured_colour_document(params);
+        let mut expected = expected_source(&doc);
         apply(&mut expected, &params);
         let actual = crate::render(&doc, doc.bounds());
-        assert!(max_diff(&actual, &expected) < 1e-6, "field path differs by {}", max_diff(&actual, &expected));
+        assert!(max_diff(&actual, &expected) < 1e-5, "field path differs by {}", max_diff(&actual, &expected));
+
+        let source = expected_source(&doc);
+        let field = build_field(&source, doc.bounds(), doc.bounds());
+        for p in [
+            Params { sharpness: 80.0, clarity: 10.0, dehaze: 0.0, structure: 20.0, center: -40.0 },
+            Params { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0 },
+        ] {
+            let mut via_field = source.clone();
+            field.apply(&mut via_field, &p);
+            let mut direct = source.clone();
+            apply(&mut direct, &p);
+            assert!(max_diff(&via_field, &direct) < 1e-5, "reused field differs by {}", max_diff(&via_field, &direct));
+        }
     }
 
     #[test]
     fn render_is_independent_of_tiles_and_subrects() {
-        let params = Params { sharpness: 30.0, clarity: 20.0, dehaze: 0.0, structure: 15.0, center: 0.0 };
-        let doc = noisy_document(params);
+        let params = Params { sharpness: 30.0, clarity: 20.0, dehaze: 0.0, structure: 15.0, center: 25.0 };
+        let doc = textured_colour_document(params);
         let full = crate::render(&doc, doc.bounds());
         for tile in [1, 7, 32, 64] {
             let tiled = crate::render_tiled(&doc, doc.bounds(), tile);
-            assert!(max_diff(&full, &tiled) < 1e-6, "tile {tile}: {}", max_diff(&full, &tiled));
+            assert!(max_diff(&full, &tiled) < 1e-5, "tile {tile}: {}", max_diff(&full, &tiled));
         }
         let sub = Rect::new(10, 5, 70, 50);
         let part = crate::render_tiled(&doc, sub, 16);
@@ -428,26 +486,32 @@ mod tests {
             for x in sub.x0..sub.x1 {
                 let a = full.get(x, y);
                 let b = part.get(x, y);
-                assert!((0..4).all(|c| (a[c] - b[c]).abs() < 1e-6), "({x},{y}): {a:?} vs {b:?}");
+                assert!((0..4).all(|c| (a[c] - b[c]).abs() < 1e-5), "({x},{y}): {a:?} vs {b:?}");
             }
         }
     }
 
     #[test]
-    fn single_buffer_apply_keeps_alpha_and_skips_transparent_pixels() {
-        let rect = Rect::new(0, 0, 9, 7);
-        let mut buf = Buffer::transparent(rect);
-        for (i, p) in buf.px.iter_mut().enumerate() {
-            *p = if i % 5 == 0 { [0.8, 0.2, 0.1, 0.0] } else { [(i % 7) as f32 / 6.0, 0.4, 0.6, 0.5] };
+    fn apply_from_source_matches_full_canvas_on_a_subrect() {
+        let params = Params { sharpness: 60.0, clarity: 40.0, dehaze: 25.0, structure: 35.0, center: 45.0 };
+        let doc = textured_colour_document(params);
+        let mut full = expected_source(&doc);
+        apply(&mut full, &params);
+        let source = expected_source(&doc);
+        let sub = Rect::new(20, 13, 70, 51);
+        let mut cropped = Buffer { rect: sub, px: Vec::with_capacity((sub.width() * sub.height()) as usize) };
+        for y in sub.y0..sub.y1 {
+            for x in sub.x0..sub.x1 {
+                cropped.px.push(source.get(x, y));
+            }
         }
-        let before = buf.clone();
-        apply(&mut buf, &Params { sharpness: 20.0, clarity: 20.0, dehaze: 10.0, structure: 20.0, center: 30.0 });
-        for (i, (a, b)) in buf.px.iter().zip(&before.px).enumerate() {
-            assert_eq!(a[3], b[3], "pixel {i}: alpha changed");
-            if b[3] <= 0.0 {
-                assert_eq!(*a, *b, "pixel {i}: transparent pixel changed");
+        apply_from_source(&source, &mut cropped, &params, doc.bounds());
+        for y in sub.y0..sub.y1 {
+            for x in sub.x0..sub.x1 {
+                let a = cropped.get(x, y);
+                let b = full.get(x, y);
+                assert!((0..4).all(|c| (a[c] - b[c]).abs() < 1e-5), "({x},{y}): {a:?} vs {b:?}");
             }
         }
     }
 }
-

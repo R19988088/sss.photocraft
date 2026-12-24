@@ -167,11 +167,12 @@ pub struct TexUse<'a> {
 pub enum FieldKind {
     /// Line art's edge amount, keyed by thickness.
     LineArt { thickness: f32 },
-    /// 细节's fully adjusted pixels, keyed by the five parameters.
-    Details { sharpness: f32, clarity: f32, dehaze: f32, structure: f32, center: f32 },
+    /// 细节's parameter-independent luma blurs `(micro, clarity, structure)`. Sliders do not
+    /// invalidate this field: they only change the pointwise pass reading it.
+    Details,
 }
 
-/// A neighbour-reading adjustment's field (line art's `maxDiff` cache or 细节's result) the plan
+/// A neighbour-reading adjustment's field (line art's `maxDiff` cache or 细节's luma blurs) the plan
 /// asks the compositor to build: computed for the drawn region only and uploaded as one texture.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FieldSpec {

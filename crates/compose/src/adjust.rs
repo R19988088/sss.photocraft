@@ -24,8 +24,9 @@ pub use cmyk_screen::apply as cmyk_screen_print;
 pub use halftone::{HALFTONE_WHITE_MIN, HalftoneScreen, cell_noise};
 pub use details::{
     BlurSample as DetailsBlurSample, Field as DetailsField, Params as DetailsParams, apply as details, apply_in_canvas as details_in_canvas,
-    blur_at as details_blur_at, build_field as details_build_field, combine as details_combine, far_radius as details_far_radius,
-    radii as details_radii, reach as details_reach,
+    blur_texels as details_blur_texels, build_field as details_build_field, combine as details_combine, far_radius as details_far_radius,
+    field_margin as details_field_margin, luma_blur_at as details_luma_blur_at, micro_luma_at as details_micro_luma_at,
+    radii as details_radii,
 };
 pub use line_art::{
     DEFAULT_HIGHLIGHTS, DEFAULT_INTENSITY, DEFAULT_MIDTONES, DEFAULT_SHADOWS, DEFAULT_SHARPNESS, DEFAULT_THICKNESS, Field as LineArtField, LineArtParams,

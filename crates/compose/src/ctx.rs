@@ -182,7 +182,7 @@ impl<'a> Ctx<'a> {
             if params.is_identity() || rect.is_empty() {
                 continue;
             }
-            let reach = adjust::details_reach(&params, canvas);
+            let reach = adjust::details_field_margin(canvas);
             let width = u64::from(rect.width()).max(1);
             let max_rows = (BUDGET / width).max(1) as i32;
             // Prefer strips whose height is a whole number of 256 px render tiles, so a tile
@@ -196,7 +196,7 @@ impl<'a> Ctx<'a> {
                     let mut below = doc.clone();
                     below.layers.truncate(index);
                     let buf = crate::render::render(&below, field_rect);
-                    let field = adjust::details_build_field(&buf, out_rect, &params, canvas);
+                    let field = adjust::details_build_field(&buf, out_rect, canvas);
                     out.push((index, std::sync::Arc::new(field)));
                 }
                 y += strip_h;
@@ -255,7 +255,7 @@ impl<'a> Ctx<'a> {
                     fields.iter().find(|(idx, f)| *idx == i && f.covers(buf.rect)).map(|(_, f)| f.clone())
                 });
                 match field {
-                    Some(f) => f.apply(buf),
+                    Some(f) => f.apply(buf, &params),
                     // Nested group children (or regions over the field budget) fall back to the
                     // buffer's own extent; root layers always have a canvas-clamped field.
                     None => adjust::details_in_canvas(buf, &params, self.canvas),

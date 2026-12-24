@@ -90,7 +90,7 @@ impl super::Compositor {
         let canvas = doc.bounds();
         let kernel = match spec.kind {
             FieldKind::LineArt { .. } => Kernel::LineField,
-            FieldKind::Details { .. } => Kernel::DetailsField,
+            FieldKind::Details => Kernel::DetailsField,
         };
         // Fields run as one GPU pass over the region. Adapters that can't render to a float target
         // keep the CPU field, uploaded as a float texture (`case 29`/`case 31` read it either way).
@@ -100,11 +100,7 @@ impl super::Compositor {
             let field = Tex::new(device, label, w, h, self.acc_format, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT);
             let op = match spec.kind {
                 FieldKind::LineArt { thickness } => field_op(thickness),
-                FieldKind::Details { sharpness, clarity, dehaze, structure, center } => details_field_op(
-                    &photocraft_compose::adjust::DetailsParams { sharpness, clarity, dehaze, structure, center },
-                    canvas,
-                    spec.rect,
-                ),
+                FieldKind::Details => details_field_op(canvas, spec.rect),
             };
             self.render_field(device, queue, &buf.px, w, h, &field, kernel, &op, label);
             field
@@ -129,11 +125,9 @@ impl super::Compositor {
                     );
                     tex
                 }
-                FieldKind::Details { sharpness, clarity, dehaze, structure, center } => {
-                    let mut out = buf.clone();
-                    let p = photocraft_compose::adjust::DetailsParams { sharpness, clarity, dehaze, structure, center };
-                    photocraft_compose::adjust::details_in_canvas(&mut out, &p, canvas);
-                    let bytes: &[u8] = bytemuck::cast_slice(&out.px);
+                FieldKind::Details => {
+                    let texels = photocraft_compose::adjust::details_blur_texels(&buf);
+                    let bytes: Vec<u8> = texels.iter().flat_map(|px| px.iter().flat_map(|v| v.to_le_bytes())).collect();
                     let tex = Tex::new(
                         device,
                         "pc_details_field",
@@ -144,7 +138,7 @@ impl super::Compositor {
                     );
                     queue.write_texture(
                         wgpu::TexelCopyTextureInfo { texture: &tex.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                        bytes,
+                        &bytes,
                         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 16), rows_per_image: Some(h) },
                         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                     );
@@ -155,7 +149,7 @@ impl super::Compositor {
         let texel = if self.acc_format == wgpu::TextureFormat::Rgba16Float { 8 } else { 16 };
         let cpu_texel = match spec.kind {
             FieldKind::LineArt { .. } => 4,
-            FieldKind::Details { .. } => 16,
+            FieldKind::Details => 16,
         };
         let bytes = u64::from(w) * u64::from(h) * if gpu { texel } else { cpu_texel };
         if log {
@@ -239,15 +233,15 @@ pub(crate) fn field_op(thickness: f32) -> Vec<u8> {
     words(&v)
 }
 
-/// The `Op` record of the `fs_details_field` pass: `p0` = sharpness, clarity, dehaze, structure;
-/// `p1` = center, canvas width, canvas height; `p2` = canvas x0, canvas y0, field x0, field y0;
-/// `p3` = field width, field height.
-pub(crate) fn details_field_op(p: &photocraft_compose::adjust::DetailsParams, canvas: Rect, rect: Rect) -> Vec<u8> {
+/// The `Op` record of the `fs_details_field` pass: the pass computes parameter-independent luma
+/// blurs `(micro, clarity, structure)`, so it only needs `p1.yz` = canvas width, canvas height.
+/// `p2` = canvas x0, canvas y0, field x0, field y0; `p3` = field width, field height.
+pub(crate) fn details_field_op(canvas: Rect, rect: Rect) -> Vec<u8> {
     let mut v: Vec<W> = vec![I(0), I(0), U(0), U(0), F(1.0), F(0.0), F(1.0), F(1.0)];
     v.extend((0..8).map(|_| I(0)));
     v.extend((0..4).map(|_| F(0.0)));
-    v.extend([F(p.sharpness), F(p.clarity), F(p.dehaze), F(p.structure)]);
-    v.extend([F(p.center), F(canvas.width() as f32), F(canvas.height() as f32), F(0.0)]);
+    v.extend([F(0.0), F(0.0), F(0.0), F(0.0)]);
+    v.extend([F(0.0), F(canvas.width() as f32), F(canvas.height() as f32), F(0.0)]);
     v.extend([F(canvas.x0 as f32), F(canvas.y0 as f32), F(rect.x0 as f32), F(rect.y0 as f32)]);
     v.extend([F(rect.width() as f32), F(rect.height() as f32), F(0.0), F(0.0)]);
     v.extend((0..4).map(|_| I(0)));
@@ -258,4 +252,10 @@ pub(crate) fn details_field_op(p: &photocraft_compose::adjust::DetailsParams, ca
 /// Whether a drawn region is small enough to build one field texture for.
 pub(crate) fn field_fits(rect: Rect) -> bool {
     !rect.is_empty() && u64::from(rect.width()) * u64::from(rect.height()) <= MAX_FIELD_PIXELS
+}
+
+/// 细节's field is small and reused across slider drags; allow larger regions (up to 16M pixels)
+/// so 4K documents take the cached field path instead of falling back to per-pixel inline taps.
+pub(crate) fn details_field_fits(rect: Rect) -> bool {
+    !rect.is_empty() && u64::from(rect.width()) * u64::from(rect.height()) <= (16 << 20)
 }

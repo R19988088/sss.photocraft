@@ -870,3 +870,12 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
 - SSSP / PSD：`crates/io/src/sssp.rs` 实现 details 导入、导出与 `refresh_recorded_stack` 合并刷新（保留记录栈其它 kind、顺序与未管理字段）；PSD 映射走 no-block 并加入 `adjust_blend_roundtrip` 守卫。
 - UI / i18n：新增 `adjust_editors/details.rs` 五滑杆编辑器；`KINDS` 19、菜单、图层行 SSSP 标记、预览测试样例与 `keeps_gray`（灰度文档保持灰）；`zh-hans` / `zh-hant` / `ja` 追加「Details… / Structure / Center Weight」；`adjust_preview/tests.rs` 将 `chromaticAberration` 补入灰度代理与邻域跳过列表。
 - 验证：`cargo check --workspace` 通过；`photocraft-compose --lib adjust::` 58 passed；`photocraft-io --lib sssp::tests::` 34 passed / 1 ignored；`photocraft-io --test it adjust_blend_roundtrip` 4 passed；`photocraft-engine --test details_adjustment` 2 passed；`photocraft-gpu --test details_parity`（独立对拍 1100×140，跨 chunk + 分页缩限 128）1 passed，且断言字段在 GPU 构建；`photocraft-ui-egui --lib dialogs::adjust_preview::tests` 13 passed。已知环境/既有问题：本机 `photocraft-engine --lib` 与 `photocraft-gpu --test it` 的测试编译存在与细节无关的既有错误；`adjust_editors::ui_tests` 因测试环境缺 CJK 字体（`No glyph for "画"`）连既有 `lineArt` 用例都失败，新增 `details_editor_shows_five_sliders_and_previews_clarity` 未能在本机执行。
+
+## 20. 「细节」调整层保色锐化与性能重构（2026-12-24）
+
+用户确认旧 C3 公式会降低饱和度和亮度（17 点核权重和 1.2 使平坦区 `detail = -0.2Y` 默认压暗约 4%；锐化作用于色度差并向灰拉平；`lumaRatio` 整乘 RGB 与 `colorContrast` 拉伸通道差改变饱和度），要求保留五参数与 SSSP 兼容、换保色锐化算法并大幅提升性能。方案与实施记录见 `docs/custom/DETAILS-COLOR-SAFE-PERF-PLAN.md`。
+
+- CPU `adjust/details.rs` 重写：17 点位置不变、权重除以 1.2 归一化；删除 `colorContrast` 与色度锐化；锐化改为亮度 3×3 二项式微模糊高通 + C1 软膝门限（tau=0.004）+ 增益 0.55、限幅 ±0.15；清晰度/结构/去雾/中心全部只在亮度增量上合成；`restore_color` 按目标亮度/原亮度比值缩放 RGB（上限 `1/max_c` 保护高光色度不硬裁白），alpha 不变。
+- 模糊场参数无关化：CPU `DetailsField` 与 GPU `FieldKind::Details` 只依赖画布与固定 margin；GPU `fs_details_field` 输出 `(micro, clarity, structure)` 亮度模糊场纹理，`case 32` 只做 `details_finish` 亮度合成。拖滑杆 `fields_built == 0`；下方图层改动才重建；`details_field_fits` 放宽至 16M px 支持 4K 画布走缓存。
+- SSSP schema、五参数名称/范围/默认值、C3 刷新栈与 UI 五滑杆完全不变；仅渲染算法与缓存策略改变。
+- 验证：`compose --lib details` 10 passed；`gpu --test details_parity` 1 passed（12 组滑杆变化普通+分页合成器全部零场重建且 CPU/GPU 一致，下方图层改动触发重建并一致）；`engine --test details_adjustment` 2 passed；`io --lib sssp::tests::` 34 passed / 1 ignored；`io --test it adjust_blend_roundtrip` 4 passed。Release 交付 `dist/photocraft-0.24.0-windows-x64-engine0235-details-color.exe`。
