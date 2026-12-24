@@ -85,7 +85,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, body_rect: Rect) {
     // The options bar: its height is the bar's own (the grip is at the left, so it adds no
     // height), its width what its row of controls takes.
     if let Some(mut place) = app.ui.panels.options_float {
-        place[3] = options_bar::height(pro, narrow).min(bounds.height());
+        place[3] = options_bar::height_for(app, pro, narrow).min(bounds.height());
         let used = ctx
             .data(|d| d.get_temp::<f32>(egui::Id::new(("options-bar-float", "bar-content"))))
             .unwrap_or(place[2]);

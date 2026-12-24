@@ -39,6 +39,39 @@ pub(super) fn options_bar_height(pro: bool, narrow: bool) -> f32 {
     }
 }
 
+/// Quick brush-size presets under the options bar of the Brush, Eraser and Smudge.
+pub(super) const QUICK_BRUSH_SIZES: [f32; 19] = [
+    1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0, 25.0, 30.0, 40.0, 50.0, 70.0, 100.0, 150.0, 200.0, 300.0, 500.0, 800.0,
+];
+/// Height the options bar adds while the quick-size row is shown.
+pub(super) const QUICK_SIZE_ROW_H: f32 = 26.0;
+const QUICK_SIZE_BUTTON_H: f32 = 24.0;
+const QUICK_SIZE_PAD_X: f32 = 6.0;
+const QUICK_SIZE_GAP: f32 = 4.0;
+const QUICK_SIZE_FONT: f32 = 12.0;
+
+/// The tools whose options bar carries the quick-size row.
+pub(super) fn has_quick_sizes(tool: Tool) -> bool {
+    matches!(tool, Tool::Brush | Tool::Eraser | Tool::Smudge)
+}
+
+/// Whether the quick-size row is shown now: one of those tools, with the bar showing its own
+/// options rather than the transform, symmetry-transform or distort controls that replace them.
+pub(crate) fn quick_sizes_shown(app: &PhotocraftApp) -> bool {
+    let distort = app.distort.puppet.is_some() || app.distort.perspective.is_some() || app.distort.vanishing.is_some();
+    quick_sizes_shown_for(app.ui.tool, app.ui.transform.is_some(), app.ui.symmetry_transform.is_some(), distort)
+}
+
+pub(super) fn quick_sizes_shown_for(tool: Tool, transform: bool, symmetry_transform: bool, distort: bool) -> bool {
+    has_quick_sizes(tool) && !transform && !symmetry_transform && !distort
+}
+
+/// Options bar height for a tool alone (no transform/distort override), for tests and callers
+/// without an app.
+pub(super) fn options_bar_height_for(tool: Tool, pro: bool, narrow: bool) -> f32 {
+    options_bar_height(pro, narrow) + if has_quick_sizes(tool) { QUICK_SIZE_ROW_H } else { 0.0 }
+}
+
 /// The tools the options bar stands side by side: the whole toolbar slot the active tool belongs
 /// to, in the toolbar's own order (hidden tools left out), or the tool alone when it sits in none.
 fn tool_group(app: &PhotocraftApp) -> Vec<Tool> {
@@ -56,9 +89,9 @@ pub fn floating(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     bar(app, ui, "options-bar-float");
 }
 
-/// The bar's own height, for the window that floats it.
-pub(crate) fn height(pro: bool, narrow: bool) -> f32 {
-    options_bar_height(pro, narrow)
+/// The bar's current height, for the window that floats it.
+pub(crate) fn height_for(app: &PhotocraftApp, pro: bool, narrow: bool) -> f32 {
+    options_bar_height(pro, narrow) + if quick_sizes_shown(app) { QUICK_SIZE_ROW_H } else { 0.0 }
 }
 
 fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
@@ -66,8 +99,10 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
     crate::eraser_ui::alert_for_a_field_gone(app, ui.ctx());
     let t = Tokens::get(ui.ctx());
     let narrow = app.session.prefs().workspace.narrow_options_bar();
+    let base = options_bar_height(t.pro, narrow);
+    let show_quick = quick_sizes_shown(app);
     egui::Panel::top(id)
-        .exact_size(options_bar_height(t.pro, narrow))
+        .exact_size(height_for(app, t.pro, narrow))
         .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 0)))
         .show(ui, |ui| {
             ui.style_mut().spacing.scroll = egui::style::ScrollStyle { bar_width: 4.0, ..egui::style::ScrollStyle::floating() };
@@ -75,131 +110,17 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
                 // Font ink can extend beyond its advance width at fractional positions.
                 // Include its gutter in the container layout, including right-aligned actions.
                 egui::Frame::NONE.inner_margin(egui::Margin { right: 2, ..Default::default() }).show(ui, |ui| {
-                    crate::direction::horizontal_centered(ui, |ui| {
-                        // Every tool of the active tool's group stands in the bar, one button each:
-                        // Pencil sits beside Brush, Blur and Sharpen beside Liquify, and the whole
-                        // marquee family beside a marquee, so no second tool hides in a flyout.
-                        let group = tool_group(app);
-                        let icon = if t.pro { 24.0 } else { 26.0 };
-                        for (index, tool) in group.iter().enumerate() {
-                            let selected = *tool == app.ui.tool;
-                            let tip = match crate::tool_shortcuts::shortcut(app, *tool) {
-                                Some(sc) => format!("{}  ({})", tl!(tool.label()), crate::shortcuts::pretty(&sc)),
-                                None => tl!(tool.label()).to_string(),
-                            };
-                            if index > 0 {
-                                ui.add_space(1.0);
-                            }
-                            let button = icons::button(ui, icons::tool_icon(*tool), icon, selected, &tip);
-                            // Photoshop: right-click the tool icon for Reset Tool / Reset All Tools
-                            // (#2825). Only the active tool's button carries it.
-                            let mut reset = None;
-                            if selected {
-                                button.context_menu(|ui| {
-                                    if ui.button(tl!("Reset Tool")).clicked() {
-                                        reset = Some("tool.reset");
-                                        ui.close();
-                                    }
-                                    if ui.button(tl!("Reset All Tools")).clicked() {
-                                        reset = Some("tool.resetAll");
-                                        ui.close();
-                                    }
-                                });
-                            }
-                            if let Some(id) = reset
-                                && let Err(e) = crate::menus::invoke(app, ui.ctx(), id, json!({}))
-                            {
-                                app.ui.status = e;
-                            }
-                            if button.clicked() && !selected {
-                                crate::tool_memory::select(app, *tool);
-                                // Picking the Brush opens the Brushes panel, as the toolbar's own
-                                // brush button does.
-                                if *tool == Tool::Brush
-                                    && !app.ui.panels.brushes
-                                    && let Err(e) = crate::menus::invoke(app, ui.ctx(), "window.panel.brushes", json!({}))
-                                {
-                                    app.ui.status = e;
-                                }
-                            }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        // The options row keeps the bar's own height; the quick-size row (Brush,
+                        // Eraser and Smudge only) takes the 26 pt below it.
+                        let row_h = if show_quick { base } else { ui.available_height() };
+                        let options_width = ui
+                            .allocate_ui_with_layout(egui::vec2(ui.available_width(), row_h), crate::direction::row(), |ui| options_controls(app, ui, t))
+                            .inner;
+                        if show_quick {
+                            quick_size_row(app, ui, t, options_width);
                         }
-                        widgets::vline(ui, 22.0);
-                        if app.ui.transform.is_some() {
-                            crate::transform_tool::options_bar(app, ui);
-                            return;
-                        }
-                        if crate::symmetry_ui::options_bar(app, ui) || crate::distort_ui::options_bar(app, ui) {
-                            return;
-                        }
-                        let tool = app.ui.tool;
-                        // The options bar shows the active tool's brush: switch it in before drawing the
-                        // chip, so a tool change swaps the brush with it (Photoshop keeps one per tool).
-                        crate::paint_mouse::sync_tool_brush(app);
-                        // Brush edits here go through `tools.setBrush`, one journal entry per gesture (Rule 1).
-                        // Every tool that paints with the brush opens with the bar's one Size
-                        // control, the Brush's own field (owner, 2026-12-05): the old round
-                        // preset chip with its number under the tip is gone, and a brush preset
-                        // is picked by the canvas's right-click or the Brushes panel.
-                        if (tool.is_brushlike()
-                            && !matches!(tool, Tool::Brush | Tool::Pencil | Tool::MixerBrush | Tool::Eraser | Tool::Blur | Tool::Sharpen | Tool::Smudge))
-                            || tool == Tool::QuickSelection
-                        {
-                            let before = app.session.tools.brush.clone();
-                            let mut brush = before.clone();
-                            opt_label(ui, tl!("Size"));
-                            widgets::value_field_integer(ui, &mut brush.size, 1.0..=photocraft_engine::paint::MAX_BRUSH_SIZE, "px", 76.0);
-                            crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &brush);
-                            widgets::vline(ui, 22.0);
-                        }
-                        if matches!(tool, Tool::CloneStamp | Tool::PatternStamp | Tool::HistoryBrush | Tool::Healing | Tool::ArtHistoryBrush) {
-                            let before = app.session.tools.brush.clone();
-                            let mut brush = before.clone();
-                            // Mode is the tool's own brush's, kept per tool like its size.
-                            if let Some(modes) = crate::blend_keys::tool_modes(tool) {
-                                opt_label(ui, tl!("Mode"));
-                                if let Some(Some(m)) =
-                                    tool_mode_dropdown(ui, "retouch-mode", &modes, Some(crate::blend_keys::brush_tool_mode(tool, brush.mode)))
-                                {
-                                    brush.mode = m;
-                                }
-                            }
-                            // Flow is hidden in this build (the owner's bars); Opacity stays.
-                            if matches!(tool, Tool::CloneStamp | Tool::HistoryBrush | Tool::ArtHistoryBrush) {
-                                let width = if t.pro { 62.0 } else { 66.0 };
-                                percent_field(ui, tl!("Opacity"), &mut brush.opacity, 1.0..=100.0, width);
-                            }
-                            crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &brush);
-                            widgets::vline(ui, 22.0);
-                        }
-                        if crate::eraser_ui::options_bar(app, ui, tool)
-                            || crate::retouch_ui::options_bar(app, ui, tool)
-                            || retouch_brush_options(app, ui, tool)
-                            || crate::vector_ui::options_bar(app, ui, tool)
-                            || crate::analysis_ui::options_bar(app, ui, tool)
-                            || crate::slice_ui::options_bar(app, ui, tool)
-                            || crate::frame_tool::options_bar(app, ui, tool)
-                            || crate::artboard_tool::options_bar(app, ui, tool)
-                        {
-                            return;
-                        }
-                        let brush_before = app.session.tools.brush.clone();
-                        let mut brush = brush_before.clone();
-                        let b = &mut brush;
-                        tool_specific_options(app, ui, t, tool, b);
-                        // Painting symmetry is independent of visual theme. Keep the options-bar
-                        // action available for Brush, Pencil and Eraser in every palette (#2659).
-                        if matches!(tool, Tool::Brush | Tool::Pencil | Tool::Eraser) {
-                            crate::symmetry_ui::menu(app, ui);
-                        }
-                        // The Brush's two mode switches close the bar, after the symmetry menu
-                        // (the owner's layout): History Brush and Color Replacement.
-                        if tool == Tool::Brush {
-                            brush_mode_switches(app, ui);
-                            // Their options are appended past the switches: switching a mode on
-                            // adds controls to the right, it never moves what is already there.
-                            brush_mode_options(app, ui);
-                        }
-                        crate::brush_panel::commit_gesture(app, ui.ctx(), &brush_before, &brush);
                     });
                     reveal_focused_control(ui);
                     // What the bar's row of controls actually takes, for the window that floats
@@ -209,6 +130,209 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
                 });
             });
         });
+}
+
+/// The quick-size row under the options bar: every preset number is a flat button; a click sets
+/// the current tool's size directly, the same `tools.setBrush` path as the Size field. Centred
+/// under the options row `row_width` wide, so docked bars keep the numbers beside the controls.
+fn quick_size_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens, row_width: f32) {
+    let before = app.session.tools.brush.clone();
+    // The Eraser's Block mode has a fixed size; its Size field is disabled the same way.
+    let enabled = !crate::eraser_ui::block_mode(app, app.ui.tool);
+    let current = before.size.round();
+    let font = egui::FontId::proportional(QUICK_SIZE_FONT);
+    let total: f32 = QUICK_BRUSH_SIZES
+        .iter()
+        .map(|&v| ui.painter().layout_no_wrap((v as i64).to_string(), font.clone(), t.text_faint).size().x + 2.0 * QUICK_SIZE_PAD_X)
+        .sum::<f32>()
+        + QUICK_SIZE_GAP * (QUICK_BRUSH_SIZES.len().saturating_sub(1) as f32);
+    let pad = ((row_width - total) / 2.0).max(0.0);
+    let mut picked: Option<f32> = None;
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), QUICK_SIZE_ROW_H), crate::direction::row(), |ui| {
+        ui.spacing_mut().item_spacing.x = QUICK_SIZE_GAP;
+        ui.add_space(pad);
+        ui.add_enabled_ui(enabled, |ui| {
+            for &v in &QUICK_BRUSH_SIZES {
+                let selected = (current - v).abs() < f32::EPSILON;
+                let response = quick_size_button(ui, &t, v, selected, ui.is_enabled());
+                let response = response.on_hover_text(format!("{}: {} px", tl!("Size"), v as i64));
+                if response.clicked() && enabled {
+                    picked = Some(v);
+                }
+            }
+        });
+    });
+    if let Some(v) = picked
+        && (before.size - v).abs() > f32::EPSILON
+    {
+        let mut after = before.clone();
+        after.size = v;
+        crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &after);
+        // Keep the active tool slot in step within the same frame, as a Size-field edit does.
+        crate::tool_slots::capture_live(app);
+    }
+}
+
+/// A flat number in the quick-size row; only hover and the current size take a background.
+fn quick_size_button(ui: &mut egui::Ui, t: &Tokens, value: f32, selected: bool, enabled: bool) -> egui::Response {
+    let label = (value as i64).to_string();
+    let font = egui::FontId::proportional(QUICK_SIZE_FONT);
+    let idle = if enabled { t.text_faint } else { t.text_faint.gamma_multiply(0.45) };
+    let galley = ui.painter().layout_no_wrap(label.clone(), font.clone(), idle);
+    let size = egui::vec2(galley.size().x + 2.0 * QUICK_SIZE_PAD_X, QUICK_SIZE_BUTTON_H);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, &label));
+    let corner = t.radius_sm.min(6.0);
+    if selected && enabled {
+        ui.painter().rect_filled(rect, corner, t.accent_soft);
+        ui.painter().rect_stroke(rect, corner, egui::Stroke::new(1.0, t.accent_border), egui::StrokeKind::Inside);
+    } else if enabled && response.hovered() {
+        ui.painter().rect_filled(rect, corner, t.hover);
+    }
+    let color = if !enabled {
+        idle
+    } else if selected {
+        t.accent_text
+    } else if response.hovered() {
+        t.text
+    } else {
+        t.text_faint
+    };
+    let galley = if color == idle { galley } else { ui.painter().layout_no_wrap(label, font, color) };
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+    response
+}
+
+/// One options row: the tool group, then the active tool's controls. Returns the width the row
+/// actually takes, so the quick-size row can centre under it.
+fn options_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens) -> f32 {
+    let row = crate::direction::horizontal_centered(ui, |ui| {
+        // Every tool of the active tool's group stands in the bar, one button each:
+        // Pencil sits beside Brush, Blur and Sharpen beside Liquify, and the whole
+        // marquee family beside a marquee, so no second tool hides in a flyout.
+        let group = tool_group(app);
+        let icon = if t.pro { 24.0 } else { 26.0 };
+        for (index, tool) in group.iter().enumerate() {
+            let selected = *tool == app.ui.tool;
+            let tip = match crate::tool_shortcuts::shortcut(app, *tool) {
+                Some(sc) => format!("{}  ({})", tl!(tool.label()), crate::shortcuts::pretty(&sc)),
+                None => tl!(tool.label()).to_string(),
+            };
+            if index > 0 {
+                ui.add_space(1.0);
+            }
+            let button = icons::button(ui, icons::tool_icon(*tool), icon, selected, &tip);
+            // Photoshop: right-click the tool icon for Reset Tool / Reset All Tools
+            // (#2825). Only the active tool's button carries it.
+            let mut reset = None;
+            if selected {
+                button.context_menu(|ui| {
+                    if ui.button(tl!("Reset Tool")).clicked() {
+                        reset = Some("tool.reset");
+                        ui.close();
+                    }
+                    if ui.button(tl!("Reset All Tools")).clicked() {
+                        reset = Some("tool.resetAll");
+                        ui.close();
+                    }
+                });
+            }
+            if let Some(id) = reset
+                && let Err(e) = crate::menus::invoke(app, ui.ctx(), id, json!({}))
+            {
+                app.ui.status = e;
+            }
+            if button.clicked() && !selected {
+                crate::tool_memory::select(app, *tool);
+                // Picking the Brush opens the Brushes panel, as the toolbar's own
+                // brush button does.
+                if *tool == Tool::Brush
+                    && !app.ui.panels.brushes
+                    && let Err(e) = crate::menus::invoke(app, ui.ctx(), "window.panel.brushes", json!({}))
+                {
+                    app.ui.status = e;
+                }
+            }
+        }
+        widgets::vline(ui, 22.0);
+        if app.ui.transform.is_some() {
+            crate::transform_tool::options_bar(app, ui);
+            return;
+        }
+        if crate::symmetry_ui::options_bar(app, ui) || crate::distort_ui::options_bar(app, ui) {
+            return;
+        }
+        let tool = app.ui.tool;
+        // The options bar shows the active tool's brush: switch it in before drawing the
+        // chip, so a tool change swaps the brush with it (Photoshop keeps one per tool).
+        crate::paint_mouse::sync_tool_brush(app);
+        // Brush edits here go through `tools.setBrush`, one journal entry per gesture (Rule 1).
+        // Every tool that paints with the brush opens with the bar's one Size
+        // control, the Brush's own field (owner, 2026-12-05): the old round
+        // preset chip with its number under the tip is gone, and a brush preset
+        // is picked by the canvas's right-click or the Brushes panel.
+        if (tool.is_brushlike()
+            && !matches!(tool, Tool::Brush | Tool::Pencil | Tool::MixerBrush | Tool::Eraser | Tool::Blur | Tool::Sharpen | Tool::Smudge))
+            || tool == Tool::QuickSelection
+        {
+            let before = app.session.tools.brush.clone();
+            let mut brush = before.clone();
+            opt_label(ui, tl!("Size"));
+            widgets::value_field_integer(ui, &mut brush.size, 1.0..=photocraft_engine::paint::MAX_BRUSH_SIZE, "px", 76.0);
+            crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &brush);
+            widgets::vline(ui, 22.0);
+        }
+        if matches!(tool, Tool::CloneStamp | Tool::PatternStamp | Tool::HistoryBrush | Tool::Healing | Tool::ArtHistoryBrush) {
+            let before = app.session.tools.brush.clone();
+            let mut brush = before.clone();
+            // Mode is the tool's own brush's, kept per tool like its size.
+            if let Some(modes) = crate::blend_keys::tool_modes(tool) {
+                opt_label(ui, tl!("Mode"));
+                if let Some(Some(m)) =
+                    tool_mode_dropdown(ui, "retouch-mode", &modes, Some(crate::blend_keys::brush_tool_mode(tool, brush.mode)))
+                {
+                    brush.mode = m;
+                }
+            }
+            // Flow is hidden in this build (the owner's bars); Opacity stays.
+            if matches!(tool, Tool::CloneStamp | Tool::HistoryBrush | Tool::ArtHistoryBrush) {
+                let width = if t.pro { 62.0 } else { 66.0 };
+                percent_field(ui, tl!("Opacity"), &mut brush.opacity, 1.0..=100.0, width);
+            }
+            crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &brush);
+            widgets::vline(ui, 22.0);
+        }
+        if crate::eraser_ui::options_bar(app, ui, tool)
+            || crate::retouch_ui::options_bar(app, ui, tool)
+            || retouch_brush_options(app, ui, tool)
+            || crate::vector_ui::options_bar(app, ui, tool)
+            || crate::analysis_ui::options_bar(app, ui, tool)
+            || crate::slice_ui::options_bar(app, ui, tool)
+            || crate::frame_tool::options_bar(app, ui, tool)
+            || crate::artboard_tool::options_bar(app, ui, tool)
+        {
+            return;
+        }
+        let brush_before = app.session.tools.brush.clone();
+        let mut brush = brush_before.clone();
+        let b = &mut brush;
+        tool_specific_options(app, ui, t, tool, b);
+        // Painting symmetry is independent of visual theme. Keep the options-bar
+        // action available for Brush, Pencil and Eraser in every palette (#2659).
+        if matches!(tool, Tool::Brush | Tool::Pencil | Tool::Eraser) {
+            crate::symmetry_ui::menu(app, ui);
+        }
+        // The Brush's two mode switches close the bar, after the symmetry menu
+        // (the owner's layout): History Brush and Color Replacement.
+        if tool == Tool::Brush {
+            brush_mode_switches(app, ui);
+            // Their options are appended past the switches: switching a mode on
+            // adds controls to the right, it never moves what is already there.
+            brush_mode_options(app, ui);
+        }
+        crate::brush_panel::commit_gesture(app, ui.ctx(), &brush_before, &brush);
+    });
+    row.response.rect.width()
 }
 
 /// The per-tool options of the bar: the brush, mixer, marquee, pencil and view controls.
@@ -851,6 +975,9 @@ mod zoom_buttons_tests;
 
 #[cfg(test)]
 mod size_field_tests;
+
+#[cfg(test)]
+mod quick_size_tests;
 
 #[cfg(test)]
 mod hand_tooltips_tests;

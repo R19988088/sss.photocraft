@@ -459,10 +459,12 @@ fn the_narrow_options_bar_preference_shortens_the_bar() {
         top
     };
     let normal = run(&mut app);
-    assert_eq!(normal, options_bar_height(Tokens::get(&ctx).pro, false));
+    let pro = Tokens::get(&ctx).pro;
+    let tool = app.ui.tool;
+    assert_eq!(normal, options_bar_height_for(tool, pro, false));
     app.session.execute("prefs.set", json!({"path": "workspace.enableNarrowOptionsBar", "value": true})).unwrap();
     let narrow = run(&mut app);
-    assert_eq!(narrow, options_bar_height(Tokens::get(&ctx).pro, true));
+    assert_eq!(narrow, options_bar_height_for(tool, pro, true));
     assert!(narrow < normal, "narrow {narrow} must trim the bar under {normal}");
 }
 
