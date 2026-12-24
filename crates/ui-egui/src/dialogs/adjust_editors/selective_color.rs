@@ -70,7 +70,7 @@ pub(super) fn selective_color(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -
     let mut moved = false;
     for (k, text) in [tl!("Cyan"), tl!("Magenta"), tl!("Yellow"), tl!("Black")].into_iter().enumerate() {
         let mut x = row.get(k).copied().unwrap_or(0.0).clamp(-100.0, 100.0);
-        let r = widgets::slider_row(ui, text, &mut x, -100.0..=100.0, "%", None);
+        let r = widgets::value_row(ui, text, &mut x, -100.0..=100.0, "%");
         if r.changed()
             && let Some(slot) = row.get_mut(k)
         {

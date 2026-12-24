@@ -358,6 +358,7 @@ pub(super) fn curves(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
     if ch != st.channel {
         st = CurveUi { channel: ch, ..Default::default() };
     }
+    ui.add_space(4.0);
     let (chan, _, hist_i) = channels.get(ch).cloned().unwrap_or((ToneChannel { key: "", label: "" }, String::new(), 0));
     let overlay_others = isolated.is_none();
     let tinted = isolated.is_some_and(|c| c.tint) || (isolated.is_none_or(|c| c.components.is_some()) && ch != 0);
@@ -466,26 +467,43 @@ pub(super) fn curves(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
         }
     }
 
-    // Input / Output of the selected point.
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let i = st.gesture.selected.filter(|i| *i < pts.len() && !pencil);
-        let (mut vi, mut vo) = i.map_or((0.0, 0.0), |i| (pts[i][0], pts[i][1]));
-        label(ui, tl!("Input:"));
-        let ri = ui.add_enabled_ui(i.is_some(), |ui| widgets::value_field(ui, &mut vi, 0.0..=255.0, "", 52.0).accessible_name(tl!("Input:"))).inner;
+    // Input / Output of the selected point, one 24 pt row: the standard paired fields (74 pt
+    // wide when the panel has room, otherwise 64 pt), right-aligned to the panel's content edge.
+    ui.add_space(4.0);
+    let row_w = ui.available_width();
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let text_w = |s: String| ui.painter().layout_no_wrap(s, font.clone(), t.text_dim).size().x;
+    let labels_w = text_w(tl!("Input:").to_owned()) + text_w(tl!("Output:").to_owned());
+    let sp = ui.spacing().item_spacing.x;
+    let fw = if labels_w + 2.0 * 74.0 + 3.0 * sp <= row_w {
+        74.0
+    } else if labels_w + 2.0 * 64.0 + 3.0 * sp <= row_w {
+        64.0
+    } else {
+        52.0
+    };
+    let i = st.gesture.selected.filter(|i| *i < pts.len() && !pencil);
+    let (mut vi, mut vo) = i.map_or((0.0, 0.0), |i| (pts[i][0], pts[i][1]));
+    let mut ri = None;
+    let mut ro = None;
+    ui.allocate_ui_with_layout(vec2(row_w, 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ro = Some(ui.add_enabled_ui(i.is_some(), |ui| widgets::value_field(ui, &mut vo, 0.0..=255.0, "", fw).accessible_name(tl!("Output:"))).inner);
         label(ui, tl!("Output:"));
-        let ro = ui.add_enabled_ui(i.is_some(), |ui| widgets::value_field(ui, &mut vo, 0.0..=255.0, "", 52.0).accessible_name(tl!("Output:"))).inner;
-        if let Some(i) = i
-            && (ri.changed() || ro.changed())
-            && curve_edit::move_to(&mut pts, i, [vi, vo])
-        {
-            changed = true;
-            e.commit |= !(ri.dragged() || ro.dragged());
-        }
-        if ri.drag_stopped() || ro.drag_stopped() {
-            e.commit = true;
-        }
+        ri = Some(ui.add_enabled_ui(i.is_some(), |ui| widgets::value_field(ui, &mut vi, 0.0..=255.0, "", fw).accessible_name(tl!("Input:"))).inner);
+        label(ui, tl!("Input:"));
     });
+    let (Some(ri), Some(ro)) = (ri, ro) else { panic!("curves Input/Output row lays out both fields") };
+    if let Some(i) = i
+        && (ri.changed() || ro.changed())
+        && curve_edit::move_to(&mut pts, i, [vi, vo])
+    {
+        changed = true;
+        e.commit |= !(ri.dragged() || ro.dragged());
+    }
+    if ri.drag_stopped() || ro.drag_stopped() {
+        e.commit = true;
+    }
+    ui.add_space(4.0);
     let t2 = Tokens::get(ui.ctx());
     let hint = if pencil {
         crate::i18n::fmt(tl!("Drag to draw the curve · {key}-click draws a straight line"), &[("key", &crate::shortcuts::pretty("Shift"))])
@@ -537,7 +555,7 @@ mod multi_channel_tests {
             swatches: [[0.0; 3], [1.0; 3]],
             gradients: Vec::new(),
             dialog: true,
-            dynamic_color_sliders: false,
+            label_indent: 0.0,
             isolated_curve: channel_cmds::isolated_curve_channel(s.active().unwrap()),
         }
     }
@@ -798,7 +816,7 @@ mod channel_key_tests {
             swatches: [[0.0; 3], [1.0; 3]],
             gradients: Vec::new(),
             dialog,
-            dynamic_color_sliders: false,
+            label_indent: 0.0,
             isolated_curve: None,
         }
     }

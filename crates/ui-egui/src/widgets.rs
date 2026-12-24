@@ -30,6 +30,8 @@ pub mod task_bar;
 mod text_field;
 pub mod text_field_menu;
 pub mod tone;
+mod value_row;
+pub use value_row::{FIELD_ROW_CONTROL_W, PROPERTIES_ROW_INDENT, VALUE_ROW_FIELD_W, color_field, field_row, row_stack, value_row, value_row_prec, with_row_indent};
 mod units;
 
 pub use buttons::{
@@ -38,8 +40,8 @@ pub use buttons::{
 };
 pub(crate) use color::color_swatch;
 pub use color::{
-    checker, checker_rounded, color_edit_button_rgb, color_edit_button_srgb, color_edit_button_srgba, color_swatch_button, hue_color, hue_stops, pick_pos,
-    rgb_histogram,
+    checker, checker_rounded, color_edit_button_rgb, color_edit_button_srgb, color_edit_button_srgb_sized, color_edit_button_srgba, color_swatch_button,
+    hue_color, hue_stops, pick_pos, rgb_histogram,
 };
 #[cfg(test)]
 use color::{checker_tile_id, checker_uv};

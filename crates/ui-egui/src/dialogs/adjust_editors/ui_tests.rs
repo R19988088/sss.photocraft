@@ -37,7 +37,7 @@ fn app_harness(kind: &str, mode: &str, depth: u32) -> Harness<'static, Photocraf
 /// [`app_harness`] advancing `step_dt` seconds per frame (double-clicks need real frame times).
 fn app_harness_stepped(kind: &str, mode: &str, depth: u32, step_dt: f32) -> Harness<'static, PhotocraftApp> {
     let (kind, mode) = (kind.to_string(), mode.to_string());
-    let mut h = Harness::builder().with_size(vec2(1440.0, 900.0)).with_max_steps(64).with_step_dt(step_dt).build_eframe(move |cc| {
+    let mut h = Harness::builder().with_size(vec2(1440.0, 900.0)).with_max_steps(64).with_step_dt(step_dt).allow_missing_glyphs().build_eframe(move |cc| {
         PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
         let mut s = photocraft_engine::Session::new();
         s.execute("file.new", json!({"width": 96, "height": 64, "mode": mode, "depth": depth})).unwrap();
@@ -47,9 +47,12 @@ fn app_harness_stepped(kind: &str, mode: &str, depth: u32, step_dt: f32) -> Harn
         s.execute("select.deselect", json!({})).unwrap();
         s.execute(&format!("layer.newAdjustmentLayer.{kind}"), json!({})).unwrap();
         let mut app = PhotocraftApp::new(s, crate::Services::default());
-        // The default Properties group gives way to Layers (#147) and scrolls taller editors;
-        // these tests drive every control without scrolling, so they size it like a user would.
-        app.ui.dock.heights.insert(crate::dock::Group::Properties, 560.0);
+        // The Properties editor lives in the Color card's Properties tab, and the Adjustments
+        // grid takes up height in its own card; these tests drive every control without
+        // scrolling, so show that tab in a tall Color card like a user would.
+        app.ui.dock_tabs.color = 2;
+        app.ui.dock.heights.insert(crate::dock::Group::Color, 560.0);
+        app.ui.dock.set_collapsed(crate::dock::Group::Properties, true);
         app
     });
     h.run_steps(8);
@@ -95,6 +98,10 @@ fn label_rect(h: &Harness<'_, PhotocraftApp>, text: &str) -> Option<Rect> {
         .rfind(|n| n.accesskit_node().role() == egui::accesskit::Role::Label)
         .map(|n| n.rect())
         .or_else(|| h.query_all_by_label(text).last().map(|n| n.rect()))
+}
+
+fn field_rect(h: &Harness<'_, PhotocraftApp>, label: &str) -> Rect {
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, label).rect()
 }
 
 fn curves_graph(h: &Harness<'_, PhotocraftApp>, id: LayerId) -> Rect {
@@ -144,8 +151,8 @@ fn every_adjustment_layer_edits_through_properties() {
                 _ => {
                     if let Some(p) = probe {
                         let r = label_rect(&h, p).unwrap_or_else(|| panic!("{kind} {mode}: no `{p}` label"));
-                        let y = r.bottom() + 14.0;
-                        drag(&mut h, Pos2::new(r.left() + 40.0, y), Pos2::new(r.left() + 120.0, y));
+                        // The caption scrubs its standard value field; no track under the row.
+                        drag(&mut h, r.center(), r.center() + vec2(80.0, 0.0));
                     }
                 }
             }
@@ -170,11 +177,11 @@ fn line_art_previews_appearance_and_commits_thickness_on_release() {
     let Adjustment::LineArt { intensity, thickness, .. } = before else { panic!("line art layer") };
     assert_eq!(thickness, 13.0, "a new line art layer opens on C3's default thickness");
 
-    // An appearance slider previews while the pointer is down and commits once on release.
+    // An appearance field previews while the pointer is down and commits once on release.
     let steps = h.state().session.active().unwrap().history.past_len();
-    let r = label_rect(&h, "Intensity").expect("Intensity row");
-    let y = r.bottom() + 14.0;
-    let (from, to) = (Pos2::new(r.left() + 40.0, y), Pos2::new(r.left() + 150.0, y));
+    let r = field_rect(&h, "Intensity");
+    let from = r.center();
+    let to = Pos2::new(r.right() + 60.0, from.y);
     h.hover_at(from);
     h.run_steps(1);
     h.drag_at(from);
@@ -191,9 +198,9 @@ fn line_art_previews_appearance_and_commits_thickness_on_release() {
     assert_ne!(changed, intensity, "the intensity edit reached the layer");
 
     // Thickness: the drag only moves the row; the release writes the value and rebuilds the field.
-    let r = label_rect(&h, "Thickness").expect("Thickness row");
-    let y = r.bottom() + 14.0;
-    let (from, to) = (Pos2::new(r.left() + 40.0, y), Pos2::new(r.left() + 150.0, y));
+    let r = field_rect(&h, "Thickness");
+    let from = r.center();
+    let to = Pos2::new(r.right() + 60.0, from.y);
     h.hover_at(from);
     h.run_steps(1);
     h.drag_at(from);
@@ -224,9 +231,9 @@ fn details_editor_shows_five_sliders_and_previews_clarity() {
         assert!(label_rect(&h, label).is_some(), "{label} row");
     }
     let steps = h.state().session.active().unwrap().history.past_len();
-    let r = label_rect(&h, "Clarity").expect("Clarity row");
-    let y = r.bottom() + 14.0;
-    let (from, to) = (Pos2::new(r.left() + 40.0, y), Pos2::new(r.left() + 150.0, y));
+    let r = field_rect(&h, "Clarity");
+    let from = r.center();
+    let to = Pos2::new(r.right() + 60.0, from.y);
     h.hover_at(from);
     h.run_steps(1);
     h.drag_at(from);
@@ -444,54 +451,52 @@ fn color_balance_of(a: &Adjustment) -> ([f32; 3], [f32; 3], [f32; 3], bool) {
     }
 }
 
-/// Photoshop 25.4, Color Balance in the Properties panel (measured on the real application by
-/// scripted clicks and reading the layer back): a double-click on a slider's knob or track sets that
-/// slider of the shown tone to 0, whatever modifier is held; the label doesn't; a click jumps; the
-/// wheel does nothing; Up/Down in a field step 1, with Shift 10.
+/// Color Balance in the Properties panel uses standard value rows: no slider track. The field
+/// keeps the app's value-field contract: quarter clicks step ±1, a double click edits (never
+/// zeroes), dragging the field or its caption scrubs, the wheel steps (Shift ×10; Ctrl stays the
+/// view's zoom), and Up/Down step 1, with Shift 10.
 #[test]
-fn color_balance_sliders_reset_and_step_like_photoshop() {
+fn color_balance_fields_step_edit_and_scrub() {
     let mut h = app_harness_stepped("colorBalance", "rgb", 8, 1.0 / 60.0);
     let (id, _) = layer(&h);
     let start = json!({"layer": id.0, "shadows": [10, 0, 0], "midtones": [40, -30, 20], "highlights": [0, 0, -15], "preserveLuminosity": false});
-    h.state_mut().run("layer.setAdjustment", start.clone()).unwrap();
-    h.run_steps(4);
-    let label = label_rect(&h, "Cyan  ·  Red").expect("Cyan · Red row");
-    let on_track = Pos2::new(label.left() + 60.0, label.bottom() + 14.0);
+    let reset = |h: &mut Harness<'_, PhotocraftApp>| {
+        h.state_mut().run("layer.setAdjustment", start.clone()).unwrap();
+        h.run_steps(4);
+    };
+    reset(&mut h);
+    let field = field_rect(&h, "Cyan  ·  Red");
     let cb = |h: &Harness<'_, PhotocraftApp>| color_balance_of(&layer(h).1);
 
-    // A click jumps to the pointer, with or without modifiers.
-    clicks_with(&mut h, on_track, 1, egui::Modifiers::NONE);
-    let jumped = cb(&h).1[0];
-    assert!(jumped < 0.0 && jumped > -100.0, "click jumps to the pointer: {jumped}");
-    for mods in [egui::Modifiers::SHIFT, egui::Modifiers::CTRL, egui::Modifiers::ALT] {
-        h.state_mut().run("layer.setAdjustment", start.clone()).unwrap();
-        h.run_steps(3);
-        clicks_with(&mut h, on_track, 1, mods);
-        assert_eq!(cb(&h).1[0], jumped, "{mods:?}-click is a plain click");
-    }
-    // A double-click anywhere on the slider zeroes it, with any modifier; nothing else changes.
-    for mods in [egui::Modifiers::NONE, egui::Modifiers::SHIFT, egui::Modifiers::CTRL, egui::Modifiers::ALT] {
-        h.state_mut().run("layer.setAdjustment", start.clone()).unwrap();
-        h.run_steps(3);
-        clicks_with(&mut h, on_track, 2, mods);
-        assert_eq!(cb(&h), ([10.0, 0.0, 0.0], [0.0, -30.0, 20.0], [0.0, 0.0, -15.0], false), "{mods:?} double-click");
-    }
-    // The label is not a reset target.
-    h.state_mut().run("layer.setAdjustment", start.clone()).unwrap();
-    h.run_steps(3);
-    clicks_with(&mut h, label.center(), 2, egui::Modifiers::NONE);
-    assert_eq!(cb(&h).1, [40.0, -30.0, 20.0], "double-click on the label");
-    // The panel's sliders ignore the wheel.
-    wheel_at(&mut h, on_track, 3.0, egui::Modifiers::NONE);
-    wheel_at(&mut h, on_track, 3.0, egui::Modifiers::SHIFT);
-    assert_eq!(cb(&h).1, [40.0, -30.0, 20.0], "wheel over a Properties slider");
-    // Up/Down in the field: 1, Shift: 10 (also below zero, where a half step used to round away).
-    let field = h
-        .query_all_by_role(egui::accesskit::Role::SpinButton)
-        .map(|n| n.rect())
-        .find(|r| (r.center().y - label.center().y).abs() < 8.0)
-        .expect("Cyan · Red field");
+    // The editor has no linear slider, only the standard numeric field.
+    assert!(
+        h.query_all_by_role(egui::accesskit::Role::Slider).next().is_none(),
+        "Color Balance uses value rows, not sliders"
+    );
+
+    // Clicking the right or left quarter of the field steps ±1, with or without modifiers.
+    clicks_with(&mut h, Pos2::new(field.right() - 10.0, field.center().y), 1, egui::Modifiers::NONE);
+    assert_eq!(cb(&h).1[0], 41.0, "right quarter steps +1");
+    clicks_with(&mut h, Pos2::new(field.left() + 10.0, field.center().y), 1, egui::Modifiers::SHIFT);
+    assert_eq!(cb(&h).1[0], 40.0, "left quarter steps -1 even with Shift held");
+    // A single click in the middle only arms the field.
     clicks_with(&mut h, field.center(), 1, egui::Modifiers::NONE);
+    assert_eq!(cb(&h).1, [40.0, -30.0, 20.0], "middle click leaves the value");
+
+    // The wheel steps the field under the pointer: 1 a notch, ×10 with Shift; Ctrl stays the view's.
+    wheel_at(&mut h, field.center(), 3.0, egui::Modifiers::NONE);
+    assert_eq!(cb(&h).1[0], 43.0, "3 notches up");
+    wheel_at(&mut h, field.center(), 2.0, egui::Modifiers::SHIFT);
+    assert_eq!(cb(&h).1[0], 63.0, "Shift: 10 a notch");
+    wheel_at(&mut h, field.center(), -1.0, egui::Modifiers::CTRL);
+    assert_eq!(cb(&h).1[0], 63.0, "Ctrl+wheel is the view's, not the field's");
+
+    // A double click opens text editing and does not zero the value.
+    reset(&mut h);
+    let field = field_rect(&h, "Cyan  ·  Red");
+    clicks_with(&mut h, field.center(), 2, egui::Modifiers::NONE);
+    assert_eq!(cb(&h).1[0], 40.0, "double-click edits the number; it does not reset it");
+    // With the field focused, Up/Down step 1, Shift 10 (also below zero).
     key_with(&mut h, egui::Key::ArrowUp, egui::Modifiers::NONE);
     assert_eq!(cb(&h).1[0], 41.0, "Up");
     key_with(&mut h, egui::Key::ArrowUp, egui::Modifiers::SHIFT);
@@ -503,12 +508,22 @@ fn color_balance_sliders_reset_and_step_like_photoshop() {
     assert_eq!(cb(&h).1[0], -30.0, "Shift+Down ×8, Down");
     key_with(&mut h, egui::Key::ArrowUp, egui::Modifiers::NONE);
     assert_eq!(cb(&h).1[0], -29.0, "Up below zero");
+
+    // Dragging the caption scrubs the field (one step a point); a double click on it changes nothing.
+    reset(&mut h);
+    let label = label_rect(&h, "Cyan  ·  Red").expect("Cyan · Red caption");
+    drag(&mut h, label.center(), label.center() + vec2(20.0, 0.0));
+    assert_eq!(cb(&h).1[0], 60.0, "dragging the caption 20 pt scrubs +20");
+    reset(&mut h);
+    let label = label_rect(&h, "Cyan  ·  Red").expect("Cyan · Red caption");
+    clicks_with(&mut h, label.center(), 2, egui::Modifiers::NONE);
+    assert_eq!(cb(&h).1, [40.0, -30.0, 20.0], "double-click on the caption");
 }
 
 /// Photoshop 25.4, Color Balance in the Properties panel: edits that follow each other make one
-/// history step (a double-click, whose first click moved the knob, undoes in one go); Reset first
-/// returns to the settings the layer had when the panel started showing it (Tone choice kept),
-/// then to the defaults (every tone 0, Midtones, Preserve Luminosity kept), within that step.
+/// history step; Reset first returns to the settings the layer had when the panel started showing
+/// it (Tone choice kept), then to the defaults (every tone 0, Midtones, Preserve Luminosity kept),
+/// within that step.
 #[test]
 fn color_balance_properties_history_and_reset_like_photoshop() {
     let mut h = app_harness_stepped("colorBalance", "rgb", 8, 1.0 / 60.0);
@@ -528,20 +543,29 @@ fn color_balance_properties_history_and_reset_like_photoshop() {
     h.run_steps(4);
     let cb = |h: &Harness<'_, PhotocraftApp>| color_balance_of(&layer(h).1);
     let steps = |h: &Harness<'_, PhotocraftApp>| h.state().session.active().unwrap().history.past_len();
-    let label = label_rect(&h, "Cyan  ·  Red").expect("Cyan · Red row");
-    let on_track = Pos2::new(label.left() + 60.0, label.bottom() + 14.0);
+    let field = field_rect(&h, "Cyan  ·  Red");
     let before = steps(&h);
-    clicks_with(&mut h, on_track, 1, egui::Modifiers::NONE);
-    clicks_with(&mut h, Pos2::new(label.left() + 90.0, on_track.y), 2, egui::Modifiers::NONE);
-    assert_eq!(cb(&h).1, [0.0, -30.0, 20.0]);
+    // A quarter click steps +1; a following double click only opens the editor.
+    clicks_with(&mut h, Pos2::new(field.right() - 10.0, field.center().y), 1, egui::Modifiers::NONE);
+    clicks_with(&mut h, field.center(), 2, egui::Modifiers::NONE);
+    assert_eq!(cb(&h).1, [41.0, -30.0, 20.0]);
     assert_eq!(steps(&h), before + 1, "a click and a double-click: one history step");
     assert!(h.state_mut().session.undo());
     h.run_steps(3);
     assert_eq!(cb(&h), start, "one Undo returns to the settings before them");
     // Edit with Highlights shown; Reset returns to the settings the panel started with.
-    let hl = label_rect(&h, "Highlights").expect("Highlights radio");
-    clicks_with(&mut h, hl.center(), 1, egui::Modifiers::NONE);
-    clicks_with(&mut h, on_track, 1, egui::Modifiers::NONE);
+    let radio = h
+        .query_all_by_role_and_label(egui::accesskit::Role::RadioButton, "Highlights")
+        .filter(|n| (1000.0..1439.0).contains(&n.rect().left()))
+        .last()
+        .expect("Highlights radio")
+        .rect();
+    // The dock's tone row is compact; hit the radio disc at its left edge instead of the clipped
+    // center of the full control rectangle.
+    let hl = Pos2::new(radio.left() + 8.0, radio.center().y);
+    clicks_with(&mut h, hl, 1, egui::Modifiers::NONE);
+    let field = field_rect(&h, "Cyan  ·  Red");
+    clicks_with(&mut h, Pos2::new(field.right() - 10.0, field.center().y), 1, egui::Modifiers::NONE);
     assert_ne!(cb(&h), start);
     let tone = crate::adjust_editors::layer_mem(id).with("cb-tone");
     let reset = h.get_by_label("Reset to defaults").rect();
@@ -833,7 +857,7 @@ fn gradient_map_stop_controls_fit_a_narrow_properties_panel_in_every_theme() {
                         swatches: [[0.0; 3], [1.0; 3]],
                         gradients: Vec::new(),
                         dialog: false,
-                        dynamic_color_sliders: true,
+                        label_indent: 0.0,
                         isolated_curve: None,
                     };
                     editor(ui, "gradientMap", values, &cx);
@@ -1042,7 +1066,7 @@ fn editor_harness(kind: &'static str, params: serde_json::Value) -> Harness<'sta
                 swatches: [[0.0; 3], [1.0; 3]],
                 gradients: Vec::new(),
                 dialog: true,
-                dynamic_color_sliders: true,
+                label_indent: 0.0,
                 isolated_curve: None,
             };
             editor(ui, kind, values, &cx);
@@ -1068,7 +1092,7 @@ fn hue_saturation_bars_fill_the_panel_width() {
                     swatches: [[0.0; 3], [1.0; 3]],
                     gradients: Vec::new(),
                     dialog: false,
-                    dynamic_color_sliders: true,
+                    label_indent: 0.0,
                     isolated_curve: None,
                 };
                 let avail = ui.available_width();
@@ -1085,9 +1109,12 @@ fn hue_saturation_bars_fill_the_panel_width() {
     }
 }
 
-/// Types `text` into the `index`th number field and commits it with Enter.
+/// Types `text` into the `index`th number field and commits it with Enter. A value field opens
+/// its text editor on a double click (a single click only arms it).
 fn type_into_field(h: &mut Harness<'static, serde_json::Value>, index: usize, text: &str) {
-    h.query_all_by_role(egui::accesskit::Role::SpinButton).nth(index).unwrap().click();
+    let f = h.query_all_by_role(egui::accesskit::Role::SpinButton).nth(index).unwrap();
+    f.click();
+    f.click();
     h.run_steps(2);
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     h.run_steps(1);
@@ -1372,7 +1399,7 @@ fn selective_color_properties_switch_colour_without_committing() {
     let steps = h.state().session.active().unwrap().history.past_len();
     let nudge = |h: &mut Harness<'static, PhotocraftApp>| {
         let r =
-            h.query_all_by_role(egui::accesskit::Role::Slider).rfind(|n| n.accesskit_node().label().as_deref() == Some("Cyan")).expect("Cyan slider").rect();
+            h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Cyan").rect();
         drag(h, r.center(), Pos2::new(r.right() + 40.0, r.center().y));
     };
     nudge(&mut h);

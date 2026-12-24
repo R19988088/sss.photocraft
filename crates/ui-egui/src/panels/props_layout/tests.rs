@@ -28,13 +28,22 @@ fn layer_of(app: &PhotocraftApp, id: u64) -> Layer {
     app.session.active().unwrap().doc.layer(photocraft_doc::LayerId(id)).unwrap().clone()
 }
 
-/// Pro theme with only the Properties group expanded (it then fills the column).
+/// Pro theme with only the Color card's Properties tab expanded (it then fills the column).
 fn harness(session: photocraft_engine::Session, ppp: f32, dock_width: f32) -> Harness<'static, PhotocraftApp> {
-    let mut h = Harness::builder().with_size(vec2(1440.0, 1600.0)).with_pixels_per_point(ppp).with_max_steps(64).build_eframe(move |cc| {
+    let mut h = Harness::builder().with_size(vec2(1440.0, 1600.0)).with_pixels_per_point(ppp).with_max_steps(64).allow_missing_glyphs().build_eframe(move |cc| {
         PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
         PhotocraftApp::new(session, crate::Services::default())
     });
-    set(&mut h, json!({"dockWidth": dock_width, "dock": {"collapsed": ["color", "navigator", "history", "layers"]}}));
+    set(
+        &mut h,
+        json!({
+            "dockWidth": dock_width,
+            "dockTabs": {"color": 2},
+            "dock": {"collapsed": ["properties", "navigator", "history", "layers"]},
+        }),
+    );
+    h.state_mut().ui.dock.heights.insert(crate::dock::Group::Color, 1400.0);
+    h.run_steps(8);
     h
 }
 
@@ -355,10 +364,157 @@ fn background_in_a_multiple_selection_keeps_align_and_distribute() {
     assert_eq!(h.state().session.active().unwrap().selected_layers().len(), 2);
     let names: Vec<String> = headers(&h).into_iter().map(|(n, _)| n).collect();
     assert!(names.iter().any(|n| n == "Align and Distribute"), "{names:?}");
-    h.get_by_label("Align Horizontal Centers").click();
+    let align_header = headers(&h).into_iter().find(|(n, _)| n == "Align and Distribute").expect("Align header").1;
+    let button_rect = {
+        let candidates: Vec<_> = h
+            .query_all_by_label("Align Horizontal Centers")
+            .filter(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
+            .filter(|n| {
+                let r = n.rect();
+                r.center().y > align_header.top() && r.center().y < align_header.bottom() + 40.0 && r.center().x >= align_header.left() && r.center().x <= align_header.right()
+            })
+            .collect();
+        assert_eq!(candidates.len(), 1, "one Align Horizontal Centers in Properties: {:?}", candidates.iter().map(|n| n.rect()).collect::<Vec<_>>());
+        assert!(!candidates[0].accesskit_node().is_disabled(), "align button is enabled for Background + Block");
+        candidates[0].click_accesskit();
+        candidates[0].rect()
+    };
+    let history_before = h.state().session.active().unwrap().history.past_len();
     h.run_steps(4);
+    let status = h.state().ui.status.clone();
     let st = h.state().session.active().unwrap();
     let b = st.doc.layer(LayerId(block)).unwrap().surface().unwrap().content_bounds();
-    assert_eq!((b.x0 + b.x1) / 2, 150, "centred on the Background, which spans the canvas: {b:?}");
+    assert_eq!((b.x0 + b.x1) / 2, 150, "centred on the Background, which spans the canvas: {b:?}; button {button_rect:?}; history {history_before} -> {}; status {status:?}", st.history.past_len());
     assert_eq!(b.y0, 30, "only horizontally");
+}
+
+fn adjustment_session(kind: &str, name: &str) -> (photocraft_engine::Session, u64) {
+    let mut s = photocraft_engine::Session::new();
+    s.execute("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let id = s.execute(&format!("layer.newAdjustmentLayer.{kind}"), json!({"name": name})).unwrap()["layer"].as_u64().unwrap();
+    (s, id)
+}
+
+/// Adjustment properties have one title row (icon, name once, ×), no tab strip or duplicate kind
+/// text; × hides only the Properties panel and leaves the document untouched.
+#[test]
+fn adjustment_properties_title_is_one_row_with_a_close_button() {
+    use egui_kittest::kittest::by;
+    let (s, id) = adjustment_session("lineArt", "线条强化 1");
+    let mut h = harness(s, 1.0, 250.0);
+    select(&mut h, id);
+    let app = h.state();
+    let layer = layer_of(app, id);
+    let kind = kind_label(&layer);
+    let title = format!("{} — {kind}", layer.name);
+    let heads: Vec<_> = h.query_all(by().label(&title).include_labels()).collect();
+    assert_eq!(heads.len(), 1, "one title node: {title}");
+    let head = heads[0].rect();
+    assert!((head.height() - 24.0).abs() < 0.5, "title row is 24 pt: {head:?}");
+    // The kind is not drawn a second time as its own text node. The outer dock's card tab strip
+    // belongs to app chrome, not to this panel's title row.
+    assert!(h.query_all(by().label(&kind).include_labels()).next().is_none(), "no duplicate kind text");
+    let close = h.get_by_role_and_label(egui::accesskit::Role::Button, "Close Panel").rect();
+    assert!((close.width() - 24.0).abs() < 0.5 && (close.height() - 24.0).abs() < 0.5, "24×24 close button: {close:?}");
+    assert!(close.top() >= head.top() - 0.5 && close.bottom() <= head.bottom() + 0.5, "× sits in the title row: {close:?} vs {head:?}");
+    let reset = h.get_by_label("Reset to defaults").rect();
+    assert!((close.right() - reset.right()).abs() < 0.5, "× ends at the content's right edge: {close:?} vs {reset:?}");
+    // Clicking × hides Properties only.
+    let before_layers = app.session.active().unwrap().doc.layers.len();
+    let before_steps = app.session.active().unwrap().history.past_len();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Close Panel").click_accesskit();
+    h.run_steps(3);
+    // The Properties body is gone: in a dock tab the × closes that tab and returns to Color.
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Button, "Close Panel").is_none(), "× closes the Properties panel");
+    assert_ne!(h.state().ui.dock_tabs.color, 2, "Properties tab no longer active");
+    let app = h.state();
+    let st = app.session.active().unwrap();
+    assert_eq!(st.doc.layers.len(), before_layers);
+    assert_eq!(st.history.past_len(), before_steps);
+    assert_eq!(st.active_layer, Some(photocraft_doc::LayerId(id)));
+}
+
+/// Every numeric row of a standard adjustment editor is one 24 pt line with a right-aligned
+/// 74 pt field; rows are 4 pt apart; captions start 26 pt in from the content edge.
+#[test]
+fn adjustment_value_rows_use_the_standard_size_spacing_and_indent() {
+    for dw in [250.0, 520.0] {
+        let (s, id) = adjustment_session("lineArt", "Lines");
+        let mut h = harness(s, 1.0, dw);
+        select(&mut h, id);
+        let reset = h.get_by_label("Reset to defaults").rect();
+        let close = h.get_by_role_and_label(egui::accesskit::Role::Button, "Close Panel").rect();
+        assert!(h.query_all_by_role(egui::accesskit::Role::Slider).next().is_none(), "{dw}: no linear sliders remain");
+        let mut fields: Vec<Rect> = h
+            .query_all_by_role(egui::accesskit::Role::SpinButton)
+            .map(|n| n.rect().expand2(vec2(7.0, 2.0)))
+            .filter(|r| {
+                r.top() > close.bottom() && r.bottom() < reset.top() && r.left() >= reset.left() - 0.5 && r.right() <= reset.right() + 0.5
+            })
+            .collect();
+        fields.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        assert!(fields.len() >= 4, "{dw}: {fields:?}");
+        for f in &fields {
+            assert!((f.width() - 74.0).abs() < 0.5, "{dw}: field width {} ({f:?})", f.width());
+            assert!((f.height() - 24.0).abs() < 0.5, "{dw}: field height {} ({f:?})", f.height());
+            assert!((f.right() - reset.right()).abs() < 0.5, "{dw}: field right {} vs content right {}", f.right(), reset.right());
+        }
+        for pair in fields.windows(2) {
+            assert!(pair[1].center().y - pair[0].center().y >= 24.0 + crate::theme::ROW_GAP - 0.5, "{dw}: row gap {pair:?}");
+        }
+        use egui_kittest::kittest::by;
+        let label = h
+            .query_all(by().label("Intensity").include_labels())
+            .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Label)
+            .expect("Intensity caption")
+            .rect();
+        assert!((label.left() - reset.left() - 26.0).abs() < 1.0, "{dw}: caption at {} (content left {}, reset {reset:?})", label.left(), reset.left());
+    }
+}
+
+/// Levels and Curves keep their custom layouts with standard field sizes, right edges and row
+/// spacing (3/2 fields for Levels, paired 64-or-74 pt fields for Curves).
+#[test]
+fn levels_and_curves_fields_follow_the_standard_size_and_right_edge() {
+    let (s, id) = adjustment_session("levels", "Levels");
+    let mut h = harness(s, 1.0, 250.0);
+    select(&mut h, id);
+    let reset = h.get_by_label("Reset to defaults").rect();
+    let close = h.get_by_role_and_label(egui::accesskit::Role::Button, "Close Panel").rect();
+    let mut fields: Vec<Rect> = h
+        .query_all_by_role(egui::accesskit::Role::SpinButton)
+        .map(|n| n.rect().expand2(vec2(7.0, 2.0)))
+        .filter(|r| r.top() > close.bottom() && r.bottom() < reset.top() && r.left() >= reset.left() - 0.5 && r.right() <= reset.right() + 0.5)
+        .collect();
+    fields.sort_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())));
+    assert_eq!(fields.len(), 5, "three input fields plus Black/White output: {fields:?}");
+    for f in &fields {
+        assert!((f.width() - 74.0).abs() < 0.5, "Levels field width {} ({f:?})", f.width());
+        assert!((f.height() - 24.0).abs() < 0.5, "Levels field height {} ({f:?})", f.height());
+    }
+    let input: Vec<Rect> = fields.iter().copied().filter(|r| r.top() < fields[0].top() + 30.0).collect();
+    let output: Vec<Rect> = fields.iter().copied().filter(|r| r.top() >= fields[0].top() + 30.0).collect();
+    assert_eq!((input.len(), output.len()), (3, 2), "{fields:?}");
+    assert!((input[0].left() - reset.left()).abs() < 0.5 && (input[2].right() - reset.right()).abs() < 0.5, "input row spans content: {input:?} vs {reset:?}");
+    assert!((output[0].left() - reset.left()).abs() < 0.5 && (output[1].right() - reset.right()).abs() < 0.5, "output row spans content: {output:?} vs {reset:?}");
+    assert!((output[0].center().y - output[1].center().y).abs() < 0.5);
+
+    let (s, id) = adjustment_session("curves", "Curves");
+    let mut h = harness(s, 1.0, 250.0);
+    select(&mut h, id);
+    let reset = h.get_by_label("Reset to defaults").rect();
+    let close = h.get_by_role_and_label(egui::accesskit::Role::Button, "Close Panel").rect();
+    let mut fields: Vec<Rect> = h
+        .query_all_by_role(egui::accesskit::Role::SpinButton)
+        .map(|n| n.rect().expand2(vec2(7.0, 2.0)))
+        .filter(|r| r.top() > close.bottom() && r.bottom() < reset.top() && r.left() >= reset.left() - 0.5 && r.right() <= reset.right() + 0.5)
+        .collect();
+    fields.sort_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())));
+    assert_eq!(fields.len(), 2, "Input and Output: {fields:?}");
+    assert!(fields.iter().all(|f| (f.width() - fields[0].width()).abs() < 0.5 && (f.width() - 64.0).abs() < 0.5), "Curves paired fields are both 64 pt at this width: {fields:?}");
+    assert!((fields[0].center().y - fields[1].center().y).abs() < 0.5, "same row: {fields:?}");
+    assert!((fields[1].right() - reset.right()).abs() < 0.5, "Output field ends at content right: {fields:?} vs {reset:?}");
+    for f in &fields {
+        assert!((f.height() - 24.0).abs() < 0.5, "Curves field height {} ({f:?})", f.height());
+    }
 }

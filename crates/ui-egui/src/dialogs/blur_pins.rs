@@ -404,7 +404,7 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
             if let Some(pin) = list.get_mut(i) {
                 let mut v = pin.blur as f32;
                 let (label, unit) = if k == Kind::Spin { (tl!("Blur Angle"), "°") } else { (tl!("Blur"), "px") };
-                if crate::widgets::slider_row(ui, label, &mut v, 0.0..=k.max() as f32, unit, None).changed() {
+                if crate::widgets::value_row(ui, label, &mut v, 0.0..=k.max() as f32, unit).changed() {
                     pin.blur = f64::from(v.round()).clamp(0.0, k.max());
                     set_pins(f, &list);
                     select(f, Some(i));

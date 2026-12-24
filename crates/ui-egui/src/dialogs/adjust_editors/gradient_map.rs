@@ -1,7 +1,7 @@
 use super::hue_saturation::spectrum_bar;
 use super::{
-    Color32, Edit, EditorCx, GradientPreset, Group, PhotocraftApp, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Tokens, Value, adjust_params, color_button,
-    color32, flag, json, label, pos2, rgb_of, round, vec2, widgets,
+    Color32, Edit, EditorCx, GradientPreset, Group, PhotocraftApp, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Tokens, Value, adjust_params, color32,
+    color_field_row, flag, json, label, pos2, rgb_of, round, vec2, widgets,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -217,44 +217,44 @@ pub(super) fn gradient_map(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> E
             e.add(Edit::discrete(true));
         }
     });
+    ui.add_space(4.0);
     let strip = gradient_map_strip(ui, &mut stops, cx, &mut selected);
     let mut changed = strip.changed;
     e.add(strip);
     // The selected stop's colour and location, like the Gradient Tool's compact stop editor.
     let mut location = None;
     let mut remove = false;
-    let can_remove = stops.len() > 2;
-    if let Some(s) = stops.get_mut(selected) {
-        ui.horizontal(|ui| {
-            label(ui, tl!("Color:"));
-            let r = color_button(ui, &mut s.1, tl!("Stop Color"));
+    ui.add_space(4.0);
+    let mut add_stop = false;
+    widgets::row_stack(ui, |ui| {
+        if let Some(s) = stops.get_mut(selected) {
+            let r = color_field_row(ui, "Color:", &mut s.1, "Stop Color");
             changed |= r.changed;
             e.add(r);
-            ui.add_enabled_ui(can_remove, |ui| {
-                remove = crate::icons::button(ui, "x", 20.0, false, tl!("Remove stop")).clicked();
-            });
-        });
-        ui.horizontal(|ui| {
-            label(ui, tl!("Location:"));
             let mut loc = s.0 * 100.0;
-            let rl = widgets::value_field(ui, &mut loc, 0.0..=100.0, "%", 70.0).accessible_name(tl!("Location:"));
+            let rl = widgets::value_row(ui, "Location:", &mut loc, 0.0..=100.0, "%");
             if rl.changed() {
                 location = Some(loc / 100.0);
                 changed = true;
             }
             e.add(Edit::of(&rl));
-        });
-    }
+            remove = crate::icons::button(ui, "x", 24.0, false, tl!("Remove stop")).clicked();
+        }
+        ui.add_space(4.0);
+        if stops.len() < 64 && widgets::secondary_button(ui, tl!("Add Stop"), 0.0).clicked() {
+            add_stop = true;
+        }
+    });
     if let Some(loc) = location {
         selected = move_map_stop(&mut stops, selected, loc).unwrap_or(0);
     }
-    if remove && can_remove {
+    if remove && stops.len() > 2 {
         stops.remove(selected);
         selected = selected.min(stops.len() - 1);
         changed = true;
         e.add(Edit::discrete(true));
     }
-    if stops.len() < 64 && widgets::secondary_button(ui, tl!("Add Stop"), 0.0).clicked() {
+    if add_stop {
         // Halfway along the widest gap, in the gradient's colour there.
         let mut sorted = stops.clone();
         sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -270,7 +270,8 @@ pub(super) fn gradient_map(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> E
         e.changed = true;
     }
     ui.data_mut(|d| d.insert_temp(selection, selected));
-    ui.horizontal(|ui| {
+    ui.add_space(4.0);
+    widgets::row_stack(ui, |ui| {
         for (key, text) in [("reverse", tl!("Reverse")), ("dither", tl!("Dither"))] {
             let mut b = flag(v, key, false);
             if widgets::checkbox(ui, &mut b, text).changed() {

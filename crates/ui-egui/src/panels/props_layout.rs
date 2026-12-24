@@ -76,6 +76,39 @@ pub fn header(ui: &mut egui::Ui, layer: &Layer) {
     resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{name} — {kind}")));
 }
 
+/// Adjustment-layer header row: kind icon, the layer's name once (no duplicate kind text), and a
+/// 24×24 close (×) button at the right edge. Returns true when × was clicked.
+pub fn adjustment_header(ui: &mut egui::Ui, layer: &Layer) -> bool {
+    let t = Tokens::get(ui.ctx());
+    // Lay the row out without a hover-sensed widget covering it: a row-wide hover response
+    // registered before the × would win hit-testing over the smaller button inside it.
+    let (id, r) = ui.allocate_space(vec2(ui.available_width(), 24.0));
+    let icon_r = Rect::from_center_size(pos2(r.left() + 10.0, r.center().y), vec2(20.0, 20.0));
+    crate::icons::paint(ui, icon_r, kind_icon(&layer.content), 15.0, t.icon);
+    let close_rect = Rect::from_min_max(pos2(r.right() - 24.0, r.top()), r.right_bottom());
+    let label_rect = Rect::from_min_max(r.left_top(), pos2(close_rect.left(), r.bottom()));
+    let label_resp = ui.interact(label_rect, id.with("label"), Sense::hover());
+    let close = ui.interact(close_rect, id.with("close"), Sense::click());
+    let hovered = close.hovered();
+    let col = if hovered { t.text } else { t.text_dim };
+    crate::icons::paint(ui, Rect::from_center_size(close_rect.center(), vec2(14.0, 14.0)), "x", 14.0, col);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tl!("Close Panel")));
+    let close = close.on_hover_text(tl!("Close Panel"));
+    let kind = kind_label(layer);
+    let name_x = r.left() + 26.0;
+    let name_w = (close_rect.left() - 8.0 - name_x).max(0.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(layer.name.clone(), theme::medium(12.5), t.text);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(name_w);
+    let name_g = ui.painter().layout_job(job);
+    ui.painter().galley(pos2(name_x, r.center().y - name_g.size().y / 2.0), name_g, t.text);
+    let name = layer.name.clone();
+    label_resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{name} — {kind}")));
+    close.clicked()
+}
+
 /// A collapsible section: a separator, then a chevron + title row. Returns whether it's open.
 /// Every Properties section uses this, so headers look and behave alike.
 pub fn section(ui: &mut egui::Ui, id: &str, title: &str) -> bool {

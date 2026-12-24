@@ -802,7 +802,7 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 match p.kind {
                     Kind::Range { min, max, default } => {
                         let mut v = e.params.get(&p.key).and_then(Value::as_f64).unwrap_or(default as f64) as f32;
-                        widgets::slider_row(ui, &label, &mut v, min..=max, "", None);
+                        widgets::value_row(ui, &label, &mut v, min..=max, "");
                         e.params.insert(p.key, json!(v.round()));
                     }
                     Kind::Choice { options, default } => {

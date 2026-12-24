@@ -403,17 +403,17 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 d.dirty = true;
             }
             let mut v = d.params.scale as f32;
-            if widgets::slider_row(ui, tl!("Scale"), &mut v, 50.0..=150.0, "%", None).changed() {
+            if widgets::value_row(ui, tl!("Scale"), &mut v, 50.0..=150.0, "%").changed() {
                 d.params.scale = v as f64;
                 d.dirty = true;
             }
             let mut v = d.params.focal_length as f32;
-            if widgets::slider_row(ui, tl!("Focal Length"), &mut v, 0.0..=200.0, "mm", None).changed() {
+            if widgets::value_row(ui, tl!("Focal Length"), &mut v, 0.0..=200.0, "mm").changed() {
                 d.params.focal_length = v as f64;
                 d.dirty = true;
             }
             let mut v = d.params.crop_factor as f32;
-            if widgets::slider_row(ui, tl!("Crop Factor"), &mut v, 0.1..=10.0, "", None).changed() {
+            if widgets::value_row_prec(ui, tl!("Crop Factor"), &mut v, 0.1..=10.0, "", Some(2)).changed() {
                 d.params.crop_factor = v as f64;
                 d.dirty = true;
             }

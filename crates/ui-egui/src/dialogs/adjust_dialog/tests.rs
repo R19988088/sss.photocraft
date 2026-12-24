@@ -58,8 +58,10 @@ fn every_adjustment_with_an_editor_has_a_dialog() {
 fn dialogs_preview_cancel_and_commit() {
     for kind in adjust_editors::KINDS {
         let cmd = format!("image.adjustments.{kind}");
-        let mut harness =
-            Harness::builder().with_size(egui::vec2(1200.0, 900.0)).build_ui_state(|ui, app| crate::dialogs::show(app, ui.ctx()), app_with_image());
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1200.0, 900.0))
+            .allow_missing_glyphs()
+            .build_ui_state(|ui, app| crate::dialogs::show(app, ui.ctx()), app_with_image());
         PhotocraftApp::setup_context(&harness.ctx, crate::theme::ThemeKind::ALL[0]);
         let id = open(harness.state_mut(), &cmd).unwrap();
         harness.run_steps(3);
@@ -97,7 +99,15 @@ fn color_balance_dialog() -> (Harness<'static, PhotocraftApp>, u64) {
     let mut h = Harness::builder()
         .with_size(egui::vec2(1200.0, 900.0))
         .with_step_dt(1.0 / 60.0)
-        .build_ui_state(|ui, app| crate::dialogs::show(app, ui.ctx()), app_with_image());
+        .build_ui_state(
+            |ui, app| {
+                // The app frame calls this before laying out dialogs; the harness draws the dialog
+                // directly, so mirror it here or the field's wheel gesture never starts.
+                crate::field_wheel::begin_frame(ui.ctx());
+                crate::dialogs::show(app, ui.ctx());
+            },
+            app_with_image(),
+        );
     PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
     let id = open(h.state_mut(), "image.adjustments.colorBalance").unwrap();
     let d = h.state_mut().ui.dialog_mut(id).unwrap();
@@ -124,25 +134,51 @@ fn input(h: &mut Harness<'static, PhotocraftApp>, mods: egui::Modifiers, events:
     h.run_steps(3);
 }
 
-/// Photoshop 25.4's Color Balance dialog (measured with the real application): a double-click
-/// on a slider zeroes it whatever the modifiers; the wheel over a slider steps it by 1, with
-/// Shift by 10 (Ctrl/Alt: 1); holding Alt turns Cancel into Reset, which zeroes every tone,
-/// shows Midtones, keeps Preserve Luminosity and leaves the dialog open.
+/// Color Balance in a dialog uses the app's standard value field: quarter clicks step ±1, a
+/// double click edits (never zeroes), the wheel steps 1 a notch and ×10 with Shift (Ctrl stays the
+/// view's); holding Alt turns Cancel into Reset, which zeroes every tone, shows Midtones, keeps
+/// Preserve Luminosity and leaves the dialog open.
 #[test]
 fn color_balance_dialog_gestures_match_photoshop() {
     use egui_kittest::kittest::{NodeT, Queryable};
     let (mut h, id) = color_balance_dialog();
-    // The slider row's caption, not the field or slider it names.
-    let label = h
-        .query_all(egui_kittest::kittest::by().label("Cyan  ·  Red").include_labels())
-        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Label)
-        .map(|n| n.rect())
-        .expect("Cyan · Red row");
-    let at = egui::pos2(label.left() + 60.0, label.bottom() + 14.0);
-    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::ALT };
-    input(&mut h, egui::Modifiers::ALT, &[egui::Event::PointerMoved(at), press(true), press(false), press(true), press(false)]);
-    assert_eq!(field(&h, id, "midtones"), json!([0.0, -30.0, 20.0]), "Alt+double-click zeroes the slider");
+    assert!(
+        h.query_all_by_role(egui::accesskit::Role::Slider).next().is_none(),
+        "Color Balance uses value rows, not sliders"
+    );
+    let r = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Cyan  ·  Red").rect();
+    let click = |at: egui::Pos2, mods: egui::Modifiers| {
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: mods };
+        [egui::Event::PointerMoved(at), press(true), press(false)]
+    };
+    // The right quarter steps +1.
+    input(&mut h, egui::Modifiers::NONE, &click(egui::pos2(r.right() - 10.0, r.center().y), egui::Modifiers::NONE));
+    assert_eq!(field(&h, id, "midtones"), json!([41.0, -30.0, 20.0]), "right quarter steps +1");
     assert_eq!(field(&h, id, "shadows"), json!([10, 0, 0]), "other tones untouched");
+    // A double click edits the number and never zeroes it.
+    let center = r.center();
+    let dbl = [
+        egui::Event::PointerMoved(center),
+        egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+    ];
+    input(&mut h, egui::Modifiers::NONE, &dbl);
+    assert_eq!(field(&h, id, "midtones"), json!([41.0, -30.0, 20.0]), "double-click edits, it does not reset");
+    // Leave the text editor without closing the dialog (Enter confirms it, Escape cancels): a
+    // click on the already-selected Midtones radio releases the field's keyboard focus. While a
+    // field stays focused the wheel steps that focused field, not the one under the pointer.
+    let radio = h
+        .query_all_by_label("Midtones")
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::RadioButton)
+        .expect("Midtones tone radio")
+        .rect();
+    let radio_at = egui::pos2(radio.left() + 8.0, radio.center().y);
+    input(&mut h, egui::Modifiers::NONE, &click(radio_at, egui::Modifiers::NONE));
+    h.run_steps(2);
+    h.hover_at(center);
+    h.run_steps(1);
     let wheel = |n: f32, m| egui::Event::MouseWheel {
         source: egui::MouseWheelSource::Unknown,
         unit: egui::MouseWheelUnit::Line,
@@ -150,12 +186,12 @@ fn color_balance_dialog_gestures_match_photoshop() {
         phase: egui::TouchPhase::Move,
         modifiers: m,
     };
-    input(&mut h, egui::Modifiers::NONE, &[egui::Event::PointerMoved(at), wheel(3.0, egui::Modifiers::NONE)]);
-    assert_eq!(field(&h, id, "midtones")[0], json!(3.0), "3 notches up");
-    input(&mut h, egui::Modifiers::SHIFT, &[egui::Event::PointerMoved(at), wheel(2.0, egui::Modifiers::SHIFT)]);
-    assert_eq!(field(&h, id, "midtones")[0], json!(23.0), "Shift: 10 per notch");
-    input(&mut h, egui::Modifiers::CTRL, &[egui::Event::PointerMoved(at), wheel(-1.0, egui::Modifiers::CTRL)]);
-    assert_eq!(field(&h, id, "midtones")[0], json!(22.0), "Ctrl: 1 per notch, down");
+    input(&mut h, egui::Modifiers::NONE, &[egui::Event::PointerMoved(center), wheel(3.0, egui::Modifiers::NONE)]);
+    assert_eq!(field(&h, id, "midtones")[0], json!(44.0), "3 notches up");
+    input(&mut h, egui::Modifiers::SHIFT, &[egui::Event::PointerMoved(center), wheel(2.0, egui::Modifiers::SHIFT)]);
+    assert_eq!(field(&h, id, "midtones")[0], json!(64.0), "Shift: 10 per notch");
+    input(&mut h, egui::Modifiers::CTRL, &[egui::Event::PointerMoved(center), wheel(-1.0, egui::Modifiers::CTRL)]);
+    assert_eq!(field(&h, id, "midtones")[0], json!(64.0), "Ctrl+wheel belongs to the view");
     // Alt turns Cancel into Reset.
     assert!(h.query_by_label("Cancel").is_some() && h.query_by_label("Reset").is_none());
     h.state_mut().ui.dialog_mut(id).unwrap().fields.insert("highlights".into(), json!([5, 5, 5]));
@@ -1115,14 +1151,14 @@ fn set_field(h: &mut Harness<'static, PhotocraftApp>, id: u64, key: &str, value:
     h.state_mut().ui.dialog_mut(id).unwrap().fields.insert(key.into(), value);
 }
 
-/// What the Cyan, Magenta, Yellow and Black sliders show.
+/// What the Cyan, Magenta, Yellow and Black value fields show.
 fn slider_values(h: &Harness<'static, PhotocraftApp>) -> Vec<f64> {
-    h.query_all_by_role(egui::accesskit::Role::Slider).filter_map(|n| n.accesskit_node().numeric_value()).collect()
+    h.query_all_by_role(egui::accesskit::Role::SpinButton).filter_map(|n| n.accesskit_node().numeric_value()).collect()
 }
 
-/// Press the `index`th slider in its middle and drag past its right (or left) end.
+/// Press the `index`th value field in its middle and drag past its right (or left) side.
 fn drag_slider(h: &mut Harness<'static, PhotocraftApp>, index: usize, right: bool) {
-    let r = h.query_all_by_role(egui::accesskit::Role::Slider).nth(index).expect("slider").rect();
+    let r = h.query_all_by_role(egui::accesskit::Role::SpinButton).nth(index).expect("value field").rect();
     let from = r.center();
     let to = egui::pos2(if right { r.right() + 40.0 } else { r.left() - 40.0 }, from.y);
     h.hover_at(from);

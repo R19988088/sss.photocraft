@@ -40,34 +40,52 @@ pub fn properties_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
             let indices: Vec<usize> = visible.iter().map(|(i, _)| *i).collect();
             let tabs: Vec<&str> = visible.iter().map(|(_, name)| *name).collect();
             let mut sel = indices.iter().position(|i| *i == app.ui.dock_tabs.properties).unwrap_or(0);
-            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-            let hide = Rect::from_min_max(pos2(row.right() - 22.0, row.top() + 1.0), pos2(row.right(), row.bottom() - 1.0));
-            if icons::button(&mut ui.new_child(egui::UiBuilder::new().max_rect(hide)), "minus", 22.0, false, tl!("Hide Properties")).clicked() {
-                app.ui.panels.properties = false;
-            }
-            // The title bar drags the card; registered before the tabs so they keep their clicks.
-            let bar = Rect::from_min_max(row.min, pos2((hide.left() - 6.0).max(row.left()), row.bottom()));
-            let grip = ui.interact(bar, card_id.with("title"), Sense::drag());
-            if grip.hovered() || grip.dragged() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-            }
-            drag = grip.drag_delta();
-            let context = crate::tab_strip::pill_tabs(ui, card_id.with("tabs"), bar, &tabs, &mut sel);
-            if let Some(&picked) = indices.get(sel) {
-                app.ui.dock_tabs.properties = picked;
-            }
-            match context {
-                Some(crate::tab_strip::TabContextAction::Close(i)) => {
-                    if let Some(&tab) = indices.get(i) {
-                        crate::dock::close_tab(app, group, tab, false);
-                    }
+            // An adjustment layer on the Properties page draws its single header row (icon, name,
+            // ×) inside the body; the card's tab strip and — button give way to that row.
+            let adj_layer = app
+                .session
+                .active()
+                .and_then(|s| s.active_layer.and_then(|id| s.doc.layer(id)))
+                .is_some_and(|l| matches!(l.content, LayerContent::Adjustment(_)));
+            let single_header = adj_layer && matches!(visible.get(sel).map(|(_, name)| *name), Some("Properties"));
+            if single_header {
+                let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 24.0));
+                let bar = Rect::from_min_max(row.min, pos2((row.right() - 28.0).max(row.left()), row.bottom()));
+                let grip = ui.interact(bar, card_id.with("title"), Sense::drag());
+                if grip.hovered() || grip.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                 }
-                Some(crate::tab_strip::TabContextAction::CloseGroup) => app.ui.panels.properties = false,
-                None => {}
+                drag = grip.drag_delta();
+            } else {
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                let hide = Rect::from_min_max(pos2(row.right() - 22.0, row.top() + 1.0), pos2(row.right(), row.bottom() - 1.0));
+                if icons::button(&mut ui.new_child(egui::UiBuilder::new().max_rect(hide)), "minus", 22.0, false, tl!("Hide Properties")).clicked() {
+                    app.ui.panels.properties = false;
+                }
+                // The title bar drags the card; registered before the tabs so they keep their clicks.
+                let bar = Rect::from_min_max(row.min, pos2((hide.left() - 6.0).max(row.left()), row.bottom()));
+                let grip = ui.interact(bar, card_id.with("title"), Sense::drag());
+                if grip.hovered() || grip.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                drag = grip.drag_delta();
+                let context = crate::tab_strip::pill_tabs(ui, card_id.with("tabs"), bar, &tabs, &mut sel);
+                if let Some(&picked) = indices.get(sel) {
+                    app.ui.dock_tabs.properties = picked;
+                }
+                match context {
+                    Some(crate::tab_strip::TabContextAction::Close(i)) => {
+                        if let Some(&tab) = indices.get(i) {
+                            crate::dock::close_tab(app, group, tab, false);
+                        }
+                    }
+                    Some(crate::tab_strip::TabContextAction::CloseGroup) => app.ui.panels.properties = false,
+                    None => {}
+                }
+                ui.add_space(6.0);
+                widgets::hairline(ui);
+                ui.add_space(8.0);
             }
-            ui.add_space(6.0);
-            widgets::hairline(ui);
-            ui.add_space(8.0);
             match visible.get(sel).map(|(_, name)| *name) {
                 Some("Properties") => properties_body(app, ui),
                 _ => adjustments_grid(app, ui),
@@ -91,16 +109,13 @@ fn adjustment_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, 
     {
         let _ = app.run("layer.setProps", json!({"layer": id.0, "clipped": clip}));
     }
-    ui.add_space(6.0);
+    ui.add_space(8.0);
     crate::adjust_editors::layer_editor(app, ui, id, adj);
-    ui.add_space(6.0);
-    if let Some(mut vis) = app.session.active().and_then(|s| s.doc.layer(id).map(|l| l.visible))
-        && widgets::toggle(ui, &mut vis, tl!("Adjustment visible")).changed()
-    {
-        let _ = app.run("layer.setProps", json!({"layer": id.0, "visible": vis}));
-    }
-    ui.add_space(6.0);
-    if widgets::secondary_button(ui, tl!("Reset to defaults"), ui.available_width()).clicked() {
+    ui.add_space(8.0);
+    // The Reset button fills the visible panel body, never the part a scrollbar or clip cuts off:
+    // in a 250 pt dock `available_width` can include a few points past the clip edge.
+    let reset_w = ui.available_width().min((ui.clip_rect().right() - ui.cursor().left()).max(0.0));
+    if widgets::secondary_button(ui, tl!("Reset to defaults"), reset_w).clicked() {
         let doc = app.session.active().map_or(0, |s| s.doc.id.0);
         // Photoshop's two-step Reset where measured (Color Balance), else the defaults.
         let params = crate::adjust_editors::properties_reset(ui.ctx(), doc, id, adj).unwrap_or_else(|| json!({"layer": id.0}));
@@ -150,14 +165,30 @@ fn pct_slider(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer, key: &s
 /// Docked Properties body (Pro theme).
 pub(super) fn properties_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let identity = app.session.active().map(|st| (st.doc.id, st.active_layer, app.ui.mask_target, app.ui.vector_mask_target, app.ui.properties_layer));
-    ui.push_id(("properties-target", identity), |ui| properties_body_inner(app, ui));
+    let close = ui.push_id(("properties-target", identity), |ui| properties_body_inner(app, ui)).inner;
+    if close {
+        if app.ui.docking.is_some() {
+            super::panel_docking::hide_panel(app, "properties");
+            super::panel_docking::hide_panel_layout(app, "properties");
+        }
+        // Also clear the classic panels flag: a customized/pinned workspace can draw Properties
+        // as the Color card's tab rather than as the floating card `hide_panel` closes.
+        app.ui.panels.properties = false;
+        let pro = crate::theme::Tokens::get(ui.ctx()).pro;
+        if let Some(tab) = crate::dock::Group::Color.tabs(pro).iter().position(|name| *name == "Properties")
+            && app.ui.dock_tabs.color == tab
+        {
+            app.ui.dock.hide_tab(crate::dock::Group::Color, tab, pro);
+            app.ui.dock_tabs.color = 0;
+        }
+    }
 }
 
-fn properties_body_inner(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+fn properties_body_inner(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> bool {
     let t = Tokens::get(ui.ctx());
     let Some(st) = app.session.active() else {
         empty(ui, tl!("No properties"));
-        return;
+        return false;
     };
     let doc = st.doc.clone();
     if let Some(layer) = st.active_layer.and_then(|id| doc.layer(id))
@@ -166,10 +197,10 @@ fn properties_body_inner(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         crate::props_layout::header(ui, layer);
         if layer.frame.is_some() {
             crate::frame_tool::properties(app, ui, layer);
-            return;
+            return false;
         }
         crate::mask_props_ui::properties(app, ui, layer);
-        return;
+        return false;
     }
     // The vector mask's own controls, when its thumbnail is targeted.
     if let Some(layer) = st.active_layer.and_then(|id| doc.layer(id))
@@ -177,7 +208,7 @@ fn properties_body_inner(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     {
         crate::props_layout::header(ui, layer);
         crate::mask_props_ui::vector_properties(app, ui, layer);
-        return;
+        return false;
     }
     // Photoshop shows the Document properties when nothing or the Background layer is selected,
     // with Align and Distribute above them when the Background is one of several (#4608).
@@ -186,18 +217,29 @@ fn properties_body_inner(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             crate::layer_props_ui::selection_align(app, ui);
         }
         crate::doc_props_ui::properties(app, ui);
-        return;
+        return false;
     }
-    let Some(id) = st.active_layer else { return };
+    let Some(id) = st.active_layer else { return false };
     // Borrowed from the document snapshot: cloning the layer every frame copied whole groups.
-    let Some(layer) = doc.layer(id) else { return };
-    // Header: kind icon, layer name and kind (#155); sections below draw their own separators.
-    crate::props_layout::header(ui, layer);
+    let Some(layer) = doc.layer(id) else { return false };
     let is_adjustment = matches!(layer.content, LayerContent::Adjustment(_));
-    if is_adjustment || layer.artboard().is_some() || !t.pro {
-        ui.add_space(4.0);
+    let mut close = false;
+    if is_adjustment {
+        // One title row: kind icon, layer name once, and the × close button (no duplicate kind).
+        close = crate::props_layout::adjustment_header(ui, layer);
+        let floating = !t.pro && app.ui.docking.is_none();
+        let (before, after) = if floating { (6.0, 8.0) } else { (4.0, 6.0) };
+        ui.add_space(before);
         widgets::hairline(ui);
-        ui.add_space(6.0);
+        ui.add_space(after);
+    } else {
+        // Header: kind icon, layer name and kind (#155); sections below draw their own separators.
+        crate::props_layout::header(ui, layer);
+        if layer.artboard().is_some() || !t.pro {
+            ui.add_space(4.0);
+            widgets::hairline(ui);
+            ui.add_space(6.0);
+        }
     }
     if let LayerContent::Adjustment(adj) = &layer.content {
         adjustment_controls(app, ui, id, adj);
@@ -222,6 +264,7 @@ fn properties_body_inner(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             crate::mask_props_ui::shape_properties(app, ui, layer);
         }
     }
+    close
 }
 
 /// Photoshop's Adjustments panel: a grid of one-click adjustment layers.

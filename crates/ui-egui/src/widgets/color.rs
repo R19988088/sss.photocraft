@@ -111,8 +111,13 @@ pub fn pick_pos(resp: &Response) -> Option<Pos2> {
 /// A colour swatch that only reports clicks (no popup): for colours edited in PhotoCraft's own
 /// Color Picker dialog. `label` names it for hover text and accessibility.
 pub fn color_swatch_button(ui: &mut Ui, color: Color32, label: &str) -> Response {
+    color_swatch_button_sized(ui, color, label, ui.spacing().interact_size)
+}
+
+/// [`color_swatch_button`] with an explicit box size (a full-width row's 150×24 colour bar).
+pub fn color_swatch_button_sized(ui: &mut Ui, color: Color32, label: &str, size: Vec2) -> Response {
     let t = Tokens::get(ui.ctx());
-    let (rect, response) = ui.allocate_exact_size(ui.spacing().interact_size, Sense::click());
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, true, label));
     checker_rounded(ui.painter(), rect, 4.0, t.radius_sm);
     ui.painter().rect_filled(rect.shrink(1.0), t.radius_sm, color);
@@ -181,7 +186,11 @@ fn follow_picker<T: Clone + PartialEq + Send + Sync + 'static>(ui: &Ui, response
 }
 
 fn color_edit_button(ui: &mut Ui, color: &mut Color32, title: &str, opaque: bool) -> Response {
-    let mut response = color_swatch_button(ui, *color, title);
+    color_edit_button_sized(ui, color, title, opaque, ui.spacing().interact_size)
+}
+
+fn color_edit_button_sized(ui: &mut Ui, color: &mut Color32, title: &str, opaque: bool, size: Vec2) -> Response {
+    let mut response = color_swatch_button_sized(ui, *color, title, size);
     if follow_picker(ui, &response, color, |rgb, c| picked_color(rgb, *c, opaque)) {
         response.mark_changed();
     }
@@ -203,8 +212,13 @@ fn picked_color(rgb: [f32; 3], original: Color32, opaque: bool) -> Color32 {
 
 /// [`color_edit_button_srgba`] for an opaque 8-bit sRGB colour.
 pub fn color_edit_button_srgb(ui: &mut Ui, rgb: &mut [u8; 3], title: &str) -> Response {
+    color_edit_button_srgb_sized(ui, rgb, title, ui.spacing().interact_size)
+}
+
+/// [`color_edit_button_srgb`] drawn in an explicit box size (a property row's 150×24 colour bar).
+pub fn color_edit_button_srgb_sized(ui: &mut Ui, rgb: &mut [u8; 3], title: &str, size: Vec2) -> Response {
     let mut color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-    let response = color_edit_button(ui, &mut color, title, true);
+    let response = color_edit_button_sized(ui, &mut color, title, true, size);
     if response.changed() {
         *rgb = [color.r(), color.g(), color.b()];
     }
@@ -215,7 +229,12 @@ pub fn color_edit_button_srgb(ui: &mut Ui, rgb: &mut [u8; 3], title: &str) -> Re
 /// widget). The Color Picker works in encoded sRGB; opening it and pressing OK unchanged keeps the
 /// float value as it was.
 pub fn color_edit_button_rgb(ui: &mut Ui, rgb: &mut [f32; 3], title: &str) -> Response {
-    let mut response = color_swatch_button(ui, Color32::from(egui::Rgba::from_rgb(rgb[0], rgb[1], rgb[2])), title);
+    color_edit_button_rgb_sized(ui, rgb, title, ui.spacing().interact_size)
+}
+
+/// [`color_edit_button_rgb`] drawn in an explicit box size (a property row's 150×24 colour bar).
+pub fn color_edit_button_rgb_sized(ui: &mut Ui, rgb: &mut [f32; 3], title: &str, size: Vec2) -> Response {
+    let mut response = color_swatch_button_sized(ui, Color32::from(egui::Rgba::from_rgb(rgb[0], rgb[1], rgb[2])), title, size);
     if follow_picker(ui, &response, rgb, |color, _| color.map(egui::ecolor::linear_from_gamma)) {
         response.mark_changed();
     }

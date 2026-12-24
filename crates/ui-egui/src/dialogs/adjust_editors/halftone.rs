@@ -18,7 +18,11 @@ pub(super) fn halftone(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit 
         shape = "round".to_string();
     }
     let opts: Vec<(String, &str)> = SHAPES.iter().map(|(key, label)| ((*key).to_string(), *label)).collect();
-    if widgets::dropdown(ui, &format!("{:?}-ht-shape", cx.mem), "Shape:", &mut shape, &opts, 150.0) {
+    let shape_id = format!("{:?}-ht-shape", cx.mem);
+    let shape_changed = widgets::field_row(ui, "Shape:", widgets::FIELD_ROW_CONTROL_W, |ui| {
+        widgets::dropdown(ui, &shape_id, "Shape:", &mut shape, &opts, widgets::FIELD_ROW_CONTROL_W)
+    });
+    if shape_changed {
         v["shape"] = json!(shape);
         e.add(Edit::discrete(true));
     }
@@ -26,7 +30,11 @@ pub(super) fn halftone(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit 
     // One screen on the grey tone, or one per channel at its own angle.
     let mut color = flag(v, "color", false);
     let (mut key, screens) = (if color { "color" } else { "mono" }, [("mono", "Grayscale"), ("color", "Color")]);
-    if widgets::dropdown(ui, &format!("{:?}-ht-screen", cx.mem), "Screen:", &mut key, &screens, 150.0) {
+    let screen_id = format!("{:?}-ht-screen", cx.mem);
+    let screen_changed = widgets::field_row(ui, "Screen:", widgets::FIELD_ROW_CONTROL_W, |ui| {
+        widgets::dropdown(ui, &screen_id, "Screen:", &mut key, &screens, widgets::FIELD_ROW_CONTROL_W)
+    });
+    if screen_changed {
         color = key == "color";
         v["color"] = json!(color);
         e.add(Edit::discrete(true));
@@ -40,8 +48,8 @@ pub(super) fn halftone(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit 
             ("size", "Screen Size", 1.0, 200.0, 8.0, " px", None),
             ("angle", "Screen Angle", -180.0, 180.0, 45.0, "°", None),
             ("density", "Dot Gain", 0.0, 100.0, 50.0, "%", None),
-            ("brightness", "Brightness", -100.0, 100.0, 0.0, "", None),
-            ("contrast", "Contrast", -100.0, 100.0, 0.0, "", None),
+            ("brightness", "Brightness", -100.0, 100.0, 0.0, "%", None),
+            ("contrast", "Contrast", -100.0, 100.0, 0.0, "%", None),
             ("jitter", "Roughness", 0.0, 100.0, 0.0, "%", None),
             // Tolerances: how much of the lightest and darkest tone prints as flat paper and ink.
             ("white", "White Strength", 0.0, 100.0, 0.0, "%", None),

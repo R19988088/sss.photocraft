@@ -573,6 +573,107 @@ fn arrow_keys_on_a_field_with_a_reversed_range_do_not_panic() {
     let _ = press(&mut h, Modifiers::NONE, Key::ArrowDown);
 }
 
+/// The standard adjustment/filter numeric row is one 24 pt line with a right-aligned 74 pt value
+/// field and `ROW_GAP` (4) to the next row — no slider track and no host item spacing in between.
+#[test]
+fn value_row_is_one_24pt_line_with_a_right_aligned_74pt_field_and_row_gap() {
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    let right_edge = std::rc::Rc::new(std::cell::Cell::new(0.0f32));
+    let re = right_edge.clone();
+    let mut h = Harness::builder().with_size(egui::vec2(292.0, 120.0)).build_ui_state(
+        move |ui, (a, b): &mut (f32, f32)| {
+            re.set(ui.max_rect().right());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            super::value_row(ui, "Strength", a, 0.0..=300.0, "%");
+            super::value_row(ui, "Sharpness", b, 0.0..=100.0, "%");
+        },
+        (50.0, 100.0),
+    );
+    h.run_steps(2);
+    let fields: Vec<_> = h.query_all_by_role(egui::accesskit::Role::SpinButton).collect();
+    assert_eq!(fields.len(), 2, "two numeric fields, no extra controls");
+    assert!(h.query_all_by_role(egui::accesskit::Role::Slider).next().is_none(), "no slider track");
+    // The SpinButton node is the inner text slot; the drawn field box pads it by 7 pt
+    // horizontally and 2 pt vertically (`fields.rs`).
+    for f in &fields {
+        let r = f.rect().expand2(egui::vec2(7.0, 2.0));
+        assert!((r.height() - 24.0).abs() < 0.5, "row field height: {r:?}");
+        assert!((r.width() - 74.0).abs() < 0.5, "row field width: {r:?}");
+        assert!((r.right() - right_edge.get()).abs() < 0.5, "field flush with the row's right edge: {r:?} vs {}", right_edge.get());
+    }
+    let (a, b) = (fields[0].rect(), fields[1].rect());
+    assert!((b.top() - a.top() - 28.0).abs() < 0.5, "24 + ROW_GAP pitch: {a:?} {b:?}");
+    let strength = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Strength");
+    assert!(strength.rect().height() > 0.0, "the label names the field: Strength");
+    let _ = strength;
+}
+
+/// A `value_row` behaves exactly like a value field: quarter clicks step ±1 %, a double click
+/// edits the text, dragging scrubs and reports a drag for history coalescing, wheel steps.
+#[test]
+fn value_row_keeps_value_field_clicks_drag_and_wheel() {
+    use egui::accesskit::Role;
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    let mut h = Harness::builder().with_size(egui::vec2(600.0, 120.0)).build_ui_state(
+        |ui, v: &mut f32| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            super::value_row(ui, "Strength", v, 0.0..=100.0, "%");
+        },
+        50.0,
+    );
+    h.run_steps(2);
+    let r = h.get_by_role_and_label(Role::SpinButton, "Strength").rect();
+    let outer = r.expand2(egui::vec2(7.0, 2.0));
+    let click_at = |h: &mut Harness<'_, f32>, x: f32| {
+        let at = egui::pos2(x, outer.center().y);
+        h.hover_at(at);
+        h.run_steps(1);
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.event(press(true));
+        h.run_steps(1);
+        h.event(press(false));
+        h.run_steps(2);
+    };
+    // Dragging the field left scrubs down: 80 px at 0.5/px subtracts 40. This runs on a fresh
+    // field because two quick clicks on the number enter text editing, where a drag selects text.
+    let start = r.center();
+    h.hover_at(start);
+    h.run_steps(1);
+    h.drag_at(start);
+    h.run_steps(1);
+    for i in 1..=8 {
+        h.event(egui::Event::PointerMoved(start + egui::vec2(-10.0 * i as f32, 0.0)));
+        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        h.run();
+    }
+    h.drop_at(start + egui::vec2(-80.0, 0.0));
+    h.run_steps(2);
+    let dragged = *h.state();
+    assert!(dragged < 50.0, "drag left scrubs down: {dragged}");
+    // Quarter clicks step ±1 % from the scrubbed value.
+    click_at(&mut h, outer.left() + 12.0);
+    assert_eq!(*h.state(), dragged - 1.0, "left quarter steps -1%");
+    click_at(&mut h, outer.right() - 12.0);
+    assert_eq!(*h.state(), dragged, "right quarter steps +1%");
+    // A double click opens the text editor rather than zeroing the value.
+    let press = |pressed| egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(press(true));
+    h.run_steps(1);
+    h.event(press(false));
+    h.run_steps(1);
+    h.event(press(true));
+    h.run_steps(1);
+    h.event(press(false));
+    h.run_steps(2);
+    assert_eq!(*h.state(), dragged, "double click edits; it does not reset");
+}
+
 /// #5914: Exposure's ±20 stops keep 0.01 arrow steps when the field shows two decimals.
 #[test]
 fn arrow_keys_step_fractional_stops_when_decimals_are_set() {

@@ -118,13 +118,24 @@ fn row(ui: &mut egui::Ui, dirty: &mut bool, label: &str, v: &mut f32, range: std
     let _ = slider(ui, dirty, label, v, range, grad);
 }
 
-fn slider(ui: &mut egui::Ui, dirty: &mut bool, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, grad: Option<&[Color32]>) -> egui::Response {
-    let r = widgets::slider_row(ui, crate::i18n::tr_ctx(crate::i18n::current(), "cameraRaw", label), v, range, "", grad);
-    if r.changed() {
-        *dirty = true;
+/// A Camera Raw numeric row's unit: percentages for the ±100 / 0..100 / 0..150 ranges, degrees
+/// for Hue; Exposure (±5 EV) and Radius keep a plain number.
+fn raw_unit(range: &std::ops::RangeInclusive<f32>) -> &'static str {
+    let (a, b) = (*range.start(), *range.end());
+    if a == 0.0 && b == 360.0 {
+        "°"
+    } else if (a == -100.0 && b == 100.0) || (a == 0.0 && b == 100.0) || (a == 0.0 && b == 150.0) {
+        "%"
+    } else {
+        ""
     }
-    if r.double_clicked() {
-        *v = 0.0;
+}
+
+fn slider(ui: &mut egui::Ui, dirty: &mut bool, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, _grad: Option<&[Color32]>) -> egui::Response {
+    let text = crate::i18n::tr_ctx(crate::i18n::current(), "cameraRaw", label);
+    let unit = raw_unit(&range);
+    let r = widgets::value_row(ui, text, v, range, unit);
+    if r.changed() {
         *dirty = true;
     }
     r
@@ -147,8 +158,7 @@ fn section(ui: &mut egui::Ui, title: &str, open: bool, body: impl FnOnce(&mut eg
 
 fn wheel(ui: &mut egui::Ui, dirty: &mut bool, title: &str, w: &mut Wheel) {
     widgets::section_label(ui, crate::i18n::tr_ctx(crate::i18n::current(), "cameraRaw", title));
-    let hs = widgets::hue_stops();
-    row(ui, dirty, "Hue", &mut w.hue, 0.0..=360.0, Some(&hs));
+    row(ui, dirty, "Hue", &mut w.hue, 0.0..=360.0, None);
     row(ui, dirty, "Saturation", &mut w.sat, 0.0..=100.0, None);
     row(ui, dirty, "Luminance", &mut w.lum, -100.0..=100.0, None);
 }

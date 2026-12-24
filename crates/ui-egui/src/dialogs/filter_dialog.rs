@@ -728,9 +728,6 @@ fn choice_label(v: &str) -> String {
     label(v)
 }
 
-fn uses_logarithmic_slider(min: f32, max: f32) -> bool {
-    min > 0.0 && max / min > 500.0
-}
 
 const LENS_BLUR: &str = "filter.blur.lensBlur";
 
@@ -1056,25 +1053,10 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
                     if uses_angle_dial(&cmd, &p.key) {
                         crate::widgets::angle_dial_row(ui, &label(&p.key), &mut v, min..=max);
                         ui.add_space(4.0);
-                    } else if uses_logarithmic_slider(min, max) {
-                        // Keep one numeric field for direct entry and one log-scaled slider for
-                        // wide ranges. slider_row would add a second, linear slider (#146).
-                        ui.horizontal(|ui| {
-                            let name = label(&p.key);
-                            ui.label(egui::RichText::new(&name).color(t.text_dim));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                crate::widgets::value_field(ui, &mut v, min..=max, unit, 74.0).accessible_name(name);
-                            });
-                        });
-                        let mut lv = v.clamp(min, max).ln();
-                        if crate::widgets::slider(ui, &mut lv, min.ln()..=max.ln(), None).changed() {
-                            v = lv.exp();
-                        }
-                        ui.add_space(4.0);
                     } else {
-                        // A double-click on the slider puts it back to the filter's default.
-                        let gestures = crate::widgets::RowGestures { reset: Some(default), wheel_step: None, ..Default::default() };
-                        crate::widgets::slider_row_with(ui, &label(&p.key), &mut v, min..=max, unit, None, gestures);
+                        // One standard row: click/drag/type 74 pt field with the filter's unit, no
+                        // separate slider track (logarithmic ranges keep their own field range).
+                        crate::widgets::value_row(ui, &label(&p.key), &mut v, min..=max, unit);
                     }
                 });
                 // Small ranges (0–1 thresholds and centres) keep the two decimals their field shows.

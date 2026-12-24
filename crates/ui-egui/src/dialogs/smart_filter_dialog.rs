@@ -164,7 +164,7 @@ pub fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui, fields: &mut Map<String,
         ui.label(egui::RichText::new(note).color(Tokens::get(ui.ctx()).text_faint).size(11.0));
     }
     let mut opacity = fields.get("opacity").and_then(Value::as_f64).unwrap_or(100.0) as f32;
-    if widgets::slider_row(ui, tl!("Opacity"), &mut opacity, 0.0..=100.0, "%", None).changed() {
+    if widgets::value_row(ui, tl!("Opacity"), &mut opacity, 0.0..=100.0, "%").changed() {
         fields.insert("opacity".into(), json!(opacity));
     }
     let mut preview = fields.get("__preview").and_then(Value::as_bool).unwrap_or(true);

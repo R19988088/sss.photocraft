@@ -39,8 +39,6 @@ mod session;
 pub(crate) use basic::PHOTO_FILTER_MODE;
 #[cfg(test)]
 pub(crate) use basic::row_value;
-#[cfg(test)]
-use basic::track_stops;
 use basic::{black_white, brightness_contrast, channel_mixer, color_balance, photo_filter, sliders, threshold};
 pub use basic::{reset_adjustment_editor, reset_color_balance};
 use curves::curves;
@@ -137,12 +135,11 @@ pub struct EditorCx {
     pub swatches: [[f32; 3]; 2],
     /// The session's gradient preset library (Gradient Map's picker; empty for other kinds).
     pub gradients: Vec<Group<GradientPreset>>,
-    /// Hosted by an Image › Adjustments dialog (false: the Properties panel). Photoshop's dialog
-    /// sliders follow the mouse wheel; the panel's don't.
+    /// Hosted by an Image › Adjustments dialog (false: the Properties panel).
     pub dialog: bool,
-    /// Preferences ▸ Interface ▸ Dynamic Color Sliders: colour tracks on the colour sliders
-    /// (off: the plain track).
-    pub dynamic_color_sliders: bool,
+    /// Label indent of the editor's rows: 26 pt under the Properties header's layer name, 0 in
+    /// dialogs (see [`widgets::with_row_indent`]).
+    pub label_indent: f32,
     /// Image › Curves with a single Channels-panel target: that channel only (#5335).
     pub isolated_curve: Option<photocraft_engine::channel_cmds::IsolatedCurveChannel>,
 }
@@ -163,36 +160,41 @@ pub fn editor(ui: &mut egui::Ui, kind: &str, v: &mut Value, cx: &EditorCx) -> Ed
     if !v.is_object() {
         *v = json!({});
     }
-    match kind {
-        "brightnessContrast" => brightness_contrast(ui, v),
-        "levels" => levels(ui, v, cx),
-        "curves" => curves(ui, v, cx),
-        "exposure" => sliders(
-            ui,
-            v,
-            &[
-                ("exposure", tl!("Exposure"), -20.0, 20.0, 0.0, "", Some(2)),
-                ("offset", tl!("Offset"), -0.5, 0.5, 0.0, "", Some(4)),
-                ("gamma", tl!("Gamma Correction"), 0.01, 9.99, 1.0, "", None),
-            ],
-        ),
-        "vibrance" => sliders(ui, v, &[("vibrance", "Vibrance", -100.0, 100.0, 0.0, "%", None), ("saturation", "Saturation", -100.0, 100.0, 0.0, "%", None)]),
-        "hueSaturation" => hue_saturation(ui, v, cx),
-        "colorBalance" => color_balance(ui, v, cx),
-        "blackWhite" => black_white(ui, v, cx),
-        "photoFilter" => photo_filter(ui, v, cx),
-        "channelMixer" => channel_mixer(ui, v, cx),
-        "posterize" => sliders(ui, v, &[("levels", "Levels", 2.0, 255.0, 4.0, "", None)]),
-        "threshold" => threshold(ui, v, cx),
-        "gradientMap" => gradient_map(ui, v, cx),
-        "selectiveColor" => selective_color(ui, v, cx),
-        "halftone" => halftone::halftone(ui, v, cx),
-        "cmykScreenPrint" => cmyk_screen::cmyk_screen(ui, v, cx),
-        "lineArt" => line_art::line_art(ui, v, cx),
-        "chromaticAberration" => chromatic_aberration::chromatic_aberration(ui, v, cx),
-        "details" => details::details(ui, v, cx),
-        _ => Edit::default(),
-    }
+    // Every editor (row editors and the custom Levels/Curves/Gradient Map layouts, which place
+    // their own 4 pt gaps) runs with zero vertical item spacing so Pro, Studio and dialogs match.
+    widgets::with_row_indent(ui, cx.label_indent, |ui| {
+        let mut run = |ui: &mut egui::Ui| match kind {
+            "brightnessContrast" => brightness_contrast(ui, v),
+            "levels" => levels(ui, v, cx),
+            "curves" => curves(ui, v, cx),
+            "exposure" => sliders(
+                ui,
+                v,
+                &[
+                    ("exposure", tl!("Exposure"), -20.0, 20.0, 0.0, "", Some(2)),
+                    ("offset", tl!("Offset"), -0.5, 0.5, 0.0, "", Some(4)),
+                    ("gamma", tl!("Gamma Correction"), 0.01, 9.99, 1.0, "", None),
+                ],
+            ),
+            "vibrance" => sliders(ui, v, &[("vibrance", "Vibrance", -100.0, 100.0, 0.0, "%", None), ("saturation", "Saturation", -100.0, 100.0, 0.0, "%", None)]),
+            "hueSaturation" => hue_saturation(ui, v, cx),
+            "colorBalance" => color_balance(ui, v, cx),
+            "blackWhite" => black_white(ui, v, cx),
+            "photoFilter" => photo_filter(ui, v, cx),
+            "channelMixer" => channel_mixer(ui, v, cx),
+            "posterize" => sliders(ui, v, &[("levels", "Levels", 2.0, 255.0, 4.0, "", None)]),
+            "threshold" => threshold(ui, v, cx),
+            "gradientMap" => gradient_map(ui, v, cx),
+            "selectiveColor" => selective_color(ui, v, cx),
+            "halftone" => halftone::halftone(ui, v, cx),
+            "cmykScreenPrint" => cmyk_screen::cmyk_screen(ui, v, cx),
+            "lineArt" => line_art::line_art(ui, v, cx),
+            "chromaticAberration" => chromatic_aberration::chromatic_aberration(ui, v, cx),
+            "details" => details::details(ui, v, cx),
+            _ => Edit::default(),
+        };
+        widgets::row_stack(ui, |ui| run(ui))
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -235,17 +237,17 @@ fn color32(c: [f32; 3]) -> Color32 {
     Color32::from_rgb(b(c[0]), b(c[1]), b(c[2]))
 }
 
-/// A colour swatch that opens the Color Picker titled after `name` ("Color Picker (Filter
-/// Color)"); the colour previews while the picker is open and commits once when it closes (OK, or
-/// Cancel back to the opening colour after a preview). Cancel without a preview is no edit.
-fn color_button(ui: &mut egui::Ui, c: &mut [f32; 3], name: &str) -> Edit {
-    let mut srgb = [c[0], c[1], c[2]].map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8);
-    let r = crate::widgets::color_edit_button_srgb(ui, &mut srgb, &crate::color_picker_ui::title_for(name));
-    if r.changed() {
-        *c = srgb.map(|x| f32::from(x) / 255.0);
-    }
+/// `Edit` of a colour control response: previews keep `changed` only, closure after OK commits once.
+fn color_field_picker_edit(ui: &egui::Ui, r: &egui::Response) -> Edit {
     let previewing = crate::color_picker_ui::widget_picker_open(ui.ctx(), r.id);
     Edit { changed: r.changed(), commit: r.changed() && !previewing, ..Default::default() }
+}
+
+/// A labelled 150×24 colour bar row (standard Properties / filter row layout) with the Color
+/// Picker named after `name`.
+fn color_field_row(ui: &mut egui::Ui, label: &str, c: &mut [f32; 3], name: &str) -> Edit {
+    let r = widgets::color_field(ui, label, c, &crate::color_picker_ui::title_for(name));
+    color_field_picker_edit(ui, &r)
 }
 
 fn label(ui: &mut egui::Ui, text: &str) {
@@ -271,24 +273,6 @@ mod tests {
         assert_eq!(lightness_track(), [Color32::BLACK, Color32::from_gray(128), Color32::WHITE]);
         let [_, mid, _] = lightness_track();
         assert!(mid.r() == mid.g() && mid.g() == mid.b(), "the middle stop is neutral grey");
-    }
-
-    /// Preferences ▸ Interface ▸ Dynamic Color Sliders: off, the colour sliders get plain tracks.
-    #[test]
-    fn dynamic_color_sliders_switch_the_tracks_off() {
-        let cx = |dynamic: bool| EditorCx {
-            mem: egui::Id::NULL,
-            hist: None,
-            gray: false,
-            swatches: [[0.0; 3]; 2],
-            gradients: Vec::new(),
-            dialog: false,
-            dynamic_color_sliders: dynamic,
-            isolated_curve: None,
-        };
-        let stops = [Color32::BLACK, Color32::RED];
-        assert_eq!(track_stops(&cx(true), &stops), Some(&stops[..]));
-        assert_eq!(track_stops(&cx(false), &stops), None);
     }
 
     /// #9272 review: at the narrowest Properties panel (a 230-point bar) a 30° zone is ~19 points

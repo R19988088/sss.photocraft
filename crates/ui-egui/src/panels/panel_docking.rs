@@ -1400,6 +1400,20 @@ pub(crate) fn hide_panel(app: &mut PhotocraftApp, panel: &str) {
     let _ = dock_command(app, "window.panel.close", &json!({"panel": panel}));
 }
 
+/// Also drop a panel that is still docked in the customized workspace layout. In the D template
+/// `hide_panel` closes the panel's rail card; a Properties tab that is docked in the Color card
+/// (or a workspace saved with it there) would otherwise stay visible when its × is clicked.
+pub(crate) fn hide_panel_layout(app: &mut PhotocraftApp, panel: &str) {
+    let Some(workspace) = app.ui.docking.as_mut() else { return };
+    let mut changed = strip_layout_panel(&mut workspace.layout, panel);
+    if let Some(saved) = workspace.saved.as_mut() {
+        changed |= strip_layout_panel(saved, panel);
+    }
+    if changed {
+        sync_visibility(app);
+    }
+}
+
 /// Put a panel the card held back where the column kept it.
 pub(crate) fn restore_panel(app: &mut PhotocraftApp, panel: &str) {
     let _ = dock_command(app, "window.panel.activate", &json!({"panel": panel}));

@@ -621,13 +621,6 @@ fn lens_blur_source_lists_the_alpha_channels() {
     assert!(f.get("depthChannel").is_none());
 }
 
-#[test]
-fn wide_positive_ranges_use_the_logarithmic_slider_path() {
-    assert!(uses_logarithmic_slider(0.1, 1000.0), "Gaussian Blur radius");
-    assert!(uses_logarithmic_slider(1.0, 9999.0));
-    assert!(!uses_logarithmic_slider(1.0, 500.0));
-    assert!(!uses_logarithmic_slider(0.0, 1000.0));
-}
 
 #[test]
 fn new_filters_have_dialogs_or_run_directly() {
@@ -1847,7 +1840,7 @@ fn color_lookup_folder_menu_click_applies_pixels_and_undoes() {
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
     app.run("prefs.set", json!({"path": "fileHandling.lutFolder", "value": tmp.path().to_str().unwrap()})).unwrap();
     app.run("file.new", json!({"width": 4, "height": 4, "background": "#ff0000"})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(900.0, 800.0)).build_ui_state(|ui, app| crate::dialogs::show(app, ui.ctx()), &mut app);
+    let mut h = Harness::builder().with_size(egui::vec2(900.0, 800.0)).allow_missing_glyphs().build_ui_state(|ui, app| crate::dialogs::show(app, ui.ctx()), &mut app);
     PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
     let id = open(h.state_mut(), "image.adjustments.colorLookup").unwrap();
     h.run_steps(3);

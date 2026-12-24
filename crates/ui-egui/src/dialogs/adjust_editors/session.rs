@@ -115,7 +115,7 @@ pub fn layer_editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj
         swatches: swatches(app),
         gradients: gradient_presets(app, kind),
         dialog: false,
-        dynamic_color_sliders: app.session.prefs().interface.dynamic_color_sliders,
+        label_indent: crate::widgets::PROPERTIES_ROW_INDENT,
         isolated_curve: None,
     };
     if matches!(kind, "levels" | "curves") {

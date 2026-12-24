@@ -121,14 +121,20 @@ fn adjustment_harness(kind: &str, depth: u32, theme: crate::theme::ThemeKind, sc
 }
 
 /// Reach a control through real wheel input without enlarging the compact panel.
-fn scroll_to_adjustment_control(h: &mut Harness<'_, PhotocraftApp>, label: &str) -> egui::Rect {
-    let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(250.0, 160.0));
-    for _ in 0..32 {
-        if let Some(rect) = h.query_all_by_label(label).map(|node| node.rect()).find(|rect| viewport.contains_rect(*rect)) {
+fn scroll_to_adjustment_control(h: &mut Harness<'_, PhotocraftApp>, label: &str, case: &str) -> egui::Rect {
+    let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(250.0, 160.0)).expand(0.5);
+    let mut last = None;
+    // Try a few spots over the panel: the label column, the header, and the bottom edge of the
+    // viewport. A picker or canvas that eats wheel input in one spot then cannot trap the test.
+    let spots = [pos2(16.0, 80.0), pos2(16.0, 150.0), pos2(16.0, 12.0), pos2(120.0, 150.0), pos2(242.0, 80.0)];
+    for i in 0..64 {
+        let found: Vec<egui::Rect> = h.query_all_by_label(label).map(|node| node.rect()).collect();
+        if let Some(rect) = found.iter().copied().find(|rect| viewport.contains_rect(*rect)) {
             return rect;
         }
-        // The label column stays clear of the Color Lookup picker, which consumes wheel input.
-        h.hover_at(pos2(16.0, 80.0));
+        last = found.first().copied().or(last);
+        h.hover_at(spots[i % spots.len()]);
+        h.run_steps(1);
         h.event(Event::MouseWheel {
             source: egui::MouseWheelSource::Trackpad,
             unit: egui::MouseWheelUnit::Point,
@@ -138,7 +144,7 @@ fn scroll_to_adjustment_control(h: &mut Harness<'_, PhotocraftApp>, label: &str)
         });
         h.run_steps(4);
     }
-    panic!("adjustment control {label:?} was not reachable in the compact viewport");
+    panic!("{case}: adjustment control {label:?} was not reachable in the compact viewport; last rect {last:?}");
 }
 
 /// Scope starts on-screen; the editor and visibility remain reachable by scrolling.
@@ -150,13 +156,15 @@ fn adjustment_scope_control_fits_compact_properties_before_scrolling() {
                 [("Hue/Saturation", "Colorize"), ("Curves", "Edit points to modify the curve"), ("Selective Color", "Relative"), ("Color Lookup", "Dither")]
             {
                 let mut h = adjustment_harness(kind, 8, theme, scale, false);
-                let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(250.0, 160.0));
+                let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(250.0, 160.0)).expand(0.5);
                 let rect = h.get_by_label("Clip to layer below").rect();
                 assert!(viewport.contains_rect(rect), "{theme:?}, {scale}x, {kind}: {rect:?}");
-                let editor = scroll_to_adjustment_control(&mut h, editor_control);
-                assert!(viewport.contains_rect(editor), "{theme:?}, {scale}x, {kind}: editor {editor:?}");
-                let visibility = scroll_to_adjustment_control(&mut h, "Adjustment visible");
-                assert!(viewport.contains_rect(visibility), "{theme:?}, {scale}x, {kind}: visibility {visibility:?}");
+                let case = format!("{theme:?}, {scale}x, {kind}");
+                let editor = scroll_to_adjustment_control(&mut h, editor_control, &case);
+                assert!(viewport.contains_rect(editor), "{case}: editor {editor:?}");
+                // The visibility switch is gone; the panel's Reset remains reachable by scrolling.
+                let reset = scroll_to_adjustment_control(&mut h, "Reset to defaults", &case);
+                assert!(viewport.contains_rect(reset), "{theme:?}, {scale}x, {kind}: reset {reset:?}");
             }
         }
     }

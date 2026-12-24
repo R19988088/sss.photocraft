@@ -94,6 +94,7 @@ pub(super) fn levels(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
         e.commit = true;
     }
     let w = ui.available_width().min(300.0);
+    ui.add_space(4.0);
     // Histogram.
     let (hr, _) = ui.allocate_exact_size(vec2(w, 110.0), Sense::hover());
     let hr = hr.shrink2(vec2(6.0, 0.0));
@@ -140,10 +141,14 @@ pub(super) fn levels(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
     handle(&sp, xpos(l[0]), sr.top() + 2.0, Color32::BLACK, t.text_dim);
     handle(&sp, xpos(gamma_pos(l[0], l[2], l[1])), sr.top() + 2.0, Color32::from_gray(128), t.text_dim);
     handle(&sp, xpos(l[2]), sr.top() + 2.0, Color32::WHITE, t.text_dim);
+    // The three pixel fields share one 24 pt row: 74 pt wide where the panel fits, spread so
+    // the outer fields meet the row's left and right edges (the Gamma field stays centred).
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
-        let fw = ((w - 16.0) / 3.0).min(70.0);
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let fw = ((w - 8.0) / 3.0).min(widgets::VALUE_ROW_FIELD_W);
+        let gap = ((w - 3.0 * fw) / 2.0).max(0.0);
         let (mut nb, mut ng, mut nw) = (l[0], l[1], l[2]);
-        let gap = ((w - 3.0 * fw) / 2.0 - 12.0).max(0.0);
         let r0 = widgets::value_field(ui, &mut nb, 0.0..=253.0, "", fw).accessible_name(tl!("Black"));
         ui.add_space(gap);
         let r1 = widgets::value_field(ui, &mut ng, 0.01..=9.99, "", fw).accessible_name(tl!("Gamma"));
@@ -164,8 +169,16 @@ pub(super) fn levels(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
         }
     });
     // Output levels.
-    ui.add_space(6.0);
-    label(ui, tl!("Output Levels:"));
+    ui.add_space(4.0);
+    if cx.label_indent > 0.0 {
+        ui.horizontal(|ui| {
+            ui.add_space(cx.label_indent);
+            label(ui, tl!("Output Levels:"));
+        });
+    } else {
+        label(ui, tl!("Output Levels:"));
+    }
+    ui.add_space(4.0);
     let (ob_r, _) = ui.allocate_exact_size(vec2(w, 10.0), Sense::hover());
     gradient_bar(ui.painter(), ob_r.shrink2(vec2(6.0, 0.0)), Color32::BLACK, bar_color(&chan, &t), false);
     let (or, oresp) = ui.allocate_exact_size(vec2(w, 14.0), Sense::click_and_drag());
@@ -195,11 +208,14 @@ pub(super) fn levels(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
     let op = ui.painter_at(or.expand(6.0));
     handle(&op, oxpos(l[3]), or.top() + 2.0, Color32::BLACK, t.text_dim);
     handle(&op, oxpos(l[4]), or.top() + 2.0, Color32::WHITE, t.text_dim);
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
-        let fw = ((w - 16.0) / 3.0).min(70.0);
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let fw = ((w - 8.0) / 3.0).min(widgets::VALUE_ROW_FIELD_W);
         let (mut a, mut c) = (l[3], l[4]);
         let ra = widgets::value_field(ui, &mut a, 0.0..=255.0, "", fw).accessible_name(tl!("Black"));
-        ui.add_space((w - 2.0 * fw - 16.0).max(0.0));
+        // Black at the row's left edge, White flush with its right edge, matching the input row.
+        ui.add_space((w - 2.0 * fw).max(0.0));
         let rc = widgets::value_field(ui, &mut c, 0.0..=255.0, "", fw).accessible_name(tl!("White"));
         if ra.changed() {
             l[3] = a.round();

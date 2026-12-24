@@ -126,7 +126,7 @@ fn caf_props_panel(
     ui.spacing_mut().item_spacing.y = 6.0;
     egui::CollapsingHeader::new(tl!("Sampling Area Overlay")).id_salt("caf-overlay").default_open(false).show(ui, |ui| {
         widgets::checkbox(ui, &mut w.opts.show_overlay, tl!("Show Sampling Area"));
-        widgets::slider_row(ui, tl!("Opacity"), &mut w.opts.opacity, 0.0..=100.0, "%", None);
+        widgets::value_row(ui, tl!("Opacity"), &mut w.opts.opacity, 0.0..=100.0, "%");
         ui.horizontal(|ui| {
             ui.label(tl!("Color"));
             widgets::color_edit_button_srgb(ui, &mut w.opts.color, &crate::color_picker_ui::title_for(tl!("Sampling Area Overlay")));

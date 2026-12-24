@@ -1,4 +1,4 @@
-use super::basic::{sliders, track_stops};
+use super::basic::sliders;
 use super::curves::gradient_bar;
 use super::levels::nearest;
 use super::{
@@ -12,12 +12,14 @@ use super::{
 pub(super) const RANGE_LABELS: [&str; 6] = ["Reds", "Yellows", "Greens", "Cyans", "Blues", "Magentas"];
 
 /// The Saturation slider's track: grey to the hue at full saturation (UI-217-16).
+#[cfg(test)]
 pub(super) fn saturation_track(hue_deg: f32) -> [Color32; 2] {
     [Color32::from_gray(128), hue_color(hue_deg)]
 }
 
 /// The Lightness slider's track: black, mid grey, white, whatever the hue, as in Photoshop
 /// (UI-217-16, #6539).
+#[cfg(test)]
 pub(super) fn lightness_track() -> [Color32; 3] {
     [Color32::BLACK, Color32::from_gray(128), Color32::WHITE]
 }
@@ -130,29 +132,25 @@ pub(super) fn hue_saturation(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) ->
         let opts: Vec<(usize, &str)> = std::iter::once((0, tl!("Master"))).chain(RANGE_LABELS.iter().enumerate().map(|(i, l)| (i + 1, *l))).collect();
         ui.add_enabled_ui(!colorize, |ui| widgets::dropdown(ui, &format!("{range_id:?}"), tl!("Range"), &mut range, &opts, 120.0));
     });
+    ui.add_space(crate::theme::ROW_GAP);
     ui.data_mut(|d| d.insert_temp(range_id, range));
     let mut e = Edit::default();
-    let hue_grad = widgets::hue_stops();
     if range == 0 {
         let (hlo, hhi, slo) = if colorize { (0.0, 360.0, 0.0) } else { (-180.0, 180.0, -100.0) };
         let mut h = num(v, "hue", 0.0).clamp(hlo, hhi);
-        let r = widgets::slider_row(ui, tl!("Hue"), &mut h, hlo..=hhi, "°", track_stops(cx, &hue_grad));
+        let r = widgets::value_row(ui, tl!("Hue"), &mut h, hlo..=hhi, "°");
         if r.changed() {
             v["hue"] = json!(h.round());
         }
         e.add(Edit::of(&r));
-        // The Saturation track follows the current hue; the Lightness track is a fixed
-        // black-grey-white ramp, as in Photoshop (UI-217-16).
-        let sat_track = saturation_track(h);
         let mut s = num(v, "saturation", 0.0).clamp(slo, 100.0);
-        let r = widgets::slider_row(ui, tl!("Saturation"), &mut s, slo..=100.0, "%", track_stops(cx, &sat_track));
+        let r = widgets::value_row(ui, tl!("Saturation"), &mut s, slo..=100.0, "%");
         if r.changed() {
             v["saturation"] = json!(s.round());
         }
         e.add(Edit::of(&r));
-        let light_track = lightness_track();
         let mut l = num(v, "lightness", 0.0).clamp(-100.0, 100.0);
-        let r = widgets::slider_row(ui, tl!("Lightness"), &mut l, -100.0..=100.0, "%", track_stops(cx, &light_track));
+        let r = widgets::value_row(ui, tl!("Lightness"), &mut l, -100.0..=100.0, "%");
         if r.changed() {
             v["lightness"] = json!(l.round());
         }
@@ -165,7 +163,7 @@ pub(super) fn hue_saturation(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) ->
         let mut o = v[key].clone();
         let mut sub = Edit::default();
         let mut h = num(&o, "hue", 0.0);
-        let r = widgets::slider_row(ui, tl!("Hue"), &mut h, -180.0..=180.0, "°", track_stops(cx, &hue_grad));
+        let r = widgets::value_row(ui, tl!("Hue"), &mut h, -180.0..=180.0, "°");
         if r.changed() {
             o["hue"] = json!(h.round());
         }

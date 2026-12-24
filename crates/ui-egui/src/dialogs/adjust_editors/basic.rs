@@ -1,10 +1,10 @@
 use super::hue_saturation::RANGE_LABELS;
 use super::{
-    Color32, Edit, EditorCx, HUE_RANGES, PHOTO_FILTERS, RichText, Sense, Stroke, StrokeKind, Tokens, Value, adjust_params, color_button, flag, json, label,
-    num, nums, pos2, rgb_of, round, tone, vec2, widgets,
+    Color32, Edit, EditorCx, HUE_RANGES, PHOTO_FILTERS, RichText, Sense, Stroke, StrokeKind, Tokens, Value, adjust_params, color_field_picker_edit,
+    color_field_row, flag, json, num, nums, pos2, rgb_of, round, tone, vec2, widgets,
 };
 
-/// Labelled slider rows over top-level keys: (key, label, min, max, default, unit).
+/// Labelled value rows over top-level keys: (key, label, min, max, default, unit, decimals).
 /// A row of [`sliders`]: params key, label, range, default, unit, and its decimal places (None:
 /// two for a range of 10 or less, else whole numbers).
 type SliderRow<'a> = (&'a str, &'a str, f32, f32, f32, &'a str, Option<u32>);
@@ -22,29 +22,43 @@ pub(crate) fn row_value(x: f32, min: f32, max: f32, decimals: Option<u32>) -> f3
 }
 
 pub(super) fn sliders(ui: &mut egui::Ui, v: &mut Value, rows: &[SliderRow]) -> Edit {
-    let mut e = Edit::default();
-    for &(key, text, min, max, default, unit, decimals) in rows {
-        let mut x = num(v, key, default).clamp(min, max);
-        // A double-click on the slider puts it back to its default (Photoshop).
-        let gestures = widgets::RowGestures { reset: Some(default), wheel_step: None, ..Default::default() };
-        let r = widgets::slider_row_prec(ui, text, &mut x, min..=max, unit, None, gestures, decimals);
-        if r.changed() {
-            v[key] = json!(row_value(x, min, max, decimals));
+    widgets::row_stack(ui, |ui| {
+        let mut e = Edit::default();
+        for &(key, text, min, max, default, unit, decimals) in rows {
+            let mut x = num(v, key, default).clamp(min, max);
+            let r = widgets::value_row_prec(ui, text, &mut x, min..=max, unit, decimals);
+            if r.changed() {
+                v[key] = json!(row_value(x, min, max, decimals));
+            }
+            e.add(Edit::of(&r));
         }
-        e.add(Edit::of(&r));
-    }
-    e
+        e
+    })
 }
 
-fn gradient_slider(ui: &mut egui::Ui, text: &str, x: &mut f32, range: std::ops::RangeInclusive<f32>, unit: &str, stops: [Color32; 2], dynamic: bool) -> Edit {
-    let r = widgets::slider_row(ui, text, x, range, unit, dynamic.then_some(&stops));
-    Edit::of(&r)
+/// A 24 pt row with a radio button on the left and a right-aligned `width`-wide control, followed
+/// by `theme::ROW_GAP` (Photo Filter's Filter and Color rows). Returns whether the radio was
+/// clicked and the control's result.
+fn radio_row<R>(ui: &mut egui::Ui, active: bool, label: &str, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> (bool, R) {
+    let mut clicked = false;
+    let mut out = None;
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), widgets::VALUE_FIELD_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        if ui.radio(active, tl!(label)).clicked() {
+            clicked = true;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            out = Some(
+                ui.allocate_ui_with_layout(vec2(width, widgets::VALUE_FIELD_H), egui::Layout::left_to_right(egui::Align::Center), |ui| add(ui)).inner,
+            );
+        });
+    });
+    ui.add_space(crate::theme::ROW_GAP);
+    (clicked, out.expect("radio_row lays out its control"))
 }
 
-/// Preferences ▸ Interface ▸ Dynamic Color Sliders: the colour track for a slider, or the plain
-/// track when it is off.
-pub(super) fn track_stops<'a>(cx: &EditorCx, stops: &'a [Color32]) -> Option<&'a [Color32]> {
-    cx.dynamic_color_sliders.then_some(stops)
+fn dim_label(ui: &mut egui::Ui, text: &str) {
+    let t = Tokens::get(ui.ctx());
+    ui.label(RichText::new(text).color(t.text_dim).size(12.0));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -116,30 +130,24 @@ pub(super) fn color_balance(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> 
     let tone_id = color_balance_tone_id(cx.mem);
     let mut tone_ix: usize = ui.data(|d| d.get_temp(tone_id)).unwrap_or(1);
     ui.horizontal(|ui| {
-        label(ui, tl!("Tone:"));
+        dim_label(ui, tl!("Tone:"));
         for (i, l) in [tl!("Shadows"), tl!("Midtones"), tl!("Highlights")].iter().enumerate() {
             if ui.radio(tone_ix == i, *l).clicked() {
                 tone_ix = i;
             }
         }
     });
+    ui.add_space(4.0);
     ui.data_mut(|d| d.insert_temp(tone_id, tone_ix));
     let key = ["shadows", "midtones", "highlights"][tone_ix.min(2)];
     let mut vals = nums(v, key, [0.0; 3]);
     let mut e = Edit::default();
-    let rows = [
-        (tl!("Cyan  ·  Red"), Color32::from_rgb(0, 190, 210), Color32::from_rgb(225, 40, 40)),
-        (tl!("Magenta  ·  Green"), Color32::from_rgb(210, 40, 190), Color32::from_rgb(40, 190, 60)),
-        (tl!("Yellow  ·  Blue"), Color32::from_rgb(230, 210, 30), Color32::from_rgb(40, 80, 230)),
-    ];
-    // Photoshop: a double-click on a slider zeroes it (this tone only); the dialog's sliders step
-    // with the wheel; Up/Down step the fields; Shift makes those steps 10.
-    let gestures = widgets::RowGestures { reset: Some(0.0), wheel_step: cx.dialog.then_some(1.0), ..Default::default() };
+    let rows = [tl!("Cyan  ·  Red"), tl!("Magenta  ·  Green"), tl!("Yellow  ·  Blue")];
     let mut changed = false;
-    for (i, (text, a, b)) in rows.iter().enumerate() {
-        let r = Edit::of(&widgets::slider_row_with(ui, text, &mut vals[i], -100.0..=100.0, "", Some(&[*a, *b]), gestures));
-        changed |= r.changed;
-        e.add(r);
+    for (i, text) in rows.iter().enumerate() {
+        let r = widgets::value_row(ui, text, &mut vals[i], -100.0..=100.0, "");
+        changed |= r.changed();
+        e.add(Edit::of(&r));
     }
     if changed {
         v[key] = json!(vals.map(f32::round));
@@ -157,37 +165,34 @@ pub(super) fn color_balance(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> 
 
 pub(super) fn black_white(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
     let mut e = Edit::default();
-    let colors = [[230, 50, 50], [235, 215, 40], [50, 200, 70], [40, 200, 220], [50, 90, 235], [220, 50, 210]];
     for (i, key) in HUE_RANGES.iter().enumerate() {
         let mut x = num(v, key, adjust_params::BW_DEFAULTS[i]).clamp(-200.0, 300.0);
-        let c = colors[i];
-        let r =
-            gradient_slider(ui, RANGE_LABELS[i], &mut x, -200.0..=300.0, "%", [Color32::BLACK, Color32::from_rgb(c[0], c[1], c[2])], cx.dynamic_color_sliders);
-        if r.changed {
+        let r = widgets::value_row(ui, RANGE_LABELS[i], &mut x, -200.0..=300.0, "%");
+        if r.changed() {
             v[*key] = json!(x.round());
         }
-        e.add(r);
+        e.add(Edit::of(&r));
     }
     ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        let mut on = flag(v, "tint", false);
-        if widgets::checkbox(ui, &mut on, tl!("Tint")).changed() {
-            v["tint"] = json!(on);
-            e.add(Edit::discrete(true));
+    let mut on = flag(v, "tint", false);
+    if widgets::checkbox(ui, &mut on, tl!("Tint")).changed() {
+        v["tint"] = json!(on);
+        e.add(Edit::discrete(true));
+    }
+    ui.add_space(4.0);
+    let mut c = rgb_of(v, "tintColor", [0.882, 0.827, 0.702]);
+    let edit = ui.add_enabled_ui(on, |ui| color_field_row(ui, "Tint", &mut c, "Tint Color")).inner;
+    if edit.changed {
+        v["tintColor"] = json!(adjust_params::hex(c));
+    }
+    e.add(edit);
+    if widgets::secondary_button(ui, tl!("Default"), ui.available_width()).clicked() {
+        for (i, key) in HUE_RANGES.iter().enumerate() {
+            v[*key] = json!(adjust_params::BW_DEFAULTS[i]);
         }
-        let mut c = rgb_of(v, "tintColor", [0.882, 0.827, 0.702]);
-        let r = ui.add_enabled_ui(on, |ui| color_button(ui, &mut c, tl!("Tint Color"))).inner;
-        if r.changed {
-            v["tintColor"] = json!(adjust_params::hex(c));
-        }
-        e.add(r);
-        if widgets::secondary_button(ui, tl!("Default"), 0.0).clicked() {
-            for (i, key) in HUE_RANGES.iter().enumerate() {
-                v[*key] = json!(adjust_params::BW_DEFAULTS[i]);
-            }
-            e.add(Edit::discrete(true));
-        }
-    });
+        e.add(Edit::discrete(true));
+    }
+    let _ = cx;
     e
 }
 
@@ -205,32 +210,41 @@ pub(super) fn photo_filter(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> E
     let preset = PHOTO_FILTERS.iter().find(|f| adjust_params::hex(f.2.map(|x| f32::from(x) / 255.0)) == hex).map(|f| f.0);
     let mode_id = cx.mem.with(PHOTO_FILTER_MODE);
     let mut use_color: bool = ui.data(|d| d.get_temp(mode_id)).unwrap_or(preset.is_none());
-    ui.horizontal(|ui| {
-        if ui.radio(!use_color, tl!("Filter:")).clicked() {
-            use_color = false;
-        }
-        let mut sel = preset.unwrap_or("custom").to_string();
-        let mut opts: Vec<(String, &str)> = PHOTO_FILTERS.iter().map(|f| (f.0.to_string(), f.1)).collect();
-        if preset.is_none() {
-            opts.insert(0, ("custom".into(), "Custom"));
-        }
-        let changed = ui.add_enabled_ui(!use_color, |ui| widgets::dropdown(ui, &format!("{mode_id:?}-filter"), tl!("Filter:"), &mut sel, &opts, 170.0)).inner;
-        if changed && let Some(f) = PHOTO_FILTERS.iter().find(|f| f.0 == sel) {
-            c = f.2.map(|x| f32::from(x) / 255.0);
-            v["color"] = json!(adjust_params::hex(c));
-            e.add(Edit::discrete(true));
-        }
+    let mut sel = preset.unwrap_or("custom").to_string();
+    let mut opts: Vec<(String, &str)> = PHOTO_FILTERS.iter().map(|f| (f.0.to_string(), f.1)).collect();
+    if preset.is_none() {
+        opts.insert(0, ("custom".into(), "Custom"));
+    }
+    let filter_id = format!("{mode_id:?}-filter");
+    let filter_enabled = !use_color;
+    let (filter_clicked, changed) = radio_row(ui, !use_color, tl!("Filter:"), widgets::FIELD_ROW_CONTROL_W, |ui| {
+        ui.add_enabled_ui(filter_enabled, |ui| widgets::dropdown(ui, &filter_id, tl!("Filter:"), &mut sel, &opts, widgets::FIELD_ROW_CONTROL_W)).inner
     });
-    ui.horizontal(|ui| {
-        if ui.radio(use_color, tl!("Color:")).clicked() {
-            use_color = true;
-        }
-        let r = ui.add_enabled_ui(use_color, |ui| color_button(ui, &mut c, tl!("Photo Filter"))).inner;
-        if r.changed {
-            v["color"] = json!(adjust_params::hex(c));
-        }
-        e.add(r);
+    if filter_clicked {
+        use_color = false;
+    }
+    if changed && let Some(f) = PHOTO_FILTERS.iter().find(|f| f.0 == sel) {
+        c = f.2.map(|x| f32::from(x) / 255.0);
+        v["color"] = json!(adjust_params::hex(c));
+        e.add(Edit::discrete(true));
+    }
+    let mut srgb = [c[0], c[1], c[2]].map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8);
+    let color_enabled = use_color;
+    let title = crate::color_picker_ui::title_for(tl!("Photo Filter"));
+    let (color_clicked, r) = radio_row(ui, use_color, tl!("Color:"), widgets::FIELD_ROW_CONTROL_W, |ui| {
+        ui.add_enabled_ui(color_enabled, |ui| {
+            crate::widgets::color_edit_button_srgb_sized(ui, &mut srgb, &title, vec2(widgets::FIELD_ROW_CONTROL_W, widgets::VALUE_FIELD_H))
+        })
+        .inner
     });
+    if color_clicked {
+        use_color = true;
+    }
+    if r.changed() {
+        c = srgb.map(|x| f32::from(x) / 255.0);
+        v["color"] = json!(adjust_params::hex(c));
+    }
+    e.add(color_field_picker_edit(ui, &r));
     ui.data_mut(|d| d.insert_temp(mode_id, use_color));
     e.add(sliders(ui, v, &[("density", tl!("Density"), 0.0, 100.0, 25.0, "%", None)]));
     let mut pl = flag(v, "preserveLuminosity", true);
@@ -253,9 +267,9 @@ pub(super) fn channel_mixer(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> 
     if out >= outs.len() {
         out = 0;
     }
-    ui.horizontal(|ui| {
-        label(ui, tl!("Output Channel:"));
-        widgets::dropdown(ui, &format!("{out_id:?}"), tl!("Output Channel:"), &mut out, outs, 110.0);
+    let out_key = format!("{out_id:?}");
+    widgets::field_row(ui, "Output Channel:", widgets::FIELD_ROW_CONTROL_W, |ui| {
+        widgets::dropdown(ui, &out_key, tl!("Output Channel:"), &mut out, outs, widgets::FIELD_ROW_CONTROL_W);
     });
     ui.data_mut(|d| d.insert_temp(out_id, out));
     let key = if mono { "gray" } else { ["red", "green", "blue"][out] };
@@ -263,18 +277,21 @@ pub(super) fn channel_mixer(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> 
     let mut row = nums(v, key, if mono { nums(v, "red", identity) } else { identity });
     let mut e = Edit::default();
     let mut changed = false;
-    for (i, (text, c)) in [(tl!("Red"), [225, 50, 50]), (tl!("Green"), [50, 190, 70]), (tl!("Blue"), [60, 100, 235])].iter().enumerate() {
-        let r = gradient_slider(ui, text, &mut row[i], -200.0..=200.0, "%", [Color32::BLACK, Color32::from_rgb(c[0], c[1], c[2])], cx.dynamic_color_sliders);
-        changed |= r.changed;
-        e.add(r);
+    for (i, text) in [tl!("Red"), tl!("Green"), tl!("Blue")].iter().enumerate() {
+        let r = widgets::value_row(ui, text, &mut row[i], -200.0..=200.0, "%");
+        changed |= r.changed();
+        e.add(Edit::of(&r));
     }
     let total = row[0] + row[1] + row[2];
-    ui.horizontal(|ui| {
-        label(ui, tl!("Total:"));
-        let warn = total > 100.0;
-        ui.label(RichText::new(format!("{total:+.0}%")).font(crate::theme::mono(12.0)).color(if warn { t.warning } else { t.text }));
+    let warn = total > 100.0;
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), widgets::VALUE_FIELD_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        dim_label(ui, tl!("Total:"));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(format!("{total:+.0}%")).font(crate::theme::mono(12.0)).color(if warn { t.warning } else { t.text }));
+        });
     });
-    let r = widgets::slider_row(ui, tl!("Constant"), &mut row[3], -200.0..=200.0, "%", None);
+    ui.add_space(crate::theme::ROW_GAP);
+    let r = widgets::value_row(ui, tl!("Constant"), &mut row[3], -200.0..=200.0, "%");
     changed |= r.changed();
     e.add(Edit::of(&r));
     if changed {
