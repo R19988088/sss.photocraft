@@ -70,9 +70,17 @@ impl egui::plugin::Plugin for CursorLifecycle {
     }
 
     fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        // A panel that popped up under a stationary pointer was not there when the canvas drew
+        // this pass; never let its tool-cursor bitmap survive over the panel.
+        let over_panel = crate::pointer_guard::pointer_over_panel(ui.ctx());
         ui.ctx().output_mut(|o| {
             if o.cursor_image.is_some() {
-                if o.cursor_icon == CursorIcon::None {
+                if over_panel {
+                    o.cursor_image = None;
+                    if o.cursor_icon == CursorIcon::None {
+                        o.cursor_icon = CursorIcon::Default;
+                    }
+                } else if o.cursor_icon == CursorIcon::None {
                     // None marks our request until all widgets have had their say. A backend
                     // that cannot upload the bitmap must still leave a visible pointer.
                     o.cursor_icon = CursorIcon::Crosshair;

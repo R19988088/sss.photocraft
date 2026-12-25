@@ -1161,3 +1161,152 @@ fn continue_path_bitmap_has_the_centre_cross_and_a_slash_beside_it() {
         assert_eq!(at(0.0, 9.0), 0, "apart from the cross");
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn overlay_flag(ctx: &egui::Context, salt: &str, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(("cursor-overlay-test", salt)), on));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn overlay_rect(ctx: &egui::Context, salt: &str) -> egui::Rect {
+    ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("cursor-overlay-rect", salt)))).expect("overlay rect recorded")
+}
+
+/// The normal app harness plus two overlays drawn over the canvas: a same-layer panel card (like the
+/// floating tool-options/rail palettes) and an `egui::Window`. Each can be toggled through
+/// `overlay_flag`; "window" is off by default so the brush tests see a plain canvas.
+#[cfg(not(target_arch = "wasm32"))]
+fn overlay_harness() -> Harness<'static, crate::PhotocraftApp> {
+    let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.run("tools.setBrush", json!({"brush": {"size": 40, "hardness": 1.0}})).unwrap();
+    app.ui.tool = crate::Tool::Brush;
+    app.sync_views();
+    let mut h = Harness::builder().with_size(vec2(600.0, 500.0)).build_ui_state(
+        |ui, app: &mut crate::PhotocraftApp| {
+            let ctx = ui.ctx().clone();
+            if !ctx.fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                return;
+            }
+            egui::Panel::top("cursor-test-toolbar").show(ui, |ui| {
+                ui.label("Toolbar");
+            });
+            egui::CentralPanel::default().show(ui, |ui| {
+                crate::canvas::document_area(app, ui);
+                let flag = |salt: &str, default: bool| ctx.data(|d| d.get_temp::<bool>(egui::Id::new(("cursor-overlay-test", salt))).unwrap_or(default));
+                let area = ui.max_rect();
+                let card = egui::Rect::from_min_size(area.min + vec2(80.0, 80.0), vec2(160.0, 120.0));
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new(("cursor-overlay-rect", "card")), card));
+                if flag("card", true) {
+                    ui.painter().rect_filled(card, 4.0, egui::Color32::from_gray(40));
+                    crate::pointer_guard::mark(&ctx, card);
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card));
+                    child.label("panel label");
+                    let grip = egui::Rect::from_min_size(card.min, vec2(20.0, card.height()));
+                    let _ = child.interact(grip, egui::Id::new("cursor-test-grip"), egui::Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Grab);
+                }
+                if flag("window", false) {
+                    let out =
+                        egui::Window::new("cursor-test-window").fixed_pos(area.min + vec2(260.0, 100.0)).fixed_size(vec2(180.0, 140.0)).show(&ctx, |ui| {
+                            ui.label("floating");
+                        });
+                    if let Some(out) = out {
+                        ctx.data_mut(|d| d.insert_temp(egui::Id::new(("cursor-overlay-rect", "window")), out.response.rect));
+                    }
+                }
+            });
+            crate::dialogs::show(app, &ctx);
+        },
+        app,
+    );
+    crate::PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+    h.run_steps(4);
+    h.event(Event::PointerMoved(h.state().last_canvas_rect.center()));
+    h.run_steps(3);
+    h
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn tool_cursor_gives_way_to_every_panel_even_while_painting() {
+    let mut h = overlay_harness();
+    let canvas = h.state().last_canvas_rect.center();
+    let card = overlay_rect(&h.ctx, "card");
+    let card_blank = card.max - vec2(12.0, 12.0);
+
+    h.event(Event::PointerMoved(card_blank));
+    h.run_steps(2);
+    assert!(h.output().platform_output.cursor_image.is_none(), "no brush bitmap on a floating panel card");
+    assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::Default, "the arrow shows on a panel");
+
+    // The same gate covers the OS-drawn cursors too: the Hand tool does not put its grab hand on the card.
+    h.state_mut().ui.tool = crate::Tool::Hand;
+    h.run_steps(2);
+    assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::Default, "no tool icon on a panel");
+    assert!(h.output().platform_output.cursor_image.is_none());
+    h.state_mut().ui.tool = crate::Tool::Brush;
+
+    h.event(Event::PointerMoved(canvas));
+    h.run_steps(2);
+    assert!(h.output().platform_output.cursor_image.is_some(), "the brush cursor returns on the canvas");
+
+    // A stroke begun on the canvas and dragged across the card: egui keeps the canvas hovered while
+    // dragged, so only the panel-ownership gate stops the brush bitmap on the panel.
+    h.event(Event::PointerButton { pos: canvas, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.event(Event::PointerMoved(card_blank));
+    h.step();
+    assert!(h.output().platform_output.cursor_image.is_none(), "no brush bitmap while painting across a panel");
+    assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::Default, "the arrow shows while painting across a panel");
+    h.event(Event::PointerButton { pos: card_blank, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn tool_cursor_gives_way_to_floating_windows_and_panel_widgets_keep_their_cursor() {
+    let mut h = overlay_harness();
+    overlay_flag(&h.ctx, "card", false);
+    overlay_flag(&h.ctx, "window", true);
+    h.run_steps(2);
+    let canvas = h.state().last_canvas_rect.center();
+    let win = overlay_rect(&h.ctx, "window");
+    let inside = pos2(win.center().x, win.bottom() - 30.0);
+
+    h.event(Event::PointerMoved(inside));
+    h.run_steps(2);
+    assert!(h.output().platform_output.cursor_image.is_none(), "no brush bitmap over an egui::Window body");
+    assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::Default, "the arrow shows over the window");
+
+    h.event(Event::PointerMoved(canvas));
+    h.run_steps(2);
+    assert!(h.output().platform_output.cursor_image.is_some(), "the brush cursor returns on the canvas");
+
+    overlay_flag(&h.ctx, "window", false);
+    overlay_flag(&h.ctx, "card", true);
+    h.run_steps(2);
+    let card = overlay_rect(&h.ctx, "card");
+    let grip = pos2(card.left() + 10.0, card.center().y);
+    h.event(Event::PointerMoved(grip));
+    h.run_steps(2);
+    assert!(h.output().platform_output.cursor_image.is_none(), "the grip is on the panel");
+    assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::Grab, "panel widgets keep their own cursor");
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_panel_opening_under_a_still_pointer_clears_the_brush_cursor_in_the_same_frame() {
+    let mut h = overlay_harness();
+    overlay_flag(&h.ctx, "card", false);
+    h.run_steps(2);
+    let card = overlay_rect(&h.ctx, "card");
+    let point = card.center();
+    h.event(Event::PointerMoved(point));
+    h.run_steps(2);
+    assert!(h.output().platform_output.cursor_image.is_some(), "brush cursor on the bare canvas before the card opens");
+
+    overlay_flag(&h.ctx, "card", true);
+    h.step();
+    assert!(h.output().platform_output.cursor_image.is_none(), "the card wins over the canvas cursor in its first frame");
+    assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::Default);
+}

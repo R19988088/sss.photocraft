@@ -446,6 +446,9 @@ fn paint(
     let top = Rect::from_min_max(pos2(full.left() + RULER, full.top()), pos2(full.right(), full.top() + RULER));
     let left = Rect::from_min_max(pos2(full.left(), full.top() + RULER), pos2(full.left() + RULER, full.bottom()));
     let corner = Rect::from_min_size(full.min, vec2(RULER, RULER));
+    for r in [top, left, corner] {
+        crate::pointer_guard::mark(ui.ctx(), r);
+    }
     let p = ui.painter_at(full);
     let bg = t.chrome;
     for r in [top, left, corner] {

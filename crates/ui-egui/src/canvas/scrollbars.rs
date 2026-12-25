@@ -179,6 +179,7 @@ pub fn show(ui: &Ui, rect: Rect, view: &mut View, flip: bool, aspect: f32, overs
     let mut over = false;
     for (axis, bar, span) in [(0usize, hr, ex), (1usize, vr, ey)] {
         let (Some(bar), Some((s, e))) = (bar, span) else { continue };
+        crate::pointer_guard::mark(ui.ctx(), bar);
         let id = key.with(("scrollbar", axis));
         let resp = ui.interact(bar, id, Sense::click_and_drag());
         over |= resp.hovered() || resp.dragged();

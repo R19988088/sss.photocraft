@@ -83,6 +83,7 @@ pub use state::{Tool, UiState};
 
 mod app;
 mod input;
+mod pointer_guard;
 mod prefs;
 mod services;
 #[cfg(not(target_arch = "wasm32"))]

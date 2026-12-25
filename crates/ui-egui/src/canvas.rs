@@ -858,7 +858,10 @@ fn handle_dialog_canvas_input(app: &mut PhotocraftApp, input: DialogCanvasInput<
         let source = crate::scroll_all_windows::source(app, input.idx);
         let geometry = crate::scroll_all_windows::ClampGeometry { size: input.rect.size(), ppp: input.ppp, aspect: input.aspect };
         crate::scroll_all_windows::follow_step(app, scroll_all, source, before, input.view, geometry);
-        input.ctx.set_cursor_icon(crate::tool_cursor::hand(input.ctx, true));
+        let on_canvas = input.ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| input.rect.contains(p) && !crate::pointer_guard::over_panel(input.ctx, p));
+        if on_canvas {
+            input.ctx.set_cursor_icon(crate::tool_cursor::hand(input.ctx, true));
+        }
     } else if input.free_hover && (input.space_pan || dialog_hand) {
         input.ctx.set_cursor_icon(crate::tool_cursor::hand(input.ctx, false));
     } else if shadow_drag && !input.middle && crate::dialogs::free_pointer_over(input.ctx, input.rect).is_some() {
@@ -1684,8 +1687,13 @@ fn draw_canvas_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &C
     let response = input.response;
     let tool = input.tool;
     let panning = input.panning;
+    // Only the canvas itself may show a tool cursor: inside its rect (hover_pos also reports the
+    // pointer while a canvas drag runs off the widget) and not on a panel drawn over it.
+    let hover_pos = response
+        .hover_pos()
+        .filter(|p| response.rect.contains(*p) && !crate::pointer_guard::over_panel(ctx, *p));
     // Tool cursors (Photoshop-style).
-    let guide_hover = response.hover_pos().and_then(|p| {
+    let guide_hover = hover_pos.and_then(|p| {
         let d = xf.to_doc(p);
         if tool == Tool::Move {
             return crate::rulers::guide_at(app, d[0], d[1]);
@@ -1699,7 +1707,7 @@ fn draw_canvas_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &C
         // it is stale, so no tool cursor or brush outline is painted at it.
     } else if let Some((vertical, _)) = guide_hover {
         ui.ctx().set_cursor_icon(crate::rulers::guide_cursor(xf, vertical));
-    } else if let Some((p, mods, c)) = response.hover_pos().and_then(|p| {
+    } else if let Some((p, mods, c)) = hover_pos.and_then(|p| {
         let mods = crate::workspace_ui::sticky_mods(app, ui.input(|i| i.modifiers));
         let c = crate::transform_tool::cursor(app, xf, xf.to_doc(p), mods)?;
         Some((p, mods, c))
@@ -1716,20 +1724,20 @@ fn draw_canvas_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &C
             // Likewise the distort and skew pointers over a handle (#5405).
             crate::transform_tool::draw_handle_cursor(app, ctx, xf, p, mods);
         }
-    } else if let Some(c) = response.hover_pos().and_then(|p| crate::symmetry_ui::cursor(app, xf, xf.to_doc(p))) {
+    } else if let Some(c) = hover_pos.and_then(|p| crate::symmetry_ui::cursor(app, xf, xf.to_doc(p))) {
         ui.ctx().set_cursor_icon(c);
-    } else if let Some(c) = response.hover_pos().and_then(|p| crate::cam_transform::cursor(app, ctx, xf, p)) {
+    } else if let Some(c) = hover_pos.and_then(|p| crate::cam_transform::cursor(app, ctx, xf, p)) {
         ui.ctx().set_cursor_icon(c);
-    } else if let Some(p) = response.hover_pos().filter(|p| crate::corner_radius::hovers(app, xf.to_doc(*p))) {
+    } else if let Some(p) = hover_pos.filter(|p| crate::corner_radius::hovers(app, xf.to_doc(*p))) {
         // Over a live rectangle's corner widget (or dragging one): the arrow with a rounded
         // corner badge, as Photoshop's corner radius cursor.
         ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
         crate::icons::cursor_badge(ctx, "scan", p);
-    } else if let Some(c) = response.hover_pos().and_then(|p| crate::shape_bounds_box::cursor(app, xf, xf.to_doc(p))) {
+    } else if let Some(c) = hover_pos.and_then(|p| crate::shape_bounds_box::cursor(app, xf, xf.to_doc(p))) {
         // Over a handle of the box round several selected shapes: its scale cursor.
         ui.ctx().set_cursor_icon(c);
     } else if let Some((r, p, c)) =
-        response.hover_pos().and_then(|p| transform_controls_rect(app, xf).and_then(|r| transform_controls_cursor(r, p).map(|c| (r, p, c))))
+        hover_pos.and_then(|p| transform_controls_rect(app, xf).and_then(|r| transform_controls_cursor(r, p).map(|c| (r, p, c))))
     {
         // The Move tool draws handles without opening a Free Transform session.
         // Give them their resize/rotate cursors before the first pointer press (#2871).
@@ -1737,23 +1745,23 @@ fn draw_canvas_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &C
         if let Some(toward) = transform_controls_turn(r, p) {
             crate::crop_ui::draw_turn_cursor(ctx, p, toward);
         }
-    } else if let Some(c) = response.hover_pos().filter(|_| tool.is_type()).and_then(|p| {
+    } else if let Some(c) = hover_pos.filter(|_| tool.is_type()).and_then(|p| {
         let mods = crate::workspace_ui::sticky_mods(app, ui.input(|i| i.modifiers));
         crate::type_transform::cursor(app, ctx, xf, p, mods)
     }) {
         ui.ctx().set_cursor_icon(c);
-    } else if let Some(c) = response.hover_pos().filter(|_| tool == Tool::Frame).and_then(|p| crate::frame_tool::cursor(app, xf.to_doc(p))) {
+    } else if let Some(c) = hover_pos.filter(|_| tool == Tool::Frame).and_then(|p| crate::frame_tool::cursor(app, xf.to_doc(p))) {
         ui.ctx().set_cursor_icon(c);
-    } else if let Some(c) = response.hover_pos().filter(|_| tool == Tool::Artboard).and_then(|p| crate::artboard_tool::cursor(app, xf, xf.to_doc(p))) {
+    } else if let Some(c) = hover_pos.filter(|_| tool == Tool::Artboard).and_then(|p| crate::artboard_tool::cursor(app, xf, xf.to_doc(p))) {
         ui.ctx().set_cursor_icon(c);
-    } else if let Some((p, c)) = response.hover_pos().filter(|_| tool == Tool::Crop).and_then(|p| Some((p, crate::crop_ui::cursor(app, xf.to_doc(p))?))) {
+    } else if let Some((p, c)) = hover_pos.filter(|_| tool == Tool::Crop).and_then(|p| Some((p, crate::crop_ui::cursor(app, xf.to_doc(p))?))) {
         ui.ctx().set_cursor_icon(c);
         let d = xf.to_doc(p);
         if let Some(k) = crate::crop_ui::turn_cursor_dir(app, d) {
             let toward = xf.to_screen((d[0] + k[0] * 16.0) as f32, (d[1] + k[1] * 16.0) as f32) - p;
             crate::crop_ui::draw_turn_cursor(ctx, p, toward);
         }
-    } else if let Some(p) = response.hover_pos()
+    } else if let Some(p) = hover_pos
         && let Some(c) = selection_cursor(app, tool, xf.to_doc(p), crate::workspace_ui::sticky_mods(app, ui.input(|i| i.modifiers)))
     {
         // Over a selection (Photoshop's cursors): the move cursor where a press drags the
@@ -1780,7 +1788,7 @@ fn draw_canvas_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &C
             }
         };
         ui.ctx().set_cursor_icon(icon);
-    } else if let Some(p) = response.hover_pos() {
+    } else if let Some(p) = hover_pos {
         draw_default_tool_cursor(app, ui, input, resizing, p);
     }
 }
@@ -2091,7 +2099,7 @@ fn finish_canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut Vie
 /// tool; Space and the middle button still pan. It samples on the press.
 fn layer_picker_eyedropper(app: &mut PhotocraftApp, ui: &egui::Ui, ctx: &egui::Context, response: &egui::Response, xf: &ViewXform) {
     if response.hovered()
-        && let Some(p) = ui.input(|i| i.pointer.hover_pos())
+        && let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| !crate::pointer_guard::over_panel(ctx, *p))
     {
         if app.session.prefs().cursors.other == photocraft_engine::prefs::OtherCursor::Precise {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -2454,7 +2462,11 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
         let geometry = crate::scroll_all_windows::ClampGeometry { size: rect.size(), ppp, aspect };
         crate::scroll_all_windows::follow_step(app, scroll_all, scroll_source, before, &view, geometry);
         // The tool cursors below are skipped while panning: the fist is set here (#2196).
-        ctx.set_cursor_icon(crate::tool_cursor::hand(&ctx, true));
+        // Over a panel the pointer stays the arrow, as in any other panel hover.
+        let on_canvas = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p) && !crate::pointer_guard::over_panel(&ctx, p));
+        if on_canvas {
+            ctx.set_cursor_icon(crate::tool_cursor::hand(&ctx, true));
+        }
     } else if primary && !stroke_dismissal && temporary.is_none() && !middle && crate::layer_picker::armed(app).is_some() {
         layer_picker_eyedropper(app, ui, &ctx, &response, &xf);
     } else if primary && !stroke_dismissal {

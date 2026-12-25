@@ -86,7 +86,7 @@ pub fn free_pointer_over(ctx: &egui::Context, canvas: egui::Rect) -> Option<egui
     }
     let p = ctx.pointer_hover_pos()?;
     let rects = rects(ctx);
-    (canvas.contains(p) && !rects.iter().any(|r| r.contains(p))).then_some(p)
+    (canvas.contains(p) && !rects.iter().any(|r| r.contains(p)) && !crate::pointer_guard::over_panel(ctx, p)).then_some(p)
 }
 
 /// Pan drag under an open dialog: Space-drag, middle-drag, or a drag with the Hand tool, started on
@@ -876,6 +876,9 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     if crate::guide_edit::sync(app) {
         ctx.request_repaint();
+    }
+    for r in &shown {
+        crate::pointer_guard::mark(ctx, *r);
     }
     ctx.data_mut(|m| m.insert_temp(egui::Id::unique(RECTS), shown));
     // A colour picked this frame shows in its target dialog on the next one.

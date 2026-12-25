@@ -133,6 +133,7 @@ fn palette(
     size.y = size.y.min(bounds.height());
     let mut pos = pos2(place[0], place[1]);
     let rect = Rect::from_min_size(pos, size);
+    crate::pointer_guard::mark(&ctx, rect);
 
     // The same layer and the same pass as the docked panels: a palette is the same panel in another
     // place, not another window and not another layer.
@@ -196,6 +197,7 @@ fn panel_card(app: &mut PhotocraftApp, ui: &mut egui::Ui, frame_rect: Rect, plac
     size.y = size.y.min(bounds.height()).max(1.0);
     let mut pos = pos2(place[0], place[1]);
     let rect = Rect::from_min_size(pos, size);
+    crate::pointer_guard::mark(&ctx, rect);
 
     // The dock's floating frame: the panel's face inside a hairline, over the one palette shadow.
     ui.painter().add(float_shadow(&t).as_shape(rect, 0));

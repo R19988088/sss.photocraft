@@ -152,8 +152,15 @@ pub fn draw(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform) -> boo
     tip_preview(painter, c, b.size / 2.0, xf.zoom, b.hardness, preview_tint(app));
     painter.circle_stroke(c, radius + 0.5, Stroke::new(1.0, Color32::from_black_alpha(140)));
     painter.circle_stroke(c, radius, Stroke::new(1.0, Color32::from_white_alpha(220)));
-    // Photoshop hides the pointer while the circle stays put.
-    painter.ctx().set_cursor_icon(egui::CursorIcon::None);
+    // Photoshop hides the pointer while the circle stays put. Over a panel the pointer stays the
+    // arrow, as for every other canvas tool cursor.
+    let ctx = painter.ctx();
+    let on_canvas = ctx
+        .pointer_hover_pos()
+        .is_some_and(|p| painter.clip_rect().contains(p) && !crate::pointer_guard::over_panel(ctx, p));
+    if on_canvas {
+        ctx.set_cursor_icon(egui::CursorIcon::None);
+    }
     let at = painter.ctx().pointer_latest_pos().unwrap_or(c);
     let (label, value) = if app.session.prefs().tools.vary_round_brush_hardness_on_hud {
         (tl!("Hardness:"), format!("{}%", (b.hardness * 100.0).round() as i64))
