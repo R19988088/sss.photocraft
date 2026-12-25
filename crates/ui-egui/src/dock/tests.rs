@@ -280,8 +280,9 @@ fn the_rail_and_window_menu_never_lose_a_panel() {
     assert_eq!(app.ui.dock_tabs.layers, 0);
 }
 
-/// The Brushes strip has only the Brushes tab: Tool Presets was removed as a panel group, and
-/// brush files import into the Brushes library instead.
+/// The Brushes strip has the Brushes and Frequently Used tabs: Tool Presets was removed as a
+/// panel group (brush files import into the Brushes library instead) and Frequently Used is the
+/// panel's own second tab.
 #[test]
 fn brushes_is_the_only_tab_of_its_strip() {
     let (mut app, _, _) = app_with_layers();
@@ -289,7 +290,7 @@ fn brushes_is_the_only_tab_of_its_strip() {
     crate::menus::apply_workspace(&mut app);
     let mut h = harness(app, vec2(1200.0, 1000.0), ThemeKind::ProMedium);
     h.run_steps(3);
-    assert_eq!(Group::Brushes.tabs(true), &["Brushes"]);
+    assert_eq!(Group::Brushes.tabs(true), &["Brushes", "Frequently Used"]);
     assert!(Group::ToolPresets.tabs(true).is_empty(), "Tool Presets has no strip of its own");
     let _ = rect_of(&h, Group::Brushes);
     // The canvas keeps its place in the middle.
@@ -726,10 +727,10 @@ fn tab_in_full_screen_shows_and_hides_the_chrome_and_leaving_restores_the_panels
 fn navigator_preview_fills_its_group_and_keeps_aspect() {
     assert!(Group::Navigator.scrolls_itself(0), "the Navigator tab lays itself out");
     assert!(!Group::Navigator.scrolls_itself(1) && !Group::Navigator.scrolls_itself(2), "Histogram and Info still scroll");
-    // The Brushes tab too: its search row stays put and only the rows under the group header
-    // scroll.
+    // The Brushes tabs too: their search row and fixed quick-size footer stay put and only the
+    // rows under the group header scroll.
     assert!(Group::Brushes.scrolls_itself(0), "the Brushes tab lays itself out");
-    assert!(!Group::Brushes.scrolls_itself(1), "there is no second Brushes tab any more");
+    assert!(Group::Brushes.scrolls_itself(1), "the Frequently Used tab lays itself out too");
     for theme in [ThemeKind::ProMedium, ThemeKind::Studio] {
         let mut sizes = Vec::new();
         for tall in [150.0, 260.0, 420.0] {
@@ -986,7 +987,7 @@ fn the_default_template_d_shows_color_layers_and_brushes() {
     assert!(!p.tool_presets, "Tool Presets is no longer a panel group");
     assert!(!p.properties && !p.navigator && !p.history && !p.character);
     let shown: Vec<Group> = app.ui.dock.order().into_iter().filter(|g| g.shown(&app.ui.panels)).collect();
-    assert_eq!(shown, vec![Group::Color, Group::Layers, Group::Brushes]);
+    assert_eq!(shown, vec![Group::Color, Group::Brushes, Group::Layers]);
 }
 
 #[test]

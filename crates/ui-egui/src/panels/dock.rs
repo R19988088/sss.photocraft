@@ -372,8 +372,11 @@ pub(crate) fn dock_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, group: crate
             1 => channels(app, ui),
             _ => crate::vector_ui::paths_panel(app, ui),
         },
-        Group::Brushes if tab == 0 => crate::brushes_tab::show(app, ui),
-        Group::Brushes | Group::ToolPresets => crate::preset_panels::tool_presets_panel(app, ui),
+        Group::Brushes => match tab {
+            0 => crate::brushes_tab::show(app, ui),
+            _ => crate::brushes_tab::show_favorites(app, ui),
+        },
+        Group::ToolPresets => crate::preset_panels::tool_presets_panel(app, ui),
     }
 }
 

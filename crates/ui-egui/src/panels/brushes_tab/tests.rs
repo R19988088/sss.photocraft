@@ -580,7 +580,7 @@ fn the_brushes_panel_remembers_its_group() {
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
     app.ui.brushes_panel.group = "Dry Media".into();
     persist(&mut app, &egui::Context::default());
-    assert_eq!(app.session.prefs().brush_panel, json!({"group": "Dry Media"}));
+    assert_eq!(app.session.prefs().brush_panel, json!({"group": "Dry Media", "favorites": []}));
     let mut launched = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
     launched.session.edit_prefs(|p| p.brush_panel = json!({"group": "Ink"}));
     restore(&mut launched);
@@ -590,4 +590,219 @@ fn the_brushes_panel_remembers_its_group() {
     launched.ui.brushes_panel.group.clear();
     restore(&mut launched);
     assert!(launched.ui.brushes_panel.group.is_empty());
+}
+
+/// A Brushes panel drawn alone at `width` points wide inside a `height`-point window, with the
+/// theme installed; `favorites_tab` draws the Frequently Used tab instead of the Brushes tab.
+fn panel_harness(app: PhotocraftApp, width: f32, height: f32, favorites_tab: bool) -> Harness<'static, PhotocraftApp> {
+    let mut ready = false;
+    let mut h = Harness::builder().with_size(vec2(width + 8.0, height)).with_accessibility_check(false).build_ui_state(
+        move |ui, app: &mut PhotocraftApp| {
+            if !ready {
+                PhotocraftApp::setup_context(ui.ctx(), crate::theme::ThemeKind::ALL[0]);
+                ready = true;
+                return;
+            }
+            ui.set_width(width);
+            if favorites_tab {
+                show_favorites(app, ui);
+            } else {
+                show(app, ui);
+            }
+        },
+        app,
+    );
+    h.run_steps(4);
+    h
+}
+
+fn right_click(h: &mut Harness<'_, PhotocraftApp>, at: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+    }
+}
+
+fn brush_panel_app() -> PhotocraftApp {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    app.session.edit_prefs(|p| p.general.auto_show_home_screen = false);
+    app.ui.panels.brush_settings = true;
+    app.ui.brush_tab = 1;
+    app.ui.brushes_panel.view = BrushesView::List;
+    app
+}
+
+/// Right-clicking a preset row in the Brushes tab offers Add to Frequently Used; once marked the
+/// same row offers Remove from Frequently Used instead.
+#[test]
+fn right_click_adds_and_removes_frequently_used() {
+    let mut app = brush_panel_app();
+    let presets = app.session.tools.presets.clone();
+    let (label, items) = grouped_presets(&presets).into_iter().next().expect("a first group");
+    let first = presets.get(items[0]).expect("a first preset").name.clone();
+    app.ui.brushes_panel.group = label;
+    let mut h = panel_harness(app, 332.0, 640.0, false);
+    let add = crate::i18n::t("Add to Frequently Used");
+    let remove = crate::i18n::t("Remove from Frequently Used");
+    let at = h.get_by_role_and_label(Role::Button, &first).rect().center();
+    right_click(&mut h, at);
+    h.get_by_role_and_label(Role::Button, &add).click();
+    h.run_steps(2);
+    assert_eq!(h.state().ui.brushes_panel.favorites, vec![first.clone()]);
+
+    let at = h.get_by_role_and_label(Role::Button, &first).rect().center();
+    right_click(&mut h, at);
+    assert!(h.query_by_label(&add).is_none(), "an existing favorite offers Remove, not Add");
+    h.get_by_role_and_label(Role::Button, &remove).click();
+    h.run_steps(2);
+    assert!(h.state().ui.brushes_panel.favorites.is_empty());
+}
+
+/// The Frequently Used tab lists the favorites in the order they were added (whatever group the
+/// Brushes tab was paging), picks one on click, and removes it through its right-click menu.
+#[test]
+fn the_frequently_used_tab_lists_favorites_in_order_and_picks_them() {
+    let mut app = brush_panel_app();
+    let presets = app.session.tools.presets.clone();
+    let wanted = vec![presets[0].name.clone(), presets.last().expect("a last preset").name.clone()];
+    app.ui.brushes_panel.favorites = vec![wanted[0].clone(), wanted[1].clone()];
+    app.ui.brushes_panel.group = "No Such Group".into();
+    let mut h = panel_harness(app, 332.0, 640.0, true);
+    let first = h.get_by_role_and_label(Role::Button, &wanted[0]).rect();
+    let second = h.get_by_role_and_label(Role::Button, &wanted[1]).rect();
+    assert!(first.top() < second.top(), "favorites keep the order they were added: {first:?} {second:?}");
+
+    h.get_by_role_and_label(Role::Button, &wanted[1]).click();
+    h.run_steps(3);
+    assert_eq!(h.state().session.tools.current_preset.as_deref(), Some(wanted[1].as_str()));
+
+    let at = h.get_by_role_and_label(Role::Button, &wanted[1]).rect().center();
+    right_click(&mut h, at);
+    h.get_by_role_and_label(Role::Button, &crate::i18n::t("Remove from Frequently Used")).click();
+    h.run_steps(2);
+    assert_eq!(h.state().ui.brushes_panel.favorites, vec![wanted[0].clone()]);
+}
+
+/// An empty Frequently Used tab says so and how to add a brush.
+#[test]
+fn the_frequently_used_tab_explains_when_it_is_empty() {
+    let h = panel_harness(brush_panel_app(), 332.0, 560.0, true);
+    assert!(h.query_by_label(crate::i18n::t("No frequently used brushes yet")).is_some());
+    assert!(h.query_by_label(crate::i18n::t("Right-click a brush to add it to Frequently Used")).is_some());
+    // The quick-size footer is still there under the empty state.
+    assert!(h.get_by_role_and_label(Role::Button, "100").rect().top() > 440.0);
+}
+
+/// Favorites are remembered with the paged group in `brush_panel` and restored at launch; names
+/// missing from the library are pruned, duplicates collapse and an older save opens an empty list.
+#[test]
+fn the_brushes_panel_remembers_its_frequently_used_list() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    let name = app.session.tools.presets[0].name.clone();
+    app.ui.brushes_panel.group = "Dry Media".into();
+    app.ui.brushes_panel.favorites = vec![name.clone()];
+    persist(&mut app, &egui::Context::default());
+    assert_eq!(app.session.prefs().brush_panel, json!({"group": "Dry Media", "favorites": [name.clone()]}));
+
+    let mut launched = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    launched.session.edit_prefs(|p| p.brush_panel = json!({"group": "Ink", "favorites": ["No Such Brush", name.to_lowercase(), name.clone()]}));
+    restore(&mut launched);
+    assert_eq!(launched.ui.brushes_panel.favorites, vec![name.clone()], "missing names dropped, duplicates collapsed");
+    launched.session.edit_prefs(|p| p.brush_panel = json!({"group": "Ink"}));
+    restore(&mut launched);
+    assert!(launched.ui.brushes_panel.favorites.is_empty(), "an older save without favorites opens empty");
+
+    app.ui.brushes_panel.favorites = vec![name.clone(), "No Such Brush".into()];
+    persist(&mut app, &egui::Context::default());
+    assert_eq!(app.ui.brushes_panel.favorites, vec![name.clone()], "a favorite whose preset is gone is dropped");
+    assert_eq!(app.session.prefs().brush_panel["favorites"], json!([name]));
+}
+
+/// Renaming a favorite preset keeps its place in the list under the new name; deleting the preset
+/// (or its group) takes it out of the list just as the command removes it from the library.
+#[test]
+fn favorite_entries_follow_rename_and_delete() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    let old = app.session.tools.presets[0].name.clone();
+    apply(&mut app, vec![Action::ToggleFavorite(old.clone())]);
+    assert_eq!(app.ui.brushes_panel.favorites, vec![old.clone()]);
+    let renamed = "Renamed Favorite Brush".to_string();
+    apply(&mut app, vec![Action::Rename(Renaming { group: false, name: old.clone(), folder: Vec::new(), text: renamed.clone() })]);
+    assert!(app.session.tools.presets.iter().any(|p| p.name == renamed), "the preset was renamed");
+    assert_eq!(app.ui.brushes_panel.favorites, vec![renamed.clone()], "the favorite follows the rename");
+    apply(&mut app, vec![Action::Delete(renamed.clone())]);
+    assert!(!app.session.tools.presets.iter().any(|p| p.name == renamed), "the preset was deleted");
+    assert!(app.ui.brushes_panel.favorites.is_empty(), "the deleted preset leaves the favorites");
+
+    // A whole group deleted: its favorites go, another group's stays.
+    let presets = app.session.tools.presets.clone();
+    let groups = grouped_presets(&presets);
+    let (label, items) = groups.iter().find(|(_, items)| items.len() >= 2).expect("a group with two presets");
+    let mine: Vec<String> = items.iter().take(2).map(|&i| presets[i].name.clone()).collect();
+    let other = groups.iter().filter(|(l, _)| l != label).flat_map(|(_, items)| items.iter()).find_map(|&i| presets.get(i)).expect("another group's preset").name.clone();
+    app.ui.brushes_panel.favorites = vec![mine[0].clone(), other.clone(), mine[1].clone()];
+    apply(&mut app, vec![Action::DeleteGroup { group: label.clone(), folder: Vec::new() }]);
+    assert_eq!(app.ui.brushes_panel.favorites, vec![other], "only the deleted group's favorites go");
+}
+
+/// The Brushes panel's quick-size footer keeps its height while the panel stretches: the grid
+/// sits at the bottom at every height and the list above takes the extra room.
+#[test]
+fn the_panel_quick_size_footer_keeps_its_height_when_the_panel_stretches() {
+    use super::super::brush_quick_sizes::panel_grid_height;
+    for width in [332.0, 274.0] {
+        let footer = panel_grid_height(width);
+        assert!((footer - 103.0).abs() < 0.01, "{width}: a 3-row footer is 103 pt, got {footer}");
+        let mut offsets = Vec::new();
+        for height in [260.0, 380.0, 560.0, 800.0] {
+            let h = panel_harness(brush_panel_app(), width, height, false);
+            let one = h.get_by_role_and_label(Role::Button, "1").rect();
+            let last = h.get_by_role_and_label(Role::Button, "2000").rect();
+            let offset = one.top() - height;
+            assert!(offset > -footer - 8.0 && offset < -(footer - 40.0), "{width}×{height}: footer sits at the bottom: {one:?} (footer {footer})");
+            assert!(last.bottom() <= height + 1.0, "{width}×{height}: the last row stays inside the panel: {last:?}");
+            offsets.push(offset);
+        }
+        assert!(offsets.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01), "{width}: the footer moved vertically: {offsets:?}");
+    }
+}
+
+/// The grid wraps to 7 columns (4 rows) when the panel narrows past 8 cells; the height is the
+/// footer's own and does not depend on the panel's height.
+#[test]
+fn the_panel_quick_size_grid_wraps_at_narrow_widths() {
+    use super::super::brush_quick_sizes::{panel_cols, panel_grid_height, panel_rows};
+    assert_eq!(panel_cols(332.0), 8, "the default width fits 8 sizes a row");
+    assert_eq!(panel_cols(274.0), 8);
+    assert_eq!(panel_rows(332.0), 3, "23 sizes: 8 / 8 / 7");
+    assert_eq!(panel_cols(240.0), 7);
+    assert_eq!(panel_rows(240.0), 4);
+    assert!(panel_grid_height(240.0) > panel_grid_height(332.0));
+    assert_eq!(panel_grid_height(332.0), panel_grid_height(560.0), "height never enters the footer's height");
+    for w in [f32::NAN, -10.0, 0.0, 10.0, 1e9] {
+        let cols = panel_cols(w);
+        assert!((1..=8).contains(&cols), "{w}: {cols}");
+        assert!(panel_grid_height(w).is_finite(), "{w}");
+    }
+}
+
+/// Clicking a size in the panel's quick-size footer sets the live brush's size through the same
+/// `tools.setBrush` gesture as the Size field and highlights the picked size.
+#[test]
+fn clicking_a_panel_quick_size_sets_the_brush_size() {
+    let mut app = brush_panel_app();
+    app.session.tools.brush.size = 37.0;
+    let mut h = panel_harness(app, 332.0, 560.0, false);
+    let journal = h.state().session.journal.len();
+    let button = h.get_by_role_and_label(Role::Button, "100");
+    assert_eq!(button.accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    button.click();
+    h.run_steps(3);
+    assert_eq!(h.state().session.tools.brush.size, 100.0);
+    assert_eq!(h.state().session.journal.len(), journal + 1, "one command for one click");
+    assert_eq!(h.state().session.journal.last().unwrap().0, "tools.setBrush");
+    let button = h.get_by_role_and_label(Role::Button, "100");
+    assert_eq!(button.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True), "the picked size is highlighted");
 }

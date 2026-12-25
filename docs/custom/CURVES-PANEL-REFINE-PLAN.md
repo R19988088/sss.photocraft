@@ -322,3 +322,10 @@
   - `输入:` 与 `输出` 行改为显式左右锚定格子，`输入:` 贴轨道左缘、`输出` 数值框贴轨道右缘，不再用 right-to-left 整组排布导致左缘缩进。
 - **Properties 浮卡宽度**：`properties_window` 不再固定 320 pt，改用 `panel_docking::panel_dock_width(app)`（与右侧 dock/调色对话框同宽，随拖动同步）；调整层在浮卡中也隐藏多余的「属性」标签条，只保留单行标题 + ×。
 - **其他面板**：Levels、色相/饱和度、可选颜色、渐变映射、黑白、通道混合器、照片滤镜、滤镜库/滤镜对话框等共用 `with_row_indent`/`value_row`/`field_row`，自动获得对称内栏与满宽控件；下拉/色条宽度改为 `ui.available_width()` 随轨道拉伸。
+
+## 11. 第三轮补充（2026-12-25，仅方案，未改代码）
+
+第二轮的 26 pt 内栏仍受宿主滚动条影响：D 工作区属性浮卡宽度固定 320 pt（未跟右侧 dock 290/300 pt），
+`ScrollArea` 默认 thin 样式在滚动条显隐时改变 6 pt 内宽，使 Curves/Levels 等宽度缩放；文档属性等非调整正文也未入轨。
+完整审计与实施计划见 `docs/custom/PROPERTIES-PANEL-WIDTH-SCROLL-PLAN.md`（外宽统一 `panel_dock_width`、
+固定右侧滚动槽 `floating_allocated_width = 0`、所有 Properties/调整面板正文接入固定内轨）。

@@ -1295,6 +1295,43 @@ fn wet_edge_section_opens_controls_and_refreshes_the_preview() {
 }
 
 #[test]
+fn wet_edge_internal_translucency_control_commits_and_refreshes_preview() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(0, 0);
+    let before = h.state().session.tools.brush.clone();
+    let row = h.get_by_label("Wet Edge").rect();
+    h.get_by_label("Wet Edge").click();
+    h.run_steps(3);
+    h.hover_at(egui::pos2(row.right() + 180.0, row.center().y + 120.0));
+    // The row's single value sits in the second grid cell, so its spin field is named with the
+    // shared "Maximum" hint (same as the second field of a min/max row).
+    for _ in 0..60 {
+        if h.query_by_label("Internal Translucency Maximum").is_some() {
+            break;
+        }
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -160.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        h.run_steps(3);
+    }
+    h.get_by_label("Internal Translucency Maximum").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("Internal Translucency Maximum").focus();
+    h.key_press(egui::Key::ArrowUp);
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let brush = &h.state().session.tools.brush;
+    let w = brush.wet_edge.clone().expect("editing the field materialises settings");
+    assert!(w.internal_translucency > 0.0 && w.internal_translucency <= 1.0, "one 0..100% translucency field: {}", w.internal_translucency);
+    assert_ne!(preview_sig(&before), preview_sig(brush));
+}
+
+#[test]
 fn inline_pressure_buttons_commit_and_replay_independently() {
     use egui_kittest::kittest::Queryable;
     let mut h = options_bar_harness(crate::state::Tool::Brush);

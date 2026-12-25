@@ -119,10 +119,9 @@ impl Composite<'_> {
                     for py in dst.y0..dst.y1 {
                         for px in dst.x0..dst.x1 {
                             let i = stroke.paint.index(px, py);
-                            let depth = brush.wet_edges.then(|| stroke.depth.get(i).copied().unwrap_or(0.0));
                             let dual = brush.dual_brush.enabled.then(|| dual_stroke.coverage.get(i).copied().unwrap_or(0.0));
                             if let Some(c) = stroke.coverage.get_mut(i) {
-                                *c = ctx.stroke_mask_wet(*c, depth, dual, px, py);
+                                *c = ctx.stroke_mask_wet(*c, dual, px, py);
                             }
                         }
                     }

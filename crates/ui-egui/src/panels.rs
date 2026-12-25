@@ -17,6 +17,7 @@ pub mod apply_color;
 pub(crate) mod blend_preview;
 pub(super) mod brand;
 mod brush_controls;
+pub(crate) mod brush_quick_sizes;
 pub mod brush_panel;
 pub mod brush_preview;
 pub mod brush_sections;

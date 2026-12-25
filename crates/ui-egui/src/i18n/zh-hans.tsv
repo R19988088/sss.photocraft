@@ -2375,6 +2375,11 @@ cameraRaw	Blending	混合
 	Brush Settings…  (F5): every option of this brush	画笔设置…  （F5）：此画笔的全部选项
 	Rename Brush…	重命名画笔…
 	Delete Brush	删除画笔
+	Frequently Used	常用
+	Add to Frequently Used	加入常用预设
+	Remove from Frequently Used	移除常用
+	No frequently used brushes yet	还没有常用画笔
+	Right-click a brush to add it to Frequently Used	在画笔上右键可加入常用
 	New Brush Preset…	新建画笔预设…
 	Capture Brush Size in Preset	在预设中存储画笔大小
 	Include Tool Settings	包含工具设置
@@ -3404,6 +3409,7 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Soft Coverage	柔边覆盖
 	Edge Control	边缘控制
 	Darkening	变暗
+	Internal Translucency	内部透明度
 	Texture Strength	纹理强度
 	Thickness	厚度
 	Coordinates:	坐标：

@@ -2280,6 +2280,11 @@
 	Brush Settings…  (F5): every option of this brush	筆刷設定… (F5)：此筆刷的所有選項
 	Rename Brush…	重新命名筆刷…
 	Delete Brush	刪除筆刷
+	Frequently Used	常用
+	Add to Frequently Used	加入常用預設
+	Remove from Frequently Used	移除常用
+	No frequently used brushes yet	還沒有常用畫筆
+	Right-click a brush to add it to Frequently Used	在畫筆上按右鍵可加入常用
 	New Brush Preset…	新增筆刷預設集…
 	Capture Brush Size in Preset	在預設集中擷取筆刷尺寸
 	Include Tool Settings	包含工具設定
@@ -3361,6 +3366,7 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Count:	計數：
 	Create new set	新建集
 	Darkening	變暗
+	Internal Translucency	內部透明度
 	Data Sets as Files is unavailable on the web	網頁版不提供「數據組爲檔案」
 	Delete Note	刪除注釋
 	Delete this note?	刪除此注釋？

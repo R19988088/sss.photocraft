@@ -50,6 +50,9 @@ pub struct WetEdgeSettings {
     pub softness: f32,
     pub brightness: f32,
     pub saturation: f32,
+    /// 内部透明度 0..=1，默认 0：零压力时的最大稀释量。只压 dab 的 opacity，不改 flow 或湿边
+    /// 边缘形状；满压力时系数回到 1.0，可完全不透明（轻压淡、重压实）。
+    pub internal_translucency: f32,
     pub color_mode: WetColorMode,
     pub edge_control: WetEdgeControl,
     pub outline: WetOutline,
@@ -69,6 +72,7 @@ impl Default for WetEdgeSettings {
             softness: 0.0,
             brightness: 0.0,
             saturation: 0.0,
+            internal_translucency: 0.0,
             color_mode: WetColorMode::Normal,
             edge_control: WetEdgeControl::Expansion,
             outline: WetOutline::Stroke,
@@ -188,6 +192,42 @@ fn fast_pow_unit(base: f32, p: f32) -> f32 {
 }
 
 impl WetEdgeSettings {
+    /// 逐 dab 内部透明度系数（乘到 `Dab.opacity` 上）：反向压力——轻压更淡、重压更实，
+    /// 满压力精确回到 1.0（不设不透明度上限）。`T = 0` 或零湿边强度时为 1.0。
+    pub fn internal_opacity_factor(&self, pressure: f32) -> f32 {
+        if self.strength.max(self.minimum_strength) <= 0.0001 {
+            return 1.0;
+        }
+        let t = if self.internal_translucency.is_finite() { self.internal_translucency.clamp(0.0, 1.0) } else { 0.0 };
+        if t <= 0.0001 {
+            return 1.0;
+        }
+        let p = if pressure.is_finite() { pressure.clamp(0.0, 1.0) } else { 1.0 };
+        let driver = (1.0 - p) * (1.0 - p);
+        let dilution = t * driver;
+        (1.0 - dilution).max(0.0).powf(2.4)
+    }
+    fn clamp_boost(v: f32) -> f32 {
+        if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+    }
+    /// 用户调的变暗/饱和度增益（已按 C3 钳制到 0..1，非有限值按 0）。
+    fn saturation_boost(&self) -> f32 {
+        Self::clamp_boost(self.saturation)
+    }
+    fn brightness_boost(&self) -> f32 {
+        Self::clamp_boost(self.brightness)
+    }
+    /// 湿边调色是否实际参与计算。颜色模式为 `Normal` 但变暗/饱和度 > 0 时按 HSL 色调替换处理，
+    /// 让两个滑杆在默认模式下也能对三种湿边样式生效；两个增益都为 0 时保持直通。
+    fn effective_color_mode(&self) -> WetColorMode {
+        match self.color_mode {
+            WetColorMode::Normal if self.saturation_boost() > 0.0 || self.brightness_boost() > 0.0 => WetColorMode::Hsl,
+            mode => mode,
+        }
+    }
+    pub(crate) fn has_color_adjustment(&self) -> bool {
+        self.effective_color_mode() != WetColorMode::Normal
+    }
     pub fn resolve(&self, control: f32, diameter: f32) -> ResolvedWet {
         let watercolor = self.style != WetStyle::Photoshop;
         let strength = self.minimum_strength.min(self.strength).max(0.0);
@@ -554,17 +594,30 @@ impl WetEdgeSettings {
             self.strength01(strength)
         }
     }
+    fn tone_base(&self) -> (f32, f32, f32) {
+        match self.style {
+            WetStyle::Photoshop => (0.05, 0.10, 1.0),
+            WetStyle::Watercolor => (0.27, 0.45, 2.0),
+            WetStyle::Watercolor2 => (0.33, 0.54, 2.0),
+        }
+    }
     /// Photoshop-style tint of a constant paint colour: everything except the edge strength is
     /// fixed for the whole dab, so the HSL round trip runs once instead of per pixel.
     pub(crate) fn constant_target(&self, paint: [f32; 4]) -> Option<[f32; 3]> {
-        if self.style != WetStyle::Photoshop || self.color_mode == WetColorMode::Normal {
+        let mode = self.effective_color_mode();
+        if self.style != WetStyle::Photoshop || mode == WetColorMode::Normal {
             return None;
         }
+        let (sat, drop, gain) = self.tone_base();
         let (h, s, l) = rgb_to_hsl([paint[0], paint[1], paint[2]]);
-        let tone = hsl_to_rgb(h, unit(s + 0.05 + self.saturation), unit(l - 0.10 - self.brightness));
+        let tone = hsl_to_rgb(
+            h,
+            unit(s + sat + self.saturation_boost() * gain),
+            unit(l - drop - self.brightness_boost() * gain),
+        );
         let mut target = [0.0f32; 3];
         for i in 0..3 {
-            target[i] = match self.color_mode {
+            target[i] = match mode {
                 WetColorMode::Multiply => paint[i] * tone[i],
                 WetColorMode::ColorBurn => unit(1.0 - (1.0 - paint[i]) / tone[i].max(0.01)),
                 _ => tone[i],
@@ -586,19 +639,21 @@ impl WetEdgeSettings {
     /// dab colour or the edge strength, so a batch can compute it once per base pixel and then
     /// only blend towards it per dab (`mix(paint, target, effect * unit(base alpha)).min(paint)`).
     pub(crate) fn watercolor_target(&self, base: [f32; 4]) -> Option<[f32; 3]> {
-        if self.style == WetStyle::Photoshop || self.color_mode == WetColorMode::Normal || base[3] <= 0.0001 {
+        let mode = self.effective_color_mode();
+        if self.style == WetStyle::Photoshop || mode == WetColorMode::Normal || base[3] <= 0.0001 {
             return None;
         }
         let c = base;
         let (h, s, l) = rgb_to_hsl([c[0], c[1], c[2]]);
-        let (sat, drop) = match self.style {
-            WetStyle::Watercolor => (0.27, 0.45),
-            _ => (0.33, 0.54),
-        };
-        let tone = hsl_to_rgb(h, unit(s + sat + self.saturation * 2.0), unit(l - drop - self.brightness * 2.0));
+        let (sat, drop, gain) = self.tone_base();
+        let tone = hsl_to_rgb(
+            h,
+            unit(s + sat + self.saturation_boost() * gain),
+            unit(l - drop - self.brightness_boost() * gain),
+        );
         let mut target = [0.0f32; 3];
         for i in 0..3 {
-            target[i] = match self.color_mode {
+            target[i] = match mode {
                 WetColorMode::Multiply => c[i] * tone[i],
                 WetColorMode::ColorBurn => unit(1.0 - (1.0 - c[i]) / tone[i].max(0.01)),
                 _ => tone[i],
@@ -607,7 +662,8 @@ impl WetEdgeSettings {
         Some(target)
     }
     pub(crate) fn color_with_effect(&self, paint: [f32; 4], base: [f32; 4], effect: f32) -> [f32; 4] {
-        if self.color_mode == WetColorMode::Normal || effect <= 0.0 {
+        let mode = self.effective_color_mode();
+        if mode == WetColorMode::Normal || effect <= 0.0 {
             return paint;
         }
         let watercolor = self.style != WetStyle::Photoshop;
@@ -617,16 +673,15 @@ impl WetEdgeSettings {
         let c = if watercolor { base } else { paint };
         let effect = if watercolor { effect * unit(base[3]) } else { effect };
         let (h, s, l) = rgb_to_hsl([c[0], c[1], c[2]]);
-        let (sat, drop) = match self.style {
-            WetStyle::Photoshop => (0.05, 0.10),
-            WetStyle::Watercolor => (0.27, 0.45),
-            WetStyle::Watercolor2 => (0.33, 0.54),
-        };
-        let gain = if watercolor { 2.0 } else { 1.0 };
-        let tone = hsl_to_rgb(h, unit(s + sat + self.saturation * gain), unit(l - drop - self.brightness * gain));
+        let (sat, drop, gain) = self.tone_base();
+        let tone = hsl_to_rgb(
+            h,
+            unit(s + sat + self.saturation_boost() * gain),
+            unit(l - drop - self.brightness_boost() * gain),
+        );
         let mut out = paint;
         for i in 0..3 {
-            let target = match self.color_mode {
+            let target = match mode {
                 WetColorMode::Multiply => c[i] * tone[i],
                 WetColorMode::ColorBurn => unit(1.0 - (1.0 - c[i]) / tone[i].max(0.01)),
                 _ => tone[i],

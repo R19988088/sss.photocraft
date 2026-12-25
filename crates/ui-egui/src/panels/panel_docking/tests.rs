@@ -84,7 +84,7 @@ fn the_default_workspace_refuses_to_close_its_fixed_panels() {
     // The first docking operation turns the native dock into a customized workspace.
     app.run("window.panel.move", json!({"panel": "swatches", "anchor": "layers", "zone": "top"})).unwrap();
     let before = lay(&app).clone();
-    for panel in ["brushes", "channels", "color", "layers", "paths", "properties", "swatches"] {
+    for panel in ["brushes", "brushFavorites", "channels", "color", "layers", "paths", "properties", "swatches"] {
         let error = app.run("window.panel.close", json!({"panel": panel})).expect_err("D keeps the panel open");
         assert!(error.contains("D workspace"), "{panel}: {error}");
         assert_eq!(lay(&app), &before, "{panel}: the layout is untouched");
@@ -2654,4 +2654,111 @@ fn showing_properties_activates_the_workspace_panel() {
     assert!(lay(&app).panels().iter().any(|p| *p == "properties"), "Properties comes back");
     assert!(!hidden(&app, "properties"));
     assert!(app.ui.panels.properties);
+}
+
+/// The dock column's groups as (panels, preferred height), top to bottom.
+fn dock_cards(layout: &Layout<String>) -> Vec<(Vec<String>, Option<f32>)> {
+    let mut out = Vec::new();
+    let mut pending: Vec<&Node<String>> = layout.root.iter().collect();
+    while let Some(node) = pending.pop() {
+        match node {
+            Node::Split { first, second, .. } => {
+                pending.push(first);
+                pending.push(second);
+            }
+            Node::Dock { columns, .. } => {
+                for column in columns {
+                    for group in &column.groups {
+                        out.push((group.panels.clone(), group.height));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A D-template layout saved before this change (Color → Layers → Brushes, no Frequently Used
+/// tab, Brushes shorter than its new default) moves once to Color → Brushes → Layers, gains the
+/// Frequently Used tab and raises the Brushes card; running it again does nothing, and the
+/// migration marker is recorded in `panelLayout`.
+#[test]
+fn a_saved_d_layout_moves_brushes_above_layers_and_gains_frequently_used_once() {
+    let new_app: fn() -> PhotocraftApp = app;
+    let mut app = app();
+    app.ui.workspace = crate::menus::workspace_ui::DEFAULT.into();
+    app.ui.panels.color = true;
+    app.ui.panels.layers = true;
+    app.ui.panels.brushes = true;
+    app.ui.dock.order = vec![Group::Color, Group::Layers, Group::Brushes];
+    app.ui.dock.heights.insert(Group::Color, 240.8);
+    app.ui.dock.heights.insert(Group::Layers, 289.0);
+    app.ui.dock.heights.insert(Group::Brushes, 294.94);
+    let mut workspace = legacy_workspace(&app);
+    // Pretend the layout was saved before the Frequently Used tab existed.
+    fn strip(node: &mut Node<String>) {
+        match node {
+            Node::Split { first, second, .. } => {
+                strip(first);
+                strip(second);
+            }
+            Node::Dock { columns, .. } => {
+                for group in columns.iter_mut().flat_map(|c| c.groups.iter_mut()) {
+                    group.panels.retain(|p| p != "brushFavorites");
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(root) = workspace.layout.root.as_mut() {
+        strip(root);
+    }
+    assert_eq!(
+        dock_cards(&workspace.layout).iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+        vec![vec!["color", "swatches"], vec!["layers", "channels", "paths"], vec!["brushes"]],
+        "the pre-migration order"
+    );
+    app.ui.docking = Some(workspace);
+    app.session.edit_prefs(|p| p.panel_layout = json!({"workspace": "D"}));
+
+    migrate_d_template(&mut app);
+    let cards = dock_cards(lay(&app));
+    assert_eq!(
+        cards.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+        vec![vec!["color", "swatches"], vec!["brushes", "brushFavorites"], vec!["layers", "channels", "paths"]],
+        "Color → Brushes | Frequently Used → Layers"
+    );
+    assert_eq!(cards[0].1, Some(240.8), "Color keeps its height");
+    assert_eq!(cards[1].1, Some(380.0), "Brushes is raised to its new default height");
+    assert_eq!(cards[2].1, Some(289.0), "Layers keeps its height");
+    assert_eq!(app.session.prefs().panel_layout["dOrderVersion"], json!(crate::panel_docking::D_ORDER_VERSION));
+    assert_eq!(*Group::Brushes.tab_mut(&mut app.ui.dock_tabs), 0, "Brushes stays the selected tab");
+    assert!(app.ui.dock.visible_tabs(Group::Brushes, true).iter().any(|(_, name)| *name == "Frequently Used"), "the new tab is not hidden");
+    assert!(app.ui.panels.brushes);
+    assert!(lay(&app).contains(&"brushFavorites".to_string()));
+
+    // A second pass (say, an older marker) changes nothing.
+    let before = lay(&app).clone();
+    app.session.edit_prefs(|p| p.panel_layout["dOrderVersion"] = json!(1));
+    migrate_d_template(&mut app);
+    assert_eq!(lay(&app), &before, "the migration is idempotent");
+    assert_eq!(app.session.prefs().panel_layout["dOrderVersion"], json!(crate::panel_docking::D_ORDER_VERSION));
+
+    // A layout still built from the native dock state takes the template's order too.
+    let mut legacy_app = new_app();
+    legacy_app.ui.workspace = crate::menus::workspace_ui::DEFAULT.into();
+    legacy_app.ui.dock.order = vec![Group::Color, Group::Layers, Group::Brushes];
+    migrate_d_template(&mut legacy_app);
+    assert_eq!(legacy_app.ui.dock.order, Group::D_ORDER.to_vec());
+    assert_eq!(legacy_app.session.prefs().panel_layout["dOrderVersion"], json!(crate::panel_docking::D_ORDER_VERSION));
+
+    // Other workspaces keep their saved order.
+    let mut other = new_app();
+    other.ui.workspace = "Essentials".into();
+    other.ui.docking = Some(app.ui.docking.clone().expect("a workspace"));
+    other.session.edit_prefs(|p| p.panel_layout = json!({"workspace": "Essentials"}));
+    let before = lay(&other).clone();
+    migrate_d_template(&mut other);
+    assert_eq!(lay(&other), &before, "template-only migration");
 }

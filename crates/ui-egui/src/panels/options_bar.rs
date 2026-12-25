@@ -39,16 +39,12 @@ pub(super) fn options_bar_height(pro: bool, narrow: bool) -> f32 {
     }
 }
 
-/// Quick brush-size presets under the options bar of the Brush, Eraser and Smudge.
-pub(super) const QUICK_BRUSH_SIZES: [f32; 19] = [
-    1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0, 25.0, 30.0, 40.0, 50.0, 70.0, 100.0, 150.0, 200.0, 300.0, 500.0, 800.0,
-];
+/// Quick brush-size presets under the options bar of the Brush, Eraser and Smudge (shared with
+/// the Brushes panel's fixed quick-size footer).
+pub(super) const QUICK_BRUSH_SIZES: [f32; 23] = super::brush_quick_sizes::QUICK_BRUSH_SIZES;
 /// Height the options bar adds while the quick-size row is shown.
 pub(super) const QUICK_SIZE_ROW_H: f32 = 26.0;
-const QUICK_SIZE_BUTTON_H: f32 = 24.0;
-const QUICK_SIZE_PAD_X: f32 = 6.0;
-const QUICK_SIZE_GAP: f32 = 4.0;
-const QUICK_SIZE_FONT: f32 = 12.0;
+const QUICK_SIZE_GAP: f32 = super::brush_quick_sizes::OPTIONS_SIZE_GAP;
 
 /// The tools whose options bar carries the quick-size row.
 pub(super) fn has_quick_sizes(tool: Tool) -> bool {
@@ -140,12 +136,7 @@ fn quick_size_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens, row_wid
     // The Eraser's Block mode has a fixed size; its Size field is disabled the same way.
     let enabled = !crate::eraser_ui::block_mode(app, app.ui.tool);
     let current = before.size.round();
-    let font = egui::FontId::proportional(QUICK_SIZE_FONT);
-    let total: f32 = QUICK_BRUSH_SIZES
-        .iter()
-        .map(|&v| ui.painter().layout_no_wrap((v as i64).to_string(), font.clone(), t.text_faint).size().x + 2.0 * QUICK_SIZE_PAD_X)
-        .sum::<f32>()
-        + QUICK_SIZE_GAP * (QUICK_BRUSH_SIZES.len().saturating_sub(1) as f32);
+    let total = super::brush_quick_sizes::options_row_width(ui, &t);
     let pad = ((row_width - total) / 2.0).max(0.0);
     let mut picked: Option<f32> = None;
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), QUICK_SIZE_ROW_H), crate::direction::row(), |ui| {
@@ -154,7 +145,7 @@ fn quick_size_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens, row_wid
         ui.add_enabled_ui(enabled, |ui| {
             for &v in &QUICK_BRUSH_SIZES {
                 let selected = (current - v).abs() < f32::EPSILON;
-                let response = quick_size_button(ui, &t, v, selected, ui.is_enabled());
+                let response = super::brush_quick_sizes::options_button(ui, &t, v, selected, ui.is_enabled());
                 let response = response.on_hover_text(format!("{}: {} px", tl!("Size"), v as i64));
                 if response.clicked() && enabled {
                     picked = Some(v);
@@ -162,45 +153,9 @@ fn quick_size_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens, row_wid
             }
         });
     });
-    if let Some(v) = picked
-        && (before.size - v).abs() > f32::EPSILON
-    {
-        let mut after = before.clone();
-        after.size = v;
-        crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &after);
-        // Keep the active tool slot in step within the same frame, as a Size-field edit does.
-        crate::tool_slots::capture_live(app);
+    if let Some(v) = picked {
+        super::brush_quick_sizes::apply_options_size(app, ui.ctx(), &before, v);
     }
-}
-
-/// A flat number in the quick-size row; only hover and the current size take a background.
-fn quick_size_button(ui: &mut egui::Ui, t: &Tokens, value: f32, selected: bool, enabled: bool) -> egui::Response {
-    let label = (value as i64).to_string();
-    let font = egui::FontId::proportional(QUICK_SIZE_FONT);
-    let idle = if enabled { t.text_faint } else { t.text_faint.gamma_multiply(0.45) };
-    let galley = ui.painter().layout_no_wrap(label.clone(), font.clone(), idle);
-    let size = egui::vec2(galley.size().x + 2.0 * QUICK_SIZE_PAD_X, QUICK_SIZE_BUTTON_H);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, &label));
-    let corner = t.radius_sm.min(6.0);
-    if selected && enabled {
-        ui.painter().rect_filled(rect, corner, t.accent_soft);
-        ui.painter().rect_stroke(rect, corner, egui::Stroke::new(1.0, t.accent_border), egui::StrokeKind::Inside);
-    } else if enabled && response.hovered() {
-        ui.painter().rect_filled(rect, corner, t.hover);
-    }
-    let color = if !enabled {
-        idle
-    } else if selected {
-        t.accent_text
-    } else if response.hovered() {
-        t.text
-    } else {
-        t.text_faint
-    };
-    let galley = if color == idle { galley } else { ui.painter().layout_no_wrap(label, font, color) };
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
-    response
 }
 
 /// One options row: the tool group, then the active tool's controls. Returns the width the row

@@ -292,3 +292,9 @@ cargo test -p ui-egui
 数值框与长控件不再固定 74 / 150 pt 并贴面板最右；调整属性编辑器统一改用对称内栏
 （`PROPERTIES_ROW_INDENT = 26 pt` 左右各缩进，`widgets::with_row_indent` 裁两侧），标签取自然宽度，
 控件从标签后 8 pt 拉伸到内栏右缘。滚动条留在内栏右侧外部，不遮挡字段或重置按钮。
+
+## 第三轮：宽度对齐与滚动条外置（2026-12-25，仅方案，未改代码）
+
+D 工作区属性浮卡仍固定 320 pt（右侧 dock 默认 290/300 pt），且 `egui::ScrollArea` 默认的 thin 样式会在滚动条出现时扣掉 6 pt 内宽，导致内部内容缩放/错位；文档属性等非调整正文也还没接入 26 pt 对称内轨。完整审计、目标几何（外宽统一 `panel_dock_width`、固定滚动槽 `floating_allocated_width = 0`、所有 Properties 正文入轨）与分阶段实施/测试计划见：
+
+- `docs/custom/PROPERTIES-PANEL-WIDTH-SCROLL-PLAN.md`

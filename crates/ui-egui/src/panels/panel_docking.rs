@@ -43,6 +43,8 @@ const PANELS: &[(&str, &str, Group)] = &[
     ("channels", "Channels", Group::Layers),
     ("paths", "Paths", Group::Layers),
     ("brushes", "Brushes", Group::Brushes),
+    // The Brushes card's second tab: every preset marked Add to Frequently Used.
+    ("brushFavorites", "Frequently Used", Group::Brushes),
 ];
 
 /// PhotoCraft's wording of craft-ui's docking labels, translated through `tl!`. The others keep
@@ -517,6 +519,149 @@ pub(crate) fn strip_d_rail_panels(app: &mut PhotocraftApp) {
     if changed {
         sync_visibility(app);
     }
+}
+
+/// Version of the D template's right-dock arrangement recorded in `panelLayout.dOrderVersion`.
+/// Layouts saved before Brushes moved above Layers and gained its Frequently Used tab have no
+/// marker (treated as version 1).
+pub(crate) const D_ORDER_VERSION: u64 = 2;
+
+/// The Brushes group's preferred height floor once it carries the fixed quick-size footer: its
+/// default height, so the footer and a few preset rows fit.
+const D_BRUSHES_MIN_HEIGHT: f32 = 380.0;
+
+/// Move a D-template layout saved before [`D_ORDER_VERSION`] to the current arrangement: the
+/// Brushes card gains its Frequently Used tab right after Brushes (keeping the selected tab) and
+/// the Color, Brushes and Layers cards swap into Color → Brushes → Layers in the slots they
+/// already occupy (each card keeps its tabs and height); the Brushes card is raised to at least
+/// [`D_BRUSHES_MIN_HEIGHT`]. Runs once, recorded in `panelLayout.dOrderVersion`; a migration that
+/// would leave an invalid layout is dropped and the saved layout kept.
+pub(crate) fn migrate_d_template(app: &mut PhotocraftApp) {
+    if app.ui.workspace != crate::menus::workspace_ui::DEFAULT {
+        return;
+    }
+    // A saved workspace from a newer version stays on disk as saved while the default layout
+    // shows: leave its layout and marker alone.
+    if app.ui.docking_kept.is_some() {
+        return;
+    }
+    let version = app.session.prefs().panel_layout.get("dOrderVersion").and_then(Value::as_u64).unwrap_or(1);
+    if version >= D_ORDER_VERSION {
+        return;
+    }
+    let mut changed = false;
+    if let Some(workspace) = app.ui.docking.as_mut() {
+        let before = workspace.clone();
+        changed = migrate_d_layout(&mut workspace.layout);
+        if let Some(saved) = workspace.saved.as_mut() {
+            changed |= migrate_d_layout(saved);
+        }
+        if changed && !valid_workspace(workspace) {
+            *workspace = before;
+            changed = false;
+        }
+    } else if app.ui.dock.order != Group::D_ORDER {
+        // A layout still built from the native dock state (never customized): its order is the
+        // template's, so put the brushes card above layers right away.
+        app.ui.dock.order = Group::D_ORDER.to_vec();
+    }
+    if changed {
+        sync_visibility(app);
+    }
+    app.session.prefs.edit(|p| {
+        if !p.panel_layout.is_object() {
+            p.panel_layout = json!({});
+        }
+        p.panel_layout["dOrderVersion"] = json!(D_ORDER_VERSION);
+    });
+}
+
+/// [`migrate_d_template`] on one layout tree: dock columns inside (possibly nested) splits.
+fn migrate_d_layout(layout: &mut Layout<String>) -> bool {
+    let mut changed = false;
+    let mut pending: Vec<&mut Node<String>> = layout.root.iter_mut().collect();
+    while let Some(node) = pending.pop() {
+        match node {
+            Node::Split { first, second, .. } => {
+                pending.push(first);
+                pending.push(second);
+            }
+            Node::Dock { columns, .. } => {
+                for column in columns {
+                    changed |= migrate_d_column(column);
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// Does the card `group` hold one of the panels `ids`?
+fn group_has(group: &craft_ui::docking::Group<String>, ids: &[&str]) -> bool {
+    group.panels.iter().any(|p| ids.contains(&p.as_str()))
+}
+
+/// Which of D's right-dock cards `group` is: 0 Color | Swatches, 1 Brushes | Frequently Used,
+/// 2 Layers | Channels | Paths; `None` for any other card.
+fn d_card_role(group: &craft_ui::docking::Group<String>) -> Option<u8> {
+    if group_has(group, &["color", "swatches"]) {
+        Some(0)
+    } else if group_has(group, &["brushes", "brushFavorites"]) {
+        Some(1)
+    } else if group_has(group, &["layers", "channels", "paths"]) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// [`migrate_d_template`] on one dock column.
+fn migrate_d_column(column: &mut Column<String>) -> bool {
+    let mut changed = false;
+    // Frequently Used sits right after Brushes in the card that holds it; the selected tab stays.
+    for group in &mut column.groups {
+        let Some(at) = group.panels.iter().position(|p| p == "brushes") else { continue };
+        if group.panels.iter().any(|p| p == "brushFavorites") {
+            continue;
+        }
+        let active = group.panels.get(group.active).cloned();
+        group.panels.insert(at + 1, "brushFavorites".to_string());
+        group.active = active.and_then(|a| group.panels.iter().position(|p| *p == a)).unwrap_or(0);
+        changed = true;
+    }
+    // Color → Brushes → Layers: the first slot of each role, in the order the slots already stand,
+    // takes the cards role 0, 1, 2. Each card keeps its own tabs and height; when one of the three
+    // cards is missing (a customized layout) the order is left alone.
+    let mut slots: Vec<usize> = Vec::new();
+    for role in 0..=2u8 {
+        if let Some(index) = column.groups.iter().position(|g| d_card_role(g) == Some(role)) {
+            slots.push(index);
+        }
+    }
+    if slots.len() == 3 {
+        let cards: Vec<craft_ui::docking::Group<String>> = slots.iter().map(|&i| column.groups[i].clone()).collect();
+        let mut positions = slots;
+        positions.sort_unstable();
+        for (card, index) in cards.into_iter().zip(positions) {
+            if column.groups[index] != card {
+                changed = true;
+            }
+            column.groups[index] = card;
+        }
+    }
+    // The Brushes card carries the quick-size footer now: never shorter than its default height.
+    for group in &mut column.groups {
+        if group_has(group, &["brushes"])
+            && let Some(height) = group.height.as_mut()
+            && height.is_finite()
+            && *height < D_BRUSHES_MIN_HEIGHT
+        {
+            *height = D_BRUSHES_MIN_HEIGHT;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// The saved `docking` workspace is from a newer version than craft-ui reads.

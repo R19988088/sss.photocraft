@@ -7,7 +7,7 @@
 //! buffer is sparse and compositing always starts from the pre-stroke pixels, strokes can be fed in
 //! chunks and re-composited incrementally for interactive painting (see [`StrokeRenderer`]).
 
-use crate::material::{GrainCache, GrainField, ResolvedWet, WetEdgeSettings, WetOutline, WetRasterEval, WetStyle, WetWidthMode};
+use crate::material::{GrainCache, GrainField, ResolvedWet, WetEdgeSettings, WetOutline, WetRasterEval, WetStyle};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -66,42 +66,6 @@ pub fn grid_square(x: f64, y: f64, diameter: f32) -> [f64; 4] {
     let (cx, cy) = grid_center(x, y, n as f32);
     let h = n / 2.0;
     [f64::from(cx) - h, f64::from(cy) - h, f64::from(cx) + h, f64::from(cy) + h]
-}
-
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// Default width of the rim gradient as a fraction of the dab radius. The legacy (settings-less)
-/// wet edge used 0.5; C3's wet edge reads noticeably wider, so the default starts at 0.72 and the
-/// width control scales it from there (5.0 on the reference slider reaches the full radius).
-const WET_BAND_DEFAULT: f32 = 0.72;
-
-/// [`wet_factor`] with a configurable rim width. `dp` is 1 at a dab's centre and 0 at its rim;
-/// `band` is how much of the radius the gradient takes (0 = no shaping at all).
-#[inline]
-fn wet_depth_factor(dp: f32, band: f32) -> f32 {
-    if band <= 0.001 {
-        return 1.0;
-    }
-    0.5 + 0.5 * smoothstep(1.0 - band.min(1.0), 1.0, 1.0 - dp)
-}
-
-/// Rim width for a resolved wet edge. Ratio widths follow the reference slider (1.0 = the
-/// default, 5.0 = the whole radius); fixed widths are absolute pixels, so they map straight to a
-/// fraction of the radius.
-fn wet_band(settings: Option<&WetEdgeSettings>, wet: ResolvedWet) -> f32 {
-    let Some(s) = settings else { return WET_BAND_DEFAULT };
-    let unit = if s.style == WetStyle::Photoshop { 0.4 } else { 0.7 };
-    if s.width_mode == WetWidthMode::Fixed {
-        // `resolve` scales the diameter fraction by `unit`; undo that and turn it into a radius
-        // fraction (a 24 px rim on a 120 px brush covers 40 % of the radius).
-        return (2.0 * wet.width / unit).clamp(0.0, 1.0);
-    }
-    let ratio = (wet.width / unit).max(0.0);
-    let band = if ratio <= 1.0 { WET_BAND_DEFAULT * ratio } else { WET_BAND_DEFAULT + 0.07 * (ratio - 1.0) };
-    band.clamp(0.0, 1.0)
 }
 
 fn prof_on() -> bool {
@@ -473,11 +437,6 @@ impl BrushContext {
             b.wet_edges.then_some(b.wet_edge.as_ref()).flatten()
         };
         let single_wet = wet_settings.filter(|w| !b.erase && w.outline == WetOutline::Single);
-        // A Wet Edge only shapes dabs directly when no composite depth mask is in play; stroke
-        // rendering records depth and applies the factor once over the whole stroke, so overlapping
-        // dabs cannot saturate the interior back to full opacity.
-        let wet = b.wet_edges && !dual && depth.is_none() && single_wet.is_none();
-        let band = wet_band(wet_settings, d.wet_edge);
         let grain = if dual { b.dual_brush.grain.as_ref() } else { b.noise.then_some(b.grain.as_ref()).flatten() };
         let grain_field = match (grain, grain_cache) {
             (Some(g), Some((cache, field))) if d.grain_density > 0.0001 => {
@@ -571,7 +530,6 @@ impl BrushContext {
             || noise
             || grain.is_some()
             || tex_tip
-            || wet
             || single_wet.is_some())
             && depth.is_none()
             && proj.is_none()
@@ -595,7 +553,6 @@ impl BrushContext {
                 || aliased
                 || noise
                 || tex_tip
-                || wet
                 || single_wet.is_some())
             && depth.is_none()
             && proj.is_none()
@@ -754,9 +711,6 @@ impl BrushContext {
                 if tex_tip {
                     val = b.texture.combine(val, self.texture_at_point(x as f32 + 0.5, y as f32 + 0.5, Some(d)), d.depth);
                 }
-                if wet {
-                    val *= wet_depth_factor(1.0 - rn, band);
-                }
                 if let Some(dp) = depth_row.as_deref_mut() {
                     dp[xx] = single_edge.unwrap_or_else(|| (1.0 - rn).clamp(0.0, 1.0));
                 }
@@ -798,13 +752,12 @@ impl BrushContext {
     /// Stroke-level masks applied to accumulated coverage `c` at a pixel.
     #[inline]
     pub fn stroke_mask(&self, c: f32, dual: Option<f32>, x: i32, y: i32) -> f32 {
-        self.stroke_mask_wet(c, None, dual, x, y)
+        self.stroke_mask_wet(c, dual, x, y)
     }
 
-    /// [`stroke_mask`](Self::stroke_mask) with Wet Edges from the stroke's depth at the pixel
-    /// (the deepest any dab reaches it, see [`CoverageMap::depth`]).
+    /// [`stroke_mask`](Self::stroke_mask) with Wet Edges from the stroke's material at the pixel.
     #[inline]
-    pub fn stroke_mask_wet(&self, c: f32, depth: Option<f32>, dual: Option<f32>, x: i32, y: i32) -> f32 {
+    pub fn stroke_mask_wet(&self, c: f32, dual: Option<f32>, x: i32, y: i32) -> f32 {
         let b = &self.brush;
         if let Some(ctx) = &self.secondary {
             let p = c * b.opacity * b.dual_brush.primary_strength;
@@ -819,11 +772,7 @@ impl BrushContext {
             return result;
         }
         let c = c * b.dual_brush.primary_strength.clamp(0.0, 1.0);
-        let mut m = match depth {
-            Some(dp) if b.wet_edge.is_none() => c * wet_depth_factor(dp, WET_BAND_DEFAULT),
-            Some(_) => c,
-            None => c,
-        };
+        let mut m = c;
         if let Some(dv) = dual {
             m = mask_combine(b.dual_brush.mode, m, dv, (b.dual_brush.opacity * b.dual_brush.secondary_strength).clamp(0.0, 1.0));
         }
@@ -889,11 +838,6 @@ impl<'a> TileSampler<'a> {
     fn get(&mut self, x: i32, y: i32) -> f32 {
         let (tx, ty) = (x.div_euclid(COV_TILE), y.div_euclid(COV_TILE));
         self.tile(x, y).map_or(0.0, |t| t.cov[((y - ty * COV_TILE) * COV_TILE + (x - tx * COV_TILE)) as usize])
-    }
-    #[inline]
-    fn depth(&mut self, x: i32, y: i32) -> Option<f32> {
-        let (tx, ty) = (x.div_euclid(COV_TILE), y.div_euclid(COV_TILE));
-        self.tile(x, y).and_then(|t| t.depth.get(((y - ty * COV_TILE) * COV_TILE + (x - tx * COV_TILE)) as usize).copied())
     }
     #[inline]
     fn material_at(&mut self, x: i32, y: i32) -> (ResolvedWet, f32) {
@@ -1543,7 +1487,7 @@ impl CoverageMap {
             .collect();
         let n = fmt.channels();
         let rgba8 = fmt.mode == ColorMode::Rgb && fmt.alpha && n == 4 && nc == 3;
-        let normal_color = ws.color_mode == crate::material::WetColorMode::Normal;
+        let normal_color = !ws.has_color_adjustment();
         let watercolor_pre = !normal_color && ws.style != WetStyle::Photoshop && base.is_some();
         struct SingleScratch {
             base_px: Vec<f32>,
@@ -2709,7 +2653,7 @@ impl StrokeRenderer {
     /// `fmt` = target pixel format (needed for per-dab colour); `zoom` for smoothing.
     pub fn new(brush: &BrushSettings, fmt: Option<PixelFormat>, zoom: f32) -> Self {
         let single = brush.wet_edges
-            && brush.wet_edge.as_ref().is_some_and(|w| w.outline == WetOutline::Single && w.color_mode != crate::material::WetColorMode::Normal);
+            && brush.wet_edge.as_ref().is_some_and(|w| w.outline == WetOutline::Single && w.has_color_adjustment());
         let per_dab_color = (brush.saturation_record_strength > 0.0
             || brush.saturation_preserve_output > 0.0
             || brush.color_dynamics.enabled
@@ -2777,7 +2721,7 @@ impl StrokeRenderer {
         renderer.transports[0] = LaneTransport::new(&renderer.ctx.brush, pre);
         renderer.transports[1] = renderer.ctx.secondary.as_ref().and_then(|c| LaneTransport::new(&c.brush, pre));
         let needs_base = |b: &BrushSettings| {
-            b.wet_edges && b.wet_edge.as_ref().is_some_and(|w| w.outline == WetOutline::Single && w.color_mode != crate::material::WetColorMode::Normal)
+            b.wet_edges && b.wet_edge.as_ref().is_some_and(|w| w.outline == WetOutline::Single && w.has_color_adjustment())
         };
         if needs_base(brush) || renderer.ctx.secondary.as_ref().is_some_and(|c| needs_base(&c.brush)) {
             renderer.material_base = Some(Arc::new(pre.clone()));
@@ -2812,7 +2756,7 @@ impl StrokeRenderer {
                     .brush
                     .wet_edge
                     .as_ref()
-                    .filter(|w| w.outline == WetOutline::Single && w.color_mode != crate::material::WetColorMode::Normal)
+                    .filter(|w| w.outline == WetOutline::Single && w.has_color_adjustment())
             })
             .flatten();
         let mut native = [0.0f32; 8];
@@ -3053,7 +2997,7 @@ impl StrokeRenderer {
                 rect
             };
             let single =
-                self.ctx.brush.wet_edge.as_ref().filter(|w| wet && w.outline == WetOutline::Single && w.color_mode != crate::material::WetColorMode::Normal);
+                self.ctx.brush.wet_edge.as_ref().filter(|w| wet && w.outline == WetOutline::Single && w.has_color_adjustment());
             let pattern = self.ctx.brush.paints_pattern().then_some(self.ctx.brush.sampled_pattern.as_ref()).flatten();
             let col = if let (Some(pattern), Some(f)) = (pattern, self.fmt) {
                 if single.is_some()
@@ -3242,7 +3186,7 @@ impl StrokeRenderer {
                     None
                 };
                 let single =
-                    wet.then_some(wet_settings).flatten().filter(|w| w.outline == WetOutline::Single && w.color_mode != crate::material::WetColorMode::Normal);
+                    wet.then_some(wet_settings).flatten().filter(|w| w.outline == WetOutline::Single && w.has_color_adjustment());
                 if single.is_some()
                     && let (Some(base), Some(_)) = (&self.material_base, self.fmt)
                 {
@@ -3749,28 +3693,14 @@ impl StrokeRenderer {
         }
         let b = &self.ctx.brush;
         if b.wet_edge.is_none() && b.dual_brush.wet_edge.is_none() && self.ctx.secondary.as_ref().is_none_or(|c| c.brush.wet_edge.is_none()) {
-            return self.ctx.stroke_mask_wet(c, ps.depth(x, y), ds.as_mut().map(|d| d.get(x, y)), x, y);
+            return self.ctx.stroke_mask_wet(c, ds.as_mut().map(|d| d.get(x, y)), x, y);
         }
-        let (mut c, primary_wet) = match primary {
-            Some((c, _, w)) => (c, w),
-            None => {
-                let (c, _, w) = self.wet_pixel_sampled(false, x, y, ps);
-                (c, w)
-            }
+        let c = match primary {
+            Some((c, _, _)) => c,
+            None => self.wet_pixel_sampled(false, x, y, ps).0,
         };
-        // A configured Wet Edge keeps the stroke-wide depth shaping the legacy (settings-less)
-        // wet edge had: the interior thins out, the rim stays solid. Doing it here, once over the
-        // stroke, is what makes enabling the section and then moving any control look the same —
-        // per-dab shaping saturated back to full opacity wherever dabs overlapped. The width
-        // control widens the rim gradient from the C3-aligned default.
-        if b.wet_edges && !b.erase && b.wet_edge.as_ref().is_some_and(|w| w.outline != WetOutline::Single)
-            && primary_wet.strength > 0.0001
-            && let Some(dp) = ps.depth(x, y)
-        {
-            c *= wet_depth_factor(dp, wet_band(b.wet_edge.as_ref(), primary_wet));
-        }
         let dual = ds.map(|d| self.wet_pixel_sampled(true, x, y, d).0);
-        self.ctx.stroke_mask_wet(c, ps.depth(x, y), dual, x, y)
+        self.ctx.stroke_mask_wet(c, dual, x, y)
     }
 
     /// Dense final coverage over the stroke bounds.
@@ -4058,13 +3988,13 @@ impl StrokeRenderer {
                     let primary_color = b.wet_edges
                         && b.wet_edge.as_ref().is_some_and(|w| {
                             w.outline == WetOutline::Stroke
-                                && w.color_mode != crate::material::WetColorMode::Normal
+                                && w.has_color_adjustment()
                                 && w.strength.max(w.minimum_strength) > 0.0
                         });
                     let dual_color = b.dual_brush.enabled
                         && b.dual_brush.wet_edges
                         && b.dual_brush.wet_edge.as_ref().is_some_and(|w| {
-                            w.color_mode != crate::material::WetColorMode::Normal && w.strength.max(w.minimum_strength) > 0.0
+                            w.has_color_adjustment() && w.strength.max(w.minimum_strength) > 0.0
                         });
                     if primary_color || dual_color {
                         let rgba = if let Some((ws, target)) = ps_color

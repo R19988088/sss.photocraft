@@ -767,6 +767,13 @@ impl DabBuilder {
         }
         let s = &self.controlled_input(s);
         let b = &self.brush;
+        // Wet-edge internal translucency lowers each dab's opacity ceiling; it is 1.0 when T=0,
+        // at full pressure, or when Wet Edges is off, so no opacity cap is ever imposed.
+        let internal_opacity = if b.wet_edges && !b.erase {
+            b.wet_edge.as_ref().map_or(1.0, |w| w.internal_opacity_factor(s.point.pressure))
+        } else {
+            1.0
+        };
         let seed = self.seed;
         let sd = &b.shape_dynamics;
         let sc = &b.scattering;
@@ -945,7 +952,7 @@ impl DabBuilder {
                 roundness,
                 flip_x: fx,
                 flip_y: fy,
-                opacity: (opacity.clamp(0.0, 1.0) * subpixel_scale).clamp(0.0, 1.0),
+                opacity: (opacity.clamp(0.0, 1.0) * subpixel_scale * internal_opacity).clamp(0.0, 1.0),
                 color,
                 depth,
                 index: i,
@@ -1005,6 +1012,11 @@ impl DualBuilder {
             return;
         }
         let d = &self.brush.dual_brush;
+        let internal_opacity = if self.brush.dual_brush.wet_edges && !self.brush.erase {
+            d.wet_edge.as_ref().map_or(1.0, |w| w.internal_opacity_factor(s.point.pressure))
+        } else {
+            1.0
+        };
         let seed = self.brush.seed ^ 0xD0A1;
         for _ in 0..d.count.clamp(1, 16) {
             let i = self.next_index;
@@ -1037,7 +1049,7 @@ impl DualBuilder {
                 roundness: d.roundness.clamp(0.01, 1.0),
                 flip_x: flip,
                 flip_y: false,
-                opacity: subpixel_scale,
+                opacity: (subpixel_scale * internal_opacity).clamp(0.0, 1.0),
                 color: [0.0, 0.0, 0.0, 1.0],
                 depth: 1.0,
                 index: i,

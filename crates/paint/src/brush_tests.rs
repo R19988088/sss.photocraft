@@ -751,19 +751,33 @@ fn dual_brush_intersects() {
 
 #[test]
 fn wet_edges_shape_the_stroke_not_each_dab() {
-    // #2088: Wet Edges darkens the rim of the whole stroke. Along the centre of a straight stroke
-    // of overlapping dabs the paint is even (no chain of per-dab rings), and the stroke's sides are
-    // darker than its centre.
+    // C3 Wet Edges lifts the rim of the whole stroke; it never thins the interior. Along a straight
+    // stroke the centre must match the same brush with Wet Edges off (no forced translucency), stay
+    // even across overlapping dabs, and the sides must be lifted above the plain stroke.
     let b = BrushSettings { size: 40.0, hardness: 0.8, wet_edges: true, ..brush() };
-    let s = paint(&b, &line(20.0, 220.0, 50.0), 240, 100);
+    let plain_b = BrushSettings { wet_edges: false, ..b.clone() };
+    let pts = line(20.0, 220.0, 50.0);
+    let s = paint(&b, &pts, 240, 100);
+    let plain = paint(&plain_b, &pts, 240, 100);
     let centre: Vec<f32> = (60..180).map(|x| s.rgba(x, 50)[3]).collect();
     let (lo, hi) = centre.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &a| (lo.min(a), hi.max(a)));
     assert!(hi - lo < 0.02, "centre line is even: {lo}..{hi}");
-    assert!(hi < 0.6, "wet interior is lighter: {hi}");
+    assert!(hi > 0.99, "wet interior stays opaque: {hi}");
+    assert!((lo - plain.rgba(120, 50)[3]).abs() < 0.01, "wet interior is not thinned: {lo} vs {}", plain.rgba(120, 50)[3]);
+    let mut lifted = 0;
     for x in [80, 120, 160] {
-        let side = s.rgba(x, 50 + 16)[3];
-        assert!(side > hi + 0.15, "the side at x={x} is darker than the centre: {side} vs {hi}");
+        let mut best = 0.0f32;
+        for y in 0..100 {
+            let plain_a = plain.rgba(x, y)[3];
+            if plain_a > 0.02 && plain_a < 0.98 {
+                best = best.max(s.rgba(x, y)[3] - plain_a);
+            }
+        }
+        if best > 0.02 {
+            lifted += 1;
+        }
     }
+    assert_eq!(lifted, 3, "the wet rim is lifted above the plain stroke along the whole side");
 }
 
 /// The fused round path must paint the same coverage as rasterise-then-accumulate.
@@ -791,50 +805,67 @@ fn fused_round_accumulation_matches_raster_path() {
 #[test]
 fn configured_wet_edge_keeps_the_stroke_shaping_after_parameter_edits() {
     use crate::material::WetEdgeSettings;
-    // A brush with Wet Edges on and no settings uses the legacy depth shaping. Editing any Wet
-    // Edge control materialises `Some(settings)`, which used to switch to a curve that a hard tip
-    // could not show at all.
+    // Wet Edges is a flag only; a brush with the flag and no stored settings renders the same
+    // C3-aligned default curve as a materialised `Some(default)` — and none of these settings may
+    // thin the stroke interior. Width widens how many rim pixels get lifted instead.
     let base = BrushSettings { size: 80.0, hardness: 1.0, flow: 1.0, opacity: 1.0, wet_edges: true, ..brush() };
     let pts = line(40.0, 160.0, 60.0);
-    let legacy = paint(&BrushSettings { wet_edge: None, ..base.clone() }, &pts, 200, 120);
     let plain = paint(&BrushSettings { wet_edges: false, ..base.clone() }, &pts, 200, 120);
+    let legacy = paint(&BrushSettings { wet_edge: None, ..base.clone() }, &pts, 200, 120);
     let shaped = |w: WetEdgeSettings| paint(&BrushSettings { wet_edge: Some(w), ..base.clone() }, &pts, 200, 120);
     let interior = |s: &Surface| s.rgba(100, 60)[3];
-    let reference = interior(&legacy);
-    assert!(reference < 0.6, "legacy wet interior is lighter: {reference}");
-    for (label, s) in [
-        ("default", shaped(WetEdgeSettings::default())),
-        ("width", shaped(WetEdgeSettings { width: 2.0, ..Default::default() })),
-        ("strength", shaped(WetEdgeSettings { strength: 0.2, ..Default::default() })),
-        ("softness", shaped(WetEdgeSettings { softness: 2.0, ..Default::default() })),
+    let plain_interior = interior(&plain);
+    assert!(plain_interior > 0.99, "plain hard centre is solid: {plain_interior}");
+    assert!((interior(&legacy) - plain_interior).abs() < 1e-4, "settings-less wet interior must equal plain: {} vs {plain_interior}", interior(&legacy));
+    let mut cases = Vec::new();
+    for (label, w) in [
+        ("default", WetEdgeSettings::default()),
+        ("width", WetEdgeSettings { width: 2.0, ..Default::default() }),
+        ("strength", WetEdgeSettings { strength: 0.2, ..Default::default() }),
+        ("softness", WetEdgeSettings { softness: 2.0, ..Default::default() }),
+        ("color", WetEdgeSettings { brightness: 0.5, saturation: 0.5, ..Default::default() }),
     ] {
+        let s = shaped(w);
         let got = interior(&s);
-        assert!((got - reference).abs() < 0.02, "{label} lost the wet shaping: {got} vs {reference}");
-        assert!(got < 0.6, "{label} interior is lighter: {got}");
+        assert!((got - plain_interior).abs() < 1e-4, "{label} thinned the wet interior: {got} vs {plain_interior}");
+        cases.push((label, s));
     }
     let off = interior(&shaped(WetEdgeSettings { strength: 0.0, ..Default::default() }));
-    assert!((off - interior(&plain)).abs() < 1e-4, "zero strength must be a no-op: {off} vs {}", interior(&plain));
-    // The width control widens the rim gradient: at half the radius a wide setting keeps more
-    // paint than a narrow one.
-    let rim = |s: &Surface| s.rgba(100, 78)[3];
+    assert!((off - plain_interior).abs() < 1e-4, "zero strength must be a no-op: {off} vs {plain_interior}");
+    let lift = |s: &Surface| -> f32 {
+        (0..120)
+            .flat_map(|y| (0..200).map(move |x| (x, y)))
+            .map(|(x, y)| (s.rgba(x, y)[3] - plain.rgba(x, y)[3]).max(0.0))
+            .sum()
+    };
+    assert!(lift(&cases[0].1) > 0.05, "default wet edge lifts the rim: {}", lift(&cases[0].1));
+    // The width control widens the rim: a wider setting lifts more edge pixels than a narrow one.
     let narrow = shaped(WetEdgeSettings { width: 0.5, ..Default::default() });
     let wide = shaped(WetEdgeSettings { width: 5.0, ..Default::default() });
-    assert!(rim(&wide) > rim(&narrow) + 0.05, "width must widen the wet rim: {} vs {}", rim(&wide), rim(&narrow));
+    assert!(lift(&wide) > lift(&narrow) + 0.01, "width must widen the wet rim: {} vs {}", lift(&wide), lift(&narrow));
 }
 
 #[test]
 fn wet_edges_and_noise() {
     let b = BrushSettings { size: 40.0, hardness: 0.0, wet_edges: true, ..brush() };
-    let s = paint(&b, &line(20.0, 120.0, 50.0), 140, 100);
+    let plain = BrushSettings { wet_edges: false, ..b.clone() };
+    let pts = line(20.0, 120.0, 50.0);
+    let s = paint(&b, &pts, 140, 100);
+    let p = paint(&plain, &pts, 140, 100);
     let centre = s.rgba(70, 50)[3];
-    assert!(centre < 0.6, "wet interior is lighter: {centre}");
+    assert!(centre >= p.rgba(70, 50)[3] - 1e-4, "wet interior is not thinned: {centre} vs {}", p.rgba(70, 50)[3]);
     // Overlap doesn't build up past a single dab.
     let single = paint(&b, &[StrokePoint::new(70.0, 50.0, 1.0)], 140, 100).rgba(70, 50)[3];
     assert!((centre - single).abs() < 0.05, "{centre} vs {single}");
-    // Rim is darker than the interior for a hard tip.
+    // Rim is lifted above the plain hard tip, while its interior stays opaque.
     let hb = BrushSettings { hardness: 1.0, ..b };
-    let d = paint(&hb, &[StrokePoint::new(50.0, 50.0, 1.0)], 100, 100);
-    assert!(d.rgba(50 + 18, 50)[3] > d.rgba(50, 50)[3] + 0.2);
+    let hplain = BrushSettings { wet_edges: false, ..hb.clone() };
+    let pt = [StrokePoint::new(50.0, 50.0, 1.0)];
+    let d = paint(&hb, &pt, 100, 100);
+    let dp = paint(&hplain, &pt, 100, 100);
+    assert!((d.rgba(50, 50)[3] - dp.rgba(50, 50)[3]).abs() < 1e-4, "wet centre matches plain centre");
+    let rim_lift = (0..100).map(|x| d.rgba(x, 50)[3] - dp.rgba(x, 50)[3]).fold(0.0f32, f32::max);
+    assert!(rim_lift > 0.05, "wet edge lifts the hard rim: {rim_lift}");
     // Grain (the reference's Noise): soft tip coverage becomes grainy (more pixels near 0/1).
     // `noise` alone is inert: `bounded_for_render` reads it from `grain`, as the reference does.
     let soft = BrushSettings { size: 40.0, hardness: 0.0, ..brush() };
@@ -2027,6 +2058,175 @@ fn material_wet_fixed_width_pressure_and_color_modes() {
     assert!(w.alpha(0.15, 0.4, wet) < 0.15);
     let expansion = WetEdgeSettings { edge_control: WetEdgeControl::Expansion, ..w };
     assert!(expansion.alpha(0.15, 0.4, wet) >= 0.15);
+}
+
+#[test]
+fn internal_translucency_is_inverse_pressure_and_zero_caps() {
+    use crate::material::*;
+    let base = WetEdgeSettings { internal_translucency: 0.5, ..Default::default() };
+    let f = |p| base.internal_opacity_factor(p);
+    assert!((f(0.0) - 0.18946457).abs() < 1e-4, "p=0: {}", f(0.0));
+    assert!((f(0.25) - 0.452675).abs() < 1e-4, "p=.25: {}", f(0.25));
+    assert!((f(0.5) - 0.725804).abs() < 1e-4, "p=.5: {}", f(0.5));
+    assert!((f(0.75) - 0.926634).abs() < 1e-4, "p=.75: {}", f(0.75));
+    assert_eq!(f(1.0), 1.0, "full pressure always reaches completely opaque");
+    let full = WetEdgeSettings { internal_translucency: 1.0, ..Default::default() };
+    assert!((full.internal_opacity_factor(0.5) - 0.501357).abs() < 1e-3);
+    assert_eq!(full.internal_opacity_factor(0.0), 0.0);
+    assert_eq!(full.internal_opacity_factor(1.0), 1.0);
+    assert_eq!(full.internal_opacity_factor(f32::NAN), 1.0, "NaN pressure is treated as full pressure");
+    assert_eq!(base.internal_opacity_factor(f32::NAN), 1.0);
+    assert_eq!(WetEdgeSettings::default().internal_opacity_factor(0.2), 1.0, "zero T is a no-op");
+    assert_eq!(WetEdgeSettings { internal_translucency: f32::NAN, ..Default::default() }.internal_opacity_factor(0.2), 1.0);
+    assert_eq!(WetEdgeSettings { internal_translucency: -1.0, ..Default::default() }.internal_opacity_factor(0.2), 1.0);
+    let off = WetEdgeSettings { strength: 0.0, internal_translucency: 1.0, ..Default::default() };
+    assert_eq!(off.internal_opacity_factor(0.0), 1.0, "zero strength is a no-op");
+    for t in [0.25, 0.5, 0.75, 1.0] {
+        let w = WetEdgeSettings { internal_translucency: t, ..Default::default() };
+        let mut prev = w.internal_opacity_factor(0.0);
+        for step in 1..=20 {
+            let cur = w.internal_opacity_factor(step as f32 / 20.0);
+            assert!(cur >= prev - 1e-6, "T={t} must rise monotonically with pressure: {cur} < {prev}");
+            prev = cur;
+        }
+        assert_eq!(prev, 1.0);
+    }
+    let old: WetEdgeSettings = serde_json::from_str(r#"{"style":"photoshop"}"#).unwrap();
+    assert_eq!(old.internal_translucency, 0.0);
+    let json = serde_json::to_string(&base).unwrap();
+    assert!(json.contains("\"internalTranslucency\":0.5"), "{json}");
+    assert_eq!(serde_json::from_str::<WetEdgeSettings>(&json).unwrap().internal_translucency, 0.5);
+}
+
+#[test]
+fn internal_translucency_scales_dab_opacity_and_reaches_full_opacity() {
+    use crate::material::*;
+    let mk_brush = |t: f32| BrushSettings {
+        size: 40.0,
+        hardness: 1.0,
+        flow: 1.0,
+        opacity: 1.0,
+        spacing: 0.25,
+        wet_edges: true,
+        pressure_size: false,
+        wet_edge: Some(WetEdgeSettings { outline: WetOutline::Single, internal_translucency: t, ..Default::default() }),
+        ..Default::default()
+    };
+    let pt = |p: f32| StrokePoint { pressure: p, ..StrokePoint::new(50.0, 50.0, p) };
+    let light = dabs_of(&mk_brush(0.5), &[pt(0.25)]);
+    let heavy = dabs_of(&mk_brush(0.5), &[pt(1.0)]);
+    assert!((light[0].opacity - 0.452675).abs() < 0.001, "light dab opacity: {}", light[0].opacity);
+    assert!((heavy[0].opacity - 1.0).abs() < 1e-6, "full pressure reaches 1.0: {}", heavy[0].opacity);
+    // End-to-end: T=1 at full pressure must reach alpha 1.0 (no fixed translucent cap).
+    let opaque = paint(&mk_brush(1.0), &[pt(1.0)], 100, 100);
+    assert_eq!(opaque.rgba(50, 50)[3], 1.0);
+    let light_px = paint(&mk_brush(0.5), &[pt(0.25)], 100, 100).rgba(50, 50)[3];
+    let heavy_px = paint(&mk_brush(0.5), &[pt(1.0)], 100, 100).rgba(50, 50)[3];
+    assert!(light_px < heavy_px * 0.6 && heavy_px > 0.99, "light {light_px} vs heavy {heavy_px}");
+    // Eraser and wet toggle off never pick up internal translucency.
+    let eraser = BrushSettings { erase: true, ..mk_brush(1.0) };
+    assert_eq!(dabs_of(&eraser, &[pt(0.1)])[0].opacity, 1.0);
+    let mut off = mk_brush(1.0);
+    off.wet_edges = false;
+    assert_eq!(dabs_of(&off, &[pt(0.1)])[0].opacity, 1.0);
+}
+
+#[test]
+fn wet_edge_none_normalizes_to_default_curve() {
+    use crate::material::*;
+    let b = BrushSettings { wet_edges: true, wet_edge: None, ..brush() }.bounded_for_render();
+    assert_eq!(b.wet_edge, Some(WetEdgeSettings::default()), "flag-only brush uses the default curve");
+    let mut dual = BrushSettings { wet_edges: false, ..brush() };
+    dual.dual_brush.enabled = true;
+    dual.dual_brush.wet_edges = true;
+    dual.dual_brush.wet_edge = None;
+    let d = dual.bounded_for_render();
+    assert_eq!(d.dual_brush.wet_edge, Some(WetEdgeSettings::default()));
+    // A stale settings payload on a disabled toggle stays untouched.
+    let stale = BrushSettings { wet_edges: false, wet_edge: Some(WetEdgeSettings { strength: 0.0, ..Default::default() }), ..brush() }.bounded_for_render();
+    assert_eq!(stale.wet_edge.map(|w| w.strength), Some(0.0));
+}
+
+#[test]
+fn wet_edge_color_adjustments_work_for_all_styles() {
+    use crate::material::*;
+    let paint_c = [0.25, 0.45, 0.75, 1.0];
+    let base = [0.80, 0.60, 0.35, 1.0];
+    for style in [WetStyle::Photoshop, WetStyle::Watercolor, WetStyle::Watercolor2] {
+        let plain = WetEdgeSettings { style, ..Default::default() };
+        assert!(!plain.has_color_adjustment());
+        assert_eq!(plain.color_with_effect(paint_c, base, 0.8), paint_c);
+        let colored = WetEdgeSettings { style, brightness: 0.5, saturation: 0.35, ..Default::default() };
+        assert!(colored.has_color_adjustment(), "{style:?}: Normal with boosts must adjust");
+        let hsl = WetEdgeSettings { style, color_mode: WetColorMode::Hsl, brightness: 0.5, saturation: 0.35, ..Default::default() };
+        let got = colored.color_with_effect(paint_c, base, 0.8);
+        assert_eq!(got, hsl.color_with_effect(paint_c, base, 0.8), "{style:?}: Normal+boost behaves as HSL tone replacement");
+        assert_ne!(got, paint_c, "{style:?}: darkening/saturation must change the wet edge");
+        for i in 0..3 {
+            assert!(got[i] <= paint_c[i] + 1e-5, "{style:?}: never brighter than paint: {got:?} vs {paint_c:?}");
+        }
+        if style == WetStyle::Photoshop {
+            assert!(colored.constant_target(paint_c).is_some());
+            assert!(colored.watercolor_target(base).is_none());
+        } else {
+            assert!(colored.watercolor_target(base).is_some());
+            assert_eq!(colored.watercolor_target([0.0; 4]), None, "{style:?}: transparent base falls back to paint");
+        }
+        // C3 clamps the boosts to 0..1 (watercolor scales by gain 2 inside the formula).
+        let hsl = WetEdgeSettings { color_mode: WetColorMode::Hsl, ..colored };
+        assert_eq!(
+            WetEdgeSettings { brightness: 2.0, ..hsl.clone() }.color_with_effect(paint_c, base, 0.8),
+            WetEdgeSettings { brightness: 1.0, ..hsl.clone() }.color_with_effect(paint_c, base, 0.8),
+            "{style:?}: brightness clamps high"
+        );
+        assert_eq!(
+            WetEdgeSettings { brightness: -1.0, ..hsl.clone() }.color_with_effect(paint_c, base, 0.8),
+            WetEdgeSettings { brightness: 0.0, ..hsl.clone() }.color_with_effect(paint_c, base, 0.8),
+            "{style:?}: brightness clamps low"
+        );
+        assert_eq!(
+            WetEdgeSettings { saturation: f32::NAN, ..hsl.clone() }.color_with_effect(paint_c, base, 0.8),
+            WetEdgeSettings { saturation: 0.0, ..hsl }.color_with_effect(paint_c, base, 0.8),
+            "{style:?}: non-finite boost acts as zero"
+        );
+    }
+}
+
+#[test]
+fn wet_edge_color_adjustments_affect_pixels_in_all_styles_and_outlines() {
+    use crate::material::*;
+    for style in [WetStyle::Photoshop, WetStyle::Watercolor, WetStyle::Watercolor2] {
+        for outline in [WetOutline::Stroke, WetOutline::Single] {
+            let mk = |brightness: f32, saturation: f32| BrushSettings {
+                size: 35.0,
+                hardness: 0.6,
+                flow: 1.0,
+                opacity: 1.0,
+                spacing: 0.25,
+                wet_edges: true,
+                pressure_size: false,
+                color: [0.8, 0.55, 0.35, 1.0],
+                wet_edge: Some(WetEdgeSettings { style, outline, strength: 1.5, width: 2.0, brightness, saturation, ..Default::default() }),
+                ..Default::default()
+            };
+            let pts = line(35.0, 95.0, 55.0);
+            let render = |b: &BrushSettings| {
+                let mut s = Surface::new(PixelFormat::RGBA32F);
+                s.fill_rect(Rect::new(0, 0, 128, 110), &[0.95, 0.92, 0.88, 1.0]);
+                render_stroke(&mut s, b, &pts, None, false, 1.0);
+                s.read_region(Rect::new(0, 0, 128, 110))
+            };
+            let plain = render(&mk(0.0, 0.0));
+            let dark_only = render(&mk(0.15, 0.0));
+            let sat_only = render(&mk(0.0, 0.4));
+            let both = render(&mk(0.15, 0.4));
+            assert_ne!(plain, dark_only, "{style:?}/{outline:?}: darkening must change pixels under Normal");
+            assert_ne!(plain, sat_only, "{style:?}/{outline:?}: saturation must change pixels under Normal");
+            assert!(both != plain, "{style:?}/{outline:?}: both controls differ from plain");
+            assert!(both != dark_only, "{style:?}/{outline:?}: saturation must still act with darkening");
+            assert!(both != sat_only, "{style:?}/{outline:?}: darkening must still act with saturation");
+        }
+    }
 }
 
 #[test]

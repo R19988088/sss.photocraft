@@ -967,6 +967,14 @@ impl BrushSettings {
         brush.dual_brush.secondary_strength = finite_unit(brush.dual_brush.secondary_strength);
         brush.scattering.scatter.jitter = safe_scatter(brush.scattering.scatter.jitter);
         brush.dual_brush.scatter = safe_scatter(brush.dual_brush.scatter);
+        // Wet Edges is the on-switch: an enabled section without stored settings renders as the
+        // C3-aligned default curve instead of a second, legacy shaping path.
+        if brush.wet_edges && brush.wet_edge.is_none() {
+            brush.wet_edge = Some(WetEdgeSettings::default());
+        }
+        if brush.dual_brush.wet_edges && brush.dual_brush.wet_edge.is_none() {
+            brush.dual_brush.wet_edge = Some(WetEdgeSettings::default());
+        }
         brush
     }
 

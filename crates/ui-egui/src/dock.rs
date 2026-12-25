@@ -35,7 +35,7 @@ pub enum Group {
     History,
     /// Layers | Channels | Paths.
     Layers,
-    /// Brushes presets.
+    /// Brushes presets | Frequently Used.
     Brushes,
     /// Tool presets (Window › Tool Presets), docked like Brushes.
     ToolPresets,
@@ -53,6 +53,22 @@ impl Group {
         Group::History,
         Group::Layers,
         Group::Brushes,
+        Group::ToolPresets,
+        Group::Presets,
+    ];
+
+    /// The D template's right-dock order, top to bottom: Color | Swatches, then Brushes |
+    /// Frequently Used, then Layers | Channels | Paths (the brushes card sits above layers so the
+    /// presets and their quick sizes are reachable without scrolling past the layer stack).
+    /// `Group::ALL` stays the upstream Essentials order.
+    pub const D_ORDER: [Group; 9] = [
+        Group::Color,
+        Group::Brushes,
+        Group::Layers,
+        Group::Properties,
+        Group::Character,
+        Group::Navigator,
+        Group::History,
         Group::ToolPresets,
         Group::Presets,
     ];
@@ -81,7 +97,9 @@ impl Group {
             Group::Navigator => 210.0,
             Group::History => 200.0,
             Group::Layers => 320.0,
-            Group::Brushes => 200.0,
+            // Room for the search row, the paged list and the fixed quick-size footer (3 rows at
+            // the dock's width) with a handful of preset rows.
+            Group::Brushes => 380.0,
             Group::ToolPresets => 240.0,
             Group::Presets => 240.0,
         }
@@ -97,7 +115,7 @@ impl Group {
             Group::Navigator => 140.0,
             Group::History => 130.0,
             Group::Layers => 200.0,
-            Group::Brushes => 150.0,
+            Group::Brushes => 280.0,
             Group::ToolPresets => 170.0,
             Group::Presets => 170.0,
         }
@@ -117,7 +135,8 @@ impl Group {
     pub fn min_height(self) -> f32 {
         match self {
             Group::Layers => 140.0,
-            Group::Brushes => 100.0,
+            // Below the quick-size footer's height plus a few preset rows.
+            Group::Brushes => 260.0,
             Group::ToolPresets => 120.0,
             _ => 80.0,
         }
@@ -135,7 +154,7 @@ impl Group {
             Group::Navigator => &["Navigator", "Histogram", "Info"],
             Group::History => &["History", "Actions", "Layer Comps"],
             Group::Layers => &["Layers", "Channels", "Paths"],
-            Group::Brushes => &["Brushes"],
+            Group::Brushes => &["Brushes", "Frequently Used"],
             // Removed as a UI group: its presets are imported into the Brushes library instead.
             Group::ToolPresets => &[],
         }
@@ -147,10 +166,10 @@ impl Group {
     /// areas shared the wheel, and where the outer content overflowed by one physical pixel (at
     /// 125 % scaling for some window heights) the footer and list moved a pixel as you scrolled (#6238).
     pub fn scrolls_itself(self, tab: usize) -> bool {
-        // Brushes (not its Tool Presets tab): the search row must stay put while the presets
-        // under the group's header scroll, which needs the group's own height, not the shared
-        // column scroll the other bodies still use.
-        matches!((self, tab), (Group::Layers, 0..=2) | (Group::History, 0) | (Group::History, 1) | (Group::Navigator, 0) | (Group::Brushes, 0))
+        // Brushes and its Frequently Used tab: the search row and the fixed quick-size footer
+        // must stay put while the presets under the group's header scroll, which needs the
+        // group's own height, not the shared column scroll the other bodies still use.
+        matches!((self, tab), (Group::Layers, 0..=2) | (Group::History, 0) | (Group::History, 1) | (Group::Navigator, 0) | (Group::Brushes, 0..=1))
     }
 
     pub(crate) fn tab_mut(self, tabs: &mut DockTabs) -> &mut usize {
@@ -402,6 +421,11 @@ pub(crate) fn close_tab(app: &mut PhotocraftApp, g: Group, tab: usize, pro: bool
 /// What `prefs.panelLayout` holds: the live layout and open panels.
 pub(crate) fn snapshot(app: &PhotocraftApp) -> Value {
     let mut layout = json!({"workspace": app.ui.workspace, "panels": app.ui.panels, "dockTabs": app.ui.dock_tabs, "dock": app.ui.dock, "timelineOpen": app.ui.timeline.open, "docking": app.ui.docking, "dockingReturns": app.ui.docking_returns, "dockingCollapsed": app.ui.docking_collapsed});
+    // The D-template layout migration marker lives beside the layout, not inside it: carry it
+    // through every snapshot so saving the workspace doesn't trigger the migration again.
+    if let Some(version) = app.session.prefs().panel_layout.get("dOrderVersion") {
+        layout["dOrderVersion"] = version.clone();
+    }
     keep_newer(app, &mut layout);
     layout
 }
@@ -557,9 +581,13 @@ pub fn restore(app: &mut PhotocraftApp) {
         // The D template shows the rail's panels as floating cards of their own, never as tabs of
         // the right dock: a layout saved while they still were drops them back out here.
         crate::panel_docking::strip_d_rail_panels(app);
+        // Layouts saved before the D template put Brushes above Layers (and gave it its Frequently
+        // Used tab) move once to the current arrangement.
+        crate::panel_docking::migrate_d_template(app);
     } else {
-        // First launch, or nothing remembered: the default template D shows Color → Layers →
-        // Brushes → Tool Presets down the right dock, like the reference's opening workspace.
+        // First launch, or nothing remembered: the default template D shows Color | Swatches →
+        // Brushes | Frequently Used → Layers | Channels | Paths down the right dock, like the
+        // reference's opening workspace.
         app.ui.workspace = launch_template().to_string();
         crate::menus::apply_workspace(app);
     }

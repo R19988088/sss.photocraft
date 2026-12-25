@@ -23,6 +23,7 @@ use egui::{Color32, RichText, Sense, Stroke, pos2, vec2};
 use photocraft_engine::paint::BrushPreset;
 use serde_json::json;
 
+use super::brush_quick_sizes;
 use crate::brush_panel::{BrushesPanelState, BrushesView, Renaming, UNGROUPED, full_uv, grouped_presets, run_or_status};
 use crate::brush_preview;
 use crate::theme::{self, Tokens};
@@ -80,6 +81,8 @@ pub enum Action {
     /// Commit a rename typed in the rename bar.
     Rename(Renaming),
     Delete(String),
+    /// Add the preset to, or take it out of, the Brushes panel's Frequently Used tab.
+    ToggleFavorite(String),
     /// Delete a group (`folder` empty) or one of its nested folders, with their presets.
     DeleteGroup {
         group: String,
@@ -104,10 +107,14 @@ pub struct ListLayout {
     /// Show one group at a time under a fixed header whose arrows page through the groups (the
     /// Brushes panel), rather than stacking every group in the one scroll (the picker).
     pub paged: bool,
+    /// The rows' context menu offers Add to Frequently Used / Remove from Frequently Used (the
+    /// Brushes panel); the picker leaves it out (it has no Frequently Used tab).
+    pub favorites_menu: bool,
 }
 
 /// The Brushes tab's list.
-pub const PANEL_LIST: ListLayout = ListLayout { id: "brush-presets", max_height: 400.0, cell: 52.0, indent: 20.0, cards: false, paged: true };
+pub const PANEL_LIST: ListLayout =
+    ListLayout { id: "brush-presets", max_height: 400.0, cell: 52.0, indent: 20.0, cards: false, paged: true, favorites_menu: true };
 
 /// The group key (`BrushPreset::group`) behind a panel label: ungrouped presets show as
 /// [`UNGROUPED`].
@@ -244,6 +251,7 @@ pub fn apply(app: &mut PhotocraftApp, acts: Vec<Action>) {
                 }
             }
             Action::ToggleGroup(_) | Action::BeginRename(_) | Action::ShowGroup(_) => {}
+            Action::ToggleFavorite(name) => toggle_favorite(&mut app.ui.brushes_panel.favorites, &name),
             Action::Move { name, group, folder, index } => {
                 let mut p = json!({ "name": name, "group": group });
                 if let Some(f) = folder {
@@ -285,19 +293,94 @@ pub fn apply(app: &mut PhotocraftApp, acts: Vec<Action>) {
                             p["folder"] = json!(r.folder);
                         }
                         run_or_status(app, "brush.presets.renameGroup", p);
-                    } else {
-                        run_or_status(app, "brush.presets.rename", json!({ "name": r.name, "newName": text }));
+                    } else if run_or_status_ok(app, "brush.presets.rename", json!({ "name": r.name, "newName": text })) {
+                        // The favorites list stores names, so a renamed preset keeps its place.
+                        rename_favorite(&mut app.ui.brushes_panel.favorites, &r.name, &text);
                     }
                 }
             }
-            Action::Delete(name) => run_or_status(app, "brush.presets.delete", json!({ "name": name })),
+            Action::Delete(name) => {
+                if run_or_status_ok(app, "brush.presets.delete", json!({ "name": name })) {
+                    remove_favorite(&mut app.ui.brushes_panel.favorites, &name);
+                }
+            }
             Action::DeleteGroup { group, folder } => {
+                // The deleted presets are those the group command deletes: same group, folder under
+                // `folder` (or the whole group when `folder` is empty).
+                let key = group_key(&app.session.tools.presets, &group);
+                let removed: Vec<String> = app
+                    .session
+                    .tools
+                    .presets
+                    .iter()
+                    .filter(|p| p.group == key && p.folder.starts_with(&folder))
+                    .map(|p| p.name.clone())
+                    .collect();
                 let mut p = json!({ "group": group });
                 if !folder.is_empty() {
                     p["folder"] = json!(folder);
                 }
-                run_or_status(app, "brush.presets.deleteGroup", p);
+                if run_or_status_ok(app, "brush.presets.deleteGroup", p) {
+                    for name in removed {
+                        remove_favorite(&mut app.ui.brushes_panel.favorites, &name);
+                    }
+                }
             }
+        }
+    }
+}
+
+/// Position of `name` in the favorites list (names match case-insensitively, like preset lookup).
+fn favorite_index(favorites: &[String], name: &str) -> Option<usize> {
+    favorites.iter().position(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// Whether `name` is in the favorites list.
+pub(crate) fn is_favorite(favorites: &[String], name: &str) -> bool {
+    favorite_index(favorites, name).is_some()
+}
+
+/// Add `name` to the end of the favorites list, or take it out if it is already there.
+fn toggle_favorite(favorites: &mut Vec<String>, name: &str) {
+    match favorite_index(favorites, name) {
+        Some(i) => {
+            favorites.remove(i);
+        }
+        None => favorites.push(name.to_string()),
+    }
+}
+
+/// Take `name` out of the favorites list (no-op when absent).
+fn remove_favorite(favorites: &mut Vec<String>, name: &str) {
+    if let Some(i) = favorite_index(favorites, name) {
+        favorites.remove(i);
+    }
+}
+
+/// Follow a preset rename in the favorites list, keeping its position; when the new name is
+/// already another favorite, the old entry goes instead of creating a duplicate.
+fn rename_favorite(favorites: &mut Vec<String>, old: &str, new: &str) {
+    let Some(i) = favorite_index(favorites, old) else { return };
+    if favorite_index(favorites, new).is_some_and(|j| j != i) {
+        favorites.remove(i);
+    } else {
+        favorites[i] = new.to_string();
+    }
+}
+
+/// Drop favorites whose preset no longer exists in `presets`.
+pub(crate) fn prune_favorites(favorites: &mut Vec<String>, presets: &[BrushPreset]) {
+    favorites.retain(|n| presets.iter().any(|p| p.name.eq_ignore_ascii_case(n)));
+}
+
+/// Like [`run_or_status`], and says whether the command ran (so name-keyed state such as the
+/// favorites list can follow it).
+fn run_or_status_ok(app: &mut PhotocraftApp, id: &str, p: serde_json::Value) -> bool {
+    match app.run(id, p) {
+        Ok(_) => true,
+        Err(e) => {
+            app.ui.status = e;
+            false
         }
     }
 }
@@ -307,21 +390,36 @@ fn second_half(ui: &egui::Ui, r: egui::Rect, grid: bool) -> bool {
     ui.ctx().pointer_interact_pos().is_some_and(|p| if grid { p.x > r.center().x } else { p.y > r.center().y })
 }
 
-/// Drag, drop and context menu of one preset cell or row.
-fn preset_interactions(ui: &egui::Ui, resp: &egui::Response, r: egui::Rect, p: &BrushPreset, presets: &[BrushPreset], grid: bool, acts: &mut Vec<Action>) {
+/// Drag, drop and context menu of one preset cell or row. `favorite` is `Some(is_favorite)` in
+/// the Brushes panel (the menu offers Add to / Remove from Frequently Used) and `None` in the
+/// Brush Preset picker; `draggable` is off in the Frequently Used tab, where rows stay in the
+/// order they were added.
+fn preset_interactions(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    r: egui::Rect,
+    p: &BrushPreset,
+    presets: &[BrushPreset],
+    grid: bool,
+    favorite: Option<bool>,
+    draggable: bool,
+    acts: &mut Vec<Action>,
+) {
     let t = Tokens::get(ui.ctx());
-    resp.dnd_set_drag_payload(BrushDrag::Preset(p.name.clone()));
-    if let Some(d) = resp.dnd_hover_payload::<BrushDrag>()
-        && matches!(&*d, BrushDrag::Preset(n) if *n != p.name)
-    {
-        widgets::drop_line(ui, r, second_half(ui, r, grid), grid, &t);
-    }
-    if let Some(d) = resp.dnd_release_payload::<BrushDrag>()
-        && let BrushDrag::Preset(n) = &*d
-        && *n != p.name
-        && let Some((group, folder, index)) = drop_target(presets, n, &p.name, second_half(ui, r, grid))
-    {
-        acts.push(Action::Move { name: n.clone(), group, folder: Some(folder), index: Some(index) });
+    if draggable {
+        resp.dnd_set_drag_payload(BrushDrag::Preset(p.name.clone()));
+        if let Some(d) = resp.dnd_hover_payload::<BrushDrag>()
+            && matches!(&*d, BrushDrag::Preset(n) if *n != p.name)
+        {
+            widgets::drop_line(ui, r, second_half(ui, r, grid), grid, &t);
+        }
+        if let Some(d) = resp.dnd_release_payload::<BrushDrag>()
+            && let BrushDrag::Preset(n) = &*d
+            && *n != p.name
+            && let Some((group, folder, index)) = drop_target(presets, n, &p.name, second_half(ui, r, grid))
+        {
+            acts.push(Action::Move { name: n.clone(), group, folder: Some(folder), index: Some(index) });
+        }
     }
     if resp.double_clicked() {
         acts.push(Action::Choose(p.name.clone()));
@@ -336,6 +434,14 @@ fn preset_interactions(ui: &egui::Ui, resp: &egui::Response, r: egui::Rect, p: &
         if ui.button(tl!("Delete Brush")).clicked() {
             acts.push(Action::Delete(p.name.clone()));
             ui.close();
+        }
+        if let Some(is_fav) = favorite {
+            ui.separator();
+            let label = if is_fav { tl!("Remove from Frequently Used") } else { tl!("Add to Frequently Used") };
+            if ui.button(label).clicked() {
+                acts.push(Action::ToggleFavorite(p.name.clone()));
+                ui.close();
+            }
         }
     });
 }
@@ -415,10 +521,22 @@ pub(crate) fn grid_cell_width(cell: f32, scale: f32) -> f32 {
     cell * if scale.is_finite() { scale.clamp(*PREVIEW_SCALE_RANGE.start(), *PREVIEW_SCALE_RANGE.end()) } else { 1.0 }
 }
 
-fn list_row(ui: &mut egui::Ui, p: &BrushPreset, current: bool, presets: &[BrushPreset], indent: f32, scale: f32, acts: &mut Vec<Action>) {
+#[allow(clippy::too_many_arguments)]
+fn list_row(
+    ui: &mut egui::Ui,
+    p: &BrushPreset,
+    current: bool,
+    presets: &[BrushPreset],
+    indent: f32,
+    scale: f32,
+    favorite: Option<bool>,
+    draggable: bool,
+    acts: &mut Vec<Action>,
+) {
     let t = Tokens::get(ui.ctx());
     let row_h = list_row_height(scale);
-    let (full, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click_and_drag());
+    let sense = if draggable { Sense::click_and_drag() } else { Sense::click() };
+    let (full, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), sense);
     // Rows inside nested folders are indented; the whole width stays the drop target.
     let r = egui::Rect::from_min_max(full.min + vec2(indent.min(full.width() / 2.0), 0.0), full.max);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, &p.name));
@@ -439,7 +557,7 @@ fn list_row(ui: &mut egui::Ui, p: &BrushPreset, current: bool, presets: &[BrushP
     let sr = egui::Rect::from_min_size(pos2(r.left() + x, r.center().y - sh / 2.0), vec2(w, sh));
     ui.painter().image(stroke.id(), sr, full_uv(), Color32::WHITE);
     crate::layer_row_ui::label(ui.painter(), sr.right() + 10.0, r.center().y, r.right() - 6.0, &p.name, egui::FontId::proportional(12.0), t.text_dim);
-    preset_interactions(ui, &resp, r, p, presets, false, acts);
+    preset_interactions(ui, &resp, r, p, presets, false, favorite, draggable, acts);
 }
 
 /// The gap between grid cells, across and down.
@@ -462,7 +580,7 @@ pub(crate) fn grid_columns(width: f32, cell: f32, indent: f32, gap: f32) -> (f32
     (if left.is_finite() { left } else { 0.0 }, cols)
 }
 
-fn grid_cell(ui: &mut egui::Ui, p: &BrushPreset, current: bool, presets: &[BrushPreset], cell: f32, acts: &mut Vec<Action>) {
+fn grid_cell(ui: &mut egui::Ui, p: &BrushPreset, current: bool, presets: &[BrushPreset], cell: f32, favorite: Option<bool>, acts: &mut Vec<Action>) {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(cell, cell + 6.0), Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, &p.name));
@@ -488,7 +606,7 @@ fn grid_cell(ui: &mut egui::Ui, p: &BrushPreset, current: bool, presets: &[Brush
         t.text_dim,
     );
     let resp = resp.on_hover_text(&p.name);
-    preset_interactions(ui, &resp, r, p, presets, true, acts);
+    preset_interactions(ui, &resp, r, p, presets, true, favorite, true, acts);
 }
 
 /// Padding, tip cell width and name row height, at scale 1; the footer slider multiplies them
@@ -587,6 +705,7 @@ fn preset_card(
     show: (bool, bool, bool),
     width: f32,
     scale: f32,
+    favorite: Option<bool>,
     acts: &mut Vec<Action>,
 ) {
     let (show_name, show_stroke, show_tip) = show;
@@ -687,7 +806,7 @@ fn preset_card(
     let resp = resp.on_hover_text(&p.name);
     // A tip-only card's grid drops between columns, like the Brushes tab's: the rest drop between
     // rows (there is a row under the tip there).
-    preset_interactions(ui, &resp, card, p, presets, tip_only, acts);
+    preset_interactions(ui, &resp, card, p, presets, tip_only, favorite, true, acts);
 }
 
 /// Indent of one nested folder level.
@@ -815,6 +934,11 @@ struct Draw<'a> {
     /// size ([`CARD_NAME_FONT`], [`CARD_NUM_FONT`]); at or below [`CARD_COMPACT_SCALE`] the tips
     /// drop their size numbers.
     scale: f32,
+    /// Preset names in the Brushes panel's Frequently Used list (empty in the picker), for the
+    /// context menu's Add to / Remove from Frequently Used.
+    favorites: &'a [String],
+    /// Whether the context menu offers the Frequently Used toggle at all ([`ListLayout::favorites_menu`]).
+    favorites_menu: bool,
 }
 
 /// Draw `nodes` (a group's or folder's content) at nesting `depth`: runs of presets as rows or a
@@ -853,7 +977,8 @@ fn draw_nodes(ui: &mut egui::Ui, d: &Draw, nodes: &[Node], depth: usize, acts: &
                         ui.horizontal(|ui| {
                             ui.add_space(left);
                             for p in row {
-                                preset_card(ui, p, d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n)), d.presets, d.show, cell, scale, acts);
+                                let favorite = d.favorites_menu.then(|| is_favorite(d.favorites, &p.name));
+                                preset_card(ui, p, d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n)), d.presets, d.show, cell, scale, favorite, acts);
                             }
                         });
                     }
@@ -863,7 +988,8 @@ fn draw_nodes(ui: &mut egui::Ui, d: &Draw, nodes: &[Node], depth: usize, acts: &
                         ui.horizontal(|ui| {
                             ui.add_space(indent);
                             for p in row {
-                                preset_card(ui, p, d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n)), d.presets, d.show, card_w, scale, acts);
+                                let favorite = d.favorites_menu.then(|| is_favorite(d.favorites, &p.name));
+                                preset_card(ui, p, d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n)), d.presets, d.show, card_w, scale, favorite, acts);
                             }
                         });
                     }
@@ -879,12 +1005,14 @@ fn draw_nodes(ui: &mut egui::Ui, d: &Draw, nodes: &[Node], depth: usize, acts: &
                     ui.horizontal(|ui| {
                         ui.add_space(left);
                         for p in row {
+                            let favorite = d.favorites_menu.then(|| is_favorite(d.favorites, &p.name));
                             grid_cell(
                                 ui,
                                 p,
                                 d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n)),
                                 d.presets,
                                 grid_cell_width(d.layout.cell, d.scale),
+                                favorite,
                                 acts,
                             );
                         }
@@ -893,7 +1021,8 @@ fn draw_nodes(ui: &mut egui::Ui, d: &Draw, nodes: &[Node], depth: usize, acts: &
             });
         } else {
             for p in run.iter() {
-                list_row(ui, p, d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n)), d.presets, indent, d.scale, acts);
+                let favorite = d.favorites_menu.then(|| is_favorite(d.favorites, &p.name));
+                list_row(ui, p, d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n)), d.presets, indent, d.scale, favorite, true, acts);
             }
         }
         run.clear();
@@ -1028,7 +1157,19 @@ fn paged_groups(
             ui.ctx().request_repaint();
         }
         ui.spacing_mut().item_spacing.y = 1.0;
-        let d = Draw { label: label.as_str(), key: &key, presets, current, collapsed: &st.collapsed, grid, layout, show, scale: st.scale };
+        let d = Draw {
+            label: label.as_str(),
+            key: &key,
+            presets,
+            current,
+            collapsed: &st.collapsed,
+            grid,
+            layout,
+            show,
+            scale: st.scale,
+            favorites: &st.favorites,
+            favorites_menu: layout.favorites_menu,
+        };
         draw_nodes(ui, &d, &folder_tree(items), 0, acts);
         ui.add_space(2.0);
     });
@@ -1117,6 +1258,7 @@ pub fn preset_list(ui: &mut egui::Ui, presets: &[BrushPreset], current: Option<&
         // The picker stacks every group in one scroll, and a filter shows every group's matches
         // (searching across the whole library, not only the group the panel was paging).
         let collapsed = &st.collapsed;
+        let favorites: Vec<String> = if layout.favorites_menu { st.favorites.clone() } else { Vec::new() };
         // A filter's list and the picker's stacked list keep their bar on screen too.
         let saved_bar = bar_scroll(ui);
         egui::ScrollArea::vertical()
@@ -1142,7 +1284,19 @@ pub fn preset_list(ui: &mut egui::Ui, presets: &[BrushPreset], current: Option<&
                 if !open {
                     continue;
                 }
-                let d = Draw { label: &label, key: &key, presets, current, collapsed, grid, layout, show, scale: st.scale };
+                let d = Draw {
+                    label: &label,
+                    key: &key,
+                    presets,
+                    current,
+                    collapsed,
+                    grid,
+                    layout,
+                    show,
+                    scale: st.scale,
+                    favorites: &favorites,
+                    favorites_menu: layout.favorites_menu,
+                };
                 draw_nodes(ui, &d, &folder_tree(&items), 0, &mut acts);
                 ui.add_space(2.0);
             }
@@ -1195,79 +1349,208 @@ pub fn preset_list(ui: &mut egui::Ui, presets: &[BrushPreset], current: Option<&
     view_actions(st, acts)
 }
 
-/// The Brushes tab.
-pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+/// Run `body` in the area above the Brushes panel's fixed quick-size footer, then draw the
+/// footer at the bottom. The footer's height depends only on the panel's width
+/// ([`brush_quick_sizes::panel_grid_height`]), so stretching the panel vertically only grows the
+/// area `body` gets: the search row, the group header and the scrolling list.
+fn tab_frame(app: &mut PhotocraftApp, ui: &mut egui::Ui, mut body: impl FnMut(&mut PhotocraftApp, &mut egui::Ui)) {
     let t = Tokens::get(ui.ctx());
-    let inner_w = ui.available_width().max(180.0);
-    // The panel's own size slider is gone: the brush size already has its field in the options
-    // bar, and the row it took goes to the presets.
+    let outer = ui.available_rect_before_wrap();
+    let inner_w = outer.width().max(180.0);
+    let footer_h = brush_quick_sizes::panel_grid_height(inner_w).min(outer.height());
+    let body_h = (outer.height() - footer_h).max(0.0);
+    let body_rect = egui::Rect::from_min_size(outer.min, vec2(outer.width(), body_h));
+    let footer_rect = egui::Rect::from_min_max(pos2(outer.left(), body_rect.bottom()), outer.max);
+    let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect).layout(egui::Layout::top_down(egui::Align::Min)));
+    body_ui.set_clip_rect(body_ui.clip_rect().intersect(body_rect));
+    body(app, &mut body_ui);
+    let mut footer_ui = ui.new_child(egui::UiBuilder::new().max_rect(footer_rect).layout(egui::Layout::top_down(egui::Align::Min)));
+    draw_quick_sizes_footer(app, &mut footer_ui, &t, inner_w);
+    ui.allocate_rect(outer, Sense::hover());
+}
+
+/// The quick-size footer: the 1 pt divider, then the 23 size buttons in the grid
+/// [`brush_quick_sizes::panel_grid`] lays out. The clicked size goes through the same
+/// `tools.setBrush` gesture as the options bar's quick-size row.
+fn draw_quick_sizes_footer(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens, inner_w: f32) {
+    ui.add_space(brush_quick_sizes::PANEL_PAD_TOP);
+    let (line, _) = ui.allocate_exact_size(vec2(inner_w, 1.0), Sense::hover());
+    ui.painter().rect_filled(line, 0.0, t.separator);
+    ui.add_space(brush_quick_sizes::PANEL_DIVIDER_GAP);
+    brush_quick_sizes::panel_grid(app, ui, t, inner_w);
+    ui.add_space(brush_quick_sizes::PANEL_PAD_BOTTOM);
+}
+
+/// The search row shared by the Brushes tab (`show_actions`: delete, new and import buttons) and
+/// the Frequently Used tab (the search field alone, same filter).
+fn search_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens, inner_w: f32, show_actions: bool) {
     ui.horizontal(|ui| {
         icons::paint(ui, egui::Rect::from_min_size(ui.cursor().min + vec2(0.0, 3.0), vec2(16.0, 16.0)), "search", 14.0, t.text_faint);
         ui.add_space(20.0);
         // Room for the search glyph, its gap and the three actions on the right; `clamp` would
         // panic on a column narrower than the minimum, so the ceiling never drops below it.
-        let search_w = (inner_w - 132.0).clamp(90.0, (inner_w - 96.0).max(90.0));
+        let search_w = if show_actions {
+            (inner_w - 132.0).clamp(90.0, (inner_w - 96.0).max(90.0))
+        } else {
+            (inner_w - 30.0).max(90.0)
+        };
         widgets::text_field(ui, ui.scope_id().with("brush-search"), &mut app.ui.brushes_panel.filter, tl!("Search Brushes"), search_w, false);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // The three preset actions, moved up from the footer row. The list/grid switch that
-            // was here is gone: the panel always draws the list.
-            let current = app.session.tools.current_preset.clone().filter(|n| app.session.tools.presets.iter().any(|p| p.name.eq_ignore_ascii_case(n)));
-            if ui.add_enabled_ui(current.is_some(), |ui| icons::button(ui, "trash", 24.0, false, "Delete brush")).inner.clicked()
-                && let Some(name) = current
-            {
-                run_or_status(app, "brush.presets.delete", json!({ "name": name }));
-            }
-            let new = icons::button(ui, "square-plus", 24.0, false, "Create new brush from the current settings");
-            if crate::brush_picker::named(new, "Create new brush from the current settings").clicked() {
-                crate::brush_preset_dialog::open(app, None);
-            }
-            if icons::button(ui, "folder-open", 24.0, false, "Import Brushes… (.abr or image)").clicked() {
-                let _ = crate::preset_files_ui::import_brushes(app);
-            }
-        });
+        if show_actions {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // The three preset actions, moved up from the footer row. The list/grid switch that
+                // was here is gone: the panel always draws the list.
+                let current = app.session.tools.current_preset.clone().filter(|n| app.session.tools.presets.iter().any(|p| p.name.eq_ignore_ascii_case(n)));
+                if ui.add_enabled_ui(current.is_some(), |ui| icons::button(ui, "trash", 24.0, false, "Delete brush")).inner.clicked()
+                    && let Some(name) = current
+                {
+                    run_or_status(app, "brush.presets.delete", json!({ "name": name }));
+                }
+                let new = icons::button(ui, "square-plus", 24.0, false, "Create new brush from the current settings");
+                if crate::brush_picker::named(new, "Create new brush from the current settings").clicked() {
+                    crate::brush_preset_dialog::open(app, None);
+                }
+                if icons::button(ui, "folder-open", 24.0, false, "Import Brushes… (.abr or image)").clicked() {
+                    let _ = crate::preset_files_ui::import_brushes(app);
+                }
+            });
+        }
     });
-    // The preview-size slider Photoshop puts here is gone: the list draws its rows at one size,
-    // and the space it took goes to the presets themselves.
-    app.ui.brushes_panel.scale = 1.0;
+}
+
+/// The Frequently Used tab's content: every favorite preset, in the order it was added, as list
+/// rows (no group headers, no drag reordering; right-click removes or renames it), filtered by the
+/// same search box as the Brushes tab. Double-click picks and dismisses a picker like the list.
+fn favorites_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens, inner_w: f32) {
+    search_row(app, ui, t, inner_w, false);
     ui.add_space(6.0);
-    // The panel scrolls itself (`Group::scrolls_itself`): the search row and the group's header
-    // stay put and only the rows under it scroll, so the list takes exactly the group's rest. The
-    // footer count that sat under it is gone, its three actions now in the search row.
-    let rest = ui.available_height().max(120.0);
-    let acts = preset_list(ui, &app.session.tools.presets, app.session.tools.current_preset.as_deref(), &mut app.ui.brushes_panel, ListLayout { max_height: rest, ..PANEL_LIST });
+    let filter = app.ui.brushes_panel.filter.trim().to_lowercase();
+    let current = app.session.tools.current_preset.clone();
+    let scale = app.ui.brushes_panel.scale;
+    let favorites = app.ui.brushes_panel.favorites.clone();
+    let presets = &app.session.tools.presets;
+    let mut acts: Vec<Action> = Vec::new();
+    let mut known = 0usize;
+    let mut rows: Vec<&BrushPreset> = Vec::new();
+    for name in &favorites {
+        if let Some(p) = presets.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
+            known += 1;
+            if filter.is_empty() || p.name.to_lowercase().contains(&filter) {
+                rows.push(p);
+            }
+        }
+    }
+    if known == 0 {
+        ui.add_space(8.0);
+        ui.label(RichText::new(tl!("No frequently used brushes yet")).color(t.text_dim));
+        ui.add_space(2.0);
+        ui.label(RichText::new(tl!("Right-click a brush to add it to Frequently Used")).color(t.text_faint));
+    } else if rows.is_empty() {
+        ui.label(RichText::new(tl!("No brush presets")).color(t.text_faint));
+    } else {
+        let rest = ui.available_height().max(80.0);
+        let saved_bar = bar_scroll(ui);
+        egui::ScrollArea::vertical()
+            .id_salt("brush-presets-favorites")
+            .max_height(rest)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for p in &rows {
+                    let is_current = current.as_deref().is_some_and(|n| p.name.eq_ignore_ascii_case(n));
+                    list_row(ui, p, is_current, presets, 0.0, scale, Some(true), false, &mut acts);
+                }
+            });
+        restore_scroll(ui, saved_bar);
+    }
     apply(app, acts);
-    // Forget previews of presets that no longer exist.
+}
+
+/// Forget previews of presets that no longer exist.
+fn forget_missing_previews(app: &PhotocraftApp, ctx: &egui::Context) {
     let names: std::collections::HashSet<&str> = app.session.tools.presets.iter().map(|p| p.name.as_str()).collect();
-    brush_preview::with_cache(ui.ctx(), |c| {
+    brush_preview::with_cache(ctx, |c| {
         c.retain(|slot| slot.split_once(':').is_none_or(|(_, n)| names.contains(n)));
     });
 }
 
-/// The Brushes panel's remembered view: the group it is paging (`Preferences::brush_panel`).
-fn remembered_group(app: &PhotocraftApp) -> serde_json::Value {
-    json!({ "group": app.ui.brushes_panel.group })
+/// The Brushes tab (Brushes): the search row and the preset list above the fixed quick-size
+/// footer.
+pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    // The panel's own size slider is gone: the brush size already has its field in the options
+    // bar, and the row it took goes to the presets.
+    app.ui.brushes_panel.scale = 1.0;
+    tab_frame(app, ui, |app, ui| {
+        let t = Tokens::get(ui.ctx());
+        let inner_w = ui.available_width().max(180.0);
+        search_row(app, ui, &t, inner_w, true);
+        // The preview-size slider Photoshop puts here is gone: the list draws its rows at one size,
+        // and the space it took goes to the presets themselves.
+        ui.add_space(6.0);
+        // The panel scrolls itself (`Group::scrolls_itself`): the search row, the group's header
+        // and the quick-size footer stay put; only the rows under the header scroll, so the list
+        // takes exactly what the body has left above the footer.
+        let rest = ui.available_height().max(80.0);
+        let acts = preset_list(ui, &app.session.tools.presets, app.session.tools.current_preset.as_deref(), &mut app.ui.brushes_panel, ListLayout { max_height: rest, ..PANEL_LIST });
+        apply(app, acts);
+    });
+    forget_missing_previews(app, ui.ctx());
 }
 
-/// Remember the group the panel pages in the preferences once the user lets go of the pointer,
-/// so the next launch opens there. The selected brush's name is `last_brush`'s `preset`, and the
-/// panel opens on that preset's group when the saved one is gone.
+/// The Brushes panel's Frequently Used tab: the presets marked in their context menu, above the
+/// same fixed quick-size footer as the Brushes tab.
+pub fn show_favorites(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    app.ui.brushes_panel.scale = 1.0;
+    tab_frame(app, ui, |app, ui| {
+        let t = Tokens::get(ui.ctx());
+        let inner_w = ui.available_width().max(180.0);
+        favorites_body(app, ui, &t, inner_w);
+    });
+    forget_missing_previews(app, ui.ctx());
+}
+
+/// The Brushes panel's remembered view: the group it is paging and its Frequently Used presets
+/// (`Preferences::brush_panel`).
+fn remembered_view(app: &PhotocraftApp) -> serde_json::Value {
+    json!({ "group": app.ui.brushes_panel.group, "favorites": &app.ui.brushes_panel.favorites })
+}
+
+/// Remember the group the panel pages and its Frequently Used list in the preferences once the
+/// user lets go of the pointer, so the next launch opens there. The selected brush's name is
+/// `last_brush`'s `preset`, and the panel opens on that preset's group when the saved one is gone.
+/// Favorites naming presets that are gone from the library are dropped here too.
 pub fn persist(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if ctx.input(|i| i.pointer.any_down()) {
         return;
     }
-    let now = remembered_group(app);
+    prune_favorites(&mut app.ui.brushes_panel.favorites, &app.session.tools.presets);
+    let now = remembered_view(app);
     if app.session.prefs().brush_panel != now {
         app.session.prefs.edit(|p| p.brush_panel = now);
     }
 }
 
-/// Restore the group the panel was paging at launch. A missing or empty name leaves the default,
-/// which opens on the selected preset's group.
+/// Restore the group the panel was paging and its Frequently Used presets at launch. A missing or
+/// empty group name leaves the default, which opens on the selected preset's group; favorites
+/// naming presets that are not in the library are dropped, and duplicates collapse.
 pub fn restore(app: &mut PhotocraftApp) {
     let saved = app.session.prefs().brush_panel.clone();
     if let Some(g) = saved.get("group").and_then(serde_json::Value::as_str) {
         app.ui.brushes_panel.group = g.to_string();
     }
+    let mut favorites: Vec<String> = Vec::new();
+    if let Some(list) = saved.get("favorites").and_then(serde_json::Value::as_array) {
+        for name in list.iter().filter_map(serde_json::Value::as_str) {
+            let name = name.trim();
+            if name.is_empty() || favorites.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            if let Some(p) = app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
+                favorites.push(p.name.clone());
+            }
+        }
+    }
+    app.ui.brushes_panel.favorites = favorites;
 }
 
 #[cfg(test)]

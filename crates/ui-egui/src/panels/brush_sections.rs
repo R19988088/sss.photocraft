@@ -1060,6 +1060,7 @@ fn wet_settings(ui: &mut egui::Ui, settings: &mut Option<WetEdgeSettings>) {
     scaled_pct(ui, tl!("Softness"), &mut w.softness, 5.0);
     pct(ui, tl!("Darkening"), &mut w.brightness, 1.0);
     pct(ui, tl!("Saturation Boost"), &mut w.saturation, 1.0);
+    pct(ui, tl!("Internal Translucency"), &mut w.internal_translucency, 1.0);
     ui.horizontal(|ui| {
         dim(ui, tl!("Width Mode"));
         widgets::dropdown(ui, "wet-width", "", &mut w.width_mode, &[(WetWidthMode::Ratio, tl!("Ratio")), (WetWidthMode::Fixed, tl!("Fixed Size"))], 140.0);

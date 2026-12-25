@@ -132,9 +132,9 @@ fn quick_sizes_are_per_tool() {
 
     h.state_mut().ui.tool = Tool::Eraser;
     h.run_steps(2);
-    h.get_by_role_and_label(Role::Button, "25").click();
+    h.get_by_role_and_label(Role::Button, "15").click();
     h.run_steps(3);
-    assert_eq!(h.state().session.tools.brush.size, 25.0);
+    assert_eq!(h.state().session.tools.brush.size, 15.0);
 
     h.state_mut().ui.tool = Tool::Brush;
     h.run_steps(2);
@@ -142,7 +142,7 @@ fn quick_sizes_are_per_tool() {
 
     h.state_mut().ui.tool = Tool::Eraser;
     h.run_steps(2);
-    assert_eq!(h.state().session.tools.brush.size, 25.0, "the Eraser remembers its quick size");
+    assert_eq!(h.state().session.tools.brush.size, 15.0, "the Eraser remembers its quick size");
 }
 
 /// The active floating-bar slot receives the quick size within the same click frame.
@@ -281,7 +281,7 @@ fn quick_sizes_fit_the_floating_options_bar() {
     assert_eq!(place[3], options_bar_height_for(Tool::Brush, true, false));
     let card = Rect::from_min_size(pos2(place[0], place[1]), vec2(place[2], place[3]));
     let first = h.get_by_role_and_label(Role::Button, "1").rect();
-    let last = h.get_by_role_and_label(Role::Button, "800").rect();
+    let last = h.get_by_role_and_label(Role::Button, "2000").rect();
     assert!(card.contains_rect(first) && card.contains_rect(last), "{card:?} must hold {first:?}..{last:?}");
 
     h.state_mut().ui.tool = Tool::Move;

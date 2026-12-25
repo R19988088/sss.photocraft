@@ -890,9 +890,13 @@ pub fn apply_workspace(app: &mut PhotocraftApp) {
     app.ui.docking_collapsed.clear();
     app.ui.dock_tabs = Default::default();
     let p = &mut app.ui.panels;
-    // Template D: Color → Layers → Brushes → Tool Presets, the reference's right dock, with
-    // nothing above Color. It is the default workspace and the one Reset returns to.
+    // Template D: Color | Swatches → Brushes | Frequently Used → Layers | Channels | Paths, the
+    // reference's right dock, with nothing above Color. It is the default workspace and the one
+    // Reset returns to.
     let d = app.ui.workspace == crate::workspace_ui::DEFAULT;
+    if d {
+        app.ui.dock.order = crate::dock::Group::D_ORDER.to_vec();
+    }
     let (nav, color, layers, history, props) = match app.ui.workspace.as_str() {
         "Photography" => (true, false, true, true, true),
         "Painting" => (false, true, true, false, false),
@@ -923,6 +927,16 @@ pub fn apply_workspace(app: &mut PhotocraftApp) {
     app.ui.timeline.open = app.ui.workspace == "Motion";
     if !app.ui.timeline.open {
         app.ui.timeline.playing = false;
+    }
+    if d {
+        // Template D is built with the current arrangement (Brushes above Layers, Frequently Used
+        // tab): mark the saved layout as current so a later launch doesn't migrate it again.
+        app.session.prefs.edit(|p| {
+            if !p.panel_layout.is_object() {
+                p.panel_layout = json!({});
+            }
+            p.panel_layout["dOrderVersion"] = json!(2);
+        });
     }
     release_d_rail_card(app, was_d);
 }

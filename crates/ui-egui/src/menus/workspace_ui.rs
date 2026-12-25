@@ -133,14 +133,15 @@ fn open(app: &mut PhotocraftApp, kind: &str, f: Value) -> Result<Value, String> 
 /// Built-in workspace names (Window › Workspace presets).
 const PRESETS: [&str; 7] = ["D", "Essentials", "Photography", "Painting", "Pixel Art", "Graphic and Web", "Motion"];
 
-/// The default template: Color → Layers → Brushes → Tool Presets down the right dock. It is what
-/// a launch without a remembered layout applies, and what a new install starts in.
+/// The default template: Color → Brushes (with its Frequently Used tab) → Layers down the right
+/// dock. It is what a launch without a remembered layout applies, and what a new install starts in.
 pub const DEFAULT: &str = "D";
 
-/// The panels the default template keeps open: Color / Swatches / Properties, Layers / Channels /
-/// Paths and Brushes / Tool Presets. In the D workspace the Window menu leaves them out and their
+/// The panels the default template keeps open: Color / Swatches / Properties, Brushes / Frequently
+/// Used and Layers / Channels / Paths. In the D workspace the Window menu leaves them out and their
 /// tab groups cannot be closed: D is the fixed authoring layout, not a rearrangement starting point.
-pub(crate) const D_FIXED_PANELS: &[&str] = &["color", "swatches", "properties", "layers", "channels", "paths", "brushes", "toolPresets"];
+pub(crate) const D_FIXED_PANELS: &[&str] =
+    &["color", "swatches", "properties", "layers", "channels", "paths", "brushes", "brushFavorites", "toolPresets"];
 
 /// The Window › panel commands for [`D_FIXED_PANELS`], hidden while D is the workspace.
 pub(crate) const D_FIXED_MENU_IDS: &[&str] = &[
@@ -565,8 +566,8 @@ mod tests {
         (PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default()), egui::Context::default())
     }
 
-    /// Template D, the default workspace: Color → Layers → Brushes → Tool Presets down the right
-    /// dock, with no Properties card above Color.
+    /// Template D, the default workspace: Color → Brushes (with its Frequently Used tab) → Layers
+    /// down the right dock, with no Properties card above Color.
     #[test]
     fn the_default_template_d_orders_the_right_dock() {
         let (mut app, ctx) = app();
@@ -577,7 +578,7 @@ mod tests {
         assert!(!p.tool_presets, "Tool Presets is no longer a panel group");
         assert!(!p.properties && !p.navigator && !p.history && !p.character);
         let shown: Vec<crate::dock::Group> = app.ui.dock.order().into_iter().filter(|g| g.shown(&app.ui.panels)).collect();
-        assert_eq!(shown, vec![crate::dock::Group::Color, crate::dock::Group::Layers, crate::dock::Group::Brushes]);
+        assert_eq!(shown, vec![crate::dock::Group::Color, crate::dock::Group::Brushes, crate::dock::Group::Layers]);
         assert_eq!(crate::menus::checked(&app, "window.workspace.d"), Some(true));
         assert_eq!(crate::menus::checked(&app, "window.workspace.essentials"), Some(false));
         // The menu lists it ahead of Essentials, and the switcher offers it.

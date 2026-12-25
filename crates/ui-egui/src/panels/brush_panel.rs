@@ -104,6 +104,11 @@ pub struct BrushesPanelState {
     /// time): its panel label, empty while the panel hasn't paged yet (it then opens on the
     /// selected preset's group). Saved in `Preferences::brush_panel` and restored at launch.
     pub group: String,
+    /// Preset names the user marked "add to Frequently Used", in the order they were added. The
+    /// Brushes panel's Frequently Used tab lists them top to bottom. Names (not ids) so the list
+    /// survives a preset being edited; matched case-insensitively. Saved in
+    /// `Preferences::brush_panel` with `group`, pruned against the library at launch.
+    pub favorites: Vec<String>,
     /// The Brush Preset picker's cards: their size scale, from the picker's footer slider
     /// (`crate::brush_picker::body`). 1 is the standard size; the cards' width, height and
     /// insides multiply by it (`crate::brushes_tab`) — the height down to a 0.50 floor, the
@@ -124,6 +129,7 @@ impl Default for BrushesPanelState {
             show_stroke: true,
             show_tip: true,
             group: String::new(),
+            favorites: Vec::new(),
             scale: 1.0,
         }
     }
