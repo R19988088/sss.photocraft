@@ -140,7 +140,7 @@ pub fn color_lookup_editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: Layer
     });
     let mut cycling_preview = false;
     widgets::field_row(ui, tl!("3D LUT File"), widgets::FIELD_ROW_CONTROL_W, |ui| {
-        let (chosen, _) = widgets::dropdown_wheel_hovered(ui, &format!("clrl-{}", id.0), tl!("Color"), &mut sel, &opts, widgets::FIELD_ROW_CONTROL_W);
+        let (chosen, _) = widgets::dropdown_wheel_hovered(ui, &format!("clrl-{}", id.0), tl!("Color"), &mut sel, &opts, ui.available_width());
         if !chosen.is_empty() {
             if cycle_input {
                 // ponytail: wheel previews cover the built-ins only; a folder LUT would be re-read

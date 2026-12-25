@@ -131,7 +131,7 @@ pub(super) fn hue_saturation(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) ->
     widgets::field_row(ui, tl!("Range"), widgets::FIELD_ROW_CONTROL_W, |ui| {
         let opts: Vec<(usize, &str)> = std::iter::once((0, tl!("Master"))).chain(RANGE_LABELS.iter().enumerate().map(|(i, l)| (i + 1, *l))).collect();
         ui.add_enabled_ui(!colorize, |ui| {
-            widgets::dropdown(ui, &format!("{range_id:?}"), tl!("Range"), &mut range, &opts, widgets::FIELD_ROW_CONTROL_W)
+            widgets::dropdown(ui, &format!("{range_id:?}"), tl!("Range"), &mut range, &opts, ui.available_width())
         });
     });
     ui.data_mut(|d| d.insert_temp(range_id, range));

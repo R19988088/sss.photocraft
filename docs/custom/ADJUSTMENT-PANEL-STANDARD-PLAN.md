@@ -287,3 +287,8 @@ cargo test -p ui-egui
 - 调整图层：`crates/ui-egui/src/panels/{properties.rs,props_layout.rs,adjust_ui.rs}`、`crates/ui-egui/src/dialogs/adjust_editors{,/basic.rs,/line_art.rs,/hue_saturation.rs,/selective_color.rs,/halftone.rs,/cmyk_screen.rs,/chromatic_aberration.rs,/gradient_map.rs,/levels.rs,/curves.rs,/ui_tests.rs}`、`dialogs/adjust_dialog/tests.rs`、`panels/clipping_indicator_tests.rs`、`dock/tests.rs`、`panels/props_layout/tests.rs`
 - 滤镜：`crates/ui-egui/src/dialogs/{filter_dialog.rs,filter_dialog/zoom_center.rs,gallery_ui.rs,camera_raw_ui/controls.rs,liquify_ui.rs,blur_pins.rs,wide_angle_ui.rs,caf_ui/view.rs,smart_filter_dialog.rs}` 及对应测试
 - 约 26 个源码文件 + 测试文件；估 4~5 个开发批次完成，不改动 `docs/custom` 以外的文档、不动 i18n 文案表。
+## 后续修订（2026-12-25，见 `CURVES-PANEL-REFINE-PLAN.md` §10）
+
+数值框与长控件不再固定 74 / 150 pt 并贴面板最右；调整属性编辑器统一改用对称内栏
+（`PROPERTIES_ROW_INDENT = 26 pt` 左右各缩进，`widgets::with_row_indent` 裁两侧），标签取自然宽度，
+控件从标签后 8 pt 拉伸到内栏右缘。滚动条留在内栏右侧外部，不遮挡字段或重置按钮。

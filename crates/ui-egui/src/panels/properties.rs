@@ -18,7 +18,10 @@ pub fn properties_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     let t = Tokens::get(ctx);
     let canvas = app.last_canvas_rect;
-    let width = 320.0;
+    // Match the right dock column's width so the floating Properties card never reads as a
+    // wider, separate panel beside the Layers card.
+    let dock_w = crate::panels::panel_docking::panel_dock_width(app);
+    let width = dock_w.min((ctx.content_rect().width() - 24.0).max(220.0));
     let pos = pos2(canvas.right() - width - 12.0, canvas.top() + 44.0);
     let frame = egui::Frame::NONE
         .fill(t.card)
@@ -47,7 +50,7 @@ pub fn properties_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 .active()
                 .and_then(|s| s.active_layer.and_then(|id| s.doc.layer(id)))
                 .is_some_and(|l| matches!(l.content, LayerContent::Adjustment(_)));
-            let single_header = adj_layer && matches!(visible.get(sel).map(|(_, name)| *name), Some("Properties"));
+            let single_header = adj_layer && matches!(visible.get(sel).map(|(_, name)| *name), Some("Properties" | "Adjustments"));
             if single_header {
                 let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 24.0));
                 let bar = Rect::from_min_max(row.min, pos2((row.right() - 28.0).max(row.left()), row.bottom()));
@@ -104,19 +107,21 @@ pub fn properties_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
 fn adjustment_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj: &photocraft_doc::Adjustment) {
     // Clipping is edited from the Layers panel / menu / shortcut, not from every adjustment
     // layer's Properties panel: the top row stays clean and goes straight into the editor.
-    ui.add_space(8.0);
     crate::adjust_editors::layer_editor(app, ui, id, adj);
     ui.add_space(8.0);
-    // The Reset button fills the visible panel body, never the part a scrollbar or clip cuts off:
-    // in a 250 pt dock `available_width` can include a few points past the clip edge.
-    let reset_w = ui.available_width().min((ui.clip_rect().right() - ui.cursor().left()).max(0.0));
-    if widgets::secondary_button(ui, tl!("Reset to defaults"), reset_w).clicked() {
-        let doc = app.session.active().map_or(0, |s| s.doc.id.0);
-        // Photoshop's two-step Reset where measured (Color Balance), else the defaults.
-        let params = crate::adjust_editors::properties_reset(ui.ctx(), doc, id, adj).unwrap_or_else(|| json!({"layer": id.0}));
-        let _ = app.run("layer.setAdjustment", params);
-        app.live_adjust = None;
-    }
+    // Reset uses the same symmetric inner rail as the editor rows, so the scrollbar gutter on
+    // the right stays clear of the button as well as the fields above it.
+    let indent = widgets::PROPERTIES_ROW_INDENT;
+    widgets::with_row_indent(ui, indent, |ui| {
+        let reset_w = ui.available_width().min((ui.clip_rect().right() - ui.cursor().left()).max(0.0));
+        if widgets::secondary_button(ui, tl!("Reset to defaults"), reset_w).clicked() {
+            let doc = app.session.active().map_or(0, |s| s.doc.id.0);
+            // Photoshop's two-step Reset where measured (Color Balance), else the defaults.
+            let params = crate::adjust_editors::properties_reset(ui.ctx(), doc, id, adj).unwrap_or_else(|| json!({"layer": id.0}));
+            let _ = app.run("layer.setAdjustment", params);
+            app.live_adjust = None;
+        }
+    });
 }
 
 fn layer_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {

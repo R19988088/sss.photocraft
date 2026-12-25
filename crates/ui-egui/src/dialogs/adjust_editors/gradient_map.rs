@@ -179,7 +179,7 @@ pub(super) fn gradient_map(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> E
     widgets::field_row(ui, tl!("Preset:"), widgets::FIELD_ROW_CONTROL_W, |ui| {
         let mut picked = None;
         let (press, close) = crate::press_menu::PressCombo::before(ui, cx.mem.with("gm-preset"));
-        let width = widgets::FIELD_ROW_CONTROL_W;
+        let width = ui.available_width();
         let combo = widgets::combo_list(ui, cx.mem.with("gm-preset"), tl!("Custom"), width, close, |ui| {
             let gear = crate::icons::button(ui, "settings", 24.0, false, tl!("Gradient Preset Options"));
             egui::containers::menu::SubMenu::new().show(ui, &gear, |ui| {

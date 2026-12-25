@@ -55,7 +55,7 @@ pub(super) fn selective_color(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -
             tl!("Color"),
             &mut picked,
             &opts,
-            widgets::FIELD_ROW_CONTROL_W,
+            ui.available_width(),
         );
     });
     if picked != range {

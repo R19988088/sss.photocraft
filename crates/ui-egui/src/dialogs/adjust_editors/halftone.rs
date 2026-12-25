@@ -20,7 +20,7 @@ pub(super) fn halftone(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit 
     let opts: Vec<(String, &str)> = SHAPES.iter().map(|(key, label)| ((*key).to_string(), *label)).collect();
     let shape_id = format!("{:?}-ht-shape", cx.mem);
     let shape_changed = widgets::field_row(ui, "Shape:", widgets::FIELD_ROW_CONTROL_W, |ui| {
-        widgets::dropdown(ui, &shape_id, "Shape:", &mut shape, &opts, widgets::FIELD_ROW_CONTROL_W)
+        widgets::dropdown(ui, &shape_id, "Shape:", &mut shape, &opts, ui.available_width())
     });
     if shape_changed {
         v["shape"] = json!(shape);
@@ -32,7 +32,7 @@ pub(super) fn halftone(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit 
     let (mut key, screens) = (if color { "color" } else { "mono" }, [("mono", "Grayscale"), ("color", "Color")]);
     let screen_id = format!("{:?}-ht-screen", cx.mem);
     let screen_changed = widgets::field_row(ui, "Screen:", widgets::FIELD_ROW_CONTROL_W, |ui| {
-        widgets::dropdown(ui, &screen_id, "Screen:", &mut key, &screens, widgets::FIELD_ROW_CONTROL_W)
+        widgets::dropdown(ui, &screen_id, "Screen:", &mut key, &screens, ui.available_width())
     });
     if screen_changed {
         color = key == "color";

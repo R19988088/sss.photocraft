@@ -52,7 +52,7 @@ pub(super) fn line_art(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit 
     let opts: Vec<(String, &str)> = BLENDS.iter().map(|(key, label)| ((*key).to_string(), *label)).collect();
     let blend_id = format!("{:?}-la-blend", cx.mem);
     let blend_changed = widgets::field_row(ui, "Blend:", widgets::FIELD_ROW_CONTROL_W, |ui| {
-        widgets::dropdown(ui, &blend_id, "Blend:", &mut blend, &opts, widgets::FIELD_ROW_CONTROL_W)
+        widgets::dropdown(ui, &blend_id, "Blend:", &mut blend, &opts, ui.available_width())
     });
     if blend_changed {
         v["blend"] = json!(blend);

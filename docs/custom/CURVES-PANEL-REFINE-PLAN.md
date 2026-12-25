@@ -308,3 +308,17 @@
 - 调整面板 / 编辑器：`panels/properties.rs`、`dialogs/adjust_editors/session.rs`、`curves.rs`、`levels.rs`、`hue_saturation.rs`、`selective_color.rs`、`gradient_map.rs`、`basic.rs`、`panels/adjust_ui.rs`
 - 测试：`panels/props_layout/tests.rs`、`panels/clipping_indicator_tests.rs`、`panels/panel_docking/tests.rs`、`dialogs/adjust_editors/ui_tests.rs`、`dialogs/adjust_dialog/tests.rs`、`dialogs/filter_dialog/tests.rs`、`dialogs/color_picker_ui/tests.rs`（若有）、`control/tests.rs`（dock 宽度）
 - 不新增 i18n key；不改引擎、文档格式、图层合成路径。
+## 10. 比例与滚动条修正（2026-12-25 第二轮）
+
+按用户红框标注（红线为内部内容区，滚动条在右侧外部）补齐以下几何约束：
+
+- **对称内栏**：Properties 中所有调整编辑器（数值行、下拉/色条、Curves、Levels 等）统一跑在左右各缩进 26 pt 的内部轨道上（`PROPERTIES_ROW_INDENT`，`widgets::with_row_indent` 同时裁左右两侧），标签左缘与标题层名对齐，右缘离面板右边缘 26 pt，滚动条落在右侧留白外部，不遮挡/不挤压控件。
+- **重置按钮**：与内部轨道同宽同左右缘（不再铺到滚动条下方）。
+- **数值/长控件行**：标签取自然宽度，控件从标签后 8 pt 起拉伸到内部轨道右缘，消除「标签在左、74 pt 框贴最右」造成的中部/右侧死区；`value_field` 的点击、双击、拖拽、滚轮、百分比显示规范不变。
+- **Curves**：
+  - 属性面板去掉通道行后的第二个 4 pt 间隔（仅保留 4 pt + 图块顶部 2 pt），标题/分隔线到通道行只保留 6 pt；
+  - 通道行、图块（竖渐变条+方形图+横渐变条）、输入/输出行、重置按钮共用同一内部轨道左右缘；
+  - 图块不再在左右额外缩 5 pt：竖条左缘贴轨道左、方图右缘贴轨道右；
+  - `输入:` 与 `输出` 行改为显式左右锚定格子，`输入:` 贴轨道左缘、`输出` 数值框贴轨道右缘，不再用 right-to-left 整组排布导致左缘缩进。
+- **Properties 浮卡宽度**：`properties_window` 不再固定 320 pt，改用 `panel_docking::panel_dock_width(app)`（与右侧 dock/调色对话框同宽，随拖动同步）；调整层在浮卡中也隐藏多余的「属性」标签条，只保留单行标题 + ×。
+- **其他面板**：Levels、色相/饱和度、可选颜色、渐变映射、黑白、通道混合器、照片滤镜、滤镜库/滤镜对话框等共用 `with_row_indent`/`value_row`/`field_row`，自动获得对称内栏与满宽控件；下拉/色条宽度改为 `ui.available_width()` 随轨道拉伸。

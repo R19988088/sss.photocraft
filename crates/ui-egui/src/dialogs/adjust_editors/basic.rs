@@ -268,7 +268,7 @@ pub(super) fn channel_mixer(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> 
     }
     let out_key = format!("{out_id:?}");
     widgets::field_row(ui, "Output Channel:", widgets::FIELD_ROW_CONTROL_W, |ui| {
-        widgets::dropdown(ui, &out_key, tl!("Output Channel:"), &mut out, outs, widgets::FIELD_ROW_CONTROL_W);
+        widgets::dropdown(ui, &out_key, tl!("Output Channel:"), &mut out, outs, ui.available_width());
     });
     ui.data_mut(|d| d.insert_temp(out_id, out));
     let key = if mono { "gray" } else { ["red", "green", "blue"][out] };

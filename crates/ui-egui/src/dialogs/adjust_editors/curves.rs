@@ -213,7 +213,7 @@ fn cached_curve_line(ctx: &egui::Context, id: egui::Id, points: &[[f32; 2]], gra
 
 /// The room left on screen for the Curves dialog's other rows (title, channel and mode, Input and
 /// Output, eyedroppers, buttons) when its graph is as tall as it can be.
-const CURVES_CHROME: f32 = 340.0;
+const CURVES_CHROME: f32 = 350.0;
 
 /// The smallest and the default largest side of the Curves graph: 300 points was the fixed
 /// size until #8984.
@@ -236,23 +236,26 @@ pub(crate) fn curve_side_max(ctx: &egui::Context) -> f32 {
 /// Horizontal room reserved beside the square graph for the vertical value bar (8 pt + 3 pt gap).
 const CURVE_SIDE_BAR: f32 = 11.0;
 
+/// Top padding of the curve block below the channel row (the rest of the 6 pt gap is the row's
+/// explicit `add_space(4)`).
+const CURVE_TOP_PAD: f32 = 2.0;
+
 /// The square curve graph inside the block returned by [`curve_block_size`].
 fn curve_square(side: f32) -> f32 {
-    (side - 2.0 * CURVE_GRAPH_PADDING - CURVE_SIDE_BAR).max(1.0)
+    (side - CURVE_SIDE_BAR).max(1.0)
 }
 
-/// The whole graph block: vertical value bar, gap and the 1:1 square. Centred horizontally in
-/// the content rail whenever the square is capped below the rail's width.
+/// The whole graph block: vertical value bar, 3 pt gap and the 1:1 square, exactly as wide as the
+/// content rail so the bar's left edge and the graph's right edge align with the rows above/below.
 fn curve_block_size(side: f32) -> egui::Vec2 {
     let square = curve_square(side);
-    vec2(CURVE_SIDE_BAR + square, CURVE_GRAPH_PADDING + square + 4.0 + 8.0)
+    vec2(CURVE_SIDE_BAR + square, CURVE_TOP_PAD + square + 4.0 + 8.0)
 }
 
 pub(super) fn curve_graph(full: Rect, side: f32) -> Rect {
     let sq = curve_square(side);
-    let block_w = CURVE_SIDE_BAR + sq;
-    let block_left = full.left() + ((full.width() - block_w) * 0.5).max(0.0);
-    Rect::from_min_size(pos2(block_left + CURVE_SIDE_BAR, full.top() + CURVE_GRAPH_PADDING), vec2(sq, sq))
+    let block_left = full.left() + ((full.width() - (CURVE_SIDE_BAR + sq)) * 0.5).max(0.0);
+    Rect::from_min_size(pos2(block_left + CURVE_SIDE_BAR, full.top() + CURVE_TOP_PAD), vec2(sq, sq))
 }
 
 pub(crate) fn read_curve(v: &Value, key: &str) -> Vec<[f32; 2]> {
@@ -412,22 +415,29 @@ pub(super) fn curves(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
     if cx.dialog {
         select_channel_by_key(ui, cx.mem.with("curves-ch"), channels.len());
     }
+    // The editor is already running on the content rail (inset by the Properties header's name x
+    // on both sides in the panel, full width in dialogs), so the rail is simply the available width.
     let avail = ui.available_width();
-    let rail_w = if avail.is_finite() { avail.max(CURVE_SIDE.0) } else { CURVE_SIDE.1 };
+    let rail_w = if avail.is_finite() { avail.clamp(CURVE_SIDE.0, CURVE_SIDE.1.max(avail)) } else { CURVE_SIDE.1 };
     let ch_id = cx.mem.with("curves-ch");
     let ch = editor_channel_picker(ui, ch_id, &channels, rail_w);
     let channel_row = ui.data(|d| d.get_temp::<Rect>(ch_id.with("row-rect"))).unwrap_or(ui.max_rect());
     if ch != st.channel {
         st = CurveUi { channel: ch, ..Default::default() };
     }
-    ui.add_space(4.0);
     let (chan, _, hist_i) = channels.get(ch).cloned().unwrap_or((ToneChannel { key: "", label: "" }, String::new(), 0));
     let overlay_others = isolated.is_none();
     let tinted = isolated.is_some_and(|c| c.tint) || (isolated.is_none_or(|c| c.components.is_some()) && ch != 0);
     let key = curve_key(&chan);
-    let mut e = if cx.dialog { curves_mode_row(ui, v, key, cx) } else { Edit::default() };
-    let side = curve_side(ui).min(rail_w);
+    let mut e = Edit::default();
+    // One 4 pt gap between the channel row and the graph in the Properties panel (the graph block
+    // carries 2 more points of top padding). Dialogs keep their mode row in the same 4 pt rhythm.
     ui.add_space(4.0);
+    if cx.dialog {
+        e = curves_mode_row(ui, v, key, cx);
+        ui.add_space(4.0);
+    }
+    let side = curve_side(ui).min(rail_w);
     let (full, resp) = ui.allocate_exact_size(vec2(rail_w, curve_block_size(side).y), Sense::click_and_drag());
     let graph = curve_graph(full, side);
     ui.data_mut(|d| d.insert_temp(cx.mem.with("curves-graph"), graph));
@@ -563,34 +573,43 @@ pub(super) fn curves(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
     }
 
     // Input / Output of the selected point, one 24 pt row on the same content rail as the
-    // channel tabs and the graph: the standard paired fields (74 pt wide when the rail has
-    // room, otherwise 64 / 52 pt), with Input flush left and Output flush right.
+    // channel tabs and the graph: Input's label is flush with the rail's left edge and Output's
+    // field is flush with its right edge. They are placed in explicit rects (not a right-to-left
+    // flow, which packs the whole group against the right and leaves the left edge ragged).
     ui.add_space(4.0);
     let row_w = rail_w;
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let text_w = |s: String| ui.painter().layout_no_wrap(s, font.clone(), t.text_dim).size().x;
-    let labels_w = text_w(tl!("Input:").to_owned()) + text_w(tl!("Output:").to_owned());
-    let sp = ui.spacing().item_spacing.x;
-    let fw = if labels_w + 2.0 * 74.0 + 3.0 * sp <= row_w {
+    let text_w = |s: &str| ui.painter().layout_no_wrap(s.to_owned(), font.clone(), t.text_dim).size().x;
+    let label_in_w = text_w(tl!("Input:"));
+    let label_out_w = text_w(tl!("Output:"));
+    const PAIR_GAP: f32 = 8.0;
+    let needed = |fw: f32| label_in_w + label_out_w + 2.0 * fw + 2.0 * PAIR_GAP + 8.0;
+    let fw = if needed(74.0) <= row_w {
         74.0
-    } else if labels_w + 2.0 * 64.0 + 3.0 * sp <= row_w {
+    } else if needed(64.0) <= row_w {
         64.0
-    } else {
+    } else if needed(52.0) <= row_w {
         52.0
+    } else {
+        ((row_w - label_in_w - label_out_w - 2.0 * PAIR_GAP - 8.0) * 0.5).clamp(32.0, 52.0)
     };
     let i = st.gesture.selected.filter(|i| *i < pts.len() && !pencil);
     let (mut vi, mut vo) = i.map_or((0.0, 0.0), |i| (pts[i][0], pts[i][1]));
     let mut ri = None;
     let mut ro = None;
-    let input_row = ui
-        .allocate_ui_with_layout(vec2(row_w, 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ro = Some(ui.add_enabled_ui(i.is_some(), |ui| widgets::value_field(ui, &mut vo, 0.0..=255.0, "", fw).accessible_name(tl!("Output:"))).inner);
-            label(ui, tl!("Output:"));
-            ri = Some(ui.add_enabled_ui(i.is_some(), |ui| widgets::value_field(ui, &mut vi, 0.0..=255.0, "", fw).accessible_name(tl!("Input:"))).inner);
-            label(ui, tl!("Input:"));
-        })
-        .response
-        .rect;
+    let (input_row, _) = ui.allocate_exact_size(vec2(row_w, 24.0), Sense::hover());
+    let input_field_rect = Rect::from_min_size(pos2(input_row.left() + label_in_w + PAIR_GAP, input_row.top()), vec2(fw, 24.0));
+    let output_field_rect = Rect::from_min_max(pos2(input_row.right() - fw, input_row.top()), input_row.right_bottom());
+    let input_label_rect = Rect::from_min_max(input_row.left_top(), pos2(input_field_rect.left() - PAIR_GAP, input_row.bottom()));
+    let output_label_rect = Rect::from_min_max(pos2(output_field_rect.left() - PAIR_GAP - label_out_w, input_row.top()), pos2(output_field_rect.left() - PAIR_GAP, input_row.bottom()));
+    let mut li = ui.new_child(egui::UiBuilder::new().max_rect(input_label_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    label(&mut li, tl!("Input:"));
+    let mut fi = ui.new_child(egui::UiBuilder::new().max_rect(input_field_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    ri = Some(fi.add_enabled_ui(i.is_some(), |ui| widgets::value_field(ui, &mut vi, 0.0..=255.0, "", fw).accessible_name(tl!("Input:"))).inner);
+    let mut lo = ui.new_child(egui::UiBuilder::new().max_rect(output_label_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    label(&mut lo, tl!("Output:"));
+    let mut fo = ui.new_child(egui::UiBuilder::new().max_rect(output_field_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    ro = Some(fo.add_enabled_ui(i.is_some(), |ui| widgets::value_field(ui, &mut vo, 0.0..=255.0, "", fw).accessible_name(tl!("Output:"))).inner);
     let (Some(ri), Some(ro)) = (ri, ro) else { panic!("curves Input/Output row lays out both fields") };
     if let Some(i) = i
         && (ri.changed() || ro.changed())

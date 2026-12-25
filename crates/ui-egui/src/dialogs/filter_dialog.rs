@@ -1144,7 +1144,7 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
                             opts.push((cur.clone(), gone_name.as_str()));
                         }
                     }
-                    crate::widgets::dropdown(ui, &format!("flt-{cmd}-{}", p.key), &label(&p.key), &mut cur, &opts, 150.0);
+                    crate::widgets::dropdown(ui, &format!("flt-{cmd}-{}", p.key), &label(&p.key), &mut cur, &opts, ui.available_width());
                     if folder_lut {
                         cur = pick_folder_lut(f, cur, was_folder);
                     }
@@ -1186,7 +1186,7 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
                 let mut opts: Vec<(String, &str)> = vec![("-1".to_string(), tl!("None"))];
                 opts.extend(names.iter().enumerate().map(|(i, n)| (i.to_string(), n.as_str())));
                 crate::widgets::field_row(ui, &label(&p.key), 150.0, |ui| {
-                    crate::widgets::dropdown(ui, &format!("flt-{cmd}-{}", p.key), &label(&p.key), &mut sel, &opts, 150.0);
+                    crate::widgets::dropdown(ui, &format!("flt-{cmd}-{}", p.key), &label(&p.key), &mut sel, &opts, ui.available_width());
                 });
                 match sel.parse::<i64>() {
                     Ok(i) if i >= 0 => f.insert(p.key, json!(i)),

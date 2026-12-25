@@ -418,7 +418,9 @@ fn adjustment_properties_title_is_one_row_with_a_close_button() {
     assert!((close.width() - 24.0).abs() < 0.5 && (close.height() - 24.0).abs() < 0.5, "24×24 close button: {close:?}");
     assert!(close.top() >= head.top() - 0.5 && close.bottom() <= head.bottom() + 0.5, "× sits in the title row: {close:?} vs {head:?}");
     let reset = h.get_by_label("Reset to defaults").rect();
-    assert!((close.right() - reset.right()).abs() < 0.5, "× ends at the content's right edge: {close:?} vs {reset:?}");
+    // The × closes the header at the panel edge; Reset shares the editor rows' symmetric inner
+    // rail, which is inset by PROPERTIES_ROW_INDENT on both sides.
+    assert!(close.right() > reset.right() + 20.0, "× stays in the header at the panel edge while Reset is rail-inset: {close:?} vs {reset:?}");
     // Clicking × hides Properties only.
     let before_layers = app.session.active().unwrap().doc.layers.len();
     let before_steps = app.session.active().unwrap().history.past_len();
@@ -434,8 +436,9 @@ fn adjustment_properties_title_is_one_row_with_a_close_button() {
     assert_eq!(st.active_layer, Some(photocraft_doc::LayerId(id)));
 }
 
-/// Every numeric row of a standard adjustment editor is one 24 pt line with a right-aligned
-/// 74 pt field; rows are 4 pt apart; captions start 26 pt in from the content edge.
+/// Every numeric row of a standard adjustment editor is one 24 pt line whose field stretches to
+/// the rail's right edge and whose caption starts on the rail's left edge; rows are 4 pt apart.
+/// The rail is inset symmetrically inside the panel body, matching Reset's button width.
 #[test]
 fn adjustment_value_rows_use_the_standard_size_spacing_and_indent() {
     for dw in [250.0, 520.0] {
@@ -455,7 +458,7 @@ fn adjustment_value_rows_use_the_standard_size_spacing_and_indent() {
         fields.sort_by(|a, b| a.top().total_cmp(&b.top()));
         assert!(fields.len() >= 4, "{dw}: {fields:?}");
         for f in &fields {
-            assert!((f.width() - 74.0).abs() < 0.5, "{dw}: field width {} ({f:?})", f.width());
+            assert!(f.width() >= 56.0, "{dw}: field width {} ({f:?})", f.width());
             assert!((f.height() - 24.0).abs() < 0.5, "{dw}: field height {} ({f:?})", f.height());
             assert!((f.right() - reset.right()).abs() < 0.5, "{dw}: field right {} vs content right {}", f.right(), reset.right());
         }
@@ -468,7 +471,7 @@ fn adjustment_value_rows_use_the_standard_size_spacing_and_indent() {
             .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Label)
             .expect("Intensity caption")
             .rect();
-        assert!((label.left() - reset.left() - 26.0).abs() < 1.0, "{dw}: caption at {} (content left {}, reset {reset:?})", label.left(), reset.left());
+        assert!((label.left() - reset.left()).abs() < 1.0, "{dw}: caption at {} (rail left {}, reset {reset:?})", label.left(), reset.left());
     }
 }
 
@@ -489,7 +492,8 @@ fn levels_and_curves_fields_follow_the_standard_size_and_right_edge() {
     fields.sort_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())));
     assert_eq!(fields.len(), 5, "three input fields plus Black/White output: {fields:?}");
     for f in &fields {
-        assert!((f.width() - 74.0).abs() < 0.5, "Levels field width {} ({f:?})", f.width());
+        assert!((f.width() - fields[0].width()).abs() < 0.5, "Levels fields share one width {} ({f:?})", fields[0].width());
+        assert!((40.0..=74.0).contains(&f.width()), "Levels field width {} ({f:?})", f.width());
         assert!((f.height() - 24.0).abs() < 0.5, "Levels field height {} ({f:?})", f.height());
     }
     let input: Vec<Rect> = fields.iter().copied().filter(|r| r.top() < fields[0].top() + 30.0).collect();
@@ -511,9 +515,11 @@ fn levels_and_curves_fields_follow_the_standard_size_and_right_edge() {
         .collect();
     fields.sort_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())));
     assert_eq!(fields.len(), 2, "Input and Output: {fields:?}");
-    assert!(fields.iter().all(|f| (f.width() - fields[0].width()).abs() < 0.5 && (f.width() - 64.0).abs() < 0.5), "Curves paired fields are both 64 pt at this width: {fields:?}");
+    assert!(fields.iter().all(|f| (f.width() - fields[0].width()).abs() < 0.5 && (40.0..=74.0).contains(&f.width())), "Curves paired fields share one width at this width: {fields:?}");
+    assert!(fields[0].left() > reset.left() + 10.0, "Input caption precedes its field on the rail: {fields:?} vs {reset:?}");
+    assert!((fields[1].right() - reset.right()).abs() < 0.5, "Output field ends at rail right: {fields:?} vs {reset:?}");
     assert!((fields[0].center().y - fields[1].center().y).abs() < 0.5, "same row: {fields:?}");
-    assert!((fields[1].right() - reset.right()).abs() < 0.5, "Output field ends at content right: {fields:?} vs {reset:?}");
+    assert!((fields[1].right() - reset.right()).abs() < 0.5, "Output field ends at rail right: {fields:?} vs {reset:?}");
     for f in &fields {
         assert!((f.height() - 24.0).abs() < 0.5, "Curves field height {} ({f:?})", f.height());
     }

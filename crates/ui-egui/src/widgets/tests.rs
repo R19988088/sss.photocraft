@@ -573,10 +573,11 @@ fn arrow_keys_on_a_field_with_a_reversed_range_do_not_panic() {
     let _ = press(&mut h, Modifiers::NONE, Key::ArrowDown);
 }
 
-/// The standard adjustment/filter numeric row is one 24 pt line with a right-aligned 74 pt value
-/// field and `ROW_GAP` (4) to the next row — no slider track and no host item spacing in between.
+/// The standard adjustment/filter numeric row is one 24 pt line: its label keeps its natural
+/// width, its value field stretches from there to the rail's right edge (no dead gap), and
+/// `ROW_GAP` (4) separates rows — no slider track and no host item spacing in between.
 #[test]
-fn value_row_is_one_24pt_line_with_a_right_aligned_74pt_field_and_row_gap() {
+fn value_row_is_one_24pt_line_with_a_right_stretched_field_and_row_gap() {
     use egui_kittest::{
         Harness,
         kittest::{NodeT, Queryable},
@@ -601,7 +602,7 @@ fn value_row_is_one_24pt_line_with_a_right_aligned_74pt_field_and_row_gap() {
     for f in &fields {
         let r = f.rect().expand2(egui::vec2(7.0, 2.0));
         assert!((r.height() - 24.0).abs() < 0.5, "row field height: {r:?}");
-        assert!((r.width() - 74.0).abs() < 0.5, "row field width: {r:?}");
+        assert!(r.width() > 74.0, "field fills the rail beside its label: {r:?}");
         assert!((r.right() - right_edge.get()).abs() < 0.5, "field flush with the row's right edge: {r:?} vs {}", right_edge.get());
     }
     let (a, b) = (fields[0].rect(), fields[1].rect());
