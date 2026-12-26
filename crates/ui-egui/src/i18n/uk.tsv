@@ -4349,3 +4349,5 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	No custom shape "{name}": pick one in the options bar or Window › Shapes	Немає довільної фігури "{name}": виберіть її на панелі параметрів або в меню «Вікно › Фігури»
 	Could not straighten the layer because the target layer is hidden.	Не вдалося випрямити шар, оскільки цільовий шар приховано.
 	Could not encode the brush preset pack	Не вдалося закодувати пакет пресетів пензля
+	Tool Switcher Bar	Панель перемикання інструментів
+	Show Quick Sizes	Показати швидкі розміри

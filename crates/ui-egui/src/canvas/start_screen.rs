@@ -1,6 +1,33 @@
 use super::tabs::{open_on_double_click, paint_dots};
 use super::{PhotocraftApp, Rect, Sense};
 
+/// Bottom rail links: 28 px rows plus the rail's 6 px item spacing give the 34 px pitch in the design.
+const RAIL_LINK_H: f32 = 28.0;
+/// Extra space below the bottom separator (the separator's own item spacing adds another 6 px).
+const RAIL_LINKS_TOP_GAP: f32 = 4.0;
+/// One empty row between the three social links and "photocraft upstream".
+const RAIL_GROUP_GAP: f32 = 34.0;
+/// Visible margin below the last row.
+const RAIL_BOTTOM_PAD: f32 = 20.0;
+/// Minimum gap between the date timeline and the bottom links.
+const RAIL_MIN_SPACER: f32 = 16.0;
+
+/// Esc on Home with an open document returns to it. Callers run this only after every dialog,
+/// popup, text field and in-progress Esc owner has had its chance. On an empty Home, Esc does
+/// nothing because Home is the only screen left.
+pub(crate) fn escape_home(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
+    if !app.home_screen_up() || app.session.documents().is_empty() {
+        return false;
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        app.ui.chrome.home = None;
+        ctx.request_repaint();
+        true
+    } else {
+        false
+    }
+}
+
 pub(super) fn start_screen(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let area = ui.available_rect_before_wrap();
     paint_dots(ui, area, app.session.prefs().interface.show_canvas_dots);
@@ -130,87 +157,51 @@ fn render_start_rail(app: &mut PhotocraftApp, ui: &mut egui::Ui, rail_w: f32, da
         let _ = app.open_dialog_file();
     }
 
-    ui.add_space(16.0);
+    ui.add_space(14.0);
 
     // Separator line
     let sep_w = 150.0f32.min(rail_w);
     let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(sep_w, 1.0), Sense::hover());
     ui.painter().line_segment([sep_rect.min, egui::pos2(sep_rect.max.x, sep_rect.min.y)], egui::Stroke::new(1.0, t.separator));
 
-    ui.add_space(14.0);
-
-    // 3. "Home" Nav Item (Selected)
-    let (home_rect, home_resp) = ui.allocate_exact_size(egui::vec2(rail_w, 32.0), Sense::click());
-    home_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Home")));
-    // Home hides the tab strip and options bar, so this entry is the way back to the open
-    // documents (with none open there is nothing behind Home).
-    if app.session.documents().is_empty() {
-        // Nothing to go back to.
-    } else if home_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-        app.ui.chrome.home = None;
-    }
-    let active_bar = Rect::from_min_size(egui::pos2(home_rect.left(), home_rect.center().y - 7.0), egui::vec2(1.5, 14.0));
-    ui.painter().rect_filled(active_bar, 1.0, t.accent);
-    let house_box = Rect::from_center_size(egui::pos2(home_rect.left() + 20.0, home_rect.center().y), egui::vec2(16.0, 16.0));
-    crate::icons::paint(ui, house_box, "house", 16.0, t.text);
-    ui.painter().text(egui::pos2(home_rect.left() + 34.0, home_rect.center().y), egui::Align2::LEFT_CENTER, tl!("Home"), crate::theme::semibold(13.5), t.text);
-
-    ui.add_space(4.0);
-
-    // 4. "Learn" Nav Item
-    let (learn_rect, learn_resp) = ui.allocate_exact_size(egui::vec2(rail_w, 32.0), Sense::click());
-    let learn_resp = learn_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    learn_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Learn")));
-    if learn_resp.hovered() {
-        ui.painter().rect_filled(learn_rect, 4.0, t.hover);
-    }
-    let learn_color = if learn_resp.hovered() { t.text } else { t.text_dim };
-    let sparkle_box = Rect::from_center_size(egui::pos2(learn_rect.left() + 20.0, learn_rect.center().y), egui::vec2(16.0, 16.0));
-    crate::icons::paint(ui, sparkle_box, "sparkles", 16.0, learn_color);
-    ui.painter().text(
-        egui::pos2(learn_rect.left() + 34.0, learn_rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        tl!("Learn"),
-        crate::theme::semibold(13.5),
-        learn_color,
-    );
-    if learn_resp.clicked() {
-        crate::links::open(app, ui.ctx(), crate::links::TUTORIALS);
-    }
-
-    // 5. C3's year/month timeline, below the navigation entries and above the community links.
-    ui.add_space(16.0);
-    let (timeline_sep, _) = ui.allocate_exact_size(egui::vec2(sep_w, 1.0), Sense::hover());
-    ui.painter().line_segment([timeline_sep.min, egui::pos2(timeline_sep.max.x, timeline_sep.min.y)], egui::Stroke::new(1.0, t.separator));
     ui.add_space(6.0);
-    crate::home_recent_calendar::rail(ui, rail_w, data, &mut app.home_calendar);
 
-    // 6. Bottom pinned community links
-    let bottom_h = 100.0;
+    // 3. C3's year/month timeline directly under the separator; the bottom links reserve space below it.
+    let row_gap = ui.spacing().item_spacing.y;
+    let bottom_block_h = 1.0 + row_gap + RAIL_LINKS_TOP_GAP + (RAIL_LINK_H + row_gap) * 3.0 + RAIL_GROUP_GAP + RAIL_LINK_H;
+    let bottom_reserve = row_gap + RAIL_MIN_SPACER + bottom_block_h + RAIL_BOTTOM_PAD;
+    crate::home_recent_calendar::rail(ui, rail_w, data, &mut app.home_calendar, bottom_reserve);
+
+    // 4. Bottom pinned links: Weibo, Xiaohongshu, Afdian, then the upstream PhotoCraft project.
     let avail_h = ui.available_height();
-    let spacer = (avail_h - bottom_h - 20.0).max(16.0);
+    let spacer = (avail_h - bottom_block_h - RAIL_BOTTOM_PAD).max(RAIL_MIN_SPACER);
     ui.add_space(spacer);
 
     let (b_sep_rect, _) = ui.allocate_exact_size(egui::vec2(sep_w, 1.0), Sense::hover());
     ui.painter().line_segment([b_sep_rect.min, egui::pos2(b_sep_rect.max.x, b_sep_rect.min.y)], egui::Stroke::new(1.0, t.separator));
 
-    ui.add_space(8.0);
-
-    render_rail_link(app, ui, rail_w, tl!("Website"), "link", crate::links::APP_PAGE);
-    render_rail_link(app, ui, rail_w, tl!("Discord"), "message-square", crate::links::DISCORD);
-    render_rail_link(app, ui, rail_w, tl!("GitHub"), "link-2", crate::links::GITHUB);
+    ui.add_space(RAIL_LINKS_TOP_GAP);
+    render_rail_link(app, ui, rail_w, tl!("Weibo"), Some("link"), crate::links::WEIBO);
+    render_rail_link(app, ui, rail_w, tl!("Xiaohongshu"), None, crate::links::XIAOHONGSHU);
+    render_rail_link(app, ui, rail_w, tl!("Afdian"), None, crate::links::AFDIAN);
+    ui.add_space(RAIL_GROUP_GAP);
+    render_rail_link(app, ui, rail_w, tl!("photocraft upstream"), None, crate::links::UPSTREAM_GITHUB);
 }
 
-fn render_rail_link(app: &mut PhotocraftApp, ui: &mut egui::Ui, rail_w: f32, label: &str, icon_name: &str, url: &str) {
+fn render_rail_link(app: &mut PhotocraftApp, ui: &mut egui::Ui, rail_w: f32, label: &str, icon_name: Option<&str>, url: &str) {
     let t = crate::theme::Tokens::get(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(rail_w, 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(rail_w, RAIL_LINK_H), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(url);
     if resp.hovered() {
         ui.painter().rect_filled(rect, 4.0, t.hover);
     }
     let color = if resp.hovered() { t.text } else { t.text_dim };
-    let icon_box = Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), egui::vec2(14.0, 14.0));
-    crate::icons::paint(ui, icon_box, icon_name, 14.0, color);
+    if let Some(icon_name) = icon_name {
+        let icon_box = Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), egui::vec2(14.0, 14.0));
+        crate::icons::paint(ui, icon_box, icon_name, 14.0, color);
+    }
+    // Rows without an icon stay in the same text column as the first link.
     ui.painter().text(egui::pos2(rect.left() + 34.0, rect.center().y), egui::Align2::LEFT_CENTER, label, crate::theme::medium(12.0), color);
     if resp.clicked() {
         crate::links::open(app, ui.ctx(), url);
@@ -291,7 +282,7 @@ fn render_home_search(app: &mut PhotocraftApp, ui: &mut egui::Ui, width: f32) {
 fn render_format_filter(app: &mut PhotocraftApp, ui: &mut egui::Ui, width: f32) {
     let selected = app.home_calendar.format.clone();
     let label = selected.clone().unwrap_or_else(|| tl!("All formats").to_owned());
-    egui::ComboBox::from_id_salt("home_format_filter").width(width).selected_text(label).show_ui(ui, |ui| {
+    let resp = egui::ComboBox::from_id_salt("home_format_filter").width(width).selected_text(label).show_ui(ui, |ui| {
         ui.set_min_width(width.max(120.0));
         if ui.selectable_label(selected.is_none(), tl!("All formats")).clicked() {
             app.home_calendar.format = None;
@@ -307,6 +298,7 @@ fn render_format_filter(app: &mut PhotocraftApp, ui: &mut egui::Ui, width: f32) 
             }
         });
     });
+    resp.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, tl!("Format")));
 }
 
 fn render_first_run_content(app: &mut PhotocraftApp, ui: &mut egui::Ui, content_w: f32) {

@@ -3669,3 +3669,5 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	No custom shape "{name}": pick one in the options bar or Window › Shapes	Tidak ada bentuk kustom "{name}": pilih salah satu di bilah opsi atau Jendela › Bentuk
 	Could not straighten the layer because the target layer is hidden.	Tidak dapat meluruskan lapisan karena lapisan target tersembunyi.
 	Could not encode the brush preset pack	Tidak dapat mengodekan paket preset kuas
+	Tool Switcher Bar	Bilah pengalih alat
+	Show Quick Sizes	Tampilkan ukuran cepat

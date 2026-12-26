@@ -4346,7 +4346,7 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Could not use the type tool because the layer is locked.	レイヤーがロックされているため、文字ツールを使用できませんでした。
 	Count:	カウント：
 	Darkening	暗くする
-	Internal Translucency	内部半透明度
+	Maximum Opacity	最大不透明度
 	Data Sets as Files is unavailable on the web	ウェブ版では「データセットをファイルとして」は使用できません
 	Delete Note	注釈を削除
 	Delete this note?	この注釈を削除しますか？
@@ -4558,3 +4558,8 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Details…	ディテール…
 	Structure	ストラクチャー
 	Center Weight	センター
+	Tool Switcher Bar	ツール切替バー
+	Maximum Opacity Control	最大不透明度のコントロール
+	Dwell	停留
+	Off only applies the Maximum Opacity cap	コントロールをオフにすると最大不透明度の上限のみ適用
+	Show Quick Sizes	クイックサイズを表示

@@ -378,7 +378,8 @@ fn alpha(color: Color32, alpha: u8) -> Color32 {
 /// C3's left year/month rail, ported from `BookshelfTimelineRailList`: "Recent" first, then
 /// the displayed year and its twelve months. It lives in Home's left navigation column.
 /// Clicking a row moves the selection and asks the calendar body to scroll to that section.
-pub(crate) fn rail(ui: &mut Ui, width: f32, data: &CalendarData, state: &mut State) {
+/// `reserve_bottom` is the space kept for the pinned links below the scroll area.
+pub(crate) fn rail(ui: &mut Ui, width: f32, data: &CalendarData, state: &mut State, reserve_bottom: f32) {
     let t = Tokens::get(ui.ctx());
     let year = data.years.first().copied().unwrap_or(data.today.year());
     let latest = (1..=12).rev().find(|month| data.months.contains_key(&(year, *month))).unwrap_or(data.today.month());
@@ -390,7 +391,7 @@ pub(crate) fn rail(ui: &mut Ui, width: f32, data: &CalendarData, state: &mut Sta
 
     egui::ScrollArea::vertical()
         .id_salt("home_timeline")
-        .max_height((ui.available_height() - 100.0).max(100.0))
+        .max_height((ui.available_height() - reserve_bottom).max(100.0))
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .auto_shrink([false, true])
         .show(ui, |ui| {
@@ -1775,7 +1776,7 @@ mod tests {
             |ui, (app, ready): &mut (PhotocraftApp, bool)| {
                 if *ready {
                     let data = crate::home_recent_calendar::refresh(app);
-                    crate::home_recent_calendar::rail(ui, 150.0, data.as_ref(), &mut app.home_calendar);
+                    crate::home_recent_calendar::rail(ui, 150.0, data.as_ref(), &mut app.home_calendar, 100.0);
                 }
             },
             (app, false),
@@ -2255,7 +2256,7 @@ mod tests {
         let rail_rect = Rect::from_min_size(pos2(area.left() + 20.0, area.top() + 54.0), vec2(150.0, area.height() - 70.0));
         let content = Rect::from_min_max(pos2(rail_rect.right() + 36.0, area.top() + 54.0), pos2(area.right() - 36.0, area.bottom() - 16.0));
         let _ = ui.scope_builder(egui::UiBuilder::new().max_rect(rail_rect), |ui| {
-            rail(ui, rail_rect.width(), data.as_ref(), &mut app.home_calendar);
+            rail(ui, rail_rect.width(), data.as_ref(), &mut app.home_calendar, 100.0);
         });
         let _ = ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
             let _ = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {

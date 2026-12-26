@@ -85,7 +85,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, body_rect: Rect) {
     // The options bar: its height is the bar's own (the grip is at the left, so it adds no
     // height), its width what its row of controls takes.
     if let Some(mut place) = app.ui.panels.options_float {
-        place[3] = options_bar::height_for(app, pro, narrow).min(bounds.height());
+        place[3] = options_bar::height_for(pro, narrow).min(bounds.height());
         let used = ctx
             .data(|d| d.get_temp::<f32>(egui::Id::new(("options-bar-float", "bar-content"))))
             .unwrap_or(place[2]);
@@ -98,7 +98,10 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, body_rect: Rect) {
     }
 
     // 横向浮动工具条：画笔 5 个预设槽 + 橡皮 1 槽 + 涂抹 1 槽，与原有各工具选项栏互不影响。
-    if let Some(mut place) = app.ui.panels.tool_slots_float {
+    // Window › Tool Switcher Bar 默认关闭，打开后才显示。
+    if app.ui.panels.tool_switcher_bar
+        && let Some(mut place) = app.ui.panels.tool_slots_float
+    {
         place[3] = crate::tool_slots::HEIGHT.min(bounds.height());
         let used = ctx
             .data(|d| d.get_temp::<f32>(egui::Id::new(("tool-slots-float", "bar-content"))))
@@ -139,7 +142,6 @@ fn palette(
     // place, not another window and not another layer.
     ui.painter().add(float_shadow(&t).as_shape(rect, 4));
     ui.painter().rect_filled(rect, 4, t.chrome);
-    ui.painter().rect_stroke(rect, 4, float_stroke(&t), egui::StrokeKind::Inside);
 
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
     // A palette's content stays on its card: nothing of it paints past the rounded edge.
@@ -164,6 +166,9 @@ fn palette(
     };
     let mut body_ui = child.new_child(UiBuilder::new().max_rect(body));
     content(app, &mut body_ui);
+    // The hairline is painted after the content, so every floating bar (tool options, rail and
+    // the tool switcher) ends with the same complete rounded outline; geometry is unchanged.
+    ui.painter().rect_stroke(rect, 4, float_stroke(&t), egui::StrokeKind::Inside);
 
     let response = child
         .interact(grip, id.with(("grip", salt)), egui::Sense::click_and_drag())
@@ -306,8 +311,8 @@ fn ensure(app: &mut PhotocraftApp, main: Rect) {
     if app.ui.panels.options_float.is_none() && app.ui.panels.options_bar {
         app.ui.panels.options_float = Some([main.left() + 64.0, main.top() + 70.0, 620.0, 34.0]);
     }
-    // 新横向浮动工具条：默认放在画布上方居中、工具选项栏下方，可拖动。
-    if app.ui.panels.tool_slots_float.is_none() {
+    // 新横向浮动工具条：默认放在画布上方居中、工具选项栏下方，可拖动；Window 菜单打开后才显示。
+    if app.ui.panels.tool_switcher_bar && app.ui.panels.tool_slots_float.is_none() {
         app.ui.panels.tool_slots_float = Some([
             main.center().x - 290.0,
             main.top() + 112.0,

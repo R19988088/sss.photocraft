@@ -4148,3 +4148,5 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	No custom shape "{name}": pick one in the options bar or Window › Shapes	Không có hình dạng tùy chỉnh "{name}": hãy chọn một hình trong thanh tùy chọn hoặc trong Cửa sổ › Hình dạng
 	Could not straighten the layer because the target layer is hidden.	Không thể làm thẳng lớp vì lớp đích đang bị ẩn.
 	Could not encode the brush preset pack	Không thể mã hóa gói cài sẵn cọ
+	Tool Switcher Bar	Thanh chuyển công cụ
+	Show Quick Sizes	Hiển thị kích thước nhanh

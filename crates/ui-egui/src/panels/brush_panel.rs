@@ -109,6 +109,22 @@ pub struct BrushesPanelState {
     /// survives a preset being edited; matched case-insensitively. Saved in
     /// `Preferences::brush_panel` with `group`, pruned against the library at launch.
     pub favorites: Vec<String>,
+    /// Each favorite's own temporary brush settings (size and every other parameter), keyed by the
+    /// preset's canonical name. Picking a favorite restores this copy; edits while that favorite is
+    /// active are captured back into it. The Brushes tab always loads the preset's fixed settings
+    /// instead and never touches these entries. Saved with `Preferences::brush_panel` (without
+    /// large tip bitmaps) under `favoriteBrushes`.
+    #[serde(skip)]
+    pub favorite_brushes: std::collections::BTreeMap<String, BrushSettings>,
+    /// Set when `favorites` or `favorite_brushes` changed, so `persist` can skip rebuilding the
+    /// serialized map on frames where nothing changed.
+    #[serde(skip)]
+    pub favorites_dirty: bool,
+    /// The favorite whose temporary parameters are currently loaded into the live brush, if any.
+    /// Only edits made while this is set and the live brush is still that favorite update its
+    /// temporary copy.
+    #[serde(skip)]
+    pub active_favorite: Option<String>,
     /// The Brush Preset picker's cards: their size scale, from the picker's footer slider
     /// (`crate::brush_picker::body`). 1 is the standard size; the cards' width, height and
     /// insides multiply by it (`crate::brushes_tab`) — the height down to a 0.50 floor, the
@@ -130,6 +146,9 @@ impl Default for BrushesPanelState {
             show_tip: true,
             group: String::new(),
             favorites: Vec::new(),
+            favorite_brushes: std::collections::BTreeMap::new(),
+            favorites_dirty: false,
+            active_favorite: None,
             scale: 1.0,
         }
     }

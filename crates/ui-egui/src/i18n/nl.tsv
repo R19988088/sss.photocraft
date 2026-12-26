@@ -4396,3 +4396,5 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	No custom shape "{name}": pick one in the options bar or Window › Shapes	Geen aangepaste vorm "{name}": kies er een in de optiebalk of in Venster › Vormen
 	Could not straighten the layer because the target layer is hidden.	Kan de laag niet rechtzetten omdat de doellaag is verborgen.
 	Could not encode the brush preset pack	Kan het penseelpresetpakket niet coderen
+	Tool Switcher Bar	Werkzeugwisselbalk
+	Show Quick Sizes	Snelle formaten tonen

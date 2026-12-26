@@ -2061,47 +2061,148 @@ fn material_wet_fixed_width_pressure_and_color_modes() {
 }
 
 #[test]
-fn internal_translucency_is_inverse_pressure_and_zero_caps() {
+fn internal_max_opacity_factor_caps_and_scales_with_control() {
     use crate::material::*;
-    let base = WetEdgeSettings { internal_translucency: 0.5, ..Default::default() };
-    let f = |p| base.internal_opacity_factor(p);
-    assert!((f(0.0) - 0.18946457).abs() < 1e-4, "p=0: {}", f(0.0));
-    assert!((f(0.25) - 0.452675).abs() < 1e-4, "p=.25: {}", f(0.25));
-    assert!((f(0.5) - 0.725804).abs() < 1e-4, "p=.5: {}", f(0.5));
-    assert!((f(0.75) - 0.926634).abs() < 1e-4, "p=.75: {}", f(0.75));
-    assert_eq!(f(1.0), 1.0, "full pressure always reaches completely opaque");
-    let full = WetEdgeSettings { internal_translucency: 1.0, ..Default::default() };
-    assert!((full.internal_opacity_factor(0.5) - 0.501357).abs() < 1e-3);
+    let base = WetEdgeSettings {
+        internal_translucency: 0.5,
+        internal_translucency_control: WetTranslucencyControl::PenPressure,
+        ..Default::default()
+    };
+    let f = |s| base.internal_opacity_factor(s);
+    let expected = |s: f32| 0.5 * s.powf(2.4);
+    assert_eq!(f(0.0), 0.0);
+    assert!((f(0.5) - expected(0.5)).abs() < 1e-6, "s=.5: {}", f(0.5));
+    assert_eq!(f(1.0), 0.5, "full pressure reaches the Maximum Opacity ceiling");
+    assert!(f(0.0) < f(0.25) && f(0.25) < f(0.5) && f(0.5) < f(0.75) && f(0.75) < f(1.0));
+    let full = WetEdgeSettings {
+        internal_translucency: 1.0,
+        internal_translucency_control: WetTranslucencyControl::PenPressure,
+        ..Default::default()
+    };
     assert_eq!(full.internal_opacity_factor(0.0), 0.0);
     assert_eq!(full.internal_opacity_factor(1.0), 1.0);
-    assert_eq!(full.internal_opacity_factor(f32::NAN), 1.0, "NaN pressure is treated as full pressure");
-    assert_eq!(base.internal_opacity_factor(f32::NAN), 1.0);
-    assert_eq!(WetEdgeSettings::default().internal_opacity_factor(0.2), 1.0, "zero T is a no-op");
-    assert_eq!(WetEdgeSettings { internal_translucency: f32::NAN, ..Default::default() }.internal_opacity_factor(0.2), 1.0);
-    assert_eq!(WetEdgeSettings { internal_translucency: -1.0, ..Default::default() }.internal_opacity_factor(0.2), 1.0);
-    let off = WetEdgeSettings { strength: 0.0, internal_translucency: 1.0, ..Default::default() };
-    assert_eq!(off.internal_opacity_factor(0.0), 1.0, "zero strength is a no-op");
-    for t in [0.25, 0.5, 0.75, 1.0] {
-        let w = WetEdgeSettings { internal_translucency: t, ..Default::default() };
+    assert_eq!(base.internal_opacity_factor(f32::NAN), 0.5, "non-finite solid is treated as solid");
+    assert_eq!(WetEdgeSettings::default().internal_translucency, 1.0, "Maximum Opacity defaults to 100%");
+    assert_eq!(WetEdgeSettings::default().internal_opacity_factor(0.2), 1.0, "default Off at 100% is a no-op");
+    let off = WetEdgeSettings {
+        internal_translucency: 0.4,
+        internal_translucency_control: WetTranslucencyControl::Off,
+        ..Default::default()
+    };
+    assert_eq!(off.internal_opacity_factor(0.0), 0.4, "Off still applies the Maximum Opacity cap");
+    assert_eq!(off.internal_opacity_factor(1.0), 0.4);
+    assert_eq!(WetEdgeSettings { internal_translucency: f32::NAN, internal_translucency_control: WetTranslucencyControl::Off, ..Default::default() }
+        .internal_opacity_factor(0.2), 1.0, "non-finite max opacity falls back to 100%");
+    assert_eq!(WetEdgeSettings { internal_translucency: -1.0, internal_translucency_control: WetTranslucencyControl::PenPressure, ..Default::default() }
+        .internal_opacity_factor(0.2), 0.0, "negative max opacity clamps to 0%");
+    let zero_strength = WetEdgeSettings {
+        strength: 0.0,
+        internal_translucency: 0.4,
+        internal_translucency_control: WetTranslucencyControl::Off,
+        ..Default::default()
+    };
+    assert_eq!(zero_strength.internal_opacity_factor(0.0), 0.4, "cap follows the Wet Edge toggle, not wet strength");
+    for m in [0.25, 0.5, 0.75, 1.0] {
+        let w = WetEdgeSettings {
+            internal_translucency: m,
+            internal_translucency_control: WetTranslucencyControl::PenPressure,
+            ..Default::default()
+        };
         let mut prev = w.internal_opacity_factor(0.0);
         for step in 1..=20 {
             let cur = w.internal_opacity_factor(step as f32 / 20.0);
-            assert!(cur >= prev - 1e-6, "T={t} must rise monotonically with pressure: {cur} < {prev}");
+            assert!(cur >= prev - 1e-6, "M={m} must rise monotonically with solidity: {cur} < {prev}");
             prev = cur;
         }
-        assert_eq!(prev, 1.0);
+        assert_eq!(prev, m);
     }
     let old: WetEdgeSettings = serde_json::from_str(r#"{"style":"photoshop"}"#).unwrap();
-    assert_eq!(old.internal_translucency, 0.0);
+    assert_eq!(old.internal_translucency, 1.0);
+    assert_eq!(old.internal_translucency_control, WetTranslucencyControl::Off, "old brushes without the new control stay Off");
+    let legacy_old: WetEdgeSettings = serde_json::from_str(
+        r#"{"style":"photoshop","internalTranslucency":0.0,"internalTranslucencyControl":"penPressure"}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_old.internal_translucency, 1.0, "legacy 0 translucency must not become an invisible 0% cap");
+    assert_eq!(legacy_old.internal_translucency_control, WetTranslucencyControl::Off, "legacy control key is ignored");
+    assert_eq!(legacy_old.internal_opacity_factor(0.25), 1.0);
     let json = serde_json::to_string(&base).unwrap();
-    assert!(json.contains("\"internalTranslucency\":0.5"), "{json}");
-    assert_eq!(serde_json::from_str::<WetEdgeSettings>(&json).unwrap().internal_translucency, 0.5);
+    assert!(json.contains("\"internalMaxOpacity\":0.5"), "{json}");
+    assert!(json.contains("\"internalMaxOpacityControl\":\"penPressure\""), "{json}");
+    assert!(!json.contains("internalTranslucency\""), "{json}");
+    let round: WetEdgeSettings = serde_json::from_str(&json).unwrap();
+    assert_eq!(round.internal_translucency, 0.5);
+    assert_eq!(round.internal_translucency_control, WetTranslucencyControl::PenPressure);
 }
 
 #[test]
-fn internal_translucency_scales_dab_opacity_and_reaches_full_opacity() {
+fn internal_max_opacity_affects_final_pixels_in_all_styles_and_outlines() {
     use crate::material::*;
-    let mk_brush = |t: f32| BrushSettings {
+    // A line has overlapping dabs, so the Single and Whole Stroke coverage paths both see
+    // repeated deposition. The interior pixel must cap at Maximum Opacity when the control is Off,
+    // and scale below that cap under a live control, across every wet style and outline.
+    let mk = |style, outline, m, control| BrushSettings {
+        size: 35.0,
+        hardness: 0.6,
+        flow: 1.0,
+        opacity: 1.0,
+        spacing: 0.25,
+        wet_edges: true,
+        pressure_size: false,
+        color: [0.2, 0.4, 0.8, 1.0],
+        wet_edge: Some(WetEdgeSettings {
+            style,
+            outline,
+            strength: 1.5,
+            width: 2.0,
+            internal_translucency: m,
+            internal_translucency_control: control,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let pts_at = |p: f32| vec![StrokePoint::new(30.0, 55.0, p), StrokePoint::new(98.0, 55.0, p)];
+    let center_alpha = |b: &BrushSettings, pts: &[StrokePoint]| {
+        let mut s = Surface::new(PixelFormat::RGBA32F);
+        render_stroke(&mut s, b, pts, None, false, 1.0);
+        s.rgba(64, 55)[3]
+    };
+    for style in [WetStyle::Photoshop, WetStyle::Watercolor, WetStyle::Watercolor2] {
+        for outline in [WetOutline::Stroke, WetOutline::Single] {
+            let opaque = center_alpha(&mk(style, outline, 1.0, WetTranslucencyControl::Off), &pts_at(0.25));
+            assert!(opaque > 0.99, "{style:?}/{outline:?}: default 100% must stay opaque: {opaque}");
+            let light = |m| center_alpha(&mk(style, outline, m, WetTranslucencyControl::PenPressure), &pts_at(0.25));
+            let (a0, a25, a50, a100) = (light(0.0), light(0.25), light(0.5), light(1.0));
+            // Whole Stroke has no residual overlap rim at the centre; Single Tip keeps its
+            // preserved wet rim when the interior factor reaches 0 (documented Single Tip overlap).
+            if outline == WetOutline::Stroke {
+                assert!(a0 < 0.02, "{style:?}/{outline:?}: 0% Maximum Opacity interior is transparent: {a0}");
+            }
+            assert!(
+                a0 < a25 && a25 < a50 && a50 < a100 && a100 < opaque * 0.95,
+                "{style:?}/{outline:?}: light-pressure alpha must rise with Maximum Opacity and stay lighter than opaque: {a0}, {a25}, {a50}, {a100}, {opaque}"
+            );
+            let full_active = center_alpha(&mk(style, outline, 1.0, WetTranslucencyControl::PenPressure), &pts_at(1.0));
+            assert!((full_active - opaque).abs() < 1e-6, "{style:?}/{outline:?}: full pressure must equal default opaque: {full_active} vs {opaque}");
+            // Control Off still caps at Maximum Opacity; this is the regression guard for the
+            // brush's default pressure opacity taking over when the controller is Off.
+            let half_off = center_alpha(&mk(style, outline, 0.5, WetTranslucencyControl::Off), &pts_at(0.25));
+            let half_full = center_alpha(&mk(style, outline, 0.5, WetTranslucencyControl::PenPressure), &pts_at(1.0));
+            assert!((half_off - half_full).abs() < 1e-5, "{style:?}/{outline:?}: Off cap must match solid end: {half_off} vs {half_full}");
+            if outline == WetOutline::Stroke {
+                assert!((half_off - 0.5).abs() < 0.05, "{style:?}/{outline:?}: 50% Maximum Opacity should cap at ~0.5: {half_off}");
+            }
+        }
+    }
+}
+
+#[test]
+fn internal_max_opacity_caps_pressure_opacity_only_with_wet_edges() {
+    use crate::material::*;
+    // A single dab isolates the post-wet mapping in all styles and both outlines. Even with the
+    // brush's own opacity driven by pen pressure, enabling Wet Edges must cap the interior at
+    // Maximum Opacity; turning Wet Edges off must leave the brush's pressure opacity untouched.
+    let single = |style, outline, m, control| BrushSettings {
         size: 40.0,
         hardness: 1.0,
         flow: 1.0,
@@ -2109,26 +2210,79 @@ fn internal_translucency_scales_dab_opacity_and_reaches_full_opacity() {
         spacing: 0.25,
         wet_edges: true,
         pressure_size: false,
-        wet_edge: Some(WetEdgeSettings { outline: WetOutline::Single, internal_translucency: t, ..Default::default() }),
+        wet_edge: Some(WetEdgeSettings {
+            outline,
+            style,
+            internal_translucency: m,
+            internal_translucency_control: control,
+            ..Default::default()
+        }),
         ..Default::default()
     };
-    let pt = |p: f32| StrokePoint { pressure: p, ..StrokePoint::new(50.0, 50.0, p) };
-    let light = dabs_of(&mk_brush(0.5), &[pt(0.25)]);
-    let heavy = dabs_of(&mk_brush(0.5), &[pt(1.0)]);
-    assert!((light[0].opacity - 0.452675).abs() < 0.001, "light dab opacity: {}", light[0].opacity);
-    assert!((heavy[0].opacity - 1.0).abs() < 1e-6, "full pressure reaches 1.0: {}", heavy[0].opacity);
-    // End-to-end: T=1 at full pressure must reach alpha 1.0 (no fixed translucent cap).
-    let opaque = paint(&mk_brush(1.0), &[pt(1.0)], 100, 100);
-    assert_eq!(opaque.rgba(50, 50)[3], 1.0);
-    let light_px = paint(&mk_brush(0.5), &[pt(0.25)], 100, 100).rgba(50, 50)[3];
-    let heavy_px = paint(&mk_brush(0.5), &[pt(1.0)], 100, 100).rgba(50, 50)[3];
-    assert!(light_px < heavy_px * 0.6 && heavy_px > 0.99, "light {light_px} vs heavy {heavy_px}");
-    // Eraser and wet toggle off never pick up internal translucency.
-    let eraser = BrushSettings { erase: true, ..mk_brush(1.0) };
-    assert_eq!(dabs_of(&eraser, &[pt(0.1)])[0].opacity, 1.0);
-    let mut off = mk_brush(1.0);
+    let pt = |p: f32| StrokePoint::new(50.0, 50.0, p);
+    let alpha_of = |b: &BrushSettings, p: f32| {
+        let mut s = Surface::new(PixelFormat::RGBA32F);
+        render_stroke(&mut s, b, &[pt(p)], None, false, 1.0);
+        s.rgba(50, 50)[3]
+    };
+    for style in [WetStyle::Photoshop, WetStyle::Watercolor, WetStyle::Watercolor2] {
+        for outline in [WetOutline::Stroke, WetOutline::Single] {
+            let cap70 = alpha_of(&single(style, outline, 0.7, WetTranslucencyControl::PenPressure), 1.0);
+            assert!((cap70 - 0.7).abs() < 0.05, "{style:?}/{outline:?}: full pressure should reach 70% max: {cap70}");
+            let off70 = alpha_of(&single(style, outline, 0.7, WetTranslucencyControl::Off), 0.25);
+            assert!((off70 - cap70).abs() < 1e-5, "{style:?}/{outline:?}: Off cap should match full-pressure cap: {off70} vs {cap70}");
+            let full_default = alpha_of(&single(style, outline, 1.0, WetTranslucencyControl::Off), 0.25);
+            assert!(full_default > 0.99, "{style:?}/{outline:?}: default 100% Off stays opaque: {full_default}");
+            let light_active = alpha_of(&single(style, outline, 1.0, WetTranslucencyControl::PenPressure), 0.25);
+            assert!(light_active < full_default * 0.25, "{style:?}/{outline:?}: light pressure under active control must fade: {light_active}");
+        }
+    }
+    // Default brush pressure-to-opacity must not bypass the Maximum Opacity cap while Wet Edges is on.
+    let pressure_brush = |wet_edges, m, control| BrushSettings {
+        size: 40.0,
+        hardness: 1.0,
+        flow: 1.0,
+        opacity: 1.0,
+        spacing: 0.25,
+        pressure_size: false,
+        pressure_opacity: true,
+        wet_edges,
+        wet_edge: Some(WetEdgeSettings {
+            style: WetStyle::Photoshop,
+            outline: WetOutline::Stroke,
+            internal_translucency: m,
+            internal_translucency_control: control,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let wet_heavy = alpha_of(&pressure_brush(true, 0.35, WetTranslucencyControl::Off), 1.0);
+    let wet_light = alpha_of(&pressure_brush(true, 0.35, WetTranslucencyControl::Off), 0.25);
+    assert!((wet_heavy - 0.35).abs() < 0.05, "off cap must hold with default pressure opacity: {wet_heavy}");
+    assert!(wet_light < wet_heavy - 0.02, "pressure opacity may still fade below the cap: {wet_light} vs {wet_heavy}");
+    let dry_heavy = alpha_of(&pressure_brush(false, 0.35, WetTranslucencyControl::Off), 1.0);
+    assert!(dry_heavy > 0.99, "with Wet Edges off Maximum Opacity must not apply: {dry_heavy}");
+    // Eraser and wet toggle off leave the dab opacity untouched and do not consume pressure.
+    let base = BrushSettings {
+        size: 40.0,
+        hardness: 1.0,
+        flow: 1.0,
+        opacity: 1.0,
+        wet_edges: true,
+        pressure_size: false,
+        wet_edge: Some(WetEdgeSettings {
+            internal_translucency: 0.25,
+            internal_translucency_control: WetTranslucencyControl::PenPressure,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let pt = StrokePoint::new(50.0, 50.0, 0.25);
+    let mut off = base.clone();
     off.wet_edges = false;
-    assert_eq!(dabs_of(&off, &[pt(0.1)])[0].opacity, 1.0);
+    assert_eq!(dabs_of(&off, &[pt])[0].wet_edge.internal_opacity, 1.0);
+    let eraser = BrushSettings { erase: true, ..base };
+    assert_eq!(dabs_of(&eraser, &[pt])[0].wet_edge.internal_opacity, 1.0);
 }
 
 #[test]

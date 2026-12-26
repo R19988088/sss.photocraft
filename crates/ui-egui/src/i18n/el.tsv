@@ -4344,3 +4344,5 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	No custom shape "{name}": pick one in the options bar or Window › Shapes	Δεν υπάρχει προσαρμοσμένο σχήμα "{name}": επιλέξτε ένα στη γραμμή επιλογών ή στο Παράθυρο › Σχήματα
 	Could not straighten the layer because the target layer is hidden.	Δεν ήταν δυνατή η ευθυγράμμιση του επιπέδου επειδή το επίπεδο-στόχος είναι κρυφό.
 	Could not encode the brush preset pack	Δεν ήταν δυνατή η κωδικοποίηση του πακέτου προεπιλογών πινέλου
+	Tool Switcher Bar	Γραμμή εναλλαγής εργαλείων
+	Show Quick Sizes	Εμφάνιση γρήγορων μεγεθών

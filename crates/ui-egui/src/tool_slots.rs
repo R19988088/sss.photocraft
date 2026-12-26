@@ -172,6 +172,9 @@ pub fn activate(app: &mut PhotocraftApp, tool: Tool, index: usize) {
     let index = if tool == Tool::Brush { index.min(BRUSH_SLOTS - 1) } else { 0 };
     // 先保存当前工具的当前槽，再切走：两个槽的参数互不覆盖。
     capture_live(app);
+    // A tool-slot pick owns the live brush from here on; a Favorite no longer captures into it.
+    crate::brushes_tab::capture_active_favorite(app);
+    crate::brushes_tab::deactivate_favorite(app);
     if app.ui.tool != tool {
         crate::tool_memory::select(app, tool);
     }

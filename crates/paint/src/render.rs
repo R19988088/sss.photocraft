@@ -42,6 +42,9 @@ fn dither8(px: &mut [f32], x: i32, y: i32) {
 
 /// Edge of a stroke-buffer tile.
 pub const COV_TILE: i32 = 64;
+/// Per-pixel material layout: `[strength, width, stamp_width, edge, internal_opacity]`.
+/// Untouched slots keep factor 1.0 so a missing material never darkens a dab.
+const EMPTY_MATERIAL: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 1.0];
 /// Computed tips with a smaller radius (in pixels) are rasterised by area, not at pixel centres.
 const SMALL_TIP_RADIUS: f32 = 3.0;
 /// Sub-pixel sample offsets (a 4×4 grid) for the area coverage of small tips.
@@ -796,7 +799,7 @@ struct CovTile {
     /// Premultiplied native colour channels (`nc` per pixel), empty without per-dab colour.
     col: Vec<f32>,
     /// Per-pixel resolved wet parameters and single-dab edge weight.
-    material: Vec<[f32; 4]>,
+    material: Vec<[f32; 5]>,
     pigment: Vec<[f32; 4]>,
     pigment_settings: Vec<crate::pigment_material::ResolvedPigment>,
     pigment_motion: Vec<[f32; 2]>,
@@ -843,8 +846,11 @@ impl<'a> TileSampler<'a> {
     fn material_at(&mut self, x: i32, y: i32) -> (ResolvedWet, f32) {
         let (tx, ty) = (x.div_euclid(COV_TILE), y.div_euclid(COV_TILE));
         let i = ((y - ty * COV_TILE) * COV_TILE + (x - tx * COV_TILE)) as usize;
-        let m = self.tile(x, y).and_then(|t| t.material.get(i)).copied().unwrap_or([0.0; 4]);
-        (ResolvedWet { strength: m[0], width: m[1], stamp_width: m[2] }, m[3])
+        let m = self.tile(x, y).and_then(|t| t.material.get(i)).copied().unwrap_or(EMPTY_MATERIAL);
+        (
+            ResolvedWet { strength: m[0], width: m[1], stamp_width: m[2], internal_opacity: m[4] },
+            m[3],
+        )
     }
 }
 
@@ -951,7 +957,7 @@ fn accumulate_round_tile(tile: &mut CovTile, tr: Rect, d: &RoundDab) {
             let c = tile.cov[ti];
             let nv = if d.ceil > c { c + v * (d.ceil - c) } else { c };
             if let Some(slot) = tile.material.get_mut(ti) {
-                let incoming = [d.wet.strength, d.wet.width, d.wet.stamp_width, 0.0];
+                let incoming = [d.wet.strength, d.wet.width, d.wet.stamp_width, 0.0, d.wet.internal_opacity];
                 let weight = if nv > 0.0 { (nv - c) / nv } else { 0.0 };
                 for (dst, src) in slot.iter_mut().zip(incoming) {
                     *dst += (src - *dst) * weight;
@@ -981,6 +987,7 @@ fn accumulate_tile(tile: &mut CovTile, tr: Rect, p: &AccTileParams) {
         let wet0 = wet.strength;
         let wet1 = wet.width;
         let wet2 = wet.stamp_width;
+        let wet4 = wet.internal_opacity;
         let stride = p.nc;
         let xoff = p.rect.x0;
         let yoff = p.rect.y0;
@@ -1012,6 +1019,7 @@ fn accumulate_tile(tile: &mut CovTile, tr: Rect, p: &AccTileParams) {
                 m[2] += (wet2 - m[2]) * weight;
                 let edge = single * dv;
                 m[3] += (edge - m[3]) * weight;
+                m[4] += (wet4 - m[4]) * weight;
                 let incoming = nv.min(ceil * v);
                 let retained = (nv - incoming).max(0.0);
                 let col = &colors[idx * stride..(idx + 1) * stride];
@@ -1047,7 +1055,7 @@ fn accumulate_tile(tile: &mut CovTile, tr: Rect, p: &AccTileParams) {
             let nv = if p.ceil > c { c + v * (p.ceil - c) } else { c };
             if let (Some((wet, single)), Some(slot)) = (p.wet, tile.material.get_mut(ti)) {
                 let edge = single.map_or(0.0, |strength| strength * dv.unwrap_or(0.0));
-                let incoming = [wet.strength, wet.width, wet.stamp_width, edge];
+                let incoming = [wet.strength, wet.width, wet.stamp_width, edge, wet.internal_opacity];
                 let weight = if nv > 0.0 { (nv - c) / nv } else { 0.0 };
                 for (dst, src) in slot.iter_mut().zip(incoming) {
                     *dst += (src - *dst) * weight;
@@ -1127,7 +1135,7 @@ fn accumulate_batch(cov: &mut CoverageMap, jobs: &[AccumJob], bounds: Rect) {
                 tile.depth = vec![0.0; (COV_TILE * COV_TILE) as usize];
             }
             if want_wet && tile.material.is_empty() {
-                tile.material = vec![[0.0; 4]; (COV_TILE * COV_TILE) as usize];
+                tile.material = vec![EMPTY_MATERIAL; (COV_TILE * COV_TILE) as usize];
             }
             (key, tile)
         })
@@ -1187,7 +1195,7 @@ fn accumulate_round_batch(cov: &mut CoverageMap, dabs: &[RoundDab], bounds: Rect
             let mut tile = cov.tiles.remove(&key).unwrap_or_else(|| CovTile {
                 cov: vec![0.0; (COV_TILE * COV_TILE) as usize],
                 depth: vec![0.0; (COV_TILE * COV_TILE) as usize],
-                material: vec![[0.0; 4]; (COV_TILE * COV_TILE) as usize],
+                material: vec![EMPTY_MATERIAL; (COV_TILE * COV_TILE) as usize],
                 pigment: Vec::new(),
                 pigment_settings: Vec::new(),
                 pigment_motion: Vec::new(),
@@ -1198,7 +1206,7 @@ fn accumulate_round_batch(cov: &mut CoverageMap, dabs: &[RoundDab], bounds: Rect
                 tile.depth = vec![0.0; (COV_TILE * COV_TILE) as usize];
             }
             if tile.material.is_empty() {
-                tile.material = vec![[0.0; 4]; (COV_TILE * COV_TILE) as usize];
+                tile.material = vec![EMPTY_MATERIAL; (COV_TILE * COV_TILE) as usize];
             }
             (key, tile)
         })
@@ -1410,7 +1418,7 @@ impl CoverageMap {
                     tile.depth = vec![0.0; (COV_TILE * COV_TILE) as usize];
                 }
                 if wet.is_some() && tile.material.is_empty() {
-                    tile.material = vec![[0.0; 4]; (COV_TILE * COV_TILE) as usize];
+                    tile.material = vec![EMPTY_MATERIAL; (COV_TILE * COV_TILE) as usize];
                 }
                 if saturation.is_some() && tile.saturation.is_empty() {
                     tile.saturation = vec![[0.0; 2]; (COV_TILE * COV_TILE) as usize];
@@ -1477,7 +1485,7 @@ impl CoverageMap {
                     tile.depth = vec![0.0; len];
                 }
                 if tile.material.len() != len {
-                    tile.material = vec![[0.0; 4]; len];
+                    tile.material = vec![EMPTY_MATERIAL; len];
                 }
                 if tile.col.len() != len * nc {
                     tile.col = vec![0.0; len * nc];
@@ -1572,6 +1580,7 @@ impl CoverageMap {
                         m[2] += (j.wet.stamp_width - m[2]) * weight;
                         let edge = single * dv;
                         m[3] += (edge - m[3]) * weight;
+                        m[4] += (j.wet.internal_opacity - m[4]) * weight;
                         let bi = brow + (x - xoff) as usize;
                         let rgba = match kind {
                             ColKind::Paint => paint,
@@ -1674,7 +1683,7 @@ impl CoverageMap {
                     *dst = *src;
                     if let Some(material) = source.material.get(index) {
                         if target.material.is_empty() {
-                            target.material = vec![[0.0; 4]; source.cov.len()];
+                            target.material = vec![EMPTY_MATERIAL; source.cov.len()];
                         }
                         if let Some(slot) = target.material.get_mut(index) {
                             *slot = *material;
@@ -3867,10 +3876,10 @@ impl StrokeRenderer {
             let wc2_uniform: Option<ResolvedWet> = if spatial_wet2 && !plain_mix {
                 patch.build(&self.cov, tr);
                 primary_tile.and_then(|t| {
-                    let mut found: Option<[f32; 4]> = None;
+                    let mut found: Option<[f32; 5]> = None;
                     for i in 0..t.cov.len() {
                         if t.cov[i] > 0.0 {
-                            let m = t.material.get(i).copied().unwrap_or([0.0; 4]);
+                            let m = t.material.get(i).copied().unwrap_or(EMPTY_MATERIAL);
                             match found {
                                 None => found = Some(m),
                                 Some(f) if f != m => return None,
@@ -3878,7 +3887,12 @@ impl StrokeRenderer {
                             }
                         }
                     }
-                    found.map(|m| ResolvedWet { strength: m[0], width: m[1], stamp_width: m[2] })
+                    found.map(|m| ResolvedWet {
+                        strength: m[0],
+                        width: m[1],
+                        stamp_width: m[2],
+                        internal_opacity: m[4],
+                    })
                 })
             } else {
                 None

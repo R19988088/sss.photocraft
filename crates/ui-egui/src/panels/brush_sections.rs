@@ -8,7 +8,9 @@ use photocraft_engine::paint::{self, BrushPreset, Control, Dynamic, MAX_BRUSH_SI
 use crate::brush_preview;
 use crate::theme::{self, Tokens};
 use crate::widgets;
-use paint::material::{GrainSettings, WetColorMode, WetEdgeControl, WetEdgeSettings, WetOutline, WetStyle, WetWidthMode};
+use paint::material::{
+    GrainSettings, WetColorMode, WetEdgeControl, WetEdgeSettings, WetOutline, WetStyle, WetTranslucencyControl, WetWidthMode,
+};
 
 pub const CONTROLS: [(Control, &str); 11] = [
     (Control::Off, "Off"),
@@ -46,6 +48,16 @@ fn reference_controls(id: &str) -> Vec<(Control, &'static str)> {
         })
         .collect()
 }
+
+const TRANSLUCENCY_CONTROLS: [(WetTranslucencyControl, &str); 6] = [
+    // Kept as an internal enum name; the visible setting is Maximum Opacity and its controller.
+    (WetTranslucencyControl::Off, "Off"),
+    (WetTranslucencyControl::PenPressure, "Pen Pressure"),
+    (WetTranslucencyControl::Dwell, "Dwell"),
+    (WetTranslucencyControl::Direction, "Direction"),
+    (WetTranslucencyControl::PenTilt, "Pen Tilt"),
+    (WetTranslucencyControl::Rotation, "Rotation"),
+];
 
 pub const MASK_MODES: [(MaskMode, &str); 10] = [
     (MaskMode::Multiply, "Multiply"),
@@ -1060,7 +1072,21 @@ fn wet_settings(ui: &mut egui::Ui, settings: &mut Option<WetEdgeSettings>) {
     scaled_pct(ui, tl!("Softness"), &mut w.softness, 5.0);
     pct(ui, tl!("Darkening"), &mut w.brightness, 1.0);
     pct(ui, tl!("Saturation Boost"), &mut w.saturation, 1.0);
-    pct(ui, tl!("Internal Translucency"), &mut w.internal_translucency, 1.0);
+    pct(ui, tl!("Maximum Opacity"), &mut w.internal_translucency, 1.0);
+    let control_row = ui.horizontal(|ui| {
+        dim(ui, tl!("Maximum Opacity Control"));
+        widgets::dropdown(
+            ui,
+            "wet-opacity-control",
+            tl!("Maximum Opacity Control"),
+            &mut w.internal_translucency_control,
+            &TRANSLUCENCY_CONTROLS,
+            160.0,
+        );
+    });
+    if w.internal_translucency_control == WetTranslucencyControl::Off {
+        control_row.response.on_hover_text(tl!("Off only applies the Maximum Opacity cap"));
+    }
     ui.horizontal(|ui| {
         dim(ui, tl!("Width Mode"));
         widgets::dropdown(ui, "wet-width", "", &mut w.width_mode, &[(WetWidthMode::Ratio, tl!("Ratio")), (WetWidthMode::Fixed, tl!("Fixed Size"))], 140.0);

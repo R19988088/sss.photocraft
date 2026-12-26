@@ -7,6 +7,7 @@
 use photocraft_geom::Point;
 
 use crate::brush::{BrushSettings, Control, Dynamic, Smoothing};
+use crate::material::{ResolvedWet, WetEdgeSettings, WetTranslucencyControl};
 use crate::rng::{rand_signed, rand01, stream};
 use crate::{Dab, StrokePoint};
 
@@ -665,6 +666,67 @@ fn resolved_flow(b: &BrushSettings, seed: u64, index: u64, s: &StepInput) -> f32
     if b.flow_algorithm_version == 2 { 0.12 + 0.88 * flow.clamp(0.0, 1.0) } else { flow.clamp(0.0, 1.0) }
 }
 
+/// Maps an internal-translucency control source to 0..=1 solidity (1 = fully opaque).
+fn wet_translucency_solid(w: &WetEdgeSettings, s: &StepInput, dwell_level: f32) -> f32 {
+    match w.internal_translucency_control {
+        WetTranslucencyControl::Off => 1.0,
+        WetTranslucencyControl::PenPressure => {
+            let p = s.point.pressure;
+            if p.is_finite() { p.clamp(0.0, 1.0) } else { 1.0 }
+        }
+        WetTranslucencyControl::Dwell => {
+            if dwell_level.is_finite() { dwell_level.clamp(0.05, 1.0) } else { 1.0 }
+        }
+        WetTranslucencyControl::Direction => {
+            let d = s.direction;
+            if d.is_finite() {
+                let tau = std::f32::consts::TAU;
+                (d.rem_euclid(tau) / tau).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+        WetTranslucencyControl::PenTilt => {
+            let (tx, ty) = (s.point.tilt_x, s.point.tilt_y);
+            if tx.is_finite() && ty.is_finite() {
+                (1.0 - (tx.hypot(ty) / 90.0).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        }
+        WetTranslucencyControl::Rotation => {
+            let r = s.point.rotation;
+            if r.is_finite() { (r.rem_euclid(360.0) / 360.0).clamp(0.0, 1.0) } else { 0.0 }
+        }
+    }
+}
+
+/// Dwell ("慢/停更实、快更淡") level in 0.05..=1.0. This is a speed response over time rather
+/// than airbrush dab refunding: the walker's interval stays None, so holding still adds no dabs.
+fn update_dwell_level(level: &mut f32, last_time: &mut Option<f64>, size: f32, spacing: f32, s: &StepInput) -> f32 {
+    let spacing_px = (size * spacing.max(0.05) * 0.3).max(1.0);
+    let speed = if s.speed.is_finite() { s.speed.max(0.0) } else { 0.0 };
+    let speed_ratio = speed * (1000.0 / 60.0) / spacing_px;
+    let target = (1.0 / (1.0 + speed_ratio * speed_ratio)).max(0.05);
+    let time = s.point.time;
+    let dt_ms = match *last_time {
+        Some(prev) if time.is_finite() && prev.is_finite() => (time - prev).clamp(0.0, 100.0),
+        _ => 1000.0 / 60.0,
+    };
+    *last_time = if time.is_finite() { Some(time) } else { None };
+    let dt = (dt_ms / 1000.0).clamp(0.0001, 0.1) as f32;
+    let current = if level.is_finite() { level.clamp(0.05, 1.0) } else { 1.0 };
+    let stepped = if current < target {
+        (current + dt * 25.0).min(target)
+    } else {
+        (current - dt * 5.0).max(target)
+    };
+    let blend = 1.0 - (-dt / 0.030).exp();
+    let next = (current + (stepped - current) * blend).clamp(0.05, 1.0);
+    *level = next;
+    next
+}
+
 /// Builds the primary dabs of a step (Shape Dynamics, Scattering, Transfer, Color, Texture depth).
 #[derive(Clone, Debug)]
 pub struct DabBuilder {
@@ -675,6 +737,9 @@ pub struct DabBuilder {
     /// No dab while the pen reads below [`crate::brush::PRESSURE_START`] (true for pressure-driven
     /// brushes, and for the whole stroke when its Dual Brush uses pressure).
     suppress_zero_pressure: bool,
+    /// Smoothed speed response for `WetTranslucencyControl::Dwell`.
+    dwell_level: f32,
+    last_dwell_time: Option<f64>,
 }
 
 impl DabBuilder {
@@ -696,7 +761,15 @@ impl DabBuilder {
             std::sync::Arc::new(extents)
         });
         let suppress_zero_pressure = brush.uses_pressure_control();
-        Self { brush: brush.clone(), seed: brush.seed, next_index: 0, sampled_extents, suppress_zero_pressure }
+        Self {
+            brush: brush.clone(),
+            seed: brush.seed,
+            next_index: 0,
+            sampled_extents,
+            suppress_zero_pressure,
+            dwell_level: 1.0,
+            last_dwell_time: None,
+        }
     }
 
     fn controlled_input(&self, s: &StepInput) -> StepInput {
@@ -765,14 +838,22 @@ impl DabBuilder {
         if self.suppress_zero_pressure && s.point.pressure < crate::brush::PRESSURE_START {
             return;
         }
-        let s = &self.controlled_input(s);
         let b = &self.brush;
-        // Wet-edge internal translucency lowers each dab's opacity ceiling; it is 1.0 when T=0,
-        // at full pressure, or when Wet Edges is off, so no opacity cap is ever imposed.
-        let internal_opacity = if b.wet_edges && !b.erase {
-            b.wet_edge.as_ref().map_or(1.0, |w| w.internal_opacity_factor(s.point.pressure))
+        // Wet-edge internal opacity is a post-wet factor on the resolved wet edge. The numeric
+        // field is the Maximum Opacity ceiling (default 1.0); when the controller is Off it still
+        // caps at that value instead of handing opacity control back to the brush's pressure opacity.
+        // Dwell reads the raw speed (px/ms) before `controlled_input` normalizes it for dynamics.
+        let wet_ref = if b.wet_edges { b.wet_edge.as_ref() } else { None };
+        let dwell_level = if wet_ref.is_some_and(|w| !b.erase && w.internal_translucency_control == WetTranslucencyControl::Dwell) {
+            update_dwell_level(&mut self.dwell_level, &mut self.last_dwell_time, b.size, b.spacing, s)
         } else {
             1.0
+        };
+        let s = &self.controlled_input(s);
+        let internal_opacity = if b.erase {
+            1.0
+        } else {
+            wet_ref.map_or(1.0, |w| w.internal_opacity_factor(wet_translucency_solid(w, s, dwell_level)))
         };
         let seed = self.seed;
         let sd = &b.shape_dynamics;
@@ -952,7 +1033,7 @@ impl DabBuilder {
                 roundness,
                 flip_x: fx,
                 flip_y: fy,
-                opacity: (opacity.clamp(0.0, 1.0) * subpixel_scale * internal_opacity).clamp(0.0, 1.0),
+                opacity: (opacity.clamp(0.0, 1.0) * subpixel_scale).clamp(0.0, 1.0),
                 color,
                 depth,
                 index: i,
@@ -961,10 +1042,10 @@ impl DabBuilder {
                 wet,
                 mix,
                 grain_density: b.grain.as_ref().map_or(0.0, |g| g.density.clamp(0.0, 1.0) * material_control_value(g.control, g.fade_steps, s)),
-                wet_edge: b
-                    .wet_edge
-                    .as_ref()
-                    .map_or(crate::material::ResolvedWet::default(), |w| w.resolve(material_control_value(w.control, w.fade_steps, s), 2.0 * radius)),
+                wet_edge: b.wet_edge.as_ref().map_or(ResolvedWet::default(), |w| {
+                    let factor = if b.wet_edges { internal_opacity } else { 1.0 };
+                    w.resolve_with_translucency(material_control_value(w.control, w.fade_steps, s), 2.0 * radius, factor)
+                }),
             });
         }
     }
@@ -978,6 +1059,9 @@ pub struct DualBuilder {
     full: Option<DabBuilder>,
     /// See [`DabBuilder::suppress_zero_pressure`]; covers the Dual Brush's own pressure controls.
     suppress_zero_pressure: bool,
+    /// Smoothed speed response for the Dual Brush's own `Dwell` internal translucency.
+    dwell_level: f32,
+    last_dwell_time: Option<f64>,
 }
 
 impl DualBuilder {
@@ -988,6 +1072,8 @@ impl DualBuilder {
             next_index: 0,
             full: brush.dual_brush.resolved_brush(brush).as_ref().map(DabBuilder::new),
             suppress_zero_pressure,
+            dwell_level: 1.0,
+            last_dwell_time: None,
         }
     }
     pub fn step_len(&self, _p: &StepInput) -> f64 {
@@ -1012,10 +1098,17 @@ impl DualBuilder {
             return;
         }
         let d = &self.brush.dual_brush;
-        let internal_opacity = if self.brush.dual_brush.wet_edges && !self.brush.erase {
-            d.wet_edge.as_ref().map_or(1.0, |w| w.internal_opacity_factor(s.point.pressure))
+        let wet_ref = if d.wet_edges { d.wet_edge.as_ref() } else { None };
+        let dwell_level = if wet_ref.is_some_and(|w| !self.brush.erase && w.internal_translucency_control == WetTranslucencyControl::Dwell)
+        {
+            update_dwell_level(&mut self.dwell_level, &mut self.last_dwell_time, d.size, d.spacing, s)
         } else {
             1.0
+        };
+        let internal_opacity = if self.brush.erase {
+            1.0
+        } else {
+            wet_ref.map_or(1.0, |w| w.internal_opacity_factor(wet_translucency_solid(w, s, dwell_level)))
         };
         let seed = self.brush.seed ^ 0xD0A1;
         for _ in 0..d.count.clamp(1, 16) {
@@ -1049,7 +1142,7 @@ impl DualBuilder {
                 roundness: d.roundness.clamp(0.01, 1.0),
                 flip_x: flip,
                 flip_y: false,
-                opacity: (subpixel_scale * internal_opacity).clamp(0.0, 1.0),
+                opacity: subpixel_scale.clamp(0.0, 1.0),
                 color: [0.0, 0.0, 0.0, 1.0],
                 depth: 1.0,
                 index: i,
@@ -1058,10 +1151,10 @@ impl DualBuilder {
                 wet: 1.0,
                 mix: 1.0,
                 grain_density: d.grain.as_ref().map_or(0.0, |g| g.density.clamp(0.0, 1.0) * material_control_value(g.control, g.fade_steps, s)),
-                wet_edge: d
-                    .wet_edge
-                    .as_ref()
-                    .map_or(crate::material::ResolvedWet::default(), |w| w.resolve(material_control_value(w.control, w.fade_steps, s), 2.0 * radius)),
+                wet_edge: d.wet_edge.as_ref().map_or(ResolvedWet::default(), |w| {
+                    let factor = if d.wet_edges { internal_opacity } else { 1.0 };
+                    w.resolve_with_translucency(material_control_value(w.control, w.fade_steps, s), 2.0 * radius, factor)
+                }),
             });
         }
     }
@@ -1690,5 +1783,108 @@ mod size_pressure_tests {
         // Legacy brushes with no Transfer section keep their pressure flow.
         let legacy = BrushSettings { pressure_flow: true, flow: 0.8, ..Default::default() };
         assert!((resolved_flow(&legacy, 0, 0, &step(0.25)) - 0.2).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod wet_translucency_tests {
+    use super::*;
+    use crate::material::WetTranslucencyControl;
+
+    fn input(direction: f32, pressure: f32) -> StepInput {
+        StepInput {
+            point: StrokePoint::new(0.0, 0.0, pressure),
+            direction,
+            initial_direction: direction,
+            step: 0,
+            speed: 0.0,
+            pressure_released: false,
+            distance: 0.0,
+        }
+    }
+
+    #[test]
+    fn control_sources_map_to_solidity() {
+        let w = |control| WetEdgeSettings { internal_translucency_control: control, ..Default::default() };
+        let off = w(WetTranslucencyControl::Off);
+        assert_eq!(wet_translucency_solid(&off, &input(0.0, 0.0), 0.1), 1.0);
+
+        let pressure = w(WetTranslucencyControl::PenPressure);
+        assert_eq!(wet_translucency_solid(&pressure, &input(0.0, 0.25), 1.0), 0.25);
+        let nan_pressure = StepInput { point: StrokePoint { pressure: f32::NAN, ..StrokePoint::new(0.0, 0.0, 1.0) }, ..input(0.0, 1.0) };
+        assert_eq!(wet_translucency_solid(&pressure, &nan_pressure, 1.0), 1.0);
+
+        let direction = w(WetTranslucencyControl::Direction);
+        assert!((wet_translucency_solid(&direction, &input(0.0, 1.0), 1.0) - 0.0).abs() < 1e-6);
+        assert!((wet_translucency_solid(&direction, &input(std::f32::consts::FRAC_PI_2, 1.0), 1.0) - 0.25).abs() < 1e-5);
+        assert!((wet_translucency_solid(&direction, &input(std::f32::consts::PI, 1.0), 1.0) - 0.5).abs() < 1e-5);
+        assert!((wet_translucency_solid(&direction, &input(3.0 * std::f32::consts::FRAC_PI_2, 1.0), 1.0) - 0.75).abs() < 1e-5);
+        let bad_dir = StepInput { direction: f32::NAN, ..input(0.0, 1.0) };
+        assert_eq!(wet_translucency_solid(&direction, &bad_dir, 1.0), 0.0);
+
+        let tilt = w(WetTranslucencyControl::PenTilt);
+        let tilted = |tx: f32, ty: f32| StepInput {
+            point: StrokePoint { tilt_x: tx, tilt_y: ty, ..StrokePoint::new(0.0, 0.0, 1.0) },
+            ..input(0.0, 1.0)
+        };
+        assert_eq!(wet_translucency_solid(&tilt, &tilted(0.0, 0.0), 1.0), 1.0, "flat pen is fully solid");
+        assert!((wet_translucency_solid(&tilt, &tilted(45.0, 0.0), 1.0) - 0.5).abs() < 1e-6);
+        assert_eq!(wet_translucency_solid(&tilt, &tilted(90.0, 0.0), 1.0), 0.0, "vertical pen is transparent");
+        assert_eq!(wet_translucency_solid(&tilt, &tilted(200.0, 0.0), 1.0), 0.0);
+        assert_eq!(wet_translucency_solid(&tilt, &tilted(f32::NAN, 0.0), 1.0), 1.0);
+
+        let rotation = w(WetTranslucencyControl::Rotation);
+        let rotated = |deg: f32| StepInput {
+            point: StrokePoint { rotation: deg, ..StrokePoint::new(0.0, 0.0, 1.0) },
+            ..input(0.0, 1.0)
+        };
+        assert_eq!(wet_translucency_solid(&rotation, &rotated(0.0), 1.0), 0.0);
+        assert!((wet_translucency_solid(&rotation, &rotated(180.0), 1.0) - 0.5).abs() < 1e-6);
+        assert!((wet_translucency_solid(&rotation, &rotated(270.0), 1.0) - 0.75).abs() < 1e-6);
+        assert_eq!(wet_translucency_solid(&rotation, &rotated(360.0), 1.0), 0.0);
+
+        let dwell = w(WetTranslucencyControl::Dwell);
+        assert_eq!(wet_translucency_solid(&dwell, &input(0.0, 1.0), 0.3), 0.3);
+        assert_eq!(wet_translucency_solid(&dwell, &input(0.0, 1.0), 0.0), 0.05);
+        assert_eq!(wet_translucency_solid(&dwell, &input(0.0, 1.0), f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn dwell_slows_toward_solid_and_fast_toward_translucent() {
+        let wet = WetEdgeSettings {
+            internal_translucency: 1.0,
+            internal_translucency_control: WetTranslucencyControl::Dwell,
+            ..Default::default()
+        };
+        let brush = BrushSettings {
+            size: 40.0,
+            spacing: 0.25,
+            wet_edges: true,
+            pressure_size: false,
+            wet_edge: Some(wet),
+            ..Default::default()
+        };
+        let run = |speed: f32| {
+            let mut builder = DabBuilder::new(&brush);
+            let mut out = Vec::new();
+            for i in 0..150 {
+                let step = StepInput {
+                    point: StrokePoint { time: f64::from(i) * 8.0, ..StrokePoint::new(f64::from(i) * 20.0, 0.0, 1.0) },
+                    direction: 0.0,
+                    initial_direction: 0.0,
+                    step: i as u64,
+                    speed,
+                    pressure_released: false,
+                    distance: i as f32,
+                };
+                builder.build(&step, &mut out);
+            }
+            out.last().expect("dabs emitted").wet_edge.internal_opacity
+        };
+        let fast = run(2.0);
+        let slow = run(0.05);
+        assert!(slow > 0.8, "slow movement should stay nearly solid, got {slow}");
+        assert!(fast < 0.1, "fast movement should become translucent, got {fast}");
+        assert!(fast < slow * 0.25, "fast {fast} should be much lighter than slow {slow}");
     }
 }

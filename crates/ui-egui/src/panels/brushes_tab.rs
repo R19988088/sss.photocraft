@@ -19,13 +19,17 @@
 //! both show, pick and organise presets the same way; each keeps its own view state and the
 //! picker keeps every group stacked in one scroll ([`ListLayout::paged`]).
 
+use std::collections::BTreeMap;
+
 use egui::{Color32, RichText, Sense, Stroke, pos2, vec2};
 use photocraft_engine::paint::BrushPreset;
+use photocraft_engine::BrushSettings;
 use serde_json::json;
 
 use super::brush_quick_sizes;
 use crate::brush_panel::{BrushesPanelState, BrushesView, Renaming, UNGROUPED, full_uv, grouped_presets, run_or_status};
 use crate::brush_preview;
+use crate::state::Tool;
 use crate::theme::{self, Tokens};
 use crate::{PhotocraftApp, icons, widgets};
 
@@ -48,6 +52,9 @@ pub enum Action {
     Select(String),
     /// A double-click: make the preset current and dismiss the picker showing it (Photoshop).
     Choose(String),
+    /// A click in the Frequently Used tab: load that favorite's own temporary brush settings
+    /// (falling back to the preset's fixed settings the first time) instead of the fixed preset.
+    PickFavorite(String),
     /// View only: open or close a group or folder (by its [`folder_view_key`]; [`preset_list`]
     /// applies it to its view state).
     ToggleGroup(String),
@@ -243,15 +250,24 @@ fn view_actions(st: &mut BrushesPanelState, acts: Vec<Action>) -> Vec<Action> {
 pub fn apply(app: &mut PhotocraftApp, acts: Vec<Action>) {
     for a in acts {
         match a {
-            Action::Select(name) => run_or_status(app, "tools.setBrush", json!({ "preset": name })),
+            Action::Select(name) => {
+                // The Brushes tab loads the preset's fixed settings; it is not a favorite slot.
+                capture_active_favorite(app);
+                app.ui.brushes_panel.active_favorite = None;
+                run_or_status(app, "tools.setBrush", json!({ "preset": name }));
+            }
             Action::Choose(name) => {
                 // The double-click's first click already picked it.
-                if app.session.tools.current_preset.as_deref() != Some(name.as_str()) {
+                let favorite_active = app.ui.brushes_panel.active_favorite.is_some();
+                if favorite_active || app.session.tools.current_preset.as_deref() != Some(name.as_str()) {
+                    capture_active_favorite(app);
+                    app.ui.brushes_panel.active_favorite = None;
                     run_or_status(app, "tools.setBrush", json!({ "preset": name }));
                 }
             }
+            Action::PickFavorite(name) => pick_favorite(app, &name),
             Action::ToggleGroup(_) | Action::BeginRename(_) | Action::ShowGroup(_) => {}
-            Action::ToggleFavorite(name) => toggle_favorite(&mut app.ui.brushes_panel.favorites, &name),
+            Action::ToggleFavorite(name) => toggle_favorite(app, &name),
             Action::Move { name, group, folder, index } => {
                 let mut p = json!({ "name": name, "group": group });
                 if let Some(f) = folder {
@@ -294,14 +310,15 @@ pub fn apply(app: &mut PhotocraftApp, acts: Vec<Action>) {
                         }
                         run_or_status(app, "brush.presets.renameGroup", p);
                     } else if run_or_status_ok(app, "brush.presets.rename", json!({ "name": r.name, "newName": text })) {
-                        // The favorites list stores names, so a renamed preset keeps its place.
-                        rename_favorite(&mut app.ui.brushes_panel.favorites, &r.name, &text);
+                        // The favorites list and the favorites' temporary copies store names, so a
+                        // renamed preset keeps both under its new name.
+                        rename_favorite_state(app, &r.name, &text);
                     }
                 }
             }
             Action::Delete(name) => {
                 if run_or_status_ok(app, "brush.presets.delete", json!({ "name": name })) {
-                    remove_favorite(&mut app.ui.brushes_panel.favorites, &name);
+                    remove_favorite_state(app, &name);
                 }
             }
             Action::DeleteGroup { group, folder } => {
@@ -322,7 +339,7 @@ pub fn apply(app: &mut PhotocraftApp, acts: Vec<Action>) {
                 }
                 if run_or_status_ok(app, "brush.presets.deleteGroup", p) {
                     for name in removed {
-                        remove_favorite(&mut app.ui.brushes_panel.favorites, &name);
+                        remove_favorite_state(app, &name);
                     }
                 }
             }
@@ -340,14 +357,167 @@ pub(crate) fn is_favorite(favorites: &[String], name: &str) -> bool {
     favorite_index(favorites, name).is_some()
 }
 
-/// Add `name` to the end of the favorites list, or take it out if it is already there.
-fn toggle_favorite(favorites: &mut Vec<String>, name: &str) {
-    match favorite_index(favorites, name) {
-        Some(i) => {
-            favorites.remove(i);
-        }
-        None => favorites.push(name.to_string()),
+/// The preset library's canonical spelling of `name` when it exists, else `name` itself.
+fn canonical_preset_name(app: &PhotocraftApp, name: &str) -> String {
+    app.session
+        .tools
+        .presets
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(name))
+        .map_or_else(|| name.to_string(), |p| p.name.clone())
+}
+
+fn favorite_brush<'a>(map: &'a BTreeMap<String, BrushSettings>, name: &str) -> Option<&'a BrushSettings> {
+    map.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, brush)| brush)
+}
+
+fn favorite_brush_remove(map: &mut BTreeMap<String, BrushSettings>, name: &str) {
+    if let Some(key) = map.keys().find(|key| key.eq_ignore_ascii_case(name)).cloned() {
+        map.remove(&key);
     }
+}
+
+fn favorite_brush_rename(map: &mut BTreeMap<String, BrushSettings>, old: &str, new: &str) {
+    let Some(key) = map.keys().find(|key| key.eq_ignore_ascii_case(old)).cloned() else { return };
+    let Some(brush) = map.remove(&key) else { return };
+    if favorite_brush(map, new).is_none() {
+        map.insert(new.to_string(), brush);
+    }
+}
+
+/// Add `name` to the favorites with the preset's fixed settings as its first temporary copy, or
+/// take it out of the favorites and drop that copy when it already is one. Adding the brush that
+/// is already the live brush starts its temporary copy from the current live settings.
+fn toggle_favorite(app: &mut PhotocraftApp, name: &str) {
+    capture_active_favorite(app);
+    let canonical = canonical_preset_name(app, name);
+    let mut added = false;
+    {
+        let st = &mut app.ui.brushes_panel;
+        match favorite_index(&st.favorites, &canonical) {
+            Some(i) => {
+                st.favorites.remove(i);
+                favorite_brush_remove(&mut st.favorite_brushes, &canonical);
+                if st.active_favorite.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&canonical)) {
+                    st.active_favorite = None;
+                }
+            }
+            None => {
+                st.favorites.push(canonical.clone());
+                added = true;
+            }
+        }
+        st.favorites_dirty = true;
+    }
+    if added
+        && app.ui.tool == Tool::Brush
+        && app.ui.brush_tool == Tool::Brush
+        && app.session.tools.current_preset.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&canonical))
+    {
+        // The brush already on screen becomes this favorite's temporary copy.
+        app.ui.brushes_panel.favorite_brushes.insert(canonical.clone(), app.session.tools.brush.clone());
+        app.ui.brushes_panel.active_favorite = Some(canonical);
+    }
+}
+
+/// Take `name` out of the favorites list and drop its temporary copy (no-op when absent).
+fn remove_favorite_state(app: &mut PhotocraftApp, name: &str) {
+    let st = &mut app.ui.brushes_panel;
+    let before = st.favorites.len();
+    remove_favorite(&mut st.favorites, name);
+    favorite_brush_remove(&mut st.favorite_brushes, name);
+    if st.active_favorite.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(name)) {
+        st.active_favorite = None;
+    }
+    if st.favorites.len() != before {
+        st.favorites_dirty = true;
+    }
+}
+
+/// Follow a preset rename in the favorites list, its temporary copy and the active marker.
+fn rename_favorite_state(app: &mut PhotocraftApp, old: &str, new: &str) {
+    let st = &mut app.ui.brushes_panel;
+    rename_favorite(&mut st.favorites, old, new);
+    favorite_brush_rename(&mut st.favorite_brushes, old, new);
+    if st.active_favorite.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(old)) {
+        st.active_favorite = Some(new.to_string());
+    }
+    st.favorites_dirty = true;
+}
+
+/// Capture the live brush into the active favorite's temporary copy when edits happened since the
+/// last frame. Stops tracking when the tool or current preset moved away from that favorite.
+pub(crate) fn capture_active_favorite(app: &mut PhotocraftApp) {
+    let Some(name) = app.ui.brushes_panel.active_favorite.clone() else { return };
+    let still_active = app.ui.tool == Tool::Brush
+        && app.ui.brush_tool == Tool::Brush
+        && app.session.tools.current_preset.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&name));
+    if !still_active {
+        app.ui.brushes_panel.active_favorite = None;
+        return;
+    }
+    let canonical = canonical_preset_name(app, &name);
+    let unchanged = favorite_brush(&app.ui.brushes_panel.favorite_brushes, &canonical) == Some(&app.session.tools.brush);
+    if unchanged {
+        return;
+    }
+    favorite_brush_remove(&mut app.ui.brushes_panel.favorite_brushes, &canonical);
+    app.ui.brushes_panel.favorite_brushes.insert(canonical, app.session.tools.brush.clone());
+    app.ui.brushes_panel.favorites_dirty = true;
+}
+
+/// Per-frame capture, called right after the brush/tool sync so a favorite keeps every temporary
+/// edit (size, hardness and the rest).
+pub(crate) fn sync_active_favorite(app: &mut PhotocraftApp) {
+    capture_active_favorite(app);
+}
+
+/// Stop capturing edits into the active favorite (another picker or tool slot took over).
+pub(crate) fn deactivate_favorite(app: &mut PhotocraftApp) {
+    app.ui.brushes_panel.active_favorite = None;
+}
+
+/// Pick a favorite from the Frequently Used tab: restore its own temporary brush settings (or the
+/// preset's fixed settings on the first pick), and make it the favorite edits are captured into.
+fn pick_favorite(app: &mut PhotocraftApp, name: &str) {
+    let Some(preset_name) = app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(name)).map(|p| p.name.clone()) else {
+        return;
+    };
+    capture_active_favorite(app);
+    let already_active = app.ui.tool == Tool::Brush
+        && app.ui.brush_tool == Tool::Brush
+        && app.ui.brushes_panel.active_favorite.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&preset_name))
+        && app.session.tools.current_preset.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&preset_name));
+    if already_active {
+        return;
+    }
+    if app.ui.tool != Tool::Brush {
+        crate::tool_memory::select(app, Tool::Brush);
+        crate::paint_mouse::sync_tool_brush(app);
+    }
+    app.ui.brushes_panel.active_favorite = None;
+    let stored = favorite_brush(&app.ui.brushes_panel.favorite_brushes, &preset_name).cloned();
+    if let Some(stored) = stored {
+        let current = app.session.tools.brush.clone();
+        let mut brush = crate::tool_slots::session_fields(&current, &stored);
+        let _ = app.session.load_brush_tips(&mut brush);
+        app.session.tools.brush = brush.clone();
+        app.session.tools.current_preset = Some(preset_name.clone());
+        app.session.tools.brush_changed();
+        app.ui.brush_tool = Tool::Brush;
+        favorite_brush_remove(&mut app.ui.brushes_panel.favorite_brushes, &preset_name);
+        app.ui.brushes_panel.favorite_brushes.insert(preset_name.clone(), brush);
+    } else {
+        // First pick: start from the preset's fixed settings and keep that as its temporary copy.
+        if !run_or_status_ok(app, "tools.setBrush", json!({ "preset": preset_name })) {
+            return;
+        }
+        app.ui.brush_tool = Tool::Brush;
+        app.ui.brushes_panel.favorite_brushes.insert(preset_name.clone(), app.session.tools.brush.clone());
+    }
+    app.ui.brushes_panel.active_favorite = Some(preset_name);
+    app.ui.brushes_panel.favorites_dirty = true;
+    crate::tool_slots::capture_live(app);
 }
 
 /// Take `name` out of the favorites list (no-op when absent).
@@ -371,6 +541,13 @@ fn rename_favorite(favorites: &mut Vec<String>, old: &str, new: &str) {
 /// Drop favorites whose preset no longer exists in `presets`.
 pub(crate) fn prune_favorites(favorites: &mut Vec<String>, presets: &[BrushPreset]) {
     favorites.retain(|n| presets.iter().any(|p| p.name.eq_ignore_ascii_case(n)));
+}
+
+/// Whether every brush preset the library will have is in `Session::tools::presets` already: a
+/// background preset store (`Services::preset_store`) is still loading its user presets until the
+/// first frame that attaches it (or reports it gone).
+fn presets_library_ready(app: &PhotocraftApp) -> bool {
+    app.services.preset_store.is_none() || app.session.preset_store.is_some()
 }
 
 /// Like [`run_or_status`], and says whether the command ran (so name-keyed state such as the
@@ -1352,20 +1529,24 @@ pub fn preset_list(ui: &mut egui::Ui, presets: &[BrushPreset], current: Option<&
 /// Run `body` in the area above the Brushes panel's fixed quick-size footer, then draw the
 /// footer at the bottom. The footer's height depends only on the panel's width
 /// ([`brush_quick_sizes::panel_grid_height`]), so stretching the panel vertically only grows the
-/// area `body` gets: the search row, the group header and the scrolling list.
+/// area `body` gets: the search row, the group header and the scrolling list. Window › Show Quick
+/// Sizes turns the footer off; the body then gets the whole panel.
 fn tab_frame(app: &mut PhotocraftApp, ui: &mut egui::Ui, mut body: impl FnMut(&mut PhotocraftApp, &mut egui::Ui)) {
     let t = Tokens::get(ui.ctx());
     let outer = ui.available_rect_before_wrap();
     let inner_w = outer.width().max(180.0);
-    let footer_h = brush_quick_sizes::panel_grid_height(inner_w).min(outer.height());
+    let show_quick_sizes = app.ui.panels.show_quick_sizes;
+    let footer_h = if show_quick_sizes { brush_quick_sizes::panel_grid_height(inner_w).min(outer.height()) } else { 0.0 };
     let body_h = (outer.height() - footer_h).max(0.0);
     let body_rect = egui::Rect::from_min_size(outer.min, vec2(outer.width(), body_h));
     let footer_rect = egui::Rect::from_min_max(pos2(outer.left(), body_rect.bottom()), outer.max);
     let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect).layout(egui::Layout::top_down(egui::Align::Min)));
     body_ui.set_clip_rect(body_ui.clip_rect().intersect(body_rect));
     body(app, &mut body_ui);
-    let mut footer_ui = ui.new_child(egui::UiBuilder::new().max_rect(footer_rect).layout(egui::Layout::top_down(egui::Align::Min)));
-    draw_quick_sizes_footer(app, &mut footer_ui, &t, inner_w);
+    if show_quick_sizes {
+        let mut footer_ui = ui.new_child(egui::UiBuilder::new().max_rect(footer_rect).layout(egui::Layout::top_down(egui::Align::Min)));
+        draw_quick_sizes_footer(app, &mut footer_ui, &t, inner_w);
+    }
     ui.allocate_rect(outer, Sense::hover());
 }
 
@@ -1424,7 +1605,13 @@ fn favorites_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens, inner_
     search_row(app, ui, t, inner_w, false);
     ui.add_space(6.0);
     let filter = app.ui.brushes_panel.filter.trim().to_lowercase();
-    let current = app.session.tools.current_preset.clone();
+    // Only the favorite whose temporary copy is loaded into the live brush is highlighted here;
+    // picking the same preset in the Brushes tab loads the fixed preset instead.
+    let current = app.ui.brushes_panel.active_favorite.clone().filter(|name| {
+        app.ui.tool == Tool::Brush
+            && app.ui.brush_tool == Tool::Brush
+            && app.session.tools.current_preset.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(name))
+    });
     let scale = app.ui.brushes_panel.scale;
     let favorites = app.ui.brushes_panel.favorites.clone();
     let presets = &app.session.tools.presets;
@@ -1463,6 +1650,15 @@ fn favorites_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens, inner_
             });
         restore_scroll(ui, saved_bar);
     }
+    // Clicks in this tab pick the favorite's own temporary copy, never the fixed Brushes-tab
+    // preset; the other actions (search, rename, remove) go through the shared handler.
+    let acts = acts
+        .into_iter()
+        .map(|a| match a {
+            Action::Select(name) | Action::Choose(name) => Action::PickFavorite(name),
+            other => other,
+        })
+        .collect();
     apply(app, acts);
 }
 
@@ -1512,27 +1708,76 @@ pub fn show_favorites(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 /// The Brushes panel's remembered view: the group it is paging and its Frequently Used presets
 /// (`Preferences::brush_panel`).
 fn remembered_view(app: &PhotocraftApp) -> serde_json::Value {
-    json!({ "group": app.ui.brushes_panel.group, "favorites": &app.ui.brushes_panel.favorites })
+    let mut brushes = serde_json::Map::new();
+    for name in &app.ui.brushes_panel.favorites {
+        if let Some(brush) = favorite_brush(&app.ui.brushes_panel.favorite_brushes, name)
+            && let Some(slim) = photocraft_engine::brush_cmds::brush_without_bitmaps(brush)
+            && let Ok(value) = serde_json::to_value(slim)
+        {
+            brushes.insert(name.clone(), value);
+        }
+    }
+    let mut view = json!({ "group": app.ui.brushes_panel.group, "favorites": &app.ui.brushes_panel.favorites });
+    if !brushes.is_empty() {
+        view["favoriteBrushes"] = serde_json::Value::Object(brushes);
+    }
+    view
 }
 
-/// Remember the group the panel pages and its Frequently Used list in the preferences once the
-/// user lets go of the pointer, so the next launch opens there. The selected brush's name is
-/// `last_brush`'s `preset`, and the panel opens on that preset's group when the saved one is gone.
-/// Favorites naming presets that are gone from the library are dropped here too.
+/// Remember the group the panel pages, its Frequently Used list and each favorite's temporary
+/// brush copy in the preferences once the user lets go of the pointer, so the next launch opens
+/// there with the same temporary sizes and parameters. Favorites naming presets that are gone
+/// from the library (and their temporary copies) are dropped here too, but only once the preset
+/// store has attached: user presets load in the background after launch, and pruning against the
+/// built-in library alone would drop them.
 pub fn persist(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if ctx.input(|i| i.pointer.any_down()) {
         return;
     }
-    prune_favorites(&mut app.ui.brushes_panel.favorites, &app.session.tools.presets);
+    let library_ready = presets_library_ready(app);
+    let state = &mut app.ui.brushes_panel;
+    if library_ready {
+        let before = state.favorites.len();
+        prune_favorites(&mut state.favorites, &app.session.tools.presets);
+        if state.favorites.len() != before {
+            state.favorites_dirty = true;
+        }
+    }
+    let orphans: Vec<String> = state
+        .favorite_brushes
+        .keys()
+        .filter(|key| !state.favorites.iter().any(|name| name.eq_ignore_ascii_case(key)))
+        .cloned()
+        .collect();
+    for key in orphans {
+        state.favorite_brushes.remove(&key);
+        state.favorites_dirty = true;
+    }
+    if let Some(active) = state.active_favorite.clone()
+        && !state.favorites.iter().any(|name| name.eq_ignore_ascii_case(&active))
+    {
+        state.active_favorite = None;
+    }
+    let prefs = &app.session.prefs().brush_panel;
+    let same_group = prefs.get("group").and_then(serde_json::Value::as_str) == Some(state.group.as_str());
+    let same_favorites = prefs.get("favorites") == Some(&json!(&state.favorites));
+    if !state.favorites_dirty && same_group && same_favorites {
+        return;
+    }
     let now = remembered_view(app);
     if app.session.prefs().brush_panel != now {
         app.session.prefs.edit(|p| p.brush_panel = now);
     }
+    app.ui.brushes_panel.favorites_dirty = false;
 }
 
-/// Restore the group the panel was paging and its Frequently Used presets at launch. A missing or
-/// empty group name leaves the default, which opens on the selected preset's group; favorites
-/// naming presets that are not in the library are dropped, and duplicates collapse.
+/// Restore the group the panel was paging, its Frequently Used presets and their temporary brush
+/// copies at launch. A missing or empty group name leaves the default, which opens on the
+/// selected preset's group; duplicates collapse, names are canonicalised when the library has
+/// them already, and malformed temporary copies are ignored (the first pick then uses the
+/// preset's fixed settings). Names not in the built-in library are kept: user presets arrive
+/// later with the background preset store, and `persist` prunes names that are really gone once
+/// that store has attached.
 pub fn restore(app: &mut PhotocraftApp) {
     let saved = app.session.prefs().brush_panel.clone();
     if let Some(g) = saved.get("group").and_then(serde_json::Value::as_str) {
@@ -1545,12 +1790,25 @@ pub fn restore(app: &mut PhotocraftApp) {
             if name.is_empty() || favorites.iter().any(|n| n.eq_ignore_ascii_case(name)) {
                 continue;
             }
-            if let Some(p) = app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
-                favorites.push(p.name.clone());
+            let canonical = app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(name)).map_or(name, |p| p.name.as_str());
+            favorites.push(canonical.to_string());
+        }
+    }
+    let mut brushes = BTreeMap::new();
+    if let Some(saved_brushes) = saved.get("favoriteBrushes").and_then(serde_json::Value::as_object) {
+        for name in &favorites {
+            if let Some(value) = saved_brushes.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value)
+                && let Ok(brush) = serde_json::from_value::<BrushSettings>(value.clone())
+            {
+                brushes.insert(name.clone(), brush);
             }
         }
     }
-    app.ui.brushes_panel.favorites = favorites;
+    let state = &mut app.ui.brushes_panel;
+    state.favorites = favorites;
+    state.favorite_brushes = brushes;
+    state.active_favorite = None;
+    state.favorites_dirty = false;
 }
 
 #[cfg(test)]

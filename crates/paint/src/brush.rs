@@ -11,7 +11,7 @@ use photocraft_color::BlendMode;
 use serde::{Deserialize, Serialize};
 
 use crate::curve::ResponseCurve;
-use crate::material::{GrainSettings, WetEdgeSettings};
+use crate::material::{GrainSettings, WetEdgeSettings, WetTranslucencyControl};
 use crate::mixer::MixerSettings;
 use crate::tile::{GrayTile, StoredTile};
 
@@ -848,7 +848,12 @@ impl BrushSettings {
         size || opacity
             || flow
             || self.hardness_dynamic.control.uses_pressure()
-            || self.wet_edge.as_ref().is_some_and(|w| w.control.uses_pressure())
+            || self.wet_edge.as_ref().is_some_and(|w| {
+                w.control.uses_pressure()
+                    || (self.wet_edges
+                        && w.internal_translucency > 0.0001
+                        && w.internal_translucency_control == WetTranslucencyControl::PenPressure)
+            })
             || self.grain.as_ref().is_some_and(|g| g.control.uses_pressure())
     }
 
@@ -864,7 +869,12 @@ impl BrushSettings {
         }
         d.hardness_dynamic.control.uses_pressure()
             || d.grain.as_ref().is_some_and(|g| g.control.uses_pressure())
-            || d.wet_edge.as_ref().is_some_and(|w| w.control.uses_pressure())
+            || d.wet_edge.as_ref().is_some_and(|w| {
+                w.control.uses_pressure()
+                    || (d.wet_edges
+                        && w.internal_translucency > 0.0001
+                        && w.internal_translucency_control == WetTranslucencyControl::PenPressure)
+            })
     }
 
     /// Copy the settings with the primary and dual diameters and Scatter amounts constrained for

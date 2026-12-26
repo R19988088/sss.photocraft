@@ -696,7 +696,8 @@ fn the_frequently_used_tab_explains_when_it_is_empty() {
 }
 
 /// Favorites are remembered with the paged group in `brush_panel` and restored at launch; names
-/// missing from the library are pruned, duplicates collapse and an older save opens an empty list.
+/// missing from the library are pruned once the preset store has attached, duplicates collapse
+/// and an older save opens an empty list.
 #[test]
 fn the_brushes_panel_remembers_its_frequently_used_list() {
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
@@ -709,7 +710,9 @@ fn the_brushes_panel_remembers_its_frequently_used_list() {
     let mut launched = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
     launched.session.edit_prefs(|p| p.brush_panel = json!({"group": "Ink", "favorites": ["No Such Brush", name.to_lowercase(), name.clone()]}));
     restore(&mut launched);
-    assert_eq!(launched.ui.brushes_panel.favorites, vec![name.clone()], "missing names dropped, duplicates collapsed");
+    assert_eq!(launched.ui.brushes_panel.favorites, vec!["No Such Brush".to_string(), name.clone()], "duplicates collapse; unknown names wait for the preset store");
+    persist(&mut launched, &egui::Context::default());
+    assert_eq!(launched.ui.brushes_panel.favorites, vec![name.clone()], "missing names dropped once the library is ready");
     launched.session.edit_prefs(|p| p.brush_panel = json!({"group": "Ink"}));
     restore(&mut launched);
     assert!(launched.ui.brushes_panel.favorites.is_empty(), "an older save without favorites opens empty");
@@ -718,6 +721,50 @@ fn the_brushes_panel_remembers_its_frequently_used_list() {
     persist(&mut app, &egui::Context::default());
     assert_eq!(app.ui.brushes_panel.favorites, vec![name.clone()], "a favorite whose preset is gone is dropped");
     assert_eq!(app.session.prefs().brush_panel["favorites"], json!([name]));
+}
+
+/// User presets come from the background preset store, which attaches after the preferences are
+/// restored: a favorite the built-in library doesn't know yet must survive restore and persist
+/// until the store arrives, keeping its temporary brush copy, and only then be pruned if it is
+/// really gone.
+#[test]
+fn user_preset_favorites_survive_until_the_preset_store_attaches() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    let builtin = app.session.tools.presets[0].name.clone();
+    let user = "我的自定义画笔".to_string();
+    let mut brush = app.session.tools.brush.clone();
+    brush.size = 77.0;
+    app.session.edit_prefs(|p| {
+        p.brush_panel = json!({
+            "group": "My Brushes",
+            "favorites": [user.clone(), builtin.clone()],
+            "favoriteBrushes": { user.clone(): brush.clone() }
+        });
+    });
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.services.preset_store = Some(rx);
+    restore(&mut app);
+    assert_eq!(app.ui.brushes_panel.favorites, vec![user.clone(), builtin.clone()], "names the built-in library lacks are kept");
+    assert_eq!(favorite_brush(&app.ui.brushes_panel.favorite_brushes, &user).map(|b| b.size), Some(77.0), "the temporary copy is restored too");
+    // Frames pass while the store is still loading: persist must not drop the user favorite.
+    persist(&mut app, &egui::Context::default());
+    persist(&mut app, &egui::Context::default());
+    assert_eq!(app.ui.brushes_panel.favorites, vec![user.clone(), builtin.clone()]);
+    assert_eq!(app.session.prefs().brush_panel["favorites"], json!([user.clone(), builtin.clone()]));
+    assert_eq!(app.session.prefs().brush_panel["group"], "My Brushes");
+    // The store attaches and brings the user preset: the favorite stays.
+    let mut arrived = app.session.tools.presets[0].clone();
+    arrived.name = user.clone();
+    arrived.group = "My Brushes".into();
+    app.session.tools.presets.push(arrived);
+    app.services.preset_store = None;
+    persist(&mut app, &egui::Context::default());
+    assert_eq!(app.ui.brushes_panel.favorites, vec![user.clone(), builtin.clone()]);
+    assert!(favorite_brush(&app.ui.brushes_panel.favorite_brushes, &user).is_some());
+    // A user preset deleted while the app was closed is pruned once the library is complete.
+    app.ui.brushes_panel.favorites.push("Gone Brush".into());
+    persist(&mut app, &egui::Context::default());
+    assert_eq!(app.ui.brushes_panel.favorites, vec![user.clone(), builtin.clone()]);
 }
 
 /// Renaming a favorite preset keeps its place in the list under the new name; deleting the preset
@@ -745,6 +792,81 @@ fn favorite_entries_follow_rename_and_delete() {
     app.ui.brushes_panel.favorites = vec![mine[0].clone(), other.clone(), mine[1].clone()];
     apply(&mut app, vec![Action::DeleteGroup { group: label.clone(), folder: Vec::new() }]);
     assert_eq!(app.ui.brushes_panel.favorites, vec![other], "only the deleted group's favorites go");
+}
+
+/// Frequently Used tools keep their own temporary size/opacity (and the rest of the brush
+/// settings); picking a brush in the Brushes tab always reloads the preset's fixed settings
+/// without erasing the favorite's temporary copy, and temporary copies survive restart.
+#[test]
+fn frequently_used_brushes_keep_their_own_temporary_parameters() {
+    let mut app = brush_panel_app();
+    app.ui.tool = Tool::Brush;
+    app.ui.brush_tool = Tool::Brush;
+    crate::paint_mouse::sync_tool_brush(&mut app);
+    let presets = app.session.tools.presets.clone();
+    let a = presets[0].name.clone();
+    let b = presets.last().expect("a last preset").name.clone();
+    let close = |x: f32, y: f32| (x - y).abs() < 1e-3;
+
+    apply(&mut app, vec![Action::Choose(a.clone())]);
+    let fixed_a = app.session.tools.brush.clone();
+    apply(&mut app, vec![Action::Choose(b.clone())]);
+    let fixed_b = app.session.tools.brush.clone();
+    apply(&mut app, vec![Action::Choose(a.clone())]);
+    apply(&mut app, vec![Action::ToggleFavorite(a.clone())]);
+    app.session.tools.brush.size = 123.0;
+    app.session.tools.brush.opacity = 0.42;
+    app.session.tools.brush_changed();
+    sync_active_favorite(&mut app);
+    assert_eq!(favorite_brush(&app.ui.brushes_panel.favorite_brushes, &a).map(|b| b.size), Some(123.0));
+
+    // Loading the fixed preset in the Brushes tab while favorite A is active resets the live
+    // settings but keeps A's temporary copy.
+    apply(&mut app, vec![Action::Choose(b.clone())]);
+    assert!(app.ui.brushes_panel.active_favorite.is_none());
+    assert!(close(app.session.tools.brush.size, fixed_b.size), "Brushes tab loads the fixed preset, not 123");
+    assert!(!close(app.session.tools.brush.size, 123.0), "the favorite's temporary size did not leak into the fixed preset");
+    assert_eq!(favorite_brush(&app.ui.brushes_panel.favorite_brushes, &a).map(|b| b.size), Some(123.0));
+
+    apply(&mut app, vec![Action::ToggleFavorite(b.clone())]);
+    assert_eq!(favorite_brush(&app.ui.brushes_panel.favorite_brushes, &b).map(|b| b.size), Some(fixed_b.size));
+    app.session.tools.brush.size = 77.0;
+    app.session.tools.brush.opacity = 0.9;
+    app.session.tools.brush_changed();
+    sync_active_favorite(&mut app);
+
+    // Favorite A restores its own temporary size and opacity.
+    apply(&mut app, vec![Action::PickFavorite(a.clone())]);
+    assert!(close(app.session.tools.brush.size, 123.0));
+    assert!(close(app.session.tools.brush.opacity, 0.42));
+    // Picking A in the Brushes tab is still the fixed preset, not its temporary copy.
+    apply(&mut app, vec![Action::Choose(a.clone())]);
+    assert!(close(app.session.tools.brush.size, fixed_a.size));
+    assert!(app.ui.brushes_panel.active_favorite.is_none());
+    // Favorite B's temporary settings are still independent and restored on pick.
+    apply(&mut app, vec![Action::PickFavorite(b.clone())]);
+    assert!(close(app.session.tools.brush.size, 77.0));
+    assert!(close(app.session.tools.brush.opacity, 0.9));
+
+    // Temporary parameters persist across restart; the Brushes tab's fixed settings stay fixed.
+    app.session.tools.brush.size = 88.0;
+    app.session.tools.brush_changed();
+    sync_active_favorite(&mut app);
+    persist(&mut app, &egui::Context::default());
+    let saved = app.session.prefs().brush_panel.clone();
+    let mut launched = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    launched.session.edit_prefs(|p| p.brush_panel = saved);
+    restore(&mut launched);
+    assert_eq!(favorite_brush(&launched.ui.brushes_panel.favorite_brushes, &a).map(|b| b.size), Some(123.0));
+    assert_eq!(favorite_brush(&launched.ui.brushes_panel.favorite_brushes, &b).map(|b| b.size), Some(88.0));
+
+    // Renaming and deleting a favorite carries / drops its temporary copy too.
+    let renamed = "Renamed Temp Brush".to_string();
+    apply(&mut app, vec![Action::Rename(Renaming { group: false, name: a.clone(), folder: Vec::new(), text: renamed.clone() })]);
+    assert!(favorite_brush(&app.ui.brushes_panel.favorite_brushes, &renamed).is_some());
+    assert!(favorite_brush(&app.ui.brushes_panel.favorite_brushes, &a).is_none());
+    apply(&mut app, vec![Action::Delete(renamed.clone())]);
+    assert!(favorite_brush(&app.ui.brushes_panel.favorite_brushes, &renamed).is_none());
 }
 
 /// The Brushes panel's quick-size footer keeps its height while the panel stretches: the grid
@@ -805,4 +927,27 @@ fn clicking_a_panel_quick_size_sets_the_brush_size() {
     assert_eq!(h.state().session.journal.last().unwrap().0, "tools.setBrush");
     let button = h.get_by_role_and_label(Role::Button, "100");
     assert_eq!(button.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True), "the picked size is highlighted");
+}
+
+/// Window › Show Quick Sizes (on by default) turns the panel's quick-size footer off on both tabs
+/// and gives the space to the presets list.
+#[test]
+fn the_show_quick_sizes_switch_hides_the_panel_quick_size_footer() {
+    for favorites_tab in [false, true] {
+        let mut app = brush_panel_app();
+        assert!(app.ui.panels.show_quick_sizes, "quick sizes are shown by default");
+        assert!(panel_harness(brush_panel_app(), 332.0, 560.0, favorites_tab).query_by_role_and_label(Role::Button, "2000").is_some());
+        app.ui.panels.show_quick_sizes = false;
+        let h = panel_harness(app, 332.0, 560.0, favorites_tab);
+        assert!(h.query_by_role_and_label(Role::Button, "2000").is_none(), "the quick-size footer is hidden (favorites_tab={favorites_tab})");
+        assert!(h.query_by_role_and_label(Role::Button, "1").is_none(), "no quick-size buttons are drawn when off");
+    }
+    let mut app = brush_panel_app();
+    app.ui.panels.show_quick_sizes = false;
+    let presets = app.session.tools.presets.clone();
+    let (label, items) = grouped_presets(&presets).into_iter().next().expect("a first group");
+    let first = presets[items[0]].name.clone();
+    app.ui.brushes_panel.group = label;
+    let h = panel_harness(app, 332.0, 560.0, false);
+    assert!(h.query_by_role_and_label(Role::Button, &first).is_some(), "the preset list still draws");
 }

@@ -4535,3 +4535,5 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	No pixels are selected.	No hay píxeles seleccionados.
 	Could not straighten the layer because the target layer is hidden.	No se pudo enderezar la capa porque la capa de destino está oculta.
 	Could not encode the brush preset pack	No se pudo codificar el paquete de preajustes de pincel
+	Tool Switcher Bar	Barra de cambio de herramientas
+	Show Quick Sizes	Mostrar tamaños rápidos

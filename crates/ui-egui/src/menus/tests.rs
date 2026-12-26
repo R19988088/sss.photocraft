@@ -527,6 +527,32 @@ fn window_panel_and_workspace_ids_drive_the_shell() {
     assert!(items.iter().any(|i| i.id == "edit.stroke"));
 }
 
+/// Window › Show Quick Sizes is a checked toggle right after Tool Switcher Bar, on by default.
+#[test]
+fn show_quick_sizes_is_a_checked_window_menu_toggle() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    let ctx = egui::Context::default();
+    assert_eq!(checked(&app, "window.panel.showQuickSizes"), Some(true), "shown by default");
+    let items = menu_items(&app);
+    let window: Vec<&MenuItem> = items.iter().filter(|i| i.path == ["Window"]).collect();
+    let at = window.iter().position(|i| i.id == "window.panel.showQuickSizes").expect("Show Quick Sizes lives in Window");
+    assert_eq!(window[at].label, "Show Quick Sizes");
+    assert_eq!(window[at].checked, Some(true));
+    assert!(window[at].enabled);
+    assert_eq!(window[at - 1].id, "window.panel.toolSwitcherBar", "sits right under Tool Switcher Bar");
+    invoke(&mut app, &ctx, "window.panel.showQuickSizes", Value::Null).unwrap();
+    assert!(!app.ui.panels.show_quick_sizes);
+    assert_eq!(checked(&app, "window.panel.showQuickSizes"), Some(false));
+    invoke(&mut app, &ctx, "window.toggle.showQuickSizes", Value::Null).unwrap();
+    assert!(app.ui.panels.show_quick_sizes);
+    assert_eq!(checked(&app, "window.panel.showQuickSizes"), Some(true));
+    // An older ui.ron without the field opens with quick sizes on.
+    let mut saved = serde_json::to_value(crate::state::Panels::default()).unwrap();
+    saved.as_object_mut().unwrap().remove("show_quick_sizes");
+    let old: crate::state::Panels = serde_json::from_value(saved).unwrap();
+    assert!(old.show_quick_sizes);
+}
+
 #[test]
 fn proof_setup_presets_and_checkmarks() {
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());

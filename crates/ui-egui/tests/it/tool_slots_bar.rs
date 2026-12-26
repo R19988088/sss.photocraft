@@ -204,6 +204,36 @@ fn clicking_the_bar_activates_slots_and_tools() {
     assert_eq!(h.state().ui.brush_tool, Tool::Smudge);
 }
 
+/// The tool switcher bar is hidden by default and the Window-menu command toggles it; the
+/// floating options/rail bars no longer carry quick-size switching.
+#[test]
+fn the_tool_switcher_bar_is_hidden_by_default_and_toggled_from_the_window_menu() {
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).with_max_steps(64).build_eframe(|cc| {
+        PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+        app.session.prefs.edit(|p| p.interface.language = "en".into());
+        app.run("file.new", json!({"width": 800, "height": 600, "background": "white"})).expect("new");
+        app
+    });
+    h.run_steps(6);
+    assert!(!h.state().ui.panels.tool_switcher_bar, "default off");
+    assert!(h.state().ui.panels.tool_slots_float.is_none(), "no bar placement while hidden");
+    let brush1 = photocraft_ui_egui::i18n::fmt(photocraft_ui_egui::i18n::t("Brush {n}"), &[("n", "1")]);
+    assert!(h.query_all_by_label(&brush1).all(|n| n.rect().center().y > 300.0), "bar not drawn while hidden");
+
+    let ctx = egui::Context::default();
+    photocraft_ui_egui::menus::invoke(&mut h.state_mut(), &ctx, "window.panel.toolSwitcherBar", json!({})).expect("show");
+    assert!(h.state().ui.panels.tool_switcher_bar);
+    h.run_steps(4);
+    assert!(h.state().ui.panels.tool_slots_float.is_some(), "turning the switch on places the bar");
+    assert!(
+        h.query_all_by_label(&brush1).any(|n| n.rect().center().y < 300.0),
+        "the bar is drawn near the top when enabled"
+    );
+    photocraft_ui_egui::menus::invoke(&mut h.state_mut(), &ctx, "window.panel.toolSwitcherBar", json!({})).expect("hide");
+    assert!(!h.state().ui.panels.tool_switcher_bar);
+}
+
 /// 真实编辑器窗口里浮动条会显示在自己的位置，槽上显示绑定的真实笔刷名，按钮可点。
 #[test]
 fn the_floating_bar_is_part_of_the_editor() {
@@ -211,6 +241,8 @@ fn the_floating_bar_is_part_of_the_editor() {
         PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
         app.session.prefs.edit(|p| p.interface.language = "en".into());
+        // The bar is hidden by default (Window > Tool Switcher Bar); this test shows it.
+        app.ui.panels.tool_switcher_bar = true;
         app.run("file.new", json!({"width": 800, "height": 600, "background": "white"})).expect("new");
         let a = app.session.tools.presets[0].name.clone();
         let b = app.session.tools.presets[1].name.clone();

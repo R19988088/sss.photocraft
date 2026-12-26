@@ -3409,7 +3409,7 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Soft Coverage	柔边覆盖
 	Edge Control	边缘控制
 	Darkening	变暗
-	Internal Translucency	内部透明度
+	Maximum Opacity	最大不透明度
 	Texture Strength	纹理强度
 	Thickness	厚度
 	Coordinates:	坐标：
@@ -3776,3 +3776,12 @@ mixerBrush	Very Wet, Heavy Mix	非常潮湿，深混合
 	Details…	细节…
 	Structure	结构
 	Center Weight	中心
+	Tool Switcher Bar	快捷工具切换条
+	Maximum Opacity Control	最大不透明度控制
+	Dwell	停留
+	Off only applies the Maximum Opacity cap	关闭控制时仅按最大不透明度封顶
+	Weibo	微博
+	Xiaohongshu	小红书
+	Afdian	爱发电
+	photocraft upstream	photocraft 原始项目
+	Show Quick Sizes	显示快捷尺寸

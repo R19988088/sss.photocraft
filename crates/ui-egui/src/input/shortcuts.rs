@@ -869,6 +869,12 @@ fn handle_escape_and_view_keys(app: &mut PhotocraftApp, ctx: &egui::Context) {
         || ctx.any_popup_open()
         || ctx.data(|d| d.get_temp::<(egui::Id, egui::Rect)>(egui::Id::unique("tool-flyout")).is_some())
         || crate::panels::toolbar::more_flyout_open(ctx);
+    // The rail no longer has a Home entry: with a document open, Esc on Home is the way back.
+    // Run it after every dialog, popup and Esc-owning tool has had its refusal above, and before
+    // full screen / deselect so those do not swallow the key while Home is covering the canvas.
+    if !esc_taken && crate::canvas::escape_home(app, ctx) {
+        return;
+    }
     // Both full screen modes (with and without the menu bar) return to Standard, as in Photoshop
     // (#4116), through the menu command so the window and the Screen Mode check follow.
     if !esc_taken && app.ui.view.screen_mode != "standard" && pressed(Key::Escape) {

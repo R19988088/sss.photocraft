@@ -4542,3 +4542,5 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	No pixels are selected.	Nincs kijelölt képpont.
 	Could not straighten the layer because the target layer is hidden.	A réteg nem egyenesíthető ki, mert a célréteg rejtett.
 	Could not encode the brush preset pack	Nem sikerült kódolni az ecset-beállításcsomagot
+	Tool Switcher Bar	Eszközváltó sáv
+	Show Quick Sizes	Gyorsméretek megjelenítése

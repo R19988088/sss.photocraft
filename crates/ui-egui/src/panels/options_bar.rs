@@ -39,35 +39,6 @@ pub(super) fn options_bar_height(pro: bool, narrow: bool) -> f32 {
     }
 }
 
-/// Quick brush-size presets under the options bar of the Brush, Eraser and Smudge (shared with
-/// the Brushes panel's fixed quick-size footer).
-pub(super) const QUICK_BRUSH_SIZES: [f32; 23] = super::brush_quick_sizes::QUICK_BRUSH_SIZES;
-/// Height the options bar adds while the quick-size row is shown.
-pub(super) const QUICK_SIZE_ROW_H: f32 = 26.0;
-const QUICK_SIZE_GAP: f32 = super::brush_quick_sizes::OPTIONS_SIZE_GAP;
-
-/// The tools whose options bar carries the quick-size row.
-pub(super) fn has_quick_sizes(tool: Tool) -> bool {
-    matches!(tool, Tool::Brush | Tool::Eraser | Tool::Smudge)
-}
-
-/// Whether the quick-size row is shown now: one of those tools, with the bar showing its own
-/// options rather than the transform, symmetry-transform or distort controls that replace them.
-pub(crate) fn quick_sizes_shown(app: &PhotocraftApp) -> bool {
-    let distort = app.distort.puppet.is_some() || app.distort.perspective.is_some() || app.distort.vanishing.is_some();
-    quick_sizes_shown_for(app.ui.tool, app.ui.transform.is_some(), app.ui.symmetry_transform.is_some(), distort)
-}
-
-pub(super) fn quick_sizes_shown_for(tool: Tool, transform: bool, symmetry_transform: bool, distort: bool) -> bool {
-    has_quick_sizes(tool) && !transform && !symmetry_transform && !distort
-}
-
-/// Options bar height for a tool alone (no transform/distort override), for tests and callers
-/// without an app.
-pub(super) fn options_bar_height_for(tool: Tool, pro: bool, narrow: bool) -> f32 {
-    options_bar_height(pro, narrow) + if has_quick_sizes(tool) { QUICK_SIZE_ROW_H } else { 0.0 }
-}
-
 /// The tools the options bar stands side by side: the whole toolbar slot the active tool belongs
 /// to, in the toolbar's own order (hidden tools left out), or the tool alone when it sits in none.
 fn tool_group(app: &PhotocraftApp) -> Vec<Tool> {
@@ -77,47 +48,37 @@ fn tool_group(app: &PhotocraftApp) -> Vec<Tool> {
 }
 
 pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    bar(app, ui, "options_bar");
+    bar(app, ui, "options_bar", true);
 }
 
 /// The same bar in a window of its own: its layout state is keyed apart from the main window's.
+/// The floating palette already paints the rounded card behind it, so this bar leaves the frame
+/// unfilled and lets that card's outline and rounded corners show.
 pub fn floating(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    bar(app, ui, "options-bar-float");
+    bar(app, ui, "options-bar-float", false);
 }
 
 /// The bar's current height, for the window that floats it.
-pub(crate) fn height_for(app: &PhotocraftApp, pro: bool, narrow: bool) -> f32 {
-    options_bar_height(pro, narrow) + if quick_sizes_shown(app) { QUICK_SIZE_ROW_H } else { 0.0 }
+pub(crate) fn height_for(pro: bool, narrow: bool) -> f32 {
+    options_bar_height(pro, narrow)
 }
 
-fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
+fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str, fill: bool) {
     crate::vector_ui::track_arrow_default_selection(app, ui.ctx());
     crate::eraser_ui::alert_for_a_field_gone(app, ui.ctx());
     let t = Tokens::get(ui.ctx());
     let narrow = app.session.prefs().workspace.narrow_options_bar();
-    let base = options_bar_height(t.pro, narrow);
-    let show_quick = quick_sizes_shown(app);
+    let frame = if fill { egui::Frame::NONE.fill(t.chrome) } else { egui::Frame::NONE };
     egui::Panel::top(id)
-        .exact_size(height_for(app, t.pro, narrow))
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 0)))
+        .exact_size(height_for(t.pro, narrow))
+        .frame(frame.inner_margin(egui::Margin::symmetric(10, 0)))
         .show(ui, |ui| {
             ui.style_mut().spacing.scroll = egui::style::ScrollStyle { bar_width: 4.0, ..egui::style::ScrollStyle::floating() };
             egui::ScrollArea::horizontal().id_salt("tool-options").auto_shrink([false, false]).show(ui, |ui| {
                 // Font ink can extend beyond its advance width at fractional positions.
                 // Include its gutter in the container layout, including right-aligned actions.
                 egui::Frame::NONE.inner_margin(egui::Margin { right: 2, ..Default::default() }).show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        // The options row keeps the bar's own height; the quick-size row (Brush,
-                        // Eraser and Smudge only) takes the 26 pt below it.
-                        let row_h = if show_quick { base } else { ui.available_height() };
-                        let options_width = ui
-                            .allocate_ui_with_layout(egui::vec2(ui.available_width(), row_h), crate::direction::row(), |ui| options_controls(app, ui, t))
-                            .inner;
-                        if show_quick {
-                            quick_size_row(app, ui, t, options_width);
-                        }
-                    });
+                    options_controls(app, ui, t);
                     reveal_focused_control(ui);
                     // What the bar's row of controls actually takes, for the window that floats
                     // it: its card is exactly that wide on the next frame.
@@ -128,40 +89,9 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
         });
 }
 
-/// The quick-size row under the options bar: every preset number is a flat button; a click sets
-/// the current tool's size directly, the same `tools.setBrush` path as the Size field. Centred
-/// under the options row `row_width` wide, so docked bars keep the numbers beside the controls.
-fn quick_size_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens, row_width: f32) {
-    let before = app.session.tools.brush.clone();
-    // The Eraser's Block mode has a fixed size; its Size field is disabled the same way.
-    let enabled = !crate::eraser_ui::block_mode(app, app.ui.tool);
-    let current = before.size.round();
-    let total = super::brush_quick_sizes::options_row_width(ui, &t);
-    let pad = ((row_width - total) / 2.0).max(0.0);
-    let mut picked: Option<f32> = None;
-    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), QUICK_SIZE_ROW_H), crate::direction::row(), |ui| {
-        ui.spacing_mut().item_spacing.x = QUICK_SIZE_GAP;
-        ui.add_space(pad);
-        ui.add_enabled_ui(enabled, |ui| {
-            for &v in &QUICK_BRUSH_SIZES {
-                let selected = (current - v).abs() < f32::EPSILON;
-                let response = super::brush_quick_sizes::options_button(ui, &t, v, selected, ui.is_enabled());
-                let response = response.on_hover_text(format!("{}: {} px", tl!("Size"), v as i64));
-                if response.clicked() && enabled {
-                    picked = Some(v);
-                }
-            }
-        });
-    });
-    if let Some(v) = picked {
-        super::brush_quick_sizes::apply_options_size(app, ui.ctx(), &before, v);
-    }
-}
-
-/// One options row: the tool group, then the active tool's controls. Returns the width the row
-/// actually takes, so the quick-size row can centre under it.
-fn options_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens) -> f32 {
-    let row = crate::direction::horizontal_centered(ui, |ui| {
+/// One options row: the tool group, then the active tool's controls.
+fn options_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens) {
+    crate::direction::horizontal_centered(ui, |ui| {
         // Every tool of the active tool's group stands in the bar, one button each:
         // Pencil sits beside Brush, Blur and Sharpen beside Liquify, and the whole
         // marquee family beside a marquee, so no second tool hides in a flyout.
@@ -287,7 +217,6 @@ fn options_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens) -> f3
         }
         crate::brush_panel::commit_gesture(app, ui.ctx(), &brush_before, &brush);
     });
-    row.response.rect.width()
 }
 
 /// The per-tool options of the bar: the brush, mixer, marquee, pencil and view controls.

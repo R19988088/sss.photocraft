@@ -3366,7 +3366,7 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Count:	計數：
 	Create new set	新建集
 	Darkening	變暗
-	Internal Translucency	內部透明度
+	Maximum Opacity	最大不透明度
 	Data Sets as Files is unavailable on the web	網頁版不提供「數據組爲檔案」
 	Delete Note	刪除注釋
 	Delete this note?	刪除此注釋？
@@ -3649,3 +3649,12 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Details…	細節…
 	Structure	結構
 	Center Weight	中心
+	Tool Switcher Bar	快捷工具切換條
+	Maximum Opacity Control	最大不透明度控制
+	Dwell	停留
+	Off only applies the Maximum Opacity cap	關閉控制時僅按最大不透明度封頂
+	Weibo	微博
+	Xiaohongshu	小紅書
+	Afdian	愛發電
+	photocraft upstream	photocraft 原始專案
+	Show Quick Sizes	顯示快捷尺寸

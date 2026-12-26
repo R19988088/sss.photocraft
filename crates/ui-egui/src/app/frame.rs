@@ -253,6 +253,9 @@ impl PhotocraftApp {
         // once, not only after the next pick.
         self.sync_recent_fonts();
         paint_mouse::sync_tool_brush(self);
+        // Favorites remember their own temporary brush parameters while active (independent of
+        // the fixed preset settings in the Brushes tab).
+        crate::brushes_tab::sync_active_favorite(self);
         // Step by Step and Pause For: play an action's next step once its wait is over (Esc ends it).
         crate::actions::playback::tick(self, &ctx);
         // A unit typed into a value field (`1in` in a px field) converts at the active document's

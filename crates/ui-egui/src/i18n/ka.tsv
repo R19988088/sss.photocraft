@@ -4723,3 +4723,5 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	No pixels are selected.	არცერთი პიქსელი არ არის არჩეული.
 	Could not straighten the layer because the target layer is hidden.	ფენის გასწორება ვერ მოხერხდა, რადგან სამიზნე ფენა დამალულია.
 	Could not encode the brush preset pack	ფუნჯის წინასწარ დაყენებების პაკეტის კოდირება ვერ მოხერხდა
+	Tool Switcher Bar	ხელსაწყოების გადართვის ზოლი
+	Show Quick Sizes	სწრაფი ზომების ჩვენება

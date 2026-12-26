@@ -1,8 +1,8 @@
-//! Shared quick brush-size presets: the row under the options bar (Brush, Eraser, Smudge) and
-//! the fixed-height grid at the bottom of the Brushes panel's two tabs (Brushes | Frequently
-//! Used). Both read [`QUICK_BRUSH_SIZES`] and commit through the same `tools.setBrush` gesture.
+//! Quick brush-size presets: the fixed-height grid at the bottom of the Brushes panel's two tabs
+//! (Brushes | Frequently Used). Reads [`QUICK_BRUSH_SIZES`] and commits through the same
+//! `tools.setBrush` gesture as the Size field.
 
-use egui::{Color32, FontId, Response, Sense, Ui, vec2};
+use egui::{FontId, Response, Sense, Ui, vec2};
 use photocraft_paint::BrushSettings;
 
 use crate::PhotocraftApp;
@@ -14,12 +14,6 @@ pub(crate) const QUICK_BRUSH_SIZES: [f32; 23] = [
     1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0, 30.0, 40.0, 50.0, 65.0, 80.0, 100.0, 120.0, 150.0, 200.0, 300.0, 500.0, 800.0, 1000.0, 1500.0,
     2000.0,
 ];
-
-// Options bar row: one flat number per size beside the tool controls.
-const OPTIONS_BUTTON_H: f32 = 24.0;
-const OPTIONS_PAD_X: f32 = 6.0;
-const OPTIONS_GAP: f32 = 4.0;
-const OPTIONS_FONT: f32 = 12.0;
 
 // Brushes panel grid: fixed-height footer, bottom-anchored. Its height follows the panel's width
 // only (columns wrap when narrow); stretching the panel vertically never changes it.
@@ -115,10 +109,11 @@ pub(crate) fn panel_grid(app: &mut PhotocraftApp, ui: &mut Ui, t: &Tokens, width
 }
 
 /// Commit a quick-size pick exactly like an edit of the Size field: one `tools.setBrush`
-/// gesture and the live tool slot kept in step in the same frame.
+/// gesture and the live tool slot / active favorite kept in step in the same frame.
 fn commit_size(app: &mut PhotocraftApp, ctx: &egui::Context, before: &BrushSettings, after: &BrushSettings) {
     crate::brush_panel::commit_gesture(app, ctx, before, after);
     crate::tool_slots::capture_live(app);
+    crate::brushes_tab::capture_active_favorite(app);
 }
 
 /// One cell of the Brushes panel grid: a flat number across its whole cell; only the selected
@@ -148,59 +143,4 @@ fn panel_cell(ui: &mut Ui, t: &Tokens, value: f32, selected: bool, enabled: bool
     let galley = ui.painter().layout_no_wrap(label, font, color);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
     response
-}
-
-/// Total width of the options bar's quick-size buttons at `t`, for centring the row.
-pub(crate) fn options_row_width(ui: &Ui, t: &Tokens) -> f32 {
-    let font = FontId::proportional(OPTIONS_FONT);
-    QUICK_BRUSH_SIZES
-        .iter()
-        .map(|&v| ui.painter().layout_no_wrap((v as i64).to_string(), font.clone(), t.text_faint).size().x + 2.0 * OPTIONS_PAD_X)
-        .sum::<f32>()
-        + OPTIONS_GAP * (QUICK_BRUSH_SIZES.len().saturating_sub(1) as f32)
-}
-
-/// The gap between the options bar's quick-size buttons.
-pub(crate) const OPTIONS_SIZE_GAP: f32 = OPTIONS_GAP;
-
-/// One flat number in the options bar's quick-size row; only hover and the current size take a
-/// background.
-pub(crate) fn options_button(ui: &mut Ui, t: &Tokens, value: f32, selected: bool, enabled: bool) -> Response {
-    let label = (value as i64).to_string();
-    let font = FontId::proportional(OPTIONS_FONT);
-    let idle: Color32 = if enabled { t.text_faint } else { t.text_faint.gamma_multiply(0.45) };
-    let galley = ui.painter().layout_no_wrap(label.clone(), font.clone(), idle);
-    let size = vec2(galley.size().x + 2.0 * OPTIONS_PAD_X, OPTIONS_BUTTON_H);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, &label));
-    let corner = t.radius_sm.min(6.0);
-    if selected && enabled {
-        ui.painter().rect_filled(rect, corner, t.accent_soft);
-        ui.painter().rect_stroke(rect, corner, egui::Stroke::new(1.0, t.accent_border), egui::StrokeKind::Inside);
-    } else if enabled && response.hovered() {
-        ui.painter().rect_filled(rect, corner, t.hover);
-    }
-    let color = if !enabled {
-        idle
-    } else if selected {
-        t.accent_text
-    } else if response.hovered() {
-        t.text
-    } else {
-        t.text_faint
-    };
-    let galley = if color == idle { galley } else { ui.painter().layout_no_wrap(label, font, color) };
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
-    response
-}
-
-/// Commit a pick from the options bar's quick-size row (the options bar copies the brush so its
-/// other controls keep drawing the same frame); kept here so both surfaces share one path.
-pub(crate) fn apply_options_size(app: &mut PhotocraftApp, ctx: &egui::Context, before: &BrushSettings, size: f32) {
-    if (before.size - size).abs() <= f32::EPSILON {
-        return;
-    }
-    let mut after = before.clone();
-    after.size = size;
-    commit_size(app, ctx, before, &after);
 }

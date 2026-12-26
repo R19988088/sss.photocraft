@@ -4373,3 +4373,5 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	No custom shape "{name}": pick one in the options bar or Window › Shapes	"{name}" özel şekli yok: seçenekler çubuğundan veya Pencere › Şekiller'den birini seçin
 	Could not straighten the layer because the target layer is hidden.	Hedef katman gizli olduğu için katman düzeltilemedi.
 	Could not encode the brush preset pack	Fırça ön ayar paketi kodlanamadı
+	Tool Switcher Bar	Araç Değiştirme Çubuğu
+	Show Quick Sizes	Hızlı boyutları göster

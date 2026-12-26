@@ -137,6 +137,14 @@ pub struct Panels {
     /// (`crop_task_bar`). Its ⋯ menu's Hide bar clears it too.
     #[serde(default = "yes")]
     pub context_task_bar: bool,
+    /// Window › Tool Switcher Bar: the horizontal floating strip of brush/eraser/smudge preset
+    /// slots. Off by default; the slots' saved state is kept whether or not the strip is shown.
+    #[serde(default)]
+    pub tool_switcher_bar: bool,
+    /// Window › Show Quick Sizes: the quick-size grid at the bottom of the Brushes panel's tabs
+    /// (Brushes and Frequently Used). On by default.
+    #[serde(default = "yes")]
+    pub show_quick_sizes: bool,
     /// Where that bar sits: following its frame, or dragged or pinned (`widgets::task_bar`).
     #[serde(default)]
     pub task_bar: TaskBarPlace,
@@ -186,6 +194,8 @@ impl Default for Panels {
             menu_bar: true,
             gradient_editor: false,
             context_task_bar: true,
+            tool_switcher_bar: false,
+            show_quick_sizes: true,
             task_bar: TaskBarPlace::default(),
         }
     }

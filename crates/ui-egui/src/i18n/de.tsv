@@ -3684,3 +3684,5 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	No custom shape "{name}": pick one in the options bar or Window › Shapes	Keine benutzerdefinierte Form „{name}“: Wählen Sie eine in der Optionsleiste oder unter Fenster › Formen
 	Could not straighten the layer because the target layer is hidden.	Die Ebene konnte nicht geradegerückt werden, da die Zielebene ausgeblendet ist.
 	Could not encode the brush preset pack	Das Pinselvoreinstellungspaket konnte nicht kodiert werden
+	Tool Switcher Bar	Werkzeugwechsel-Leiste
+	Show Quick Sizes	Schnellgrößen anzeigen

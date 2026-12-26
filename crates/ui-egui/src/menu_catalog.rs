@@ -817,6 +817,8 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&["Window"], "Options", None, "window.panel.options"),
     (&["Window"], "Tools", None, "window.panel.tools"),
     (&["Window"], "Contextual Task Bar", None, "window.panel.contextualTaskBar"),
+    (&["Window"], "Tool Switcher Bar", None, "window.panel.toolSwitcherBar"),
+    (&["Window"], "Show Quick Sizes", None, "window.panel.showQuickSizes"),
 ];
 
 /// Menu actions whose feature only an `.sssp` project can store (PSD has no such layer): the row

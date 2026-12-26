@@ -4639,3 +4639,5 @@ smartSvg	SVG editor opened. Save the SVG to update this Smart Object.	SVG redakt
 	No pixels are selected.	Heç bir piksel seçilməyib.
 	Could not straighten the layer because the target layer is hidden.	Hədəf qat gizli olduğu üçün qat düzəldilə bilmədi.
 	Could not encode the brush preset pack	Fırça hazır ayarlar paketini kodlaşdırmaq mümkün olmadı
+	Tool Switcher Bar	Alət dəyişdirmə zolağı
+	Show Quick Sizes	Sürətli ölçüləri göstər

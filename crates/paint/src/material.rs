@@ -32,6 +32,13 @@ choices!(WetStyle, Photoshop, Watercolor, Watercolor2);
 choices!(WetWidthMode, Ratio, Fixed);
 choices!(WetOutline, Stroke, Single);
 choices!(WetEdgeControl, Expansion, SoftCoverage);
+// Independent control source for the wet-edge interior opacity. `Off` still applies the
+// Maximum Opacity ceiling; every other control maps to 0..=1 solidity, scaled under that ceiling.
+choices!(WetTranslucencyControl, Off, PenPressure, Dwell, Direction, PenTilt, Rotation);
+
+fn default_internal_max_opacity() -> f32 {
+    1.0
+}
 choices!(WetColorMode, Normal, Hsl, Multiply, ColorBurn);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -50,9 +57,16 @@ pub struct WetEdgeSettings {
     pub softness: f32,
     pub brightness: f32,
     pub saturation: f32,
-    /// 内部透明度 0..=1，默认 0：零压力时的最大稀释量。只压 dab 的 opacity，不改 flow 或湿边
-    /// 边缘形状；满压力时系数回到 1.0，可完全不透明（轻压淡、重压实）。
+    /// 最大不透明度 0..=1，默认 1.0：湿边开启时内部覆盖率的最高不透明度。与独立控制源相乘，
+    /// 控制源实度为 1（满压、停止或关闭控制）时系数等于该上限；默认 1.0 等于不封顶。
+    /// 字段名保留历史上的 `internalTranslucency` 兼容语义，但 JSON 键使用 `internalMaxOpacity`，
+    /// 避免旧预设里默认的 `internalTranslucency: 0` 被误读成全透明。
+    #[serde(rename = "internalMaxOpacity", default = "default_internal_max_opacity")]
     pub internal_translucency: f32,
+    /// 最大不透明的独立控制源。缺失时默认 `Off`：仍按最大不透明度封顶，不再被画笔的
+    /// 默认压力不透明度接管；旧 JSON 中的 `internalTranslucencyControl` 键会被忽略。
+    #[serde(rename = "internalMaxOpacityControl", default)]
+    pub internal_translucency_control: WetTranslucencyControl,
     pub color_mode: WetColorMode,
     pub edge_control: WetEdgeControl,
     pub outline: WetOutline,
@@ -72,7 +86,8 @@ impl Default for WetEdgeSettings {
             softness: 0.0,
             brightness: 0.0,
             saturation: 0.0,
-            internal_translucency: 0.0,
+            internal_translucency: 1.0,
+            internal_translucency_control: WetTranslucencyControl::Off,
             color_mode: WetColorMode::Normal,
             edge_control: WetEdgeControl::Expansion,
             outline: WetOutline::Stroke,
@@ -81,11 +96,19 @@ impl Default for WetEdgeSettings {
 }
 
 /// Resolved per-dab strength, width and single-dab width in the renderer's domain.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedWet {
     pub strength: f32,
     pub width: f32,
     pub stamp_width: f32,
+    /// Post-wet internal opacity factor (1.0 = unchanged). Kept separate from dab coverage so
+    /// the wet-edge lift cannot cancel it.
+    pub internal_opacity: f32,
+}
+impl Default for ResolvedWet {
+    fn default() -> Self {
+        Self { strength: 0.0, width: 0.0, stamp_width: 0.0, internal_opacity: 1.0 }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -107,6 +130,7 @@ pub(crate) struct WetRasterEval {
     soften_b1: f32,
     soft: f32,
     expansion: bool,
+    internal_opacity: f32,
 }
 impl WetRasterEval {
     #[inline]
@@ -118,26 +142,31 @@ impl WetRasterEval {
     }
     #[inline]
     pub(crate) fn alpha(&self, a: f32, edge: f32) -> f32 {
-        if a <= 0.0 || self.strength_off {
+        if a <= 0.0 {
             return a;
         }
-        let lift = self.lift_coef * edge;
-        let soften = if self.soft == 0.0 {
-            1.0
-        } else if self.style == WetStyle::Watercolor2 {
-            edge
+        let wet_alpha = if self.strength_off {
+            a
         } else {
-            smooth(self.soften_a0, self.soften_a1, a) * (1.0 - smooth(self.soften_b0, self.soften_b1, a))
+            let lift = self.lift_coef * edge;
+            let soften = if self.soft == 0.0 {
+                1.0
+            } else if self.style == WetStyle::Watercolor2 {
+                edge
+            } else {
+                smooth(self.soften_a0, self.soften_a1, a) * (1.0 - smooth(self.soften_b0, self.soften_b1, a))
+            };
+            let lifted = if self.style == WetStyle::Photoshop {
+                a + (1.0 - a) * lift
+            } else if lift == 0.0 {
+                1.0 - (1.0 - unit(a))
+            } else {
+                1.0 - fast_pow_unit(1.0 - unit(a), 1.0 + 3.0 * lift)
+            };
+            let filtered = if self.soft == 0.0 { unit(lifted) } else { unit(lifted * (1.0 - self.soft * soften * 0.75)) };
+            if self.expansion { a.max(filtered) } else { filtered }
         };
-        let lifted = if self.style == WetStyle::Photoshop {
-            a + (1.0 - a) * lift
-        } else if lift == 0.0 {
-            1.0 - (1.0 - unit(a))
-        } else {
-            1.0 - fast_pow_unit(1.0 - unit(a), 1.0 + 3.0 * lift)
-        };
-        let filtered = if self.soft == 0.0 { unit(lifted) } else { unit(lifted * (1.0 - self.soft * soften * 0.75)) };
-        if self.expansion { a.max(filtered) } else { filtered }
+        apply_internal_translucency(a, wet_alpha, self.internal_opacity)
     }
 }
 
@@ -191,21 +220,46 @@ fn fast_pow_unit(base: f32, p: f32) -> f32 {
     poly * f32::from_bits(((n as i32 + 127) as u32) << 23)
 }
 
+/// Applies the internal opacity factor after wet-edge shaping.
+///
+/// `raw_a` is the dab's coverage before the wet edge, `wet_alpha` is the coverage after it
+/// (including the edge lift), and `factor` is in 0..=1. The interior becomes `raw_a * factor`,
+/// while the wet-edge increment `wet_alpha - raw_a` is preserved, so the maximum opacity can
+/// cap the interior without erasing the rim. When `wet_alpha < raw_a` (a shaped stroke that
+/// already darkened its interior), the result scales coherently instead.
+#[inline]
+pub(crate) fn apply_internal_translucency(raw_a: f32, wet_alpha: f32, factor: f32) -> f32 {
+    if factor >= 1.0 {
+        return wet_alpha;
+    }
+    let f = if factor.is_finite() { factor.clamp(0.0, 1.0) } else { 1.0 };
+    if f >= 1.0 {
+        return wet_alpha;
+    }
+    let out = if wet_alpha >= raw_a {
+        wet_alpha - raw_a * (1.0 - f)
+    } else {
+        wet_alpha * f
+    };
+    unit(out)
+}
+
 impl WetEdgeSettings {
-    /// 逐 dab 内部透明度系数（乘到 `Dab.opacity` 上）：反向压力——轻压更淡、重压更实，
-    /// 满压力精确回到 1.0（不设不透明度上限）。`T = 0` 或零湿边强度时为 1.0。
-    pub fn internal_opacity_factor(&self, pressure: f32) -> f32 {
-        if self.strength.max(self.minimum_strength) <= 0.0001 {
-            return 1.0;
+    /// 逐 dab 内部不透明度系数：`solid` 为该控制源映射出的实度（1 = 完全实，0 = 最淡）。
+    /// `M = internal_translucency` 是最大不透明度上限（默认 1.0）。控制源为 `Off` 时直接返回
+    /// `M`，因此仍会限制最高不透明度，不会被画笔默认压力不透明度绕过；其他控制源返回
+    /// `M * solid^2.4`，实端等于 `M`、淡端为 0。湿边未开启时调用方传入 1.0，本字段不生效。
+    pub fn internal_opacity_factor(&self, solid: f32) -> f32 {
+        let m = if self.internal_translucency.is_finite() {
+            self.internal_translucency.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if self.internal_translucency_control == WetTranslucencyControl::Off {
+            return m;
         }
-        let t = if self.internal_translucency.is_finite() { self.internal_translucency.clamp(0.0, 1.0) } else { 0.0 };
-        if t <= 0.0001 {
-            return 1.0;
-        }
-        let p = if pressure.is_finite() { pressure.clamp(0.0, 1.0) } else { 1.0 };
-        let driver = (1.0 - p) * (1.0 - p);
-        let dilution = t * driver;
-        (1.0 - dilution).max(0.0).powf(2.4)
+        let s = if solid.is_finite() { solid.clamp(0.0, 1.0) } else { 1.0 };
+        m * s.powf(2.4)
     }
     fn clamp_boost(v: f32) -> f32 {
         if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
@@ -229,6 +283,11 @@ impl WetEdgeSettings {
         self.effective_color_mode() != WetColorMode::Normal
     }
     pub fn resolve(&self, control: f32, diameter: f32) -> ResolvedWet {
+        self.resolve_with_translucency(control, diameter, 1.0)
+    }
+    /// Resolves strength/width like [`resolve`](Self::resolve), then attaches the per-dab
+    /// post-wet internal opacity factor (clamped to 0..=1; 1 leaves the dab opaque).
+    pub fn resolve_with_translucency(&self, control: f32, diameter: f32, internal_opacity: f32) -> ResolvedWet {
         let watercolor = self.style != WetStyle::Photoshop;
         let strength = self.minimum_strength.min(self.strength).max(0.0);
         let raw_width = match self.width_mode {
@@ -239,10 +298,12 @@ impl WetEdgeSettings {
         let fixed = self.width_mode == WetWidthMode::Fixed;
         let w = if fixed { width / diameter.max(1.0) } else { width };
         let sw = if fixed { 2.0 * width / diameter.max(1.0) } else { width };
+        let internal_opacity = if internal_opacity.is_finite() { internal_opacity.clamp(0.0, 1.0) } else { 1.0 };
         ResolvedWet {
             strength: mix(strength, self.strength.clamp(0.0, 2.0), unit(control)) * if watercolor { 1.4 } else { 0.5 },
             width: w.clamp(0.0, 5.0) * if watercolor { 0.7 } else { 0.4 },
             stamp_width: sw.clamp(0.0, 5.0) * if watercolor { 0.7 } else { 0.4 },
+            internal_opacity,
         }
     }
     fn width01(&self, w: f32) -> f32 {
@@ -271,36 +332,41 @@ impl WetEdgeSettings {
         }
     }
     pub fn alpha(&self, a: f32, edge: f32, wet: ResolvedWet) -> f32 {
-        if a <= 0.0 || wet.strength <= 0.0001 {
+        if a <= 0.0 {
             return a;
         }
-        let t = self.width01(wet.width);
-        let lift_max = match self.style {
-            WetStyle::Photoshop => mix(0.55, 0.85, t),
-            WetStyle::Watercolor => mix(0.40, 0.70, t),
-            WetStyle::Watercolor2 => mix(0.50, 0.85, t),
-        };
-        let lift = self.strength01(wet.strength) * lift_max * edge;
-        let soft = unit(self.softness / 5.0);
-        let lifted = if self.style == WetStyle::Photoshop {
-            a + (1.0 - a) * lift
-        } else if lift == 0.0 {
-            1.0 - (1.0 - unit(a))
+        let wet_alpha = if wet.strength <= 0.0001 {
+            a
         } else {
-            1.0 - fast_pow_unit(1.0 - unit(a), 1.0 + 3.0 * lift)
-        };
-        let filtered = if soft == 0.0 {
-            unit(lifted)
-        } else {
-            let t = self.width01(if self.outline == WetOutline::Single { wet.stamp_width } else { wet.width });
-            let soften = match self.style {
-                WetStyle::Watercolor2 => edge,
-                WetStyle::Watercolor => smooth(0.008, mix(0.03, 0.10, t), a) * (1.0 - smooth(mix(0.24, 0.42, t), mix(0.42, 0.68, t), a)),
-                WetStyle::Photoshop => smooth(0.01, mix(0.04, 0.11, t), a) * (1.0 - smooth(mix(0.18, 0.34, t), mix(0.34, 0.60, t), a)),
+            let t = self.width01(wet.width);
+            let lift_max = match self.style {
+                WetStyle::Photoshop => mix(0.55, 0.85, t),
+                WetStyle::Watercolor => mix(0.40, 0.70, t),
+                WetStyle::Watercolor2 => mix(0.50, 0.85, t),
             };
-            unit(lifted * (1.0 - soft * soften * 0.75))
+            let lift = self.strength01(wet.strength) * lift_max * edge;
+            let soft = unit(self.softness / 5.0);
+            let lifted = if self.style == WetStyle::Photoshop {
+                a + (1.0 - a) * lift
+            } else if lift == 0.0 {
+                1.0 - (1.0 - unit(a))
+            } else {
+                1.0 - fast_pow_unit(1.0 - unit(a), 1.0 + 3.0 * lift)
+            };
+            let filtered = if soft == 0.0 {
+                unit(lifted)
+            } else {
+                let t = self.width01(if self.outline == WetOutline::Single { wet.stamp_width } else { wet.width });
+                let soften = match self.style {
+                    WetStyle::Watercolor2 => edge,
+                    WetStyle::Watercolor => smooth(0.008, mix(0.03, 0.10, t), a) * (1.0 - smooth(mix(0.24, 0.42, t), mix(0.42, 0.68, t), a)),
+                    WetStyle::Photoshop => smooth(0.01, mix(0.04, 0.11, t), a) * (1.0 - smooth(mix(0.18, 0.34, t), mix(0.34, 0.60, t), a)),
+                };
+                unit(lifted * (1.0 - soft * soften * 0.75))
+            };
+            if self.edge_control == WetEdgeControl::Expansion { a.max(filtered) } else { filtered }
         };
-        if self.edge_control == WetEdgeControl::Expansion { a.max(filtered) } else { filtered }
+        apply_internal_translucency(a, wet_alpha, wet.internal_opacity)
     }
     /// Precomputed thresholds for the per-pixel Wet Edges Single-outline curves of one dab.
     pub(crate) fn raster_eval(&self, wet: ResolvedWet) -> WetRasterEval {
@@ -339,6 +405,7 @@ impl WetEdgeSettings {
             soften_b1,
             soft: unit(self.softness / 5.0),
             expansion: self.edge_control == WetEdgeControl::Expansion,
+            internal_opacity: wet.internal_opacity,
         }
     }
     /// Rim mask and shaped coverage of a Stroke outline for the mask-based styles, sharing the
@@ -351,35 +418,39 @@ impl WetEdgeSettings {
             WetStyle::Watercolor => smooth(0.008, mix(0.04, 0.12, t), a) * (1.0 - smooth(mix(0.45, 0.72, t), mix(0.78, 0.96, t), a)),
             _ => smooth(0.01, mix(0.06, 0.14, t), a) * (1.0 - smooth(mix(0.32, 0.58, t), mix(0.66, 0.90, t), a)),
         };
-        if a <= 0.0 || wet.strength <= 0.0001 {
+        if a <= 0.0 {
             return (edge, a);
         }
-        let lift_max = match self.style {
-            WetStyle::Photoshop => mix(0.55, 0.85, t),
-            WetStyle::Watercolor => mix(0.40, 0.70, t),
-            WetStyle::Watercolor2 => mix(0.50, 0.85, t),
-        };
-        let lift = self.strength01(wet.strength) * lift_max * edge;
-        let soft = unit(self.softness / 5.0);
-        let lifted = if self.style == WetStyle::Photoshop {
-            a + (1.0 - a) * lift
-        } else if lift == 0.0 {
-            1.0 - (1.0 - unit(a))
+        let wet_alpha = if wet.strength <= 0.0001 {
+            a
         } else {
-            1.0 - fast_pow_unit(1.0 - unit(a), 1.0 + 3.0 * lift)
-        };
-        let filtered = if soft == 0.0 {
-            unit(lifted)
-        } else {
-            let soften = match self.style {
-                WetStyle::Watercolor2 => edge,
-                WetStyle::Watercolor => smooth(0.008, mix(0.03, 0.10, t), a) * (1.0 - smooth(mix(0.24, 0.42, t), mix(0.42, 0.68, t), a)),
-                WetStyle::Photoshop => smooth(0.01, mix(0.04, 0.11, t), a) * (1.0 - smooth(mix(0.18, 0.34, t), mix(0.34, 0.60, t), a)),
+            let lift_max = match self.style {
+                WetStyle::Photoshop => mix(0.55, 0.85, t),
+                WetStyle::Watercolor => mix(0.40, 0.70, t),
+                WetStyle::Watercolor2 => mix(0.50, 0.85, t),
             };
-            unit(lifted * (1.0 - soft * soften * 0.75))
+            let lift = self.strength01(wet.strength) * lift_max * edge;
+            let soft = unit(self.softness / 5.0);
+            let lifted = if self.style == WetStyle::Photoshop {
+                a + (1.0 - a) * lift
+            } else if lift == 0.0 {
+                1.0 - (1.0 - unit(a))
+            } else {
+                1.0 - fast_pow_unit(1.0 - unit(a), 1.0 + 3.0 * lift)
+            };
+            let filtered = if soft == 0.0 {
+                unit(lifted)
+            } else {
+                let soften = match self.style {
+                    WetStyle::Watercolor2 => edge,
+                    WetStyle::Watercolor => smooth(0.008, mix(0.03, 0.10, t), a) * (1.0 - smooth(mix(0.24, 0.42, t), mix(0.42, 0.68, t), a)),
+                    WetStyle::Photoshop => smooth(0.01, mix(0.04, 0.11, t), a) * (1.0 - smooth(mix(0.18, 0.34, t), mix(0.34, 0.60, t), a)),
+                };
+                unit(lifted * (1.0 - soft * soften * 0.75))
+            };
+            if self.edge_control == WetEdgeControl::Expansion { a.max(filtered) } else { filtered }
         };
-        let alpha = if self.edge_control == WetEdgeControl::Expansion { a.max(filtered) } else { filtered };
-        (edge, alpha)
+        (edge, apply_internal_translucency(a, wet_alpha, wet.internal_opacity))
     }
     /// Spatial Watercolor 2 stencil; sampling uses global coordinates, including adjacent tiles.
     pub fn spatial_edge(&self, a: f32, w: f32, x: i32, y: i32, sample: impl FnMut(i32, i32) -> f32) -> f32 {

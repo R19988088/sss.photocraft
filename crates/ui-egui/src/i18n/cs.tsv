@@ -4379,3 +4379,5 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	No pixels are selected.	Nejsou vybrány žádné pixely.
 	Could not straighten the layer because the target layer is hidden.	Vrstvu nelze narovnat, protože je cílová vrstva skrytá.
 	Could not encode the brush preset pack	Nepodařilo se zakódovat balíček přednastavení štětce
+	Tool Switcher Bar	Lišta přepínání nástrojů
+	Show Quick Sizes	Zobrazit rychlé velikosti

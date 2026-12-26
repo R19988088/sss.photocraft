@@ -12,6 +12,11 @@ pub const APP_PAGE: &str = "https://getartcraft.com/apps/photocraft";
 pub const TUTORIALS: &str = "https://getartcraft.com/tutorials";
 pub const GITHUB: &str = "https://github.com/R19988088/sss.photocraft";
 pub const ISSUES: &str = "https://github.com/R19988088/sss.photocraft/issues";
+pub const WEIBO: &str = "https://weibo.com/u/1729294695";
+pub const XIAOHONGSHU: &str = "https://www.xiaohongshu.com/user/profile/6205bf6800000000100094e4";
+pub const AFDIAN: &str = "https://afdian.com/a/deorr";
+/// The upstream PhotoCraft project. Distinct from [`GITHUB`], which is this fork's repository.
+pub const UPSTREAM_GITHUB: &str = "https://github.com/storytold/photocraft";
 
 /// Help-menu link commands: (id, url). Labels live in `menus::UI_COMMANDS`.
 pub const COMMANDS: &[(&str, &str)] =
@@ -120,6 +125,17 @@ mod tests {
         for (id, _) in COMMANDS {
             assert!(crate::menus::is_live(id) && crate::menus::is_enabled(&app, id), "{id}");
         }
+    }
+
+    #[test]
+    fn home_rail_social_links_point_to_the_confirmed_urls() {
+        assert_eq!(WEIBO, "https://weibo.com/u/1729294695");
+        assert_eq!(XIAOHONGSHU, "https://www.xiaohongshu.com/user/profile/6205bf6800000000100094e4");
+        assert_eq!(AFDIAN, "https://afdian.com/a/deorr");
+        assert_eq!(UPSTREAM_GITHUB, "https://github.com/storytold/photocraft");
+        // Upstream must not replace the fork's own repository in the Help menu.
+        assert_eq!(GITHUB, "https://github.com/R19988088/sss.photocraft");
+        assert!(!COMMANDS.iter().any(|(_, url)| *url == UPSTREAM_GITHUB));
     }
 
     #[test]

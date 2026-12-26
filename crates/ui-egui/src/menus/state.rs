@@ -206,6 +206,8 @@ pub(crate) fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
         "window.togglePanels" => p.toolbar || p.options_bar || p.dock,
         "window.toggle.options" => p.options_bar,
         "window.toggle.contextualTaskBar" => p.context_task_bar,
+        "window.toggle.toolSwitcherBar" => p.tool_switcher_bar,
+        "window.toggle.showQuickSizes" => p.show_quick_sizes,
         "window.toggle.brushSettings" => p.brush_settings,
         "window.toggle.brushes" => p.brushes,
         "window.toggle.toolPresets" => p.tool_presets,

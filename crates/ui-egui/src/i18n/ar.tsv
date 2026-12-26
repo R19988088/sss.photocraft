@@ -3638,3 +3638,5 @@ curves	Smooth	تنعيم
 	No custom shape "{name}": pick one in the options bar or Window › Shapes	لا يوجد شكل مخصص "{name}": اختر شكلًا من شريط الخيارات أو من نافذة › الأشكال
 	Could not straighten the layer because the target layer is hidden.	تعذّر تقويم الطبقة لأن الطبقة الهدف مخفية.
 	Could not encode the brush preset pack	تعذّر ترميز حزمة إعدادات الفرشاة
+	Tool Switcher Bar	شريط تبديل الأدوات
+	Show Quick Sizes	إظهار الأحجام السريعة

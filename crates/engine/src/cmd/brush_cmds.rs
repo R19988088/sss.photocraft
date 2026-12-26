@@ -323,7 +323,7 @@ pub(crate) fn validate_brush(brush: &BrushSettings, cmd: &str) -> Result<()> {
             ("wet softness", wet.softness, 5.0),
             ("wet darkening", wet.brightness, 1.0),
             ("wet saturation", wet.saturation, 1.0),
-            ("wet internal translucency", wet.internal_translucency, 1.0),
+            ("wet internal max opacity", wet.internal_translucency, 1.0),
         ] {
             if !value.is_finite() || !(0.0..=max).contains(&value) {
                 return Err(bad(cmd, format!("{name} must be within 0..={max}")));

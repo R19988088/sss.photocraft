@@ -4260,3 +4260,5 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	No custom shape "{name}": pick one in the options bar or Window › Shapes	Brak własnego kształtu „{name}”: wybierz go na pasku opcji lub w menu Okno › Kształty
 	Could not straighten the layer because the target layer is hidden.	Nie można wyprostować warstwy, ponieważ warstwa docelowa jest ukryta.
 	Could not encode the brush preset pack	Nie można zakodować pakietu ustawień wstępnych pędzla
+	Tool Switcher Bar	Pasek przełączania narzędzi
+	Show Quick Sizes	Pokaż szybkie rozmiary

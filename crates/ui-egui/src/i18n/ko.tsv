@@ -4211,3 +4211,5 @@ shape	Appearance	화면 모양
 	No pixels are selected.	선택된 픽셀이 없습니다.
 	Could not straighten the layer because the target layer is hidden.	대상 레이어가 숨겨져 있어 레이어를 똑바로 만들 수 없습니다.
 	Could not encode the brush preset pack	브러시 프리셋 팩을 인코딩할 수 없습니다
+	Tool Switcher Bar	도구 전환 막대
+	Show Quick Sizes	빠른 크기 표시
