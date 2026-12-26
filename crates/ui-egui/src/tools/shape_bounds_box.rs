@@ -227,7 +227,7 @@ pub fn cancel_stale(app: &mut PhotocraftApp) {
 pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: Modifiers) -> bool {
     match ev {
         ToolEvent::Down { x, y, .. } => {
-            if mods.command {
+            if crate::direct_select::cmd_held(mods) {
                 return false;
             }
             let Some(handle) = hit(app, [x, y]) else { return false };

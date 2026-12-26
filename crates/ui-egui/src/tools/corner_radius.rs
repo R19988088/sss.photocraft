@@ -248,7 +248,7 @@ pub fn hovers(app: &PhotocraftApp, p: [f64; 2]) -> bool {
 pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: Modifiers) -> bool {
     match ev {
         ToolEvent::Down { x, y, .. } => {
-            if mods.command {
+            if crate::direct_select::cmd_held(mods) {
                 return false;
             }
             let targets = targets(app);

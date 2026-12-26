@@ -53,7 +53,7 @@ fn target(app: &PhotocraftApp, tool: Tool, p: [f64; 2]) -> Option<(PathRef, Path
 /// The end points of an open subpath are left to the Pen, as in Photoshop: on the path being
 /// drawn, the first closes it and the last breaks its handle.
 pub fn pen_auto(app: &PhotocraftApp, tool: Tool, mods: Modifiers, p: [f64; 2]) -> Option<(Tool, PathRef, Path, Hit)> {
-    if tool != Tool::Pen || !app.ui.tool_options.pen_auto_add_delete || mods.shift || mods.alt || mods.command {
+    if tool != Tool::Pen || !app.ui.tool_options.pen_auto_add_delete || mods.shift || mods.alt || crate::direct_select::cmd_held(mods) {
         return None;
     }
     let tol = 6.0 / f64::from(app.point_zoom().max(0.01));
@@ -151,7 +151,7 @@ fn apply(app: &mut PhotocraftApp, r: PathRef, hit: Hit) {
 /// pointer and shows the anchor a click would add; Delete highlights the anchor it would remove.
 pub fn draw_hover(app: &PhotocraftApp, painter: &egui::Painter, to_scr: &dyn Fn([f64; 2]) -> Pos2, accent: Color32, mods: Modifiers) {
     let (Some(tool), Some(p)) = (effective(app.ui.tool, mods), app.hover_doc) else { return };
-    if mods.command {
+    if crate::direct_select::cmd_held(mods) {
         return;
     }
     let Some((_, path, hit)) = target(app, tool, p) else { return };

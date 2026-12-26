@@ -227,21 +227,27 @@ impl Edit {
     }
 }
 
+/// ⌘/Ctrl held for the vector tools: ⌘ (command/mac_cmd) on the Mac, Ctrl elsewhere; a physical
+/// Control held on the Mac also counts, so Control-drag edits points instead of adding them.
+pub(crate) fn cmd_held(mods: Modifiers) -> bool {
+    mods.command || mods.mac_cmd || mods.ctrl
+}
+
 /// Is Direct Selection what the pointer does now: its own tool, or a Pen (the Pen, Freeform Pen
 /// or Curvature Pen), an anchor point tool or Convert Point with ⌘/Ctrl held, or Path Selection
 /// with ⌘/Ctrl held (Photoshop's temporary Direct Selection: the vector points can be picked and
 /// dragged while ⌘ stays down).
 fn direct(tool: Tool, mods: Modifiers) -> bool {
+    let cmd = cmd_held(mods);
     tool == Tool::DirectSelection
-        || (matches!(tool, Tool::Pen | Tool::FreeformPen | Tool::CurvaturePen | Tool::AddAnchorPoint | Tool::DeleteAnchorPoint | Tool::ConvertPoint)
-            && mods.command)
-        || (tool == Tool::PathSelection && mods.command)
+        || (matches!(tool, Tool::Pen | Tool::FreeformPen | Tool::CurvaturePen | Tool::AddAnchorPoint | Tool::DeleteAnchorPoint | Tool::ConvertPoint) && cmd)
+        || (tool == Tool::PathSelection && cmd)
 }
 
-/// Is Convert Point what the pointer does now: its own tool, or the Pen with ⌥ held while no path
-/// is being drawn. ⌘/Ctrl wins over both (Direct Selection).
+/// Is Convert Point what the pointer does now: its own tool, or the Pen or Curvature Pen with ⌥
+/// held while no path is being drawn. ⌘/Ctrl wins over both (Direct Selection).
 fn converting(tool: Tool, mods: Modifiers, pen_idle: bool) -> bool {
-    !mods.command && (tool == Tool::ConvertPoint || (tool == Tool::Pen && mods.alt && pen_idle))
+    !cmd_held(mods) && (tool == Tool::ConvertPoint || (matches!(tool, Tool::Pen | Tool::CurvaturePen) && mods.alt && pen_idle))
 }
 
 /// The selected anchor when it is the only one and an endpoint of an open subpath of the active
@@ -259,7 +265,8 @@ pub(crate) fn selected_open_end(app: &PhotocraftApp) -> Option<(PathRef, usize, 
 /// Is the Curvature Pen idle (no path being drawn, no ⌘/Ctrl)? Then it edits the active path in
 /// place, as in Photoshop: a press on one of its anchors drags it, with no modifier.
 fn curvature_idle(app: &PhotocraftApp, mods: Modifiers) -> bool {
-    app.ui.tool == Tool::CurvaturePen && !mods.command && app.ui.pen.as_ref().is_none_or(|p| p.knots.is_empty())
+    // ⌥ is Convert Point and ⌘/Ctrl is Direct Selection: neither adds a point to the active path.
+    app.ui.tool == Tool::CurvaturePen && !cmd_held(mods) && !mods.alt && app.ui.pen.as_ref().is_none_or(|p| p.knots.is_empty())
 }
 
 /// The tools that take every pointer event on the canvas, not just a press that hits a path.
@@ -403,9 +410,11 @@ pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: Modifiers) -> bool 
             if !(direct(tool, mods) || convert) {
                 return false;
             }
-            // Path Selection with ⌘/Ctrl edits a vector point (or its handle or segment) only when
-            // the pointer is on one; anywhere else its own press picks the shape and component.
-            if tool == Tool::PathSelection && mods.command && hit_target(app, [x, y], true).is_none() {
+            // Path Selection with ⌘/Ctrl edits a vector point (or its handle or segment) when the
+            // pointer is on one, and picks/drags a component on the shape's interior; on blank
+            // canvas it is Direct Selection's anchor marquee, so several anchors can be boxed and
+            // dragged while ⌘/Ctrl stays down.
+            if tool == Tool::PathSelection && cmd_held(mods) && hit_target(app, [x, y], true).is_none() && crate::path_components::component_under(app, [x, y]) {
                 return false;
             }
             if !pen_idle && !matches!(tool, Tool::DirectSelection | Tool::PathSelection) && !hits_pen(app, [x, y]) {
@@ -493,7 +502,7 @@ fn press(app: &mut PhotocraftApp, p: [f64; 2], mods: Modifiers, convert: bool) -
             Edit::Handle(k, h, from, mods.alt || convert)
         }
         Hit::Anchor(k) if convert => {
-            if own_tool {
+            if own_tool || app.ui.tool == Tool::CurvaturePen {
                 // The tool selects the anchor it works on, so the anchor's handles show.
                 ds.segment = None;
                 ds.anchors = vec![k];
@@ -534,12 +543,35 @@ fn press(app: &mut PhotocraftApp, p: [f64; 2], mods: Modifiers, convert: bool) -
 }
 
 /// What the idle Curvature Pen has under document point `p` on the active paths: an anchor or a
-/// segment, with the path it is on. Handles don't count.
+/// segment, with the path it is on. Handles don't count. A segment hit right beside one of its
+/// end anchors snaps to that anchor, so a press that looks like it is on the point grabs the point
+/// instead of inserting a new anchor beside it.
 fn curvature_target(app: &PhotocraftApp, p: [f64; 2]) -> Option<(PathRef, Path, Hit)> {
-    let tol = 6.0 / f64::from(app.point_zoom().max(0.01));
-    active_paths(app).into_iter().find_map(|(r, path)| match edit::hit(&path, Point::new(p[0], p[1]), tol, &[]) {
-        Some(h @ (Hit::Anchor(_) | Hit::Segment(..))) => Some((r, path, h)),
-        _ => None,
+    let zoom = f64::from(app.point_zoom().max(0.01));
+    let tol = 6.0 / zoom;
+    let snap = 10.0 / zoom;
+    active_paths(app).into_iter().find_map(|(r, path)| {
+        let hit = edit::hit(&path, Point::new(p[0], p[1]), tol, &[])?;
+        let hit = match hit {
+            Hit::Segment([s, k], t) => {
+                let snapped = path.subpaths.get(s).and_then(|sp| {
+                    let n = sp.knots.len();
+                    let seg = sp.segments().get(k).copied()?;
+                    let q = edit::eval(&seg, t);
+                    let a = sp.knots[k].anchor;
+                    let b = sp.knots[(k + 1) % n].anchor;
+                    let da = (q.x - a.x).hypot(q.y - a.y);
+                    let db = (q.x - b.x).hypot(q.y - b.y);
+                    (da.min(db) <= snap).then_some([s, if da <= db { k } else { (k + 1) % n }])
+                });
+                match snapped {
+                    Some(anchor) => Hit::Anchor(anchor),
+                    None => Hit::Segment([s, k], t),
+                }
+            }
+            h => h,
+        };
+        matches!(hit, Hit::Anchor(_) | Hit::Segment(..)).then_some((r, path, hit))
     })
 }
 
@@ -547,7 +579,7 @@ fn curvature_target(app: &PhotocraftApp, p: [f64; 2]) -> Option<(PathRef, Path, 
 /// under it (idle: one of the active path's; drawing: one of the path being drawn), or the active
 /// path's segment it would add an anchor to.
 pub fn curvature_hover(app: &PhotocraftApp, p: [f64; 2], mods: Modifiers) -> Option<Hit> {
-    if app.ui.tool != Tool::CurvaturePen || mods.command {
+    if app.ui.tool != Tool::CurvaturePen || cmd_held(mods) || mods.alt {
         return None;
     }
     if !curvature_idle(app, mods) {

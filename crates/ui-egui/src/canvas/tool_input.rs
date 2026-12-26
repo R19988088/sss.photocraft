@@ -873,7 +873,12 @@ pub fn selection_drag_kind(app: &PhotocraftApp, tool: Tool, p: [f64; 2], mods: e
 /// the modifier with the event.
 pub(crate) fn event_tool(app: &PhotocraftApp, mods: egui::Modifiers) -> Tool {
     match app.active_tool() {
-        t if app.tool_override.is_none() && mods.command && crate::hold_keys::cmd_moves(t) && app.ui.transform.is_none() && app.ui.text_edit.is_none() => {
+        t if app.tool_override.is_none()
+            && (mods.command || (crate::direct_select::cmd_held(mods) && crate::vector_ui::is_shape_tool(t)))
+            && crate::hold_keys::cmd_moves(t)
+            && app.ui.transform.is_none()
+            && app.ui.text_edit.is_none() =>
+        {
             Tool::Move
         }
         t => t,

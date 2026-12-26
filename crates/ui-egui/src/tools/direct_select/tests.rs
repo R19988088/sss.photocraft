@@ -894,3 +894,172 @@ fn shift_dragging_a_rectangles_edge_anchors_keeps_it_live() {
     tool_event(&mut app, ToolEvent::Up { x: 60.0, y: 40.0 }, Modifiers::SHIFT);
     assert!(live(&app).is_none(), "one corner moved off the rectangle: a plain path");
 }
+
+/// The active document's shape layer `id`, for the shape-layer regression tests below.
+fn shape_layer(app: &PhotocraftApp, id: photocraft_doc::LayerId) -> photocraft_doc::ShapeLayer {
+    let st = app.session.active().unwrap();
+    match &st.doc.layer(id).unwrap().content {
+        photocraft_doc::LayerContent::Shape(sh) => sh.clone(),
+        _ => panic!("not a shape layer"),
+    }
+}
+
+fn shape_anchors(app: &PhotocraftApp, id: photocraft_doc::LayerId) -> Vec<Point> {
+    shape_layer(app, id).path.subpaths[0].knots.iter().map(|k| k.anchor).collect()
+}
+
+fn mods_ctrl_only() -> Modifiers {
+    Modifiers { ctrl: true, ..Default::default() }
+}
+
+/// Direct Selection: marquee the top edge's two anchors, then ⌘/Ctrl-drag one of them: both move,
+/// the rectangle stays a live rectangle, and its corner radii can still be set.
+#[test]
+fn direct_selection_marquee_then_command_drag_moves_all_selected() {
+    for mods in [Modifiers::COMMAND, mods_ctrl_only()] {
+        let mut app = app(Tool::DirectSelection);
+        let id = photocraft_doc::LayerId(app.run("shape.create", json!({"kind": "rect", "rect": [40, 40, 80, 60], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap());
+        app.ui.extras.snap = false;
+        app.ui.view.show.smart_guides = false;
+        drag(&mut app, [30.0, 30.0], [130.0, 50.0], Modifiers::NONE);
+        assert_eq!(app.ui.direct_selection.anchors, vec![[0, 0], [0, 1]], "the top edge's anchors are selected");
+        let n = steps(&app);
+        drag(&mut app, [40.0, 40.0], [40.0, 55.0], mods);
+        assert_eq!(
+            shape_anchors(&app, id),
+            vec![Point::new(40.0, 55.0), Point::new(120.0, 55.0), Point::new(120.0, 100.0), Point::new(40.0, 100.0)],
+            "both selected anchors moved with {mods:?}"
+        );
+        assert_eq!(shape_layer(&app, id).path.subpaths[0].knots.len(), 4, "no anchor added");
+        assert_eq!(steps(&app), n + 1, "one history step for the drag");
+        assert!(
+            matches!(shape_layer(&app, id).live, Some(photocraft_doc::vector::LiveShape::Rect { rect, radii }) if rect == [40.0, 55.0, 80.0, 45.0] && radii == [0.0; 4]),
+            "the moved top edge is parallel: still a live rectangle"
+        );
+        app.run("shape.edit", json!({"layer": id.0, "radii": [10, 10, 10, 10]})).unwrap();
+        assert!(matches!(shape_layer(&app, id).live, Some(photocraft_doc::vector::LiveShape::Rect { radii, .. }) if radii == [10.0; 4]));
+    }
+}
+
+/// Path Selection + ⌘/Ctrl (both the platform command key and a physical Control): a blank-canvas
+/// drag boxes anchors (it no longer moves the whole shape), and with the modifier still held ⇧
+/// dragging one selected anchor moves all selected anchors; the moved top edge keeps the rectangle
+/// live so its corner radii stay editable.
+#[test]
+fn path_selection_with_command_marquee_selects_and_drags_anchors() {
+    for mods in [Modifiers::COMMAND, mods_ctrl_only()] {
+        let mut app = app(Tool::PathSelection);
+        let id = photocraft_doc::LayerId(app.run("shape.create", json!({"kind": "rect", "rect": [40, 40, 80, 60], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap());
+        app.ui.extras.snap = false;
+        app.ui.view.show.smart_guides = false;
+        // A blank-canvas drag with ⌘/Ctrl boxes the top edge's two anchors.
+        drag(&mut app, [20.0, 30.0], [130.0, 50.0], mods);
+        assert_eq!(app.ui.tool, Tool::PathSelection, "the tool stays Path Selection");
+        assert_eq!(app.ui.direct_selection.target, Some(PathRef::Layer(id.0)));
+        assert_eq!(app.ui.direct_selection.anchors, vec![[0, 0], [0, 1]], "the marquee boxed the two top anchors with {mods:?}");
+        assert_eq!(
+            shape_anchors(&app, id),
+            vec![Point::new(40.0, 40.0), Point::new(120.0, 40.0), Point::new(120.0, 100.0), Point::new(40.0, 100.0)],
+            "the marquee moved nothing"
+        );
+        // ⇧ while dragging one of them down: the two move together, keeping the edges parallel.
+        let n = steps(&app);
+        let shift = Modifiers { shift: true, ..mods };
+        tool_event(&mut app, ToolEvent::Down { x: 40.0, y: 40.0, pressure: 1.0 }, mods);
+        tool_event(&mut app, ToolEvent::Move { x: 41.0, y: 60.0, pressure: 1.0 }, shift);
+        tool_event(&mut app, ToolEvent::Up { x: 41.0, y: 60.0 }, shift);
+        assert_eq!(
+            shape_anchors(&app, id),
+            vec![Point::new(40.0, 60.0), Point::new(120.0, 60.0), Point::new(120.0, 100.0), Point::new(40.0, 100.0)],
+            "both boxed anchors moved with {mods:?}"
+        );
+        assert_eq!(shape_layer(&app, id).path.subpaths[0].knots.len(), 4, "no anchor added");
+        assert_eq!(steps(&app), n + 1, "one history step");
+        assert!(
+            matches!(shape_layer(&app, id).live, Some(photocraft_doc::vector::LiveShape::Rect { rect, radii }) if rect == [40.0, 60.0, 80.0, 40.0] && radii == [0.0; 4]),
+            "still a live rectangle after the ⇧ move"
+        );
+        app.run("shape.edit", json!({"layer": id.0, "radii": [10, 10, 10, 10]})).unwrap();
+        assert!(matches!(shape_layer(&app, id).live, Some(photocraft_doc::vector::LiveShape::Rect { radii, .. }) if radii == [10.0; 4]), "corner radii are still draggable/editable");
+    }
+}
+
+/// Direct Selection dragging one anchor of a live rectangle moves that anchor alone in one step:
+/// the knot count is unchanged and nothing is left at the old position.
+#[test]
+fn dragging_an_anchor_of_a_live_rect_never_adds_an_anchor() {
+    let mut app = app(Tool::DirectSelection);
+    let id = photocraft_doc::LayerId(app.run("shape.create", json!({"kind": "rect", "rect": [40, 40, 80, 60], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap());
+    app.ui.extras.snap = false;
+    app.ui.view.show.smart_guides = false;
+    let n = steps(&app);
+    drag(&mut app, [120.0, 40.0], [135.0, 30.0], Modifiers::NONE);
+    assert_eq!(shape_layer(&app, id).path.subpaths[0].knots.len(), 4, "no anchor added");
+    assert_eq!(
+        shape_anchors(&app, id),
+        vec![Point::new(40.0, 40.0), Point::new(135.0, 30.0), Point::new(120.0, 100.0), Point::new(40.0, 100.0)],
+        "only the dragged anchor moved; nothing stays at the old top-right corner"
+    );
+    assert_eq!(steps(&app), n + 1, "one history step");
+}
+
+/// Curvature Pen + ⌥ on an anchor: converts it to a smooth point with symmetric collinear handles,
+/// in one step; no anchor is added (four knots stay four).
+#[test]
+fn curvature_pen_alt_drag_on_anchor_converts_to_smooth_without_adding_anchor() {
+    let mut app = app(Tool::CurvaturePen);
+    with_corner_square(&mut app);
+    let n = steps(&app);
+    drag(&mut app, [160.0, 40.0], [190.0, 20.0], Modifiers::ALT);
+    let sp = &work(&app).subpaths[0];
+    assert_eq!(sp.knots.len(), 4, "no anchor was added");
+    let k = sp.knots[1];
+    assert_eq!(k.anchor, Point::new(160.0, 40.0), "the anchor stayed where it was");
+    assert!(k.smooth, "it became a smooth point: {k:?}");
+    assert_eq!((k.in_ctrl, k.out_ctrl), (Point::new(130.0, 60.0), Point::new(190.0, 20.0)), "two symmetric handles on one line");
+    assert_eq!(steps(&app), n + 1, "one history step");
+    assert!(app.ui.pen.is_none(), "no pen path was started");
+    assert_eq!(app.ui.direct_selection.anchors, vec![[0, 1]], "the converted anchor stays selected so its handles show");
+}
+
+/// Curvature Pen + ⌥ on a segment (not on an anchor) does nothing: never adds an anchor.
+#[test]
+fn curvature_pen_alt_on_a_segment_adds_no_anchor() {
+    let mut app = app(Tool::CurvaturePen);
+    with_corner_square(&mut app);
+    let before = work(&app);
+    let n = steps(&app);
+    drag(&mut app, [100.0, 40.0], [100.0, 10.0], Modifiers::ALT);
+    assert_eq!((work(&app), steps(&app)), (before, n));
+}
+
+/// Curvature Pen with a physical Control (or ⌘ on the Mac) drags the anchor under the pointer like
+/// Direct Selection, instead of entering its add-anchor-on-segment path; the knot count is unchanged.
+#[test]
+fn curvature_pen_with_ctrl_drags_anchor_without_adding_a_point() {
+    for mods in [Modifiers::COMMAND, mods_ctrl_only()] {
+        let mut app = app(Tool::CurvaturePen);
+        with_corner_square(&mut app);
+        let n = steps(&app);
+        drag(&mut app, [160.0, 40.0], [180.0, 30.0], mods);
+        let sp = &work(&app).subpaths[0];
+        assert_eq!(sp.knots.len(), 4, "no anchor added with {mods:?}");
+        assert_eq!(sp.knots[1].anchor, Point::new(180.0, 30.0), "the anchor moved with {mods:?}");
+        assert_eq!(sp.knots[0].anchor, Point::new(40.0, 40.0), "the other anchors stay");
+        assert_eq!(steps(&app), n + 1, "one history step");
+    }
+}
+
+/// A Curvature Pen press just beside an anchor (visually on the point, outside the 6 pt anchor
+/// circle) snaps to that anchor rather than inserting a new anchor beside it.
+#[test]
+fn curvature_pen_press_near_an_anchor_grabs_it_instead_of_adding_a_point() {
+    let mut app = app(Tool::CurvaturePen);
+    with_corner_square(&mut app);
+    let n = steps(&app);
+    drag(&mut app, [152.0, 40.0], [152.0, 10.0], Modifiers::NONE);
+    let sp = &work(&app).subpaths[0];
+    assert_eq!(sp.knots.len(), 4, "no anchor added near the corner");
+    assert_eq!(sp.knots[1].anchor, Point::new(160.0, 10.0), "the corner anchor itself moved");
+    assert_eq!(steps(&app), n + 1, "one history step");
+}
