@@ -109,7 +109,7 @@ pub fn badge(app: &PhotocraftApp, tool: Tool, m: egui::Modifiers) -> Option<Badg
     // Add / Delete Anchor Point: + or − beside the crosshair, as on Photoshop's pen cursors (⌥
     // swaps them; ⌘ is Direct Selection, which shows none).
     if let Some(t) = crate::anchor_tools::effective(tool, m) {
-        return (!m.command).then_some(if t == Tool::AddAnchorPoint { Badge::Add } else { Badge::Subtract });
+        return (!crate::direct_select::cmd_held(m)).then_some(if t == Tool::AddAnchorPoint { Badge::Add } else { Badge::Subtract });
     }
     // The Curvature Pen over a point: + on the active path's segments (a click adds an anchor
     // there), four arrows on an anchor (a press drags it).

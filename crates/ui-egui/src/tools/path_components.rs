@@ -164,6 +164,13 @@ fn component_at(path: &Path, at: [f64; 2], tol: f64) -> Option<std::ops::Range<u
     })
 }
 
+/// Is a component of Path Selection's target path under document point `at`? Path Selection with
+/// ⌘/Ctrl over a component keeps its component pick and drag; anywhere else is the anchor marquee.
+pub(crate) fn component_under(app: &PhotocraftApp, at: [f64; 2]) -> bool {
+    let tol = 6.0 / f64::from(app.point_zoom().max(0.01));
+    target(app).is_some_and(|(_, path)| component_at(&path, at, tol).is_some())
+}
+
 /// How many edges of the closed polygon `pts` a ray from `at` to the right crosses.
 fn crossings(pts: &[(f64, f64)], at: [f64; 2]) -> usize {
     let n = pts.len();
