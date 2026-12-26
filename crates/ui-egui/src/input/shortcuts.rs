@@ -580,7 +580,8 @@ fn handle_modal_canvas_keys(app: &mut PhotocraftApp, ctx: &egui::Context, focus:
         dispatch_pressed(app, ctx, focus, false);
         return true;
     }
-    // Liquify / Puppet Warp / Perspective Warp: ↩ commits, Esc cancels.
+    // Liquify / Puppet Warp / Perspective Warp: ↩ commits, Esc cancels (plain Esc in Liquify stays
+    // in the mode and passes through to the canvas view controls).
     if crate::distort_ui::keys(app, ctx) {
         return true;
     }

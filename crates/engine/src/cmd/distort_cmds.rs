@@ -358,7 +358,7 @@ pub fn liquify_targets(s: &Session, p: &Value) -> Result<Vec<LayerId>> {
 }
 
 fn liquify(s: &mut Session, p: &Value) -> Result<Value> {
-    let cached = s.take_cached_transform();
+    let mut cached = s.take_cached_transform();
     // A subset of colour components only receives the deformation of those components (a linked
     // mask stays untouched), as the other geometric filters already do (`run_on_layer`).
     let colors = crate::color_channels::target(s, p)?;
@@ -370,7 +370,12 @@ fn liquify(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"layer":id.0,"changed":false}));
     }
     let t0 = Stopwatch::start();
-    let field = LiquifyField::from_strokes(canvas, cell, &strokes);
+    let cached_field = cached
+        .as_mut()
+        .and_then(|c| c.liquify.take())
+        .filter(|c| c.bounds == canvas && c.cell == cell)
+        .map(|c| c.field);
+    let field = cached_field.unwrap_or_else(|| LiquifyField::from_strokes(canvas, cell, &strokes));
     let smart = ids.iter().any(|id| matches!(s.active().and_then(|d| d.doc.layer(*id)).map(|l| &l.content), Some(LayerContent::Smart(_))));
     if field.is_identity() && !smart {
         return Ok(json!({"layer":id.0,"changed":false}));

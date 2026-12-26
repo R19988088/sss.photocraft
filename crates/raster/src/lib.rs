@@ -1081,6 +1081,16 @@ impl Surface {
         out
     }
 
+    /// [`Surface::read_region`] into a caller-provided slice (`w*h*channels`, zeroed by the
+    /// caller): lets callers read disjoint bands of one region on different threads without
+    /// allocating a temporary buffer per band.
+    pub fn read_region_into_slice(&self, r: Rect, out: &mut [f32]) {
+        let n = self.channels();
+        let w = r.width() as usize;
+        assert_eq!(out.len(), w * r.height() as usize * n, "region data length mismatch");
+        self.read_samples_into(r, out);
+    }
+
     /// Write interleaved normalised floats into a rectangle, on the calling thread.
     ///
     /// This never enters Rayon, so it is safe inside a `OnceLock` initializer or any other

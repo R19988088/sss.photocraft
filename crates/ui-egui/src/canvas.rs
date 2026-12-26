@@ -1589,8 +1589,6 @@ fn paint_primary_overlays(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut
     // The transform preview is image content: it goes under the grid and guides, which
     // stay visible across a layer being transformed (#5086); the box is drawn later.
     crate::transform_tool::draw_content(app, painter, xf);
-    // Liquify's proxy follows this frame's zoom before it is drawn (liquify_brush).
-    crate::distort_ui::prepare_content(app, xf.zoom);
     // So are Puppet Warp's, Perspective Warp's and Vanishing Point's warped pixels (#7781).
     crate::distort_ui::draw_content(app, painter, xf);
     if app.ui.extras.grid && app.ui.view.extras {
@@ -2263,7 +2261,10 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     // shows the old pixels and the fill flashes in one frame later.
     // Under a dialog the image keeps its place below the dialog's own overlays (Refine Edge).
     let crop_camera = primary && crate::crop_mode::moves_image(app);
-    let paint_after_input = crop_camera || (primary && app.ui.dialogs.is_empty() && (strokes_live(app.ui.tool) || app.ui.tool == Tool::LassoFill));
+    // Liquify's full-resolution preview document follows this frame's pointer input, so its
+    // canvas refresh runs after the input like a live brush stroke's.
+    let paint_after_input = crop_camera
+        || (primary && app.ui.dialogs.is_empty() && (strokes_live(app.ui.tool) || app.ui.tool == Tool::LassoFill || app.ui.tool == Tool::Liquify));
     let paint_input = CanvasPaintInput {
         ctx: &ctx,
         rect,
@@ -2513,6 +2514,9 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     } else {
         xf
     };
+    if painted.is_none() {
+        crate::distort_ui::prepare_content(app, xf.zoom);
+    }
     let (beyond, layer_edges, edge_rect, ants) = painted.unwrap_or_else(|| paint_canvas(app, ui, &display_view, xf, &paint_input));
     // A Hand drag (the tool, Space or the middle button) keeps every overlay on screen, as in
     // Photoshop: the Pen path being drawn, paths, guides, grid, transform box (#6592). Only the

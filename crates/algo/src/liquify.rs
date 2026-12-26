@@ -20,7 +20,7 @@
 //! bilinear source on a downsampled RGBA copy, re-rendered only where a dab changed things.
 
 use crate::par;
-use photocraft_geom::Rect;
+use photocraft_geom::{Rect, TileCoord};
 use photocraft_raster::Surface;
 use serde::{Deserialize, Serialize};
 
@@ -841,125 +841,127 @@ fn cubic_taps(g: f64, len: usize) -> [(usize, f64); 4] {
     std::array::from_fn(|k| ((i - 1 + k as isize).clamp(0, len as isize - 1) as usize, weights[k]))
 }
 
+/// Resamples one (clipped) tile of `src` through the field: `None` when no pixel of it moved (it
+/// then keeps the source's pixels). Same format as `src`.
+fn warp_tile(src: &Surface, field: &LiquifyField, t: Rect, has_freeze: bool) -> Option<Vec<f32>> {
+    let fmt = src.format();
+    let n = fmt.channels();
+    let alpha = fmt.alpha;
+    let b = field.bounds;
+    let w = t.width() as usize;
+    let h = t.height() as usize;
+    // Field per pixel (bicubic), with axis taps shared across rows and columns.
+    let mut disp = vec![[0.0f64; 2]; w * h];
+    let (mut fx0, mut fy0, mut fx1, mut fy1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    let mut moved = false;
+    let columns: Vec<_> = (0..w)
+        .map(|x| {
+            let px = f64::from(t.x0) + x as f64 + 0.5;
+            let gx = (px - f64::from(b.x0) - 0.5) / field.cell;
+            (px, cubic_taps(gx, field.w))
+        })
+        .collect();
+    for y in 0..h {
+        let py = f64::from(t.y0) + y as f64 + 0.5;
+        let gy = (py - f64::from(b.y0) - 0.5) / field.cell;
+        let ys = cubic_taps(gy, field.h);
+        for (x, (px, xs)) in columns.iter().enumerate() {
+            let px = *px;
+            let mut d = field.sample_cubic(xs, &ys);
+            if has_freeze {
+                let mask = f64::from(field.freeze_at(px, py)).clamp(0.0, 1.0);
+                if mask > 0.0 {
+                    let linear = field.sample(px, py);
+                    d[0] = d[0] * (1.0 - mask) + linear[0] * mask;
+                    d[1] = d[1] * (1.0 - mask) + linear[1] * mask;
+                }
+            }
+            if d[0] != 0.0 || d[1] != 0.0 {
+                moved = true;
+            }
+            disp[y * w + x] = d;
+            let (sx, sy) = (px + d[0], py + d[1]);
+            fx0 = fx0.min(sx);
+            fy0 = fy0.min(sy);
+            fx1 = fx1.max(sx);
+            fy1 = fy1.max(sy);
+        }
+    }
+    if !moved {
+        return None;
+    }
+    let foot = Rect::new(fx0.floor() as i32 - 3, fy0.floor() as i32 - 3, fx1.ceil() as i32 + 3, fy1.ceil() as i32 + 3).intersect(&b);
+    if foot.is_empty() {
+        return None;
+    }
+    let mut px = src.read_region(foot);
+    if alpha {
+        for p in px.chunks_exact_mut(n) {
+            let al = p[n - 1];
+            for v in &mut p[..n - 1] {
+                *v *= al;
+            }
+        }
+    }
+    let fw = foot.width() as usize;
+    let at = |x: i32, y: i32| -> usize {
+        let x = x.clamp(foot.x0, foot.x1 - 1);
+        let y = y.clamp(foot.y0, foot.y1 - 1);
+        ((y - foot.y0) as usize * fw + (x - foot.x0) as usize) * n
+    };
+    let snap = |t: f64| if (t - t.round()).abs() < 1e-7 { t.round() } else { t };
+    let mut outp = vec![0.0f32; w * h * n];
+    let mut acc = [0.0f64; 8];
+    for y in 0..h {
+        for x in 0..w {
+            let d = disp[y * w + x];
+            let u = snap(f64::from(t.x0) + x as f64 + d[0]);
+            let v = snap(f64::from(t.y0) + y as f64 + d[1]);
+            let (ix, iy) = (u.floor() as i32, v.floor() as i32);
+            let (wx, wy) = (catmull_rom(u - f64::from(ix)), catmull_rom(v - f64::from(iy)));
+            acc[..n].fill(0.0);
+            for (j, wyj) in wy.iter().enumerate() {
+                for (i, wxi) in wx.iter().enumerate() {
+                    let k = wxi * wyj;
+                    if k == 0.0 {
+                        continue;
+                    }
+                    let o = at(ix - 1 + i as i32, iy - 1 + j as i32);
+                    for (c, s) in acc.iter_mut().enumerate().take(n) {
+                        *s += f64::from(px[o + c]) * k;
+                    }
+                }
+            }
+            let o = (y * w + x) * n;
+            if alpha {
+                let al = acc[n - 1].clamp(0.0, 1.0);
+                outp[o + n - 1] = al as f32;
+                for c in 0..n - 1 {
+                    outp[o + c] = if al > 0.0 { (acc[c] / al).clamp(0.0, 1.0) as f32 } else { 0.0 };
+                }
+            } else {
+                for c in 0..n {
+                    outp[o + c] = acc[c].clamp(0.0, 1.0) as f32;
+                }
+            }
+        }
+    }
+    Some(outp)
+}
+
 /// Resamples `src` through the field: inside `field.bounds` each pixel shows the source at
 /// `p + d(p)` (bicubic field, bicubic premultiplied source, edge pixels repeat past the field
 /// bounds); everything outside the bounds is kept. Same format as `src`.
 pub fn apply_liquify(src: &Surface, field: &LiquifyField) -> Surface {
-    let fmt = src.format();
-    let n = fmt.channels();
-    let alpha = fmt.alpha;
+    let alpha = src.format().alpha;
     let b = field.bounds;
     let mut out = src.clone();
     if field.is_identity() || b.is_empty() {
         return out;
     }
-    // A 1D Catmull-Rom stencil's absolute weights sum to at most 5/4, so the 2D
-    // interpolated displacement can reach 25/16 of the largest nodal displacement.
-    let maxd = ((f64::from(field.max_displacement()) * (25.0 / 16.0)).ceil() as i32).saturating_add(3);
     let has_freeze = field.freeze.iter().any(|&f| f > 0.0);
     let tiles: Vec<Rect> = b.tiles().map(|t| t.rect().intersect(&b)).filter(|r| !r.is_empty() && field.touches(*r)).collect();
-    let work = |t: &Rect| -> Option<(Rect, Vec<f32>)> {
-        let w = t.width() as usize;
-        let h = t.height() as usize;
-        // Field per pixel (bicubic), with axis taps shared across rows and columns.
-        let mut disp = vec![[0.0f64; 2]; w * h];
-        let (mut fx0, mut fy0, mut fx1, mut fy1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-        let mut moved = false;
-        let columns: Vec<_> = (0..w)
-            .map(|x| {
-                let px = f64::from(t.x0) + x as f64 + 0.5;
-                let gx = (px - f64::from(b.x0) - 0.5) / field.cell;
-                (px, cubic_taps(gx, field.w))
-            })
-            .collect();
-        for y in 0..h {
-            let py = f64::from(t.y0) + y as f64 + 0.5;
-            let gy = (py - f64::from(b.y0) - 0.5) / field.cell;
-            let ys = cubic_taps(gy, field.h);
-            for (x, (px, xs)) in columns.iter().enumerate() {
-                let px = *px;
-                let mut d = field.sample_cubic(xs, &ys);
-                if has_freeze {
-                    let mask = f64::from(field.freeze_at(px, py)).clamp(0.0, 1.0);
-                    if mask > 0.0 {
-                        let linear = field.sample(px, py);
-                        d[0] = d[0] * (1.0 - mask) + linear[0] * mask;
-                        d[1] = d[1] * (1.0 - mask) + linear[1] * mask;
-                    }
-                }
-                if d[0] != 0.0 || d[1] != 0.0 {
-                    moved = true;
-                }
-                disp[y * w + x] = d;
-                let (sx, sy) = (px + d[0], py + d[1]);
-                fx0 = fx0.min(sx);
-                fy0 = fy0.min(sy);
-                fx1 = fx1.max(sx);
-                fy1 = fy1.max(sy);
-            }
-        }
-        if !moved {
-            return None;
-        }
-        let foot =
-            Rect::new(fx0.floor() as i32 - 3, fy0.floor() as i32 - 3, fx1.ceil() as i32 + 3, fy1.ceil() as i32 + 3).intersect(&t.inflate(maxd)).intersect(&b);
-        if foot.is_empty() {
-            return None;
-        }
-        let mut px = src.read_region(foot);
-        if alpha {
-            for p in px.chunks_exact_mut(n) {
-                let al = p[n - 1];
-                for v in &mut p[..n - 1] {
-                    *v *= al;
-                }
-            }
-        }
-        let fw = foot.width() as usize;
-        let at = |x: i32, y: i32| -> usize {
-            let x = x.clamp(foot.x0, foot.x1 - 1);
-            let y = y.clamp(foot.y0, foot.y1 - 1);
-            ((y - foot.y0) as usize * fw + (x - foot.x0) as usize) * n
-        };
-        let snap = |t: f64| if (t - t.round()).abs() < 1e-7 { t.round() } else { t };
-        let mut outp = vec![0.0f32; w * h * n];
-        let mut acc = [0.0f64; 8];
-        for y in 0..h {
-            for x in 0..w {
-                let d = disp[y * w + x];
-                let u = snap(f64::from(t.x0) + x as f64 + d[0]);
-                let v = snap(f64::from(t.y0) + y as f64 + d[1]);
-                let (ix, iy) = (u.floor() as i32, v.floor() as i32);
-                let (wx, wy) = (catmull_rom(u - f64::from(ix)), catmull_rom(v - f64::from(iy)));
-                acc[..n].fill(0.0);
-                for (j, wyj) in wy.iter().enumerate() {
-                    for (i, wxi) in wx.iter().enumerate() {
-                        let k = wxi * wyj;
-                        if k == 0.0 {
-                            continue;
-                        }
-                        let o = at(ix - 1 + i as i32, iy - 1 + j as i32);
-                        for (c, s) in acc.iter_mut().enumerate().take(n) {
-                            *s += f64::from(px[o + c]) * k;
-                        }
-                    }
-                }
-                let o = (y * w + x) * n;
-                if alpha {
-                    let al = acc[n - 1].clamp(0.0, 1.0);
-                    outp[o + n - 1] = al as f32;
-                    for c in 0..n - 1 {
-                        outp[o + c] = if al > 0.0 { (acc[c] / al).clamp(0.0, 1.0) as f32 } else { 0.0 };
-                    }
-                } else {
-                    for c in 0..n {
-                        outp[o + c] = acc[c].clamp(0.0, 1.0) as f32;
-                    }
-                }
-            }
-        }
-        Some((*t, outp))
-    };
+    let work = |t: &Rect| warp_tile(src, field, *t, has_freeze).map(|v| (*t, v));
     for batch in tiles.chunks(RENDER_BATCH_TILES) {
         for (r, v) in par::map(batch.len(), true, |i| batch.get(i).and_then(work)).into_iter().flatten() {
             out.write_region(r, &v);
@@ -969,6 +971,507 @@ pub fn apply_liquify(src: &Surface, field: &LiquifyField) -> Surface {
         out.prune();
     }
     out
+}
+
+/// Reusable working buffers for [`apply_liquify_region_scratch`], so an interactive stroke does
+/// not allocate and zero about 25 MB of temporary pixel buffers on every dab.
+#[derive(Default)]
+pub struct LiquifyScratch {
+    grid: Vec<[f32; 2]>,
+    columns: Vec<(usize, [f32; 4], f32)>,
+    disp: Vec<[f32; 2]>,
+    extents: Vec<[f32; 4]>,
+    pxbuf: Vec<f32>,
+    padbuf: Vec<f32>,
+    out: Vec<f32>,
+}
+
+/// Applies the field to the pixels of `src` in `region`, writing them into `dst` (same format):
+/// the same pixels [`apply_liquify`] produces there, while pixels outside `region` keep what
+/// `dst` already holds. The source is read once for the whole region on all cores, the
+/// resampling runs row-parallel in f32 into one buffer, and the result is written back
+/// tile-parallel. Returns the region written.
+pub fn apply_liquify_region(dst: &mut Surface, src: &Surface, field: &LiquifyField, region: Rect) -> Rect {
+    apply_liquify_region_scratch(dst, src, field, region, &mut LiquifyScratch::default())
+}
+
+/// [`apply_liquify_region`] with caller-owned scratch buffers.
+pub fn apply_liquify_region_scratch(dst: &mut Surface, src: &Surface, field: &LiquifyField, region: Rect, scratch: &mut LiquifyScratch) -> Rect {
+    let b = field.bounds;
+    let region = region.intersect(&b);
+    if region.is_empty() {
+        return Rect::EMPTY;
+    }
+    debug_assert_eq!(dst.format(), src.format());
+    let fmt = src.format();
+    let n = fmt.channels();
+    let alpha = fmt.alpha;
+    let restore = |dst: &mut Surface, c: TileCoord| {
+        // Put the source's tile (or absence) back, bit for bit, sharing its Arc.
+        drop(dst.take_tiles(c.rect()));
+        if let Some(tile) = src.tile(c) {
+            dst.put_tiles([(c, tile.clone())]);
+        }
+    };
+    let tiles: Vec<(TileCoord, Rect)> = region.tiles().filter_map(|c| Some((c, c.rect().intersect(&b)))).filter(|(_, t)| !t.is_empty()).collect();
+    if field.is_identity() {
+        for (c, _) in &tiles {
+            restore(dst, *c);
+        }
+        return region;
+    }
+    let has_freeze = field.freeze.iter().any(|&f| f > 0.0);
+    let LiquifyScratch { grid, columns, disp, extents, pxbuf, padbuf, out } = scratch;
+    // Displacement field for every pixel in `region`, rows in parallel. The field's grid nodes
+    // covering `region` (plus the bicubic node halo, clamped at the field's edges) are copied
+    // once into a small contiguous f32 window so each pixel's 4x4 taps are contiguous loads.
+    let rw = region.width() as usize;
+    let rh = region.height() as usize;
+    let cell = field.cell;
+    let gx_first = ((f64::from(region.x0) - f64::from(b.x0)) / cell).floor() as i64;
+    let gx_last = ((f64::from(region.x1 - 1) - f64::from(b.x0)) / cell).floor() as i64;
+    let gy_first = ((f64::from(region.y0) - f64::from(b.y0)) / cell).floor() as i64;
+    let gy_last = ((f64::from(region.y1 - 1) - f64::from(b.y0)) / cell).floor() as i64;
+    let gx0 = gx_first - 1;
+    let gy0 = gy_first - 1;
+    let gw = (gx_last - gx_first + 4) as usize;
+    let gh = (gy_last - gy_first + 4) as usize;
+    if grid.len() < gw * gh {
+        grid.resize(gw * gh, [0.0; 2]);
+    }
+    let grid = &mut grid[..gw * gh];
+    for (r, dst) in grid.chunks_exact_mut(gw).enumerate() {
+        let sy = (gy0 + r as i64).clamp(0, field.h as i64 - 1) as usize;
+        let srow = &field.d[sy * field.w..(sy + 1) * field.w];
+        for (c, o) in dst.iter_mut().enumerate() {
+            let sx = (gx0 + c as i64).clamp(0, field.w as i64 - 1) as usize;
+            *o = srow[sx];
+        }
+    }
+    // Per column: tap-0 position in the window, x weights, pixel-centre x.
+    columns.clear();
+    columns.extend((0..rw).map(|x| {
+        let gx = (i64::from(region.x0) + x as i64 - i64::from(b.x0)) as f64 / cell;
+        let ix = gx.floor() as i64;
+        let wx = catmull_f32((gx - ix as f64) as f32);
+        ((ix - gx0 - 1) as usize, wx, (region.x0 + x as i32) as f32 + 0.5)
+    }));
+    if disp.len() < rw * rh {
+        disp.resize(rw * rh, [0.0; 2]);
+    }
+    if extents.len() < rh {
+        extents.resize(rh, [0.0; 4]);
+    }
+    let disp = &mut disp[..rw * rh];
+    let extents = &mut extents[..rh];
+    par::chunks2_mut(disp, rw, extents, 1, rh > 1, |y, row, ext| {
+        let gy = (i64::from(region.y0) + y as i64 - i64::from(b.y0)) as f64 / cell;
+        let iy = gy.floor() as i64;
+        let wy = catmull_f32((gy - iy as f64) as f32);
+        let base_row = (iy - gy0 - 1) as usize * gw;
+        let ry = region.y0 + y as i32;
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for (x, (rel, wx, px)) in columns.iter().enumerate() {
+            let (mut dx, mut dy) = (0.0f32, 0.0f32);
+            for j in 0..4 {
+                let at = base_row + j * gw + *rel;
+                let p: &[[f32; 2]; 4] = (&grid[at..at + 4]).try_into().unwrap();
+                let wyj = wy[j];
+                let k0 = wx[0] * wyj;
+                let k1 = wx[1] * wyj;
+                let k2 = wx[2] * wyj;
+                let k3 = wx[3] * wyj;
+                dx += p[0][0] * k0 + p[1][0] * k1 + p[2][0] * k2 + p[3][0] * k3;
+                dy += p[0][1] * k0 + p[1][1] * k1 + p[2][1] * k2 + p[3][1] * k3;
+            }
+            if has_freeze {
+                let py = f64::from(ry) + 0.5;
+                let mask = f64::from(field.freeze_at(f64::from(*px), py)).clamp(0.0, 1.0);
+                if mask > 0.0 {
+                    let linear = field.sample(f64::from(*px), py);
+                    dx = (f64::from(dx) * (1.0 - mask) + linear[0] * mask) as f32;
+                    dy = (f64::from(dy) * (1.0 - mask) + linear[1] * mask) as f32;
+                }
+            }
+            row[x] = [dx, dy];
+            let sx = *px + dx;
+            let sy = ry as f32 + 0.5 + dy;
+            x0 = x0.min(sx);
+            y0 = y0.min(sy);
+            x1 = x1.max(sx);
+            y1 = y1.max(sy);
+        }
+        ext[0] = [x0, y0, x1, y1];
+    });
+    let (mut fx0, mut fy0, mut fx1, mut fy1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for e in extents.iter() {
+        fx0 = fx0.min(e[0]);
+        fy0 = fy0.min(e[1]);
+        fx1 = fx1.max(e[2]);
+        fy1 = fy1.max(e[3]);
+    }
+    let raw = Rect::new(
+        (fx0.floor() as i32).saturating_sub(3),
+        (fy0.floor() as i32).saturating_sub(3),
+        (fx1.ceil() as i32).saturating_add(3),
+        (fy1.ceil() as i32).saturating_add(3),
+    );    let foot = raw.intersect(&b);
+    if foot.is_empty() {
+        for (c, _) in &tiles {
+            restore(dst, *c);
+        }
+        return region;
+    }
+    let clipped = foot != raw;
+    let fw = foot.width() as usize;
+    let fh = foot.height() as usize;
+    // Read the source footprint into one buffer on all cores (bands of rows), premultiplying
+    // alpha in place; no per-band allocation or concatenation.
+    let band_h = 32usize;
+    let px_len = fw * fh * n;
+    if pxbuf.len() < px_len {
+        pxbuf.resize(px_len, 0.0);
+    }
+    let px_slice = &mut pxbuf[..px_len];
+    let band_len = band_h * fw * n;
+    let opaque = std::sync::atomic::AtomicBool::new(true);
+    par::chunks_mut(px_slice, band_len, fh > band_h, |bi, chunk| {
+        let rows = chunk.len() / (fw * n);
+        let y0 = foot.y0 + (bi * band_h) as i32;
+        src.read_region_into_slice(Rect::new(foot.x0, y0, foot.x1, y0 + rows as i32), chunk);
+        if alpha {
+            let mut all = true;
+            for p in chunk.chunks_exact_mut(n) {
+                let al = p[n - 1];
+                if al != 1.0 {
+                    all = false;
+                }
+                for c in &mut p[..n - 1] {
+                    *c *= al;
+                }
+            }
+            if !all {
+                opaque.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    });
+    let px_read: &[f32] = &pxbuf[..px_len];
+    let all_opaque = alpha && n == 4 && opaque.load(std::sync::atomic::Ordering::Relaxed);
+    // When the footprint was clipped to the canvas, pad it by two replicated border pixels so
+    // the inner loop needs no per-tap clamps (sample coordinates are clamped to the footprint).
+    let (stride_px, pad, pxbuf): (usize, i32, &[f32]) = if clipped {
+        let pw = fw + 4;
+        let ph = fh + 4;
+        let pad_len = pw * ph * n;
+        if padbuf.len() < pad_len {
+            padbuf.resize(pad_len, 0.0);
+        }
+        let pd = &mut padbuf[..pad_len];
+        par::chunks_mut(pd, pw * n, ph > 1, |y, row| {
+            let sy = (y as isize - 2).clamp(0, fh as isize - 1) as usize;
+            let srow = &px_read[sy * fw * n..(sy + 1) * fw * n];
+            for x in 0..pw {
+                let sx = (x as isize - 2).clamp(0, fw as isize - 1) as usize;
+                row[x * n..(x + 1) * n].copy_from_slice(&srow[sx * n..(sx + 1) * n]);
+            }
+        });
+        (pw, 2i32, &padbuf[..pad_len])
+    } else {
+        (fw, 0i32, px_read)
+    };
+    let out_len = rw * rh * n;
+    if out.len() < out_len {
+        out.resize(out_len, 0.0);
+    }
+    let out = &mut out[..out_len];
+    let foot_x0_f = foot.x0 as f32;
+    let foot_y0_f = foot.y0 as f32;
+    let foot_xmax_f = foot.x1 as f32;
+    let foot_ymax_f = foot.y1 as f32;
+    if n == 4 && alpha {
+        let px4: &[[f32; 4]] = pxbuf.as_chunks::<4>().0;
+        let origin_x = foot.x0 - pad;
+        let origin_y = foot.y0 - pad;
+        par::chunks_mut(&mut out[..], rw * 4, rh > 1, |y, orow| {
+            let ry = region.y0 + y as i32;
+            let drow = &disp[y * rw..(y + 1) * rw];
+            if all_opaque {
+                if clipped {
+                    warp_row_rgba_opaque::<true>(orow, drow, region.x0, ry, foot, origin_x, origin_y, stride_px, px4);
+                } else {
+                    warp_row_rgba_opaque::<false>(orow, drow, region.x0, ry, foot, origin_x, origin_y, stride_px, px4);
+                }
+            } else if clipped {
+                warp_row_rgba::<true>(orow, drow, region.x0, ry, foot, origin_x, origin_y, stride_px, px4);
+            } else {
+                warp_row_rgba::<false>(orow, drow, region.x0, ry, foot, origin_x, origin_y, stride_px, px4);
+            }
+        });
+    } else {
+        par::chunks_mut(&mut out[..], rw * n, rh > 1, |y, orow| {
+            let ry = region.y0 + y as i32;
+            let drow = y * rw;
+            for x in 0..rw {
+                let d = disp[drow + x];
+                let rx = (region.x0 + x as i32) as f32;
+                let mut u = rx + d[0];
+                let mut v = ry as f32 + d[1];
+                if clipped {
+                    u = u.clamp(foot_x0_f - 1.0, foot_xmax_f - 0.001);
+                    v = v.clamp(foot_y0_f - 1.0, foot_ymax_f - 0.001);
+                }
+                let iu = u.floor();
+                let iv = v.floor();
+                let mut ix = iu as i32;
+                let mut iy = iv as i32;
+                let mut tx = u - iu;
+                let mut ty = v - iv;
+                if clipped {
+                    let cx = ix.clamp(foot.x0 - 1, foot.x1 - 1);
+                    if cx != ix { ix = cx; tx = (u - ix as f32).clamp(0.0, 1.0); }
+                    let cy = iy.clamp(foot.y0 - 1, foot.y1 - 1);
+                    if cy != iy { iy = cy; ty = (v - iy as f32).clamp(0.0, 1.0); }
+                }
+                let wx = catmull_f32(tx);
+                let wy = catmull_f32(ty);
+                let bx = ix - foot.x0 + pad;
+                let by = iy - foot.y0 + pad;
+                let mut acc = [0.0f32; 8];
+                for j in 0..4 {
+                    let wyj = wy[j];
+                    let rowbase = (by - 1 + j as i32) as usize * stride_px;
+                    for i in 0..4 {
+                        let k = wx[i] * wyj;
+                        let idx = (rowbase + (bx - 1 + i as i32) as usize) * n;
+                        let p = &pxbuf[idx..idx + n];
+                        for c in 0..n {
+                            acc[c] += p[c] * k;
+                        }
+                    }
+                }
+                let o = x * n;
+                if alpha {
+                    let al = acc[n - 1].clamp(0.0, 1.0);
+                    if al > 0.0 && acc[n - 1] > 0.9999 {
+                        for c in 0..n - 1 {
+                            orow[o + c] = acc[c].clamp(0.0, 1.0);
+                        }
+                        orow[o + n - 1] = al;
+                    } else if al > 0.0 {
+                        let inv = 1.0 / acc[n - 1];
+                        for c in 0..n - 1 {
+                            orow[o + c] = (acc[c] * inv).clamp(0.0, 1.0);
+                        }
+                        orow[o + n - 1] = al;
+                    } else {
+                        orow[o..o + n].fill(0.0);
+                    }
+                } else {
+                    for c in 0..n {
+                        orow[o + c] = acc[c].clamp(0.0, 1.0);
+                    }
+                }
+            }
+        });
+    }
+    dst.write_region_par(region, &out[..]);
+    // Tiles the field does not touch at all keep sharing the source's tiles bit for bit.
+    for (c, t) in &tiles {
+        if !field.touches(*t) {
+            restore(dst, *c);
+        }
+    }
+    region
+}
+
+#[allow(clippy::too_many_arguments)]
+fn warp_row_rgba_opaque<const CLIP: bool>(
+    orow: &mut [f32],
+    disp_row: &[[f32; 2]],
+    region_x0: i32,
+    ry: i32,
+    foot: Rect,
+    origin_x: i32,
+    origin_y: i32,
+    stride_px: usize,
+    px4: &[[f32; 4]],
+) {
+    let foot_x0_f = foot.x0 as f32;
+    let foot_y0_f = foot.y0 as f32;
+    let foot_xmax_f = foot.x1 as f32;
+    let foot_ymax_f = foot.y1 as f32;
+    let rw = disp_row.len();
+    let dlen = rw * 4;
+    assert!(orow.len() >= dlen);
+    let orow = &mut orow[..dlen];
+    for x in 0..rw {
+        let d = disp_row[x];
+        let dst = &mut orow[x * 4..x * 4 + 4];
+        if d[0] == 0.0 && d[1] == 0.0 {
+            // Unmoved pixel of an opaque image: the premultiplied source is the straight pixel.
+            let at = (ry - origin_y) as usize * stride_px + (region_x0 + x as i32 - origin_x) as usize;
+            let q = px4[at];
+            dst[0] = q[0].clamp(0.0, 1.0);
+            dst[1] = q[1].clamp(0.0, 1.0);
+            dst[2] = q[2].clamp(0.0, 1.0);
+            dst[3] = q[3].clamp(0.0, 1.0);
+            continue;
+        }
+        let mut u = (region_x0 + x as i32) as f32 + d[0];
+        let mut v = ry as f32 + d[1];
+        if CLIP {
+            u = u.clamp(foot_x0_f - 1.0, foot_xmax_f - 0.001);
+            v = v.clamp(foot_y0_f - 1.0, foot_ymax_f - 0.001);
+        }
+        let (iuf, mut ix) = floor_i32(u);
+        let (ivf, mut iy) = floor_i32(v);
+        let mut tx = u - iuf;
+        let mut ty = v - ivf;
+        if CLIP {
+            let cx = ix.clamp(foot.x0 - 1, foot.x1 - 1);
+            if cx != ix {
+                ix = cx;
+                tx = (u - ix as f32).clamp(0.0, 1.0);
+            }
+            let cy = iy.clamp(foot.y0 - 1, foot.y1 - 1);
+            if cy != iy {
+                iy = cy;
+                ty = (v - iy as f32).clamp(0.0, 1.0);
+            }
+        }
+        let wx = catmull_f32(tx);
+        let wy = catmull_f32(ty);
+        let bx = (ix - origin_x) as usize;
+        let by = (iy - origin_y) as usize;
+        let mut off = (by - 1) * stride_px + (bx - 1);
+        let mut a = [0.0f32; 4];
+        for j in 0..4 {
+            let p: &[[f32; 4]; 4] = (&px4[off..off + 4]).try_into().unwrap();
+            let wyj = wy[j];
+            let k0 = wx[0] * wyj;
+            let k1 = wx[1] * wyj;
+            let k2 = wx[2] * wyj;
+            let k3 = wx[3] * wyj;
+            for c in 0..4 {
+                a[c] += p[0][c] * k0 + p[1][c] * k1 + p[2][c] * k2 + p[3][c] * k3;
+            }
+            off += stride_px;
+        }
+        dst[0] = a[0].clamp(0.0, 1.0);
+        dst[1] = a[1].clamp(0.0, 1.0);
+        dst[2] = a[2].clamp(0.0, 1.0);
+        dst[3] = a[3].clamp(0.0, 1.0);
+    }
+}
+
+/// Floor and integer part without a libm call (baseline x86-64 has no inline roundss):
+/// truncation plus a correction for negative values. Sample coordinates are canvas-bounded.
+#[inline(always)]
+fn floor_i32(x: f32) -> (f32, i32) {
+    let t = x as i32;
+    let tf = t as f32;
+    if tf > x { (tf - 1.0, t - 1) } else { (tf, t) }
+}
+
+#[inline]
+fn catmull_f32(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn warp_row_rgba<const CLIP: bool>(
+    orow: &mut [f32],
+    disp_row: &[[f32; 2]],
+    region_x0: i32,
+    ry: i32,
+    foot: Rect,
+    origin_x: i32,
+    origin_y: i32,
+    stride_px: usize,
+    px4: &[[f32; 4]],
+) {
+    let foot_x0_f = foot.x0 as f32;
+    let foot_y0_f = foot.y0 as f32;
+    let foot_xmax_f = foot.x1 as f32;
+    let foot_ymax_f = foot.y1 as f32;
+    let rw = disp_row.len();
+    let dlen = rw * 4;
+    assert!(orow.len() >= dlen);
+    let orow = &mut orow[..dlen];
+    for x in 0..rw {
+        let d = disp_row[x];
+        let mut u = (region_x0 + x as i32) as f32 + d[0];
+        let mut v = ry as f32 + d[1];
+        if CLIP {
+            u = u.clamp(foot_x0_f - 1.0, foot_xmax_f - 0.001);
+            v = v.clamp(foot_y0_f - 1.0, foot_ymax_f - 0.001);
+        }
+        let (iuf, mut ix) = floor_i32(u);
+        let (ivf, mut iy) = floor_i32(v);
+        let mut tx = u - iuf;
+        let mut ty = v - ivf;
+        if CLIP {
+            let cx = ix.clamp(foot.x0 - 1, foot.x1 - 1);
+            if cx != ix {
+                ix = cx;
+                tx = (u - ix as f32).clamp(0.0, 1.0);
+            }
+            let cy = iy.clamp(foot.y0 - 1, foot.y1 - 1);
+            if cy != iy {
+                iy = cy;
+                ty = (v - iy as f32).clamp(0.0, 1.0);
+            }
+        }
+        let wx = catmull_f32(tx);
+        let wy = catmull_f32(ty);
+        let bx = (ix - origin_x) as usize;
+        let by = (iy - origin_y) as usize;
+        let mut off = (by - 1) * stride_px + (bx - 1);
+        let mut a = [0.0f32; 4];
+        for j in 0..4 {
+            let p: &[[f32; 4]; 4] = (&px4[off..off + 4]).try_into().unwrap();
+            let wyj = wy[j];
+            let k0 = wx[0] * wyj;
+            let k1 = wx[1] * wyj;
+            let k2 = wx[2] * wyj;
+            let k3 = wx[3] * wyj;
+            for c in 0..4 {
+                a[c] += p[0][c] * k0 + p[1][c] * k1 + p[2][c] * k2 + p[3][c] * k3;
+            }
+            off += stride_px;
+        }
+        let o = x * 4;
+        orow[o] = a[0];
+        orow[o + 1] = a[1];
+        orow[o + 2] = a[2];
+        orow[o + 3] = a[3];
+    }
+    for x in 0..rw {
+        let o = x * 4;
+        let a0 = orow[o];
+        let a1 = orow[o + 1];
+        let a2 = orow[o + 2];
+        let a3 = orow[o + 3];
+        if a3 > 0.9999 {
+            orow[o] = a0.clamp(0.0, 1.0);
+            orow[o + 1] = a1.clamp(0.0, 1.0);
+            orow[o + 2] = a2.clamp(0.0, 1.0);
+            orow[o + 3] = a3.clamp(0.0, 1.0);
+        } else if a3 > 0.0 {
+            let inv = 1.0 / a3;
+            orow[o] = (a0 * inv).clamp(0.0, 1.0);
+            orow[o + 1] = (a1 * inv).clamp(0.0, 1.0);
+            orow[o + 2] = (a2 * inv).clamp(0.0, 1.0);
+            orow[o + 3] = a3.clamp(0.0, 1.0);
+        } else {
+            orow[o] = 0.0;
+            orow[o + 1] = 0.0;
+            orow[o + 2] = 0.0;
+            orow[o + 3] = 0.0;
+        }
+    }
 }
 
 /// A downsampled, premultiplied RGBA copy of a layer for the interactive preview.

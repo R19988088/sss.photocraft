@@ -1,14 +1,26 @@
 //! Resident preview results become one normal engine edit at the explicit commit boundary.
 use crate::{EngineError, Result, Session};
+use photocraft_algo::liquify::LiquifyField;
 use photocraft_doc::{DocId, LayerId};
+use photocraft_geom::Rect;
 use photocraft_raster::Surface;
 use std::collections::HashMap;
+/// The live Liquify field the resident pixels were warped through, so committing the filter
+/// does not replay every dab of the stroke again just to rebuild the same field.
+#[derive(Clone)]
+pub struct CachedLiquifyField {
+    pub bounds: Rect,
+    pub cell: f64,
+    pub field: LiquifyField,
+}
 #[derive(Clone)]
 pub struct CachedCommit {
     pub document: DocId,
     pub pixels: HashMap<LayerId, Surface>,
     /// Original mask values, before density and Properties feather.
     pub masks: HashMap<LayerId, Surface>,
+    /// Present for a Liquify preview: the field matching [`Self::pixels`].
+    pub liquify: Option<CachedLiquifyField>,
 }
 impl Session {
     pub fn stage_cached_transform(&mut self, commit: CachedCommit) -> Result<()> {
@@ -50,7 +62,7 @@ mod tests {
             pixels.fill_rect(Rect::new(31, 15, 42, 28), &[0., 0., 1., 1.]);
             let mut mask = Surface::with_default(PixelFormat::GRAY8, &[1.]);
             mask.fill_rect(Rect::new(33, 16, 37, 21), &[0.]);
-            s.stage_cached_transform(CachedCommit { document, pixels: HashMap::from([(id, pixels.clone())]), masks: HashMap::from([(id, mask.clone())]) })
+            s.stage_cached_transform(CachedCommit { document, pixels: HashMap::from([(id, pixels.clone())]), masks: HashMap::from([(id, mask.clone())]), liquify: None })
                 .unwrap();
             assert_eq!(s.active().unwrap().doc.layer(id).unwrap().surface(), before.layer(id).unwrap().surface(), "staging cannot mutate source pixels");
             let (command, params) = if warp {

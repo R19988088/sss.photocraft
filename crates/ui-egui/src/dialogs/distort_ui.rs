@@ -26,8 +26,6 @@ pub struct Distort {
     pub liquify_brush: Option<crate::liquify_brush::LiquifyBrush>,
     /// The brush could not open (no pixels to warp): don't retry — and re-toast — every frame.
     pub liquify_brush_failed: bool,
-    /// The tool Liquify was picked from: Cancel escapes back to it, as leaving the workspace does.
-    pub liquify_prev_tool: Option<crate::state::Tool>,
     /// Edit › Content-Aware Fill… (caf_ui).
     pub caf: Option<crate::caf_ui::CafWorkspace>,
     /// Select › Select and Mask… (select_mask_ui).
@@ -392,10 +390,13 @@ pub fn keys(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
     if app.distort.liquify_brush.is_some() {
         if enter(ctx) {
             crate::liquify_brush::commit(app);
-        } else if esc(ctx) {
-            crate::liquify_brush::cancel(app);
         } else {
             crate::liquify_brush::keys(app, ctx);
+            // Plain Esc is not Liquify's anymore: leave it for the canvas (tap uprights the view,
+            // hold navigates) and the shell (full screen, deselect) while the mode stays open.
+            if ctx.input(|i| i.key_pressed(Key::Escape) && !i.modifiers.any()) {
+                return false;
+            }
         }
         return true;
     }

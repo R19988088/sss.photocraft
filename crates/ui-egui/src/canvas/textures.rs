@@ -370,6 +370,13 @@ pub(crate) fn damage_since(
     if seen.1 == now.1 ^ display_key && in_span {
         return last_damage;
     }
+    // Between a Liquify brush preview's generations: the tiles the dab re-warped.
+    if seen.0 == now.0
+        && let Some(st) = app.session.documents().get(idx)
+        && let Some(r) = crate::liquify_brush::damage(app, st.doc.id, seen.1 ^ display_key, now.1)
+    {
+        return Some(if r.is_empty() { r } else { r.inflate(effect_reach(&st.doc.layers)) });
+    }
     // Opening, canceling or committing a Free Transform box: the moving layer and the layers
     // drawn over the box, not the whole document (a gigapixel canvas took over a second).
     if let Some(st) = app.session.documents().get(idx)

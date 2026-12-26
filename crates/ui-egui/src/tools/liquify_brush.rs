@@ -13,10 +13,11 @@
 //! The tool strip, the options bar widgets and the overlays use the shell's own widgets and
 //! theme, not the old dialog's chrome.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions, pos2};
-use photocraft_algo::liquify::{MAX_LIVE_MS, LiquifyField, LiquifyStroke, LiquifyTool, auto_cell};
+use photocraft_algo::liquify::{MAX_LIVE_MS, LiquifyField, LiquifyScratch, LiquifyStroke, LiquifyTool, apply_liquify_region_scratch, auto_cell};
 use photocraft_doc::{DocId, Document, LayerContent, LayerId};
 use photocraft_geom::Rect as DRect;
 use photocraft_raster::Surface;
@@ -28,10 +29,16 @@ use crate::liquify_ui::LiquifyOpts;
 use crate::state::Tool;
 use crate::widgets;
 
-/// Longest side of the preview texture (round-number headroom under every driver's limit).
+/// Longest side of the freeze-mask overlay texture (its resolution follows the view; the image
+/// itself is always full resolution).
 const MAX_SIDE: i32 = 4096;
-/// Proxy pixels the preview aims for when the texture limit is not the tighter one.
+/// Pixels the freeze-mask overlay aims for when the texture limit is not the tighter one.
 const BUDGET_PIXELS: f64 = 4_000_000.0;
+/// Canvas preview keys of the live brush: `PREVIEW_KEY + generation` (generation 0 is the
+/// document itself, drawn with key 0).
+const PREVIEW_KEY: u64 = 1 << 43;
+/// Generations before the next preview kind's key space (`1 << 44`).
+const MAX_GENERATION: u64 = 1 << 20;
 /// `prefs.dialogs` key shared with the Liquify dialog: the same brush settings either way.
 const REMEMBERED: &str = "filter.liquify";
 
@@ -52,11 +59,7 @@ pub struct LiquifyBrush {
     lasso: Option<(bool, Vec<[f64; 2]>)>,
     pub opts: LiquifyOpts,
     preview: Preview,
-    /// The document with every layer hidden: the canvas paints the checkerboard, and the proxy
-    /// carries the picture. Keeps the GPU canvas from compositing the document every dab.
-    hidden: Arc<Document>,
     ctx: egui::Context,
-    key: u64,
     revision: u64,
     /// Last pointer position in document pixels (the brush circle).
     hover: Option<[f64; 2]>,
@@ -82,7 +85,7 @@ struct Resize {
 
 impl LiquifyBrush {
     /// Starts the mode on the active document, at the current scope and the remembered brush.
-    fn new(app: &mut PhotocraftApp, ctx: &egui::Context, zoom: f32) -> Result<Self, String> {
+    fn new(app: &mut PhotocraftApp, ctx: &egui::Context, _zoom: f32) -> Result<Self, String> {
         let (doc, canvas, revision, active_layer) = {
             let st = app.session.active().ok_or("no document")?;
             (st.doc.clone(), st.doc.bounds(), st.revision, st.active_layer)
@@ -113,8 +116,7 @@ impl LiquifyBrush {
             return Err("The target has no pixel layers (rasterize the smart object first)".into());
         }
         let cell = auto_cell(canvas);
-        let hidden = Arc::new(without_layers(&doc));
-        let preview = Preview::new(&doc, &raster, canvas, zoom);
+        let preview = Preview::new(&doc, &raster, canvas);
         Ok(LiquifyBrush {
             document: doc.id,
             targets,
@@ -129,9 +131,7 @@ impl LiquifyBrush {
             lasso: None,
             opts,
             preview,
-            hidden,
             ctx: ctx.clone(),
-            key: app.ui.alloc_id(),
             revision,
             hover: None,
             last_ms: 0.0,
@@ -170,7 +170,7 @@ impl LiquifyBrush {
         if raster.is_empty() {
             return Err("The target has no pixel layers".into());
         }
-        self.preview.rebuild(&st.doc, &raster, self.canvas, scale_for(self.canvas, app.point_zoom(), false));
+        self.preview.rebuild(&st.doc, &raster, self.canvas);
         self.scope_dirty = false;
         self.mask_dirty = true;
         Ok(())
@@ -275,28 +275,30 @@ impl LiquifyBrush {
 
     fn mark(&mut self, d: DRect, mask: bool) {
         if !d.is_empty() {
-            self.preview.mark(d);
+            // A changed field node moves the bicubic displacement of pixels up to two grid
+            // cells away, so the preview re-warps that halo around the dab's rect too.
+            let halo = (2.0 * self.cell).ceil() as i32 + 3;
+            self.preview.mark(d.inflate(halo).intersect(&self.canvas));
         }
         if mask {
             self.mask_dirty = true;
         }
     }
 
-    /// Frame hook: follows the view, warps the dirty proxy rectangle and (re)builds the mask
-    /// overlay. No-op when nothing changed.
+    /// Frame hook: warps the pending full-resolution tiles into the preview document and
+    /// (re)builds the freeze-mask overlay. No-op when nothing changed.
     fn tick(&mut self, app: &PhotocraftApp, zoom: f32) {
         let Some(st) = app.session.active() else { return };
         if st.doc.id != self.document {
             return;
         }
         let t0 = crate::gpu_canvas::now_ms();
-        let display = crate::canvas::canvas_display(app, &st.doc, None).0;
         let raster: Vec<LayerId> =
             self.targets.iter().copied().filter(|id| st.doc.layer(*id).is_some_and(|l| matches!(l.content, LayerContent::Raster(_)))).collect();
-        self.preview.update(&self.field, &st.doc, &raster, display.as_deref(), &self.ctx, scale_for(self.canvas, zoom, false));
+        self.preview.update(&self.field, &st.doc, &raster);
         if self.mask_dirty {
             self.mask_dirty = false;
-            self.preview.mask_texture(&self.field, &self.ctx);
+            self.preview.mask_texture(&self.field, &self.ctx, zoom);
         }
         self.preview_ms = crate::gpu_canvas::now_ms() - t0;
     }
@@ -329,20 +331,17 @@ fn remember(app: &mut PhotocraftApp, s: &LiquifyBrush) {
     app.session.prefs.edit(|p| p.dialogs.insert(REMEMBERED.into(), v));
 }
 
-/// Esc / Cancel: the document is untouched; the brush settings are kept.
+/// Cancel (document switched under the mode): the document is untouched; the brush settings are
+/// kept. Escape no longer calls this — it stays in Liquify and reaches the canvas view controls.
 pub fn cancel(app: &mut PhotocraftApp) {
     if let Some(s) = app.distort.liquify_brush.take() {
         remember(app, &s);
-        // Esc / Cancel leaves the mode: the tool it was entered from takes over again.
-        if let Some(prev) = app.distort.liquify_prev_tool.take()
-            && prev != Tool::Liquify
-        {
-            crate::tool_memory::select(app, prev);
-        }
     }
 }
 
-/// OK / ↩: one history step (`filter.liquify`), or a smart filter on a smart object.
+/// OK / ↩: one history step (`filter.liquify`), or a smart filter on a smart object. The
+/// pixels already shown in the preview are staged as the engine's resident result, so the
+/// commit (and the switch to another tool) neither recomputes the warp nor changes a pixel.
 pub fn commit(app: &mut PhotocraftApp) {
     let Some(mut s) = app.distort.liquify_brush.take() else { return };
     s.end();
@@ -365,17 +364,59 @@ pub fn commit(app: &mut PhotocraftApp) {
         "layers": s.targets.iter().map(|id| id.0).collect::<Vec<_>>(),
         "scope": s.scope,
     });
+    // The preview surfaces become the committed ones when the document has not changed under
+    // the mode and the user is not targeting individual colour components (the command keeps
+    // those from the original pixels, which the preview does not model).
+    let fresh = app.session.active().is_some_and(|st| st.doc.id == s.document && st.revision == s.revision);
+    if fresh
+        && let Some(st) = app.session.active()
+    {
+        let raster: Vec<LayerId> =
+            s.targets.iter().copied().filter(|id| st.doc.layer(*id).is_some_and(|l| matches!(l.content, LayerContent::Raster(_)))).collect();
+        // Flush the last dab (end() retires the provisional closing dab) before staging.
+        s.preview.update(&s.field, &st.doc, &raster);
+        let components = photocraft_engine::color_channels::target(&app.session, &json!({})).ok().flatten().is_some();
+        if !components && let Some(mut commit) = s.preview.cached_commit(&st.doc, s.document, &raster) {
+            commit.liquify = Some(photocraft_engine::cmd::cached_transform::CachedLiquifyField {
+                bounds: s.canvas,
+                cell: s.cell,
+                field: s.field.clone(),
+            });
+            // A staging error only loses the shortcut: the command recomputes the same warp.
+            let _ = app.session.stage_cached_transform(commit);
+        }
+    }
     if let Err(error) = app.run("filter.liquify", params) {
         crate::notices::error(app, error);
         s.rebuild_field();
         app.distort.liquify_brush = Some(s);
+    } else {
+        // The document now holds the preview's pixels: the canvas refreshes only the damaged
+        // area instead of compositing the whole document on the tool switch.
+        crate::canvas::shown_as_document(app, s.document, is_preview_key);
     }
 }
 
 // ---- per-frame hooks ----
 
-/// The document the canvas draws: every layer hidden, so the proxy image in [`draw_content`] is
-/// the only picture (and the GPU canvas has nothing to composite per dab).
+/// Whether `key` is one of this mode's preview generations.
+fn is_preview_key(key: u64) -> bool {
+    key > PREVIEW_KEY && key < PREVIEW_KEY + MAX_GENERATION
+}
+
+fn preview_generation(key: u64) -> Option<u64> {
+    if key == 0 {
+        Some(0)
+    } else if is_preview_key(key) {
+        Some(key - PREVIEW_KEY)
+    } else {
+        None
+    }
+}
+
+/// The document the canvas draws: the document itself with the target layers' warped
+/// full-resolution pixels, so the GPU/CPU canvas composites and displays it like any edit (at
+/// any zoom, with the display profile, rotation and flip).
 pub fn display_doc(app: &PhotocraftApp, idx: usize) -> Option<(Arc<Document>, u64)> {
     if app.session.active_index() != Some(idx) {
         return None;
@@ -384,16 +425,24 @@ pub fn display_doc(app: &PhotocraftApp, idx: usize) -> Option<(Arc<Document>, u6
     if app.session.active().is_none_or(|st| st.doc.id != s.document) {
         return None;
     }
-    // Show Backdrop: the un-warped document stays behind a translucent preview, which is what
-    // the backdrop is for. Off, the preview is the whole picture.
-    let doc = if s.opts.show_backdrop { app.session.active()?.doc.clone() } else { s.hidden.clone() };
-    // The key changes with what is drawn: Show Backdrop swaps the hidden document for the real
-    // one, and the canvas cache must not keep the other picture.
-    Some((doc, (1 << 43) + s.key * 2 + u64::from(s.opts.show_backdrop)))
+    Some((s.preview.shown_doc(), s.preview.shown_key()))
 }
 
-/// Updates the proxy before the canvas draws it.
-pub fn prepare(app: &mut PhotocraftApp, zoom: f32) {
+/// The area of a Liquify brush preview that changed between two preview keys (raw keys, the
+/// colour display's folded out), for the canvas' partial refresh. `None` when this document is
+/// not in the mode.
+pub(crate) fn damage(app: &PhotocraftApp, document: DocId, seen_key: u64, now_key: u64) -> Option<DRect> {
+    let s = app.distort.liquify_brush.as_ref().filter(|s| s.document == document)?;
+    let seen = preview_generation(seen_key)?;
+    let now = preview_generation(now_key)?;
+    if now == 0 {
+        return None;
+    }
+    Some(s.preview.damage(seen, now))
+}
+
+/// Warps the pending tiles into the preview before the canvas draws it.
+pub fn prepare(app: &mut PhotocraftApp, _zoom: f32) {
     let Some(mut s) = app.distort.liquify_brush.take() else { return };
     let stale = match app.session.active() {
         Some(st) => st.doc.id != s.document || st.revision != s.revision,
@@ -408,22 +457,17 @@ pub fn prepare(app: &mut PhotocraftApp, zoom: f32) {
     if s.scope_dirty && s.refresh_scope(app).is_err() {
         s.scope_dirty = false;
     }
-    s.tick(app, zoom);
+    s.tick(app, _zoom);
     app.distort.liquify_brush = Some(s);
 }
 
-/// The warped multy-layer image, under the grid and guides; then the freeze mask, over the pixels.
+/// The freeze mask, over the pixels (the warped image is the document itself).
 pub fn draw_content(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform) {
     let Some(s) = app.distort.liquify_brush.as_ref() else { return };
     if app.session.active().is_some_and(|st| st.doc.id != s.document) {
         return;
     }
-    let Some(tex) = s.preview.texture() else { return };
-    let alpha = if s.opts.show_backdrop { ((100.0 - s.opts.backdrop_opacity).clamp(0.0, 100.0) * 2.55) as u8 } else { 255 };
-    draw_image(painter, xf, s.canvas, tex, Color32::from_white_alpha(alpha));
-    if s.opts.show_mask
-        && let Some(mask) = s.preview.mask_texture_id()
-    {
+    if s.opts.show_mask && let Some(mask) = s.preview.mask_texture_id() {
         draw_image(painter, xf, s.canvas, mask, Color32::WHITE);
     }
 }
@@ -605,7 +649,8 @@ pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers) {
     }
 }
 
-/// Liquify's own shortcuts while the mode is open (↩ / Esc are handled by the shell).
+/// Liquify's own shortcuts while the mode is open (↩ is handled by the shell; plain Esc is left
+/// to the canvas: tap uprights the view, hold navigates).
 pub fn keys(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
     use egui::{Key, Modifiers};
     let Some(s) = app.distort.liquify_brush.as_mut() else { return false };
@@ -759,7 +804,7 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> bool {
         s.opts.tool = if reconstruct { LiquifyTool::Reconstruct } else { LiquifyTool::ForwardWarp };
     }
     // No OK / Cancel here: leaving the tool commits the strokes as one history step
-    // (`tool_memory::select`), and Escape still cancels. The strip is content only.
+    // (`tool_memory::select`). The strip is content only.
 
     if scope_changed {
         s.scope_dirty = true;
@@ -787,98 +832,100 @@ fn scale_for(canvas: DRect, zoom: f32, faithful: bool) -> i32 {
     zoomed.max(side).max(budget).max(1).min(64)
 }
 
-/// A copy of the document with every layer hidden: the checkerboard, nothing to composite.
-fn without_layers(doc: &Document) -> Document {
-    let mut d = doc.clone();
-    let ids: Vec<LayerId> = d.walk().iter().map(|(_, _, l)| l.id).collect();
-    for id in ids {
-        if let Some(l) = d.layer_mut(id) {
-            l.visible = false;
-        }
-    }
-    d
-}
-
-/// The warped proxy: target layers carry the field, everything else is the reduced document; a
-/// dab re-composites and uploads only its rectangle.
+/// The full-resolution warped preview: the document itself, with its target layers carrying the
+/// warp. A dab re-warps only the tiles it damages (with the exact resampler the filter will
+/// commit), and the canvas composites/displays the preview document on the GPU like any edit —
+/// full pixels at every zoom, no proxy.
 struct Preview {
-    /// Proxy document: target surfaces carry the warp, everything else is the reduced original.
+    /// Preview document: the current document with the target surfaces/masks replaced by the
+    /// working copies that carry the warp. Tiles outside the damage are shared Arcs.
     doc: Document,
     doc_id: u64,
-    k: i32,
-    /// Proxy rectangle covering the canvas.
-    bounds: DRect,
-    /// Document canvas the proxy covers.
-    origin: DRect,
-    /// Document-resolution pixels of the targets, warped into their proxy copies.
+    canvas: DRect,
+    /// Untouched document pixels of the targets, warped into their working copies.
     pixels: Vec<(LayerId, Surface)>,
-    /// Document-resolution linked masks of the targets.
+    /// Untouched linked masks of the targets.
     masks: Vec<(LayerId, Surface)>,
-    tex: Option<TextureHandle>,
-    /// Proxy rectangle to warp and upload.
+    /// Preview generation shown to the canvas (0 = identical to the document).
+    generation: u64,
+    /// Document rect each generation rewrote (tile-aligned), for the canvas' damage lookup.
+    log: Vec<(u64, DRect)>,
+    /// Size of the rect written per generation; bounded.
+    changed: DRect,
+    /// Document rects to re-warp on the next update.
     dirty: Option<DRect>,
+    /// Whether the working copies currently carry a warp (an identity field has to restore them
+    /// to the source tiles after an undo, but not on a fresh preview that never moved a pixel).
+    warped: bool,
     mask_tex: Option<TextureHandle>,
-    mask_dirty: bool,
+    /// Reused pixel buffers for the per-dab region resample (no ~25 MB zeroing each frame).
+    scratch: LiquifyScratch,
 }
 
 impl Preview {
-    fn new(doc: &Document, targets: &[LayerId], canvas: DRect, zoom: f32) -> Self {
+    fn new(doc: &Document, targets: &[LayerId], canvas: DRect) -> Self {
         let mut p = Preview {
             doc: doc.clone(),
             doc_id: doc.id.0,
-            k: 1,
-            bounds: DRect::EMPTY,
-            origin: canvas,
+            canvas,
             pixels: Vec::new(),
             masks: Vec::new(),
-            tex: None,
+            generation: 0,
+            log: Vec::new(),
+            changed: DRect::EMPTY,
             dirty: None,
+            warped: false,
             mask_tex: None,
-            mask_dirty: true,
+            scratch: LiquifyScratch::default(),
         };
-        p.rebuild(doc, targets, canvas, scale_for(canvas, zoom, false));
+        p.rebuild(doc, targets, canvas);
         p
     }
 
-    fn size(&self) -> [usize; 2] {
-        [self.bounds.width().max(0) as usize, self.bounds.height().max(0) as usize]
-    }
-
-    /// Rebuilds the proxy at `k`: the targets start from the unwarped document.
-    fn rebuild(&mut self, doc: &Document, targets: &[LayerId], canvas: DRect, k: i32) {
-        let k = k.max(1);
-        self.doc = photocraft_compose::proxy::proxy_document(doc, k as u32);
+    /// Rebuilds the preview from `doc`: the working copies start as the document's own pixels
+    /// (the pending `dirty` re-warps them through the current field on the next update).
+    fn rebuild(&mut self, doc: &Document, targets: &[LayerId], canvas: DRect) {
+        self.doc = doc.clone();
         self.doc_id = doc.id.0;
-        self.k = k;
-        self.origin = canvas;
-        self.pixels = targets.iter().filter_map(|id| Some((*id, doc.layer(*id)?.surface()?.clone()))).collect();
-        self.masks =
-            targets.iter().filter_map(|id| Some((*id, doc.layer(*id)?.mask.as_ref().filter(|m| m.linked)?.surface.clone()))).collect();
-        // Proxy pixels are document pixels divided by `k`, keeping the document's own origin
-        // (`proxy_document` divides content bounds the same way).
-        let q = |v: i32| v.div_euclid(k);
-        let ceil = |v: i32| (i64::from(v) + i64::from(k) - 1).div_euclid(i64::from(k)) as i32;
-        self.bounds = DRect::new(q(canvas.x0), q(canvas.y0), ceil(canvas.x1), ceil(canvas.y1));
-        self.tex = None;
-        self.dirty = Some(self.bounds);
+        self.canvas = canvas;
+        self.pixels.clear();
+        self.masks.clear();
+        for id in targets {
+            let Some(layer) = doc.layer(*id) else { continue };
+            let LayerContent::Raster(dst) = &layer.content else { continue };
+            let src = dst.clone();
+            if let Some(l) = self.doc.layer_mut(*id)
+                && let LayerContent::Raster(surface) = &mut l.content
+            {
+                *surface = src.clone();
+            }
+            self.pixels.push((*id, src));
+            if let Some(mask) = layer.mask.as_ref().filter(|m| m.linked) {
+                let msrc = mask.surface.clone();
+                if let Some(l) = self.doc.layer_mut(*id)
+                    && let Some(m) = l.mask.as_mut()
+                {
+                    m.surface = msrc.clone();
+                }
+                self.masks.push((*id, msrc));
+            }
+        }
         self.mask_tex = None;
-        self.mask_dirty = true;
+        self.warped = false;
+        self.dirty = Some(canvas);
     }
 
-    /// Marks document pixels whose preview must change (a dab's damage).
+    fn shown_key(&self) -> u64 {
+        if self.generation == 0 { 0 } else { PREVIEW_KEY + self.generation }
+    }
+
+    fn shown_doc(&self) -> Arc<Document> {
+        Arc::new(self.doc.clone())
+    }
+
+    /// Marks document pixels whose preview must change (already inflated to the field's reach).
     fn mark(&mut self, r: DRect) {
-        if r.is_empty() || self.k <= 0 {
-            return;
-        }
-        let k = i64::from(self.k);
-        let rect = DRect::new(
-            (i64::from(r.x0)).div_euclid(k) as i32,
-            (i64::from(r.y0)).div_euclid(k) as i32,
-            ((i64::from(r.x1) + k - 1).div_euclid(k)) as i32,
-            ((i64::from(r.y1) + k - 1).div_euclid(k)) as i32,
-        )
-        .inflate(2)
-        .intersect(&self.bounds);
+        let rect = r.intersect(&self.canvas);
         if rect.is_empty() {
             return;
         }
@@ -888,58 +935,84 @@ impl Preview {
         });
     }
 
-    /// Warps the dirty proxy region from the untouched document pixels and uploads the
-    /// re-composited result. Rebuilds the proxy when the scale, document or targets changed.
-    fn update(
-        &mut self,
-        field: &LiquifyField,
-        doc: &Document,
-        targets: &[LayerId],
-        display: Option<&photocraft_engine::display_color::CanvasDisplay>,
-        ctx: &egui::Context,
-        k: i32,
-    ) {
+    /// Re-warps the dirty tiles from the untouched document pixels into the working copies.
+    /// Returns whether any tile was written.
+    fn update(&mut self, field: &LiquifyField, doc: &Document, targets: &[LayerId]) -> bool {
         let same_targets = self.pixels.len() == targets.len() && targets.iter().all(|id| self.pixels.iter().any(|(p, _)| p == id));
-        if k != self.k || self.doc_id != doc.id.0 || !same_targets {
-            self.rebuild(doc, targets, self.origin, k);
+        if self.doc_id != doc.id.0 || !same_targets {
+            self.rebuild(doc, targets, self.canvas);
         }
-        let Some(dirty) = self.dirty.take() else { return };
+        let Some(dirty) = self.dirty.take() else { return false };
+        if field.is_identity() && !self.warped {
+            // Nothing has moved yet (a fresh preview): the document itself is the picture.
+            return false;
+        }
+        let dirty = dirty.intersect(&self.canvas);
         if dirty.is_empty() {
-            return;
+            return false;
         }
-        let k = i64::from(self.k);
-        // Displaced pixels reach a little further than the warp centre.
-        let reach = (i64::from(field.max_displacement().ceil() as i32).max(0) / k).max(0) as i32 + 2;
-        let region = dirty.inflate(reach).intersect(&self.bounds);
-        if region.is_empty() {
-            return;
-        }
+        let selection = doc.selection.as_ref();
+        let mut written = DRect::EMPTY;
         for (id, src) in &self.pixels {
             if let Some(surface) = self.doc.layer_mut(*id).and_then(|l| match &mut l.content {
                 LayerContent::Raster(s) => Some(s),
                 _ => None,
             }) {
-                warp_region(surface, src, field, self.k, region);
+                let r = apply_liquify_region_scratch(surface, src, field, dirty, &mut self.scratch);
+                if !r.is_empty() {
+                    if let Some(sel) = selection {
+                        mix_tiles_by_selection(surface, src, sel, r);
+                    }
+                    written = written.union(&r);
+                }
             }
         }
         for (id, src) in &self.masks {
             if let Some(surface) = self.doc.layer_mut(*id).and_then(|l| l.mask.as_mut().map(|m| &mut m.surface)) {
-                warp_region(surface, src, field, self.k, region);
+                let r = apply_liquify_region_scratch(surface, src, field, dirty, &mut self.scratch);
+                if !r.is_empty() {
+                    if let Some(sel) = selection {
+                        mix_tiles_by_selection(surface, src, sel, r);
+                    }
+                    written = written.union(&r);
+                }
             }
         }
-        let buf = photocraft_compose::render(&self.doc, region);
-        let image = crate::canvas::display_image(display, &buf);
-        let options = egui::TextureOptions::LINEAR;
-        let full = self.size();
-        match &mut self.tex {
-            Some(tex) if tex.size() == full => {
-                tex.set_partial([region.x0.max(0) as usize, region.y0.max(0) as usize], image, options);
-            }
-            _ => {
-                let whole = photocraft_compose::render(&self.doc, self.bounds);
-                self.tex = Some(ctx.load_texture("liquify-brush", crate::canvas::display_image(display, &whole), options));
+        if written.is_empty() {
+            return false;
+        }
+        self.warped = !field.is_identity();
+        self.generation = self.generation.saturating_add(1);
+        self.log.push((self.generation, written));
+        if self.log.len() > 64 {
+            self.log.remove(0);
+        }
+        self.changed = if self.changed.is_empty() { written } else { self.changed.union(&written) };
+        true
+    }
+
+    /// The document area changed between two preview generations.
+    fn damage(&self, seen: u64, now: u64) -> DRect {
+        if seen == now {
+            return DRect::EMPTY;
+        }
+        if now < seen {
+            return self.canvas;
+        }
+        if seen == 0 {
+            return if self.changed.is_empty() { self.canvas } else { self.changed };
+        }
+        let Some(first) = self.log.first().map(|(g, _)| *g) else { return self.canvas };
+        if seen + 1 < first {
+            return self.canvas;
+        }
+        let mut r = DRect::EMPTY;
+        for (g, d) in &self.log {
+            if *g > seen && *g <= now {
+                r = if r.is_empty() { *d } else { r.union(d) };
             }
         }
+        if r.is_empty() { self.canvas } else { r }
     }
 
     #[cfg(test)]
@@ -947,29 +1020,45 @@ impl Preview {
         &self.doc
     }
 
-    fn texture(&self) -> Option<egui::TextureId> {
-        self.tex.as_ref().map(|t| t.id())
-    }
-
     fn mask_texture_id(&self) -> Option<egui::TextureId> {
         self.mask_tex.as_ref().map(|t| t.id())
     }
 
-    /// The red freeze-mask overlay, sampled from the field at the proxy resolution.
-    fn mask_texture(&mut self, field: &LiquifyField, ctx: &egui::Context) {
-        if !self.mask_dirty && self.mask_tex.is_some() {
-            return;
+    /// Stages the working copies as the engine's resident result for `filter.liquify`.
+    fn cached_commit(&self, doc: &Document, document: DocId, targets: &[LayerId]) -> Option<photocraft_engine::cmd::cached_transform::CachedCommit> {
+        let mut pixels = HashMap::new();
+        let mut masks = HashMap::new();
+        for id in targets {
+            let layer = doc.layer(*id)?;
+            if !matches!(layer.content, LayerContent::Raster(_)) {
+                continue;
+            }
+            let surface = self.doc.layer(*id)?.surface()?.clone();
+            pixels.insert(*id, surface);
+            if layer.mask.as_ref().is_some_and(|m| m.linked) {
+                let warped = self.doc.layer(*id)?.mask.as_ref()?.surface.clone();
+                masks.insert(*id, warped);
+            }
         }
-        self.mask_dirty = false;
-        let k = f64::from(self.k);
-        let [w, h] = self.size();
+        Some(photocraft_engine::cmd::cached_transform::CachedCommit { document, pixels, masks, liquify: None })
+    }
+
+    /// The red freeze-mask overlay, sampled from the field at the overlay's own resolution
+    /// (independent of the image, which is always full resolution).
+    fn mask_texture(&mut self, field: &LiquifyField, ctx: &egui::Context, zoom: f32) {
+        let k = scale_for(self.canvas, zoom, false);
+        let kf = f64::from(k);
+        let q = |v: i32| v.div_euclid(k);
+        let ceil = |v: i32| (i64::from(v) + i64::from(k) - 1).div_euclid(i64::from(k)) as i32;
+        let bounds = DRect::new(q(self.canvas.x0), q(self.canvas.y0), ceil(self.canvas.x1), ceil(self.canvas.y1));
+        let (w, h) = (bounds.width().max(0) as usize, bounds.height().max(0) as usize);
         if w == 0 || h == 0 {
             return;
         }
         let mut px = vec![Color32::TRANSPARENT; w * h];
         for y in 0..h {
             for x in 0..w {
-                let v = field.freeze_at(f64::from(self.bounds.x0) + (x as f64 + 0.5) * k, f64::from(self.bounds.y0) + (y as f64 + 0.5) * k);
+                let v = field.freeze_at(f64::from(bounds.x0) + (x as f64 + 0.5) * kf, f64::from(bounds.y0) + (y as f64 + 0.5) * kf);
                 px[y * w + x] = Color32::from_rgba_unmultiplied(230, 40, 40, (v.clamp(0.0, 1.0) * 140.0) as u8);
             }
         }
@@ -981,60 +1070,39 @@ impl Preview {
     }
 }
 
-/// Warps `src` (document resolution) through `field` into `dst`'s proxy pixels over `region`,
-/// bilinearly and premultiplied. Pixels outside `region` keep what they hold.
-fn warp_region(dst: &mut Surface, src: &Surface, field: &LiquifyField, k: i32, region: DRect) {
-    let kf = f64::from(k);
-    let bounds = field.bounds;
-    // `region` is in proxy coordinates (document / k), so multiplying it back lands on the
-    // document grid directly.
-    let pad = f64::from(field.max_displacement()).ceil() as i32 + 3;
-    let foot = DRect::new(region.x0 * k - pad, region.y0 * k - pad, region.x1 * k + pad, region.y1 * k + pad).intersect(&bounds);
-    if foot.is_empty() {
-        return;
-    }
-    let (fw, fh) = (foot.width() as usize, foot.height() as usize);
-    let mut source = vec![[0.0f32; 4]; fw * fh];
-    src.read_rgba_into(foot, &mut source);
-    for p in &mut source {
-        let a = p[3];
-        p[0] *= a;
-        p[1] *= a;
-        p[2] *= a;
-    }
-    let at = |x: i32, y: i32| -> [f32; 4] {
-        let x = x.clamp(foot.x0, foot.x1 - 1) - foot.x0;
-        let y = y.clamp(foot.y0, foot.y1 - 1) - foot.y0;
-        source[y as usize * fw + x as usize]
-    };
-    let sample = |x: f64, y: f64| -> [f32; 4] {
-        let fx = (x - 0.5).clamp(f64::from(foot.x0), f64::from(foot.x1 - 1));
-        let fy = (y - 0.5).clamp(f64::from(foot.y0), f64::from(foot.y1 - 1));
-        let (ix, iy) = (fx.floor(), fy.floor());
-        let (tx, ty) = ((fx - ix) as f32, (fy - iy) as f32);
-        let (a, b, c, e) = (at(ix as i32, iy as i32), at(ix as i32 + 1, iy as i32), at(ix as i32, iy as i32 + 1), at(ix as i32 + 1, iy as i32 + 1));
-        std::array::from_fn(|i| (a[i] * (1.0 - tx) + b[i] * tx) * (1.0 - ty) + (c[i] * (1.0 - tx) + e[i] * tx) * ty)
-    };
-    let format = dst.format();
-    let n = format.channels();
-    let (w, h) = (region.width() as usize, region.height() as usize);
-    let mut values = vec![0.0f32; w * h * n];
-    let mut px = [0.0f32; 8];
-    for y in 0..h {
-        let dy = (region.y0 as f64 + y as f64 + 0.5) * kf;
-        for x in 0..w {
-            let dx = (region.x0 as f64 + x as f64 + 0.5) * kf;
-            let d = field.sample(dx, dy);
-            let p = sample(dx + d[0], dy + d[1]);
-            let a = p[3].clamp(0.0, 1.0);
-            let rgb = if a > 0.0 { [p[0] / a, p[1] / a, p[2] / a] } else { [0.0; 3] };
-            let rgba = [rgb[0].clamp(0.0, 1.0), rgb[1].clamp(0.0, 1.0), rgb[2].clamp(0.0, 1.0), a];
-            let written = photocraft_raster::from_rgba_into(&format, rgba, &mut px);
-            let o = (y * w + x) * n;
-            values[o..o + written].copy_from_slice(&px[..written]);
+/// Blends the warped tile with the untouched source through the selection, the same per-pixel
+/// formula the engine's `mix_by_selection` uses, over the tile-aligned `area`.
+fn mix_tiles_by_selection(dst: &mut Surface, src: &Surface, sel: &Surface, area: DRect) {
+    let fmt = src.format();
+    let n = fmt.channels();
+    let alpha = fmt.alpha;
+    for tc in area.tiles() {
+        let t = tc.rect().intersect(&area);
+        if t.is_empty() {
+            continue;
         }
+        let aw = t.width() as usize;
+        let old = src.read_region(t);
+        let mut new = dst.read_region(t);
+        for (i, (op, np)) in old.chunks_exact(n).zip(new.chunks_exact_mut(n)).enumerate() {
+            let k = sel.sample_channel(t.x0 + (i % aw) as i32, t.y0 + (i / aw) as i32, 0).clamp(0.0, 1.0);
+            if !alpha {
+                for c in 0..n {
+                    np[c] = op[c] + (np[c] - op[c]) * k;
+                }
+                continue;
+            }
+            let a = n - 1;
+            let na = np[a];
+            let oa = op[a] + (na - op[a]) * k;
+            np[a] = oa;
+            for c in 0..a {
+                let pm = op[c] * op[a] + (np[c] * na - op[c] * op[a]) * k;
+                np[c] = if oa > 0.0 { (pm / oa).clamp(0.0, 1.0) } else { 0.0 };
+            }
+        }
+        dst.write_region(t, &new);
     }
-    dst.write_region(region, &values);
 }
 
 #[cfg(test)]
@@ -1090,10 +1158,49 @@ mod tests {
         assert_eq!(before, back, "Undo puts the pixels back");
     }
 
+    /// Plain Escape stays in Liquify with its strokes and is left for the canvas/shell view
+    /// controls (tap uprights the view, hold navigates) instead of cancelling to the old tool.
+    #[test]
+    fn escape_stays_in_liquify_and_passes_through_to_view_controls() {
+        let ctx = egui::Context::default();
+        let (mut app, _layer) = app_with_stripes();
+        crate::tool_memory::select(&mut app, Tool::Brush);
+        crate::tool_memory::select(&mut app, Tool::Liquify);
+        open(&mut app, &ctx).unwrap();
+        pointer(&mut app, ToolEvent::Down { x: 60.0, y: 50.0, pressure: 1.0 }, egui::Modifiers::NONE);
+        pointer(&mut app, ToolEvent::Move { x: 78.0, y: 50.0, pressure: 1.0 }, egui::Modifiers::NONE);
+        pointer(&mut app, ToolEvent::Up { x: 80.0, y: 50.0 }, egui::Modifiers::NONE);
+        assert_eq!(app.distort.liquify_brush.as_ref().unwrap().strokes.len(), 1);
+
+        let esc = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let once = |app: &mut PhotocraftApp| {
+            let mut handled = true;
+            let mut passed_through = false;
+            let input = egui::RawInput { events: vec![esc.clone()], ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                handled = crate::distort_ui::keys(app, ui.ctx());
+                passed_through = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            });
+            (handled, passed_through)
+        };
+        let (handled, passed_through) = once(&mut app);
+        assert!(!handled, "plain Esc reaches the shell/canvas shortcuts");
+        assert!(passed_through, "the canvas can still see Esc for tap-to-upright and hold navigation");
+        assert_eq!(app.ui.tool, Tool::Liquify, "Esc does not return to the previous tool");
+        assert!(app.distort.liquify_brush.is_some(), "Liquify stays open");
+        assert_eq!(app.distort.liquify_brush.as_ref().unwrap().strokes.len(), 1, "the stroke is kept");
+    }
+
     /// The live preview warps the proxy under the brush and leaves the rest untouched.
     #[test]
     fn preview_warps_the_proxy_under_the_brush() {
-        let ctx = egui::Context::default();
+        let _ctx = egui::Context::default();
         let (mut app, layer) = app_with_stripes();
         let doc = app.session.active().unwrap().doc.clone();
         let canvas = doc.bounds();
@@ -1104,10 +1211,10 @@ mod tests {
         stroke.points.push(vec![80.0, 50.0]);
         field.stroke_segment(&stroke, [60.0, 50.0, 1.0], [80.0, 50.0, 1.0]);
 
-        let mut preview = Preview::new(&doc, &[layer], canvas, 1.0);
+        let mut preview = Preview::new(&doc, &[layer], canvas);
         preview.mark(DRect::new(35, 25, 105, 75));
-        preview.update(&field, &doc, &[layer], None, &ctx, 1);
-        assert!(preview.texture().is_some(), "the proxy is uploaded");
+        assert!(preview.update(&field, &doc, &[layer]), "the dirty tiles are warped");
+        assert!(preview.shown_key() > 0, "the preview is a new generation");
         let (w, h) = (60usize, 40usize);
         let region = DRect::new(40, 30, 100, 70);
         let mut before = vec![[0.0f32; 4]; w * h];

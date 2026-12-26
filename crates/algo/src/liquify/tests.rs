@@ -415,6 +415,63 @@ fn full_resolution_preview_matches_the_unit_scale_proxy_and_partial_updates() {
 }
 
 #[test]
+fn region_warp_matches_full_apply_at_edges_and_alpha() {
+    let canvas = Rect::new(0, 0, 96, 64);
+    for st in [SampleType::U8, SampleType::U16, SampleType::F32] {
+        let mut src = sample(st);
+        for y in 0..64 {
+            for x in 0..96 {
+                if (x + y) % 7 == 0 {
+                    src.write_pixel(x, y, &[0.8, 0.3, 0.2, 0.5]);
+                }
+            }
+        }
+        for region in [Rect::new(0, 0, 60, 64), Rect::new(20, 6, 86, 58)] {
+            let mut stroke = LiquifyStroke::new(LiquifyTool::ForwardWarp, 44.0);
+            stroke.points = vec![vec![2.0, 32.0, 1.0], vec![16.0, 28.0, 1.0]];
+            let field = LiquifyField::from_strokes(canvas, 2.0, &[stroke]);
+            let want = apply_liquify(&src, &field);
+            let mut dst = src.clone();
+            assert_eq!(apply_liquify_region(&mut dst, &src, &field, region), region);
+            let tol = match st {
+                SampleType::F32 => 2e-3,
+                SampleType::U16 => 2e-3,
+                SampleType::U8 => 1.5 / 255.0,
+            };
+            let diff = worst(&dst, &want, region);
+            if diff > tol {
+                let a = dst.read_region(region);
+                let b = want.read_region(region);
+                let n = dst.format().channels();
+                let w = region.width() as usize;
+                let mut worst = (0.0f32, 0usize);
+                for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                    if (x - y).abs() > worst.0 {
+                        worst = ((x - y).abs(), i / n);
+                    }
+                }
+                let px = worst.1 % w;
+                let py = worst.1 / w;
+                panic!(
+                    "{st:?} {region:?}: diff {diff} at ({}, {}) source {:?} got {:?} want {:?} d {:?}",
+                    region.x0 + px as i32,
+                    region.y0 + py as i32,
+                    src.pixel(region.x0 + px as i32, region.y0 + py as i32),
+                    dst.pixel(region.x0 + px as i32, region.y0 + py as i32),
+                    want.pixel(region.x0 + px as i32, region.y0 + py as i32),
+                    field.sample(region.x0 as f64 + px as f64 + 0.5, region.y0 as f64 + py as f64 + 0.5)
+                );
+            }
+            for r in [Rect::new(0, 0, region.x0, 64), Rect::new(region.x1, 0, 96, 64), Rect::new(region.x0, 0, region.x1, region.y0), Rect::new(region.x0, region.y1, region.x1, 64)] {
+                if !r.is_empty() {
+                    assert_eq!(dst.read_region(r), src.read_region(r), "{st:?}: outside {r:?} changed");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn forward_warp_displaces_along_the_stroke_and_reconstruct_restores() {
     let mut s = LiquifyStroke::new(LiquifyTool::ForwardWarp, 40.0);
     s.points = vec![vec![40.0, 32.0], vec![52.0, 32.0]];
