@@ -236,6 +236,8 @@ impl Compositor {
             patterns: HashMap::new(),
             line_fields: Vec::new(),
             field_views: Vec::new(),
+            field_renderer: None,
+            field_source: None,
             pattern_mode: photocraft_color::ColorMode::Rgb,
             pattern_doc: DocId(0),
             pattern_budget: PATTERN_BUDGET,

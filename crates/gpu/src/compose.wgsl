@@ -1397,7 +1397,9 @@ fn details_inline(base: vec3<f32>, q: vec2<i32>, sharpness: f32, clarity: f32, d
 @fragment
 fn fs_details_field(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
-    let dims = vec2<i32>(textureDimensions(tex_a));
+    // The field texture can be larger than the field rect (it is recycled by capacity), so the
+    // logical field size comes from the op record, not textureDimensions.
+    let dims = vec2<i32>(max(i32(op.p3.x), 1), max(i32(op.p3.y), 1));
     near_lo = vec2<i32>(0, 0);
     near_hi = dims - vec2<i32>(1, 1);
     let canvas_size = vec2<f32>(max(op.p1.y, 1.0), max(op.p1.z, 1.0));
@@ -1518,7 +1520,7 @@ fn fs_adjust_near(in: VOut) -> @location(0) vec4<f32> {
             let canvas_size = vec2<f32>(max(op.p2.z, 1.0), max(op.p2.w, 1.0));
             let abs_pos = vec2<f32>(f32(doc_px(p).x) - op.p2.x + 0.5, f32(doc_px(p).y) - op.p2.y + 0.5);
             let f = doc_px(p) - vec2<i32>(i32(op.p3.x), i32(op.p3.y));
-            let fdims = vec2<i32>(textureDimensions(field_tex));
+            let fdims = vec2<i32>(max(i32(op.p3.z), 1), max(i32(op.p3.w), 1));
             if (f.x < 0 || f.y < 0 || f.x >= fdims.x || f.y >= fdims.y) {
                 near_lo = vec2<i32>(i32(op.p2.x), i32(op.p2.y)) - chunk.origin;
                 near_hi = vec2<i32>(i32(op.p2.x + op.p2.z) - 1, i32(op.p2.y + op.p2.w) - 1) - chunk.origin;

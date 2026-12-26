@@ -81,6 +81,12 @@ pub struct Compositor {
     line_fields: Vec<CachedField>,
     /// One view per `Plan::fields` entry for this render (missing ones bind the dummy).
     field_views: Vec<Option<wgpu::TextureView>>,
+    /// Helper compositor (sharing this one's pipelines) that renders the layers below a details
+    /// adjustment into `field_source` on the GPU, instead of compositing them on the CPU and
+    /// uploading a full Rgba32Float region.
+    field_renderer: Option<Box<Compositor>>,
+    /// Scratch backdrop for details' field pass, reused across field builds.
+    field_source: Option<Tex>,
     /// The colour mode of the document being encoded: patterns paint in it
     /// (`photocraft_compose::pattern::pattern_rgba`).
     pattern_mode: photocraft_color::ColorMode,
