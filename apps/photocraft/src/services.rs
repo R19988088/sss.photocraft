@@ -765,6 +765,8 @@ pub fn native(automation: Option<photocraft_automation::AuthorizedWorkspace>) ->
         })),
         inbox: None,
         open_url: Some(Box::new(|url: &str| open::that(url).map_err(|e| e.to_string()))),
+        textures_dir: presets_dir().map(|dir| dir.join("textures")),
+        open_folder: Some(Box::new(|path: &Path| open::that(path).map_err(|e| e.to_string()))),
         beep: Some(platform_beep),
         check_updates: Some(crate::updates::service()),
         last_update: Some(crate::updates::last_update),

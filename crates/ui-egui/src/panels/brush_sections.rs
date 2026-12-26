@@ -6,6 +6,7 @@ use photocraft_engine::BrushSettings;
 use photocraft_engine::paint::{self, BrushPreset, Control, Dynamic, MAX_BRUSH_SIZE, MaskMode, Pattern, PatternStyle, TipShape};
 
 use crate::brush_preview;
+use crate::icons;
 use crate::theme::{self, Tokens};
 use crate::widgets;
 use paint::material::{
@@ -75,32 +76,143 @@ pub const MASK_MODES: [(MaskMode, &str); 10] = [
 const PATTERNS: [(PatternStyle, &str); 4] =
     [(PatternStyle::Paper, "Paper"), (PatternStyle::Canvas, "Canvas"), (PatternStyle::Noise, "Noise"), (PatternStyle::Dots, "Dots")];
 
+/// Every caption a parameter row can show in this panel (English source keys). The label column
+/// is measured from them in the current language, so no caption is ever elided or crowded.
+const ROW_LABEL_KEYS: &[&str] = &[
+    "Control:",
+    "Flow Algorithm:",
+    "Size",
+    "Opacity",
+    "Flow",
+    "Hardness",
+    "Grain Density",
+    "Grain Size",
+    "Angle",
+    "Roundness",
+    "Stroke Jitter",
+    "Spacing",
+    "Scatter",
+    "Count",
+    "Inertia",
+    "Guide",
+    "Length:",
+    "Hue Jitter",
+    "Saturation Jitter",
+    "Brightness Jitter",
+    "Purity",
+    "Texture Pattern",
+    "Pattern Size",
+    "Scale",
+    "Brightness",
+    "Contrast",
+    "Coordinates:",
+    "Mode:",
+    "Depth",
+    "Wet Edge Mode",
+    "Strength",
+    "Edge Control",
+    "Outline",
+    "Color Mode",
+    "Softness",
+    "Darkening",
+    "Saturation Boost",
+    "Maximum Opacity",
+    "Maximum Opacity Control",
+    "Width Mode",
+    "Fixed Width",
+    "Width",
+    "Blend Attribute",
+    "Color Attribute",
+    "Mix Type",
+    "Mixing",
+    "Blur",
+    "Highlight Strength",
+    "Highlight Brightness",
+    "Highlight Ratio",
+    "Thickness",
+    "Texture Strength",
+    "Anchor Delay",
+    "Anchor Smooth",
+    "Stroke Smoothing",
+    "Tilt Delay",
+    "Tilt X",
+    "Tilt Y",
+    "Rotation",
+    "Pressure",
+    "Pattern:",
+];
+
+/// Left inset of a row caption and the fixed gap between the caption column and its controls.
+const ROW_LABEL_PAD: f32 = 2.0;
+const ROW_LABEL_GAP: f32 = 8.0;
+
+/// Width of the caption column: wide enough for the longest row caption in the current UI
+/// language (e.g. 最大不透明度控制), measured once per language and cached on the context.
+fn row_label_width(ui: &egui::Ui) -> f32 {
+    let lang = crate::i18n::current();
+    let key = egui::Id::new(("brush-row-label-col", lang.code()));
+    if let Some(width) = ui.ctx().data(|d| d.get_temp::<f32>(key)) {
+        return width;
+    }
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let mut widest = 0.0_f32;
+    for text in ROW_LABEL_KEYS {
+        let w = ui.painter().layout_no_wrap(tl!(*text).to_string(), font.clone(), Color32::WHITE).size().x;
+        widest = widest.max(w);
+    }
+    let width = (widest + 2.0 * ROW_LABEL_PAD).ceil().max(64.0);
+    ui.ctx().data_mut(|d| d.insert_temp(key, width));
+    width
+}
+
+/// A row caption: left-aligned in the shared caption column, with its inner padding, never elided.
 fn parameter_label(ui: &mut egui::Ui, label: &str, width: f32) {
-    ui.allocate_ui_with_layout(vec2(width, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.set_min_width(width);
-        ui.set_max_width(width);
-        widgets::elided_label(ui, label, width);
+    let t = Tokens::get(ui.ctx());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
+    let galley = ui.painter().layout_no_wrap(label.to_string(), egui::TextStyle::Body.resolve(ui.style()), t.text_dim);
+    let pos = pos2(rect.left() + ROW_LABEL_PAD, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(pos, galley, t.text_dim);
+    // Keep the caption discoverable to accessibility tools and tests.
+    ui.interact(rect, ui.id().with(("row-label", label)), Sense::hover())
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
+}
+
+/// A standard single-line row: caption in the left column, the closure lays its controls in the
+/// right column (whose width is passed in), ending flush with the panel's right margin.
+fn labeled_control_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui, f32) -> R) -> R {
+    let mut out = None;
+    ui.horizontal(|ui| {
+        let column = ui.available_width();
+        let label_w = row_label_width(ui);
+        parameter_label(ui, label, label_w);
+        let gap = ui.spacing().item_spacing.x.max(ROW_LABEL_GAP);
+        // `parameter_label` already consumed `label_w` plus one item spacing; the controls own
+        // everything up to the content column's right edge.
+        let control_w = (column - label_w - gap).max(60.0);
+        out = Some(add(ui, control_w));
     });
+    out.expect("labeled row closure always runs")
 }
 
-/// Draws a row's picker centred across the column: the tip and texture pickers sit in the middle
-/// of the controls column instead of against its left edge.
-fn centered_row(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    let rect = egui::Rect::from_center_size(egui::pos2(row.center().x, row.center().y), vec2(width, row.height()));
-    let mut child = ui.new_child(
-        egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    add(&mut child);
+/// A standard caption + right-aligned dropdown row.
+fn labeled_dropdown<T: PartialEq + Clone>(
+    ui: &mut egui::Ui,
+    label: &str,
+    id: &str,
+    current: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    labeled_control_row(ui, label, |ui, control_w| widgets::dropdown(ui, id, label, current, options, control_w))
 }
 
-/// Label share of the controls column and its three-field grid. The field cells share one width
-/// and the ui's normal gap; rows with fewer fields fill the right-hand cells, so every row ends
+/// Label share of the controls column and its three-field cell width. The cells form one grid
+/// across the controls area; rows with fewer fields fill the right-hand cells, so every row ends
 /// on the panel's right margin and Min / Max / Jitter line up across all parameters.
 fn field_grid(ui: &egui::Ui, column: f32) -> (f32, f32) {
-    let gap = ui.spacing().item_spacing.x;
-    let label_width = column * 0.31;
-    let width = ((column - label_width - gap * 3.0) / 3.0).max(24.0);
+    let gap = ui.spacing().item_spacing.x.max(ROW_LABEL_GAP);
+    let label_width = row_label_width(ui);
+    let control_width = (column - label_width - gap).max(60.0);
+    let width = ((control_width - gap * 2.0) / 3.0).max(24.0);
     (label_width, width)
 }
 
@@ -108,27 +220,35 @@ fn numeric_fields(ui: &mut egui::Ui, label: &str, fields: [(Option<&mut f32>, st
     let mut changed = false;
     ui.push_id(label, |ui| {
         ui.horizontal(|ui| {
-            let gap = ui.spacing().item_spacing.x;
+            let gap = ui.spacing().item_spacing.x.max(ROW_LABEL_GAP);
             let column = ui.available_width();
-            let (label_width, width) = field_grid(ui, column);
+            let (label_width, cell) = field_grid(ui, column);
+            let control_width = (column - label_width - gap).max(60.0);
             let present = fields.iter().filter(|f| f.0.is_some()).count();
             parameter_label(ui, label, label_width);
             if present == 0 {
                 return;
             }
-            // One value spans the two right-hand cells; two values sit in the last two cells.
-            if present < 3 {
-                ui.add_space(width + gap);
-            }
-            let cell = if present == 1 { width * 2.0 + gap } else { width };
+            // Fields sit in one fixed three-column grid (Minimum, Maximum, Jitter) inside the
+            // controls area. A lone value takes the two right-hand cells, ending on the right
+            // margin; missing columns are skipped with an empty spacer so the remaining fields
+            // stay in their own columns across every row.
+            let mut next_col = 0usize;
             for (index, (field, range, suffix)) in fields.into_iter().enumerate() {
                 let Some(field) = field else { continue };
+                let (target_col, span) = if present == 1 && index == 1 { (1usize, 2usize) } else { (index, 1usize) };
+                while next_col < target_col {
+                    ui.allocate_exact_size(vec2(cell, 24.0), Sense::hover());
+                    next_col += 1;
+                }
+                let width = if span == 2 { cell * 2.0 + gap } else { cell };
                 ui.push_id(index, |ui| {
                     let hint = [tl!("Minimum"), tl!("Maximum"), tl!("Jitter")].get(index).copied().unwrap_or("");
-                    changed |= widgets::value_field_integer_named(ui, &format!("{label} {hint}"), field, range, suffix, cell)
+                    changed |= widgets::value_field_integer_named(ui, &format!("{label} {hint}"), field, range, suffix, width)
                         .on_hover_text(hint)
                         .changed();
                 });
+                next_col = target_col + span;
             }
         });
     });
@@ -218,18 +338,17 @@ pub(crate) fn curve_open_id(ui: &egui::Ui, id: &str) -> egui::Id {
 fn control_row(ui: &mut egui::Ui, id: &str, d: &mut Dynamic, angle: bool) {
     let open_id = curve_open_id(ui, id);
     let mut open: bool = ui.data(|m| m.get_temp(open_id)).unwrap_or(false);
-    ui.horizontal(|ui| {
-        let label_width = ui.available_width() * 0.31;
-        parameter_label(ui, tl!("Control:"), label_width);
+    let gap = ui.spacing().item_spacing.x.max(ROW_LABEL_GAP);
+    labeled_control_row(ui, tl!("Control:"), |ui, control_w| {
         let extras = if d.control == Control::Fade {
-            94.0
+            56.0 + 22.0 + 2.0 * gap
         } else if takes_curve(d.control, angle) {
-            30.0
+            22.0 + gap
         } else {
             0.0
         };
-        let width = (ui.available_width() - extras).max(60.0);
-        widgets::dropdown(ui, id, "", &mut d.control, &reference_controls(id), width);
+        let width = (control_w - extras).max(60.0);
+        widgets::dropdown(ui, id, tl!("Control:"), &mut d.control, &reference_controls(id), width);
         if d.control == Control::Fade {
             let mut steps = d.fade_steps as f32;
             if widgets::value_field_integer_named(ui, tl!("Fade steps"), &mut steps, 1.0..=9999.0, "", 56.0)
@@ -272,55 +391,65 @@ fn parameter_values(
     // Size uses pixels for the maximum and percent for the dynamic floor.
     ui.push_id(id, |ui| {
         ui.horizontal(|ui| {
+            let gap = ui.spacing().item_spacing.x.max(ROW_LABEL_GAP);
             let column = ui.available_width();
-            let (label_width, width) = field_grid(ui, column);
+            let (label_width, _) = field_grid(ui, column);
+            let control_width = (column - label_width - gap).max(60.0);
             parameter_label(ui, label, label_width);
-            if ui
-                .add_enabled_ui(dynamics_enabled && (d.control != Control::Off || d.jitter > 0.0 || id == "brush-flow-ctl" || id == "brush-depth-ctl"), |ui| {
-                    widgets::value_field_integer_named(ui, &format!("{label} {}", tl!("Minimum")), &mut minimum, 0.0..=100.0, "%", width)
-                })
-                .inner
-                .on_hover_text(tl!("Minimum"))
+            let cell = ((control_width - gap * 2.0) / 3.0).max(24.0);
+            let min_enabled = d.control != Control::Off || d.jitter > 0.0 || id == "brush-flow-ctl" || id == "brush-depth-ctl";
+            ui.push_id(0, |ui| {
+                if ui
+                    .add_enabled_ui(dynamics_enabled && min_enabled, |ui| {
+                        widgets::value_field_integer_named(ui, &format!("{label} {}", tl!("Minimum")), &mut minimum, 0.0..=100.0, "%", cell)
+                    })
+                    .inner
+                    .on_hover_text(tl!("Minimum"))
+                    .changed()
+                {
+                    d.minimum = minimum / 100.0;
+                }
+            });
+            ui.push_id(1, |ui| {
+                if widgets::value_field_integer_named(
+                    ui,
+                    &format!("{label} {}", tl!("Maximum")),
+                    &mut maximum,
+                    *range.start() * scale..=*range.end() * scale,
+                    if percent {
+                        "%"
+                    } else if angle {
+                        "°"
+                    } else {
+                        "px"
+                    },
+                    cell,
+                )
+                .on_hover_text(tl!("Maximum"))
                 .changed()
-            {
-                d.minimum = minimum / 100.0;
-            }
-            if widgets::value_field_integer_named(
-                ui,
-                &format!("{label} {}", tl!("Maximum")),
-                &mut maximum,
-                *range.start() * scale..=*range.end() * scale,
-                if percent {
-                    "%"
-                } else if angle {
-                    "°"
-                } else {
-                    "px"
-                },
-                width,
-            )
-            .on_hover_text(tl!("Maximum"))
-            .changed()
-            {
-                *value = maximum / scale;
-            }
-            if ui
-                .add_enabled_ui(dynamics_enabled, |ui| {
-                    widgets::value_field_integer_named(
-                        ui,
-                        &format!("{label} {}", tl!("Jitter")),
-                        &mut jitter,
-                        0.0..=if angle { 360.0 } else { 100.0 },
-                        if angle { "°" } else { "%" },
-                        width,
-                    )
-                })
-                .inner
-                .on_hover_text(tl!("Jitter"))
-                .changed()
-            {
-                d.jitter = jitter / if angle { 360.0 } else { 100.0 };
-            }
+                {
+                    *value = maximum / scale;
+                }
+            });
+            ui.push_id(2, |ui| {
+                if ui
+                    .add_enabled_ui(dynamics_enabled, |ui| {
+                        widgets::value_field_integer_named(
+                            ui,
+                            &format!("{label} {}", tl!("Jitter")),
+                            &mut jitter,
+                            0.0..=if angle { 360.0 } else { 100.0 },
+                            if angle { "°" } else { "%" },
+                            cell,
+                        )
+                    })
+                    .inner
+                    .on_hover_text(tl!("Jitter"))
+                    .changed()
+                {
+                    d.jitter = jitter / if angle { 360.0 } else { 100.0 };
+                }
+            });
         });
     });
 }
@@ -344,11 +473,7 @@ fn parameter(
 
 /// The Flow algorithm picker, on its own row between the Flow values and Flow's Control row.
 fn flow_algorithm_row(ui: &mut egui::Ui, version: &mut u8) {
-    ui.horizontal(|ui| {
-        let width = ui.available_width() * 0.31;
-        parameter_label(ui, tl!("Flow Algorithm:"), width);
-        widgets::dropdown(ui, "brush-flow-algorithm", "", version, &[(1u8, "V1"), (2u8, "V2")], ui.available_width());
-    });
+    labeled_dropdown(ui, tl!("Flow Algorithm:"), "brush-flow-algorithm", version, &[(1u8, "V1"), (2u8, "V2")]);
 }
 
 fn size_row(ui: &mut egui::Ui, label: &str, size: &mut f32, max: f32, restore: Option<f32>) {
@@ -494,6 +619,8 @@ pub(crate) struct TipPatternEntry {
     pub pattern: TipShape,
     pub label: String,
     pub count: usize,
+    /// The built-in triangle mode (the shape override, not a TipShape bitmap).
+    pub triangle: bool,
 }
 
 /// Content key for a tip artwork, shared with the preset store's on-disk tile names.
@@ -516,20 +643,34 @@ pub(crate) fn dedupe_tip_patterns(presets: &[BrushPreset]) -> Vec<TipPatternEntr
             continue;
         }
         index.insert(key.clone(), out.len());
-        out.push(TipPatternEntry { key, pattern: preset.brush.tip.clone(), label: preset.name.clone(), count: 1 });
+        out.push(TipPatternEntry { key, pattern: preset.brush.tip.clone(), label: preset.name.clone(), count: 1, triangle: false });
     }
     out
 }
 
 /// Cache the deduplicated grid on egui's temp store; any change to the preset count invalidates it.
 fn cached_tip_patterns(ctx: &egui::Context, presets: &[BrushPreset]) -> Vec<TipPatternEntry> {
-    let id = egui::Id::new("brush-tip-pattern-grid-cache");
+    let id = egui::Id::new(("brush-tip-pattern-grid-cache", crate::i18n::current().code()));
     if let Some((len, entries)) = ctx.data(|d| d.get_temp::<(usize, Vec<TipPatternEntry>)>(id)) {
         if len == presets.len() {
             return entries;
         }
     }
-    let entries = dedupe_tip_patterns(presets);
+    let mut entries = dedupe_tip_patterns(presets);
+    // With the shape dropdown gone the grid is the only tip picker, so Round and Triangle are
+    // always offered even when no preset currently uses them.
+    if !entries.iter().any(|e| e.triangle) {
+        entries.insert(
+            0,
+            TipPatternEntry { key: "Triangle".into(), pattern: TipShape::Round, label: tl!("Triangle").to_string(), count: 0, triangle: true },
+        );
+    }
+    if !entries.iter().any(|e| e.key == "Round") {
+        entries.insert(
+            0,
+            TipPatternEntry { key: "Round".into(), pattern: TipShape::Round, label: tl!("Round Tip").to_string(), count: 0, triangle: false },
+        );
+    }
     ctx.data_mut(|d| d.insert_temp(id, (presets.len(), entries.clone())));
     entries
 }
@@ -563,20 +704,29 @@ fn tip_grid(ui: &mut egui::Ui, id: &str, entries: &[TipPatternEntry], highlight:
                     } else if resp.hovered() {
                         ui.painter().rect_filled(cell, 3.0, t.hover);
                     }
-                    // Thumbnail only the artwork, with neutral shape parameters so no preset's
-                    // hardness / angle / roundness / flip leaks into the picture. Every cell uses
-                    // the same scale; clicking no longer carries any preset size.
-                    let tex = brush_preview::tip_texture_shaped(
-                        ui.ctx(),
-                        &format!("{id}:{}", entry.key),
-                        &entry.pattern,
-                        (1.0, 0.0, 1.0),
-                        34,
-                        t.text,
-                    );
                     let side = 34.0_f32.min(cell_w - 6.0);
                     let ir = egui::Rect::from_center_size(cell.center(), vec2(side, side));
-                    ui.painter().image(tex.id(), ir, egui::Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                    if entry.triangle {
+                        let p = |fx: f32, fy: f32| pos2(ir.left() + ir.width() * fx, ir.top() + ir.height() * fy);
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            vec![p(0.5, 0.05), p(0.95, 0.92), p(0.05, 0.92)],
+                            t.text,
+                            Stroke::NONE,
+                        ));
+                    } else {
+                        // Thumbnail only the artwork, with neutral shape parameters so no preset's
+                        // hardness / angle / roundness / flip leaks into the picture. Every cell uses
+                        // the same scale; clicking no longer carries any preset size.
+                        let tex = brush_preview::tip_texture_shaped(
+                            ui.ctx(),
+                            &format!("{id}:{}", entry.key),
+                            &entry.pattern,
+                            (1.0, 0.0, 1.0),
+                            34,
+                            t.text,
+                        );
+                        ui.painter().image(tex.id(), ir, egui::Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                    }
                     if resp.on_hover_text(&entry.label).clicked() {
                         clicked = Some(i);
                     }
@@ -593,44 +743,30 @@ fn tip_grid(ui: &mut egui::Ui, id: &str, entries: &[TipPatternEntry], highlight:
 /// square overrides); every other brush parameter and the current preset stay untouched.
 fn tip_shape(ui: &mut egui::Ui, b: &mut BrushSettings, presets: &[BrushPreset]) {
     let entries = cached_tip_patterns(ui.ctx(), presets);
-    let current_key = pattern_key(&b.tip);
+    let current_key = if b.triangle { "Triangle".to_string() } else { pattern_key(&b.tip) };
     if let Some(entry) = tip_grid(ui, "brush-tip-grid", &entries, Some(&current_key)).and_then(|i| entries.get(i)) {
         if entry.key != current_key {
-            b.tip = entry.pattern.clone();
-            // Triangle and square take precedence over TipShape when rendering; clear them so the
-            // picked artwork is what actually paints. They are mode switches, not preset settings.
-            b.triangle = false;
-            b.square = false;
-        }
-    }
-    let mut shape = if b.triangle {
-        1u8
-    } else if matches!(b.tip, TipShape::Round) {
-        0
-    } else {
-        2
-    };
-    let mut shapes = vec![(0u8, "Round Tip"), (1, "Triangle")];
-    if shape == 2 {
-        shapes.push((2, "Sampled Tip"));
-    }
-    const TIP_PICKER_W: f32 = 130.0;
-    let mut picked = false;
-    centered_row(ui, TIP_PICKER_W, |ui| {
-        picked = widgets::dropdown(ui, "brush-tip-shape", "", &mut shape, &shapes, TIP_PICKER_W);
-    });
-    if picked {
-        b.triangle = shape == 1;
-        if shape != 2 {
-            b.tip = TipShape::Round;
-            b.c3_tip_math = true;
+            if entry.triangle {
+                b.triangle = true;
+                b.square = false;
+                b.tip = TipShape::Round;
+                b.c3_tip_math = true;
+            } else if entry.key == "Round" || matches!(entry.pattern, TipShape::Round) {
+                b.triangle = false;
+                b.square = false;
+                b.tip = TipShape::Round;
+                b.c3_tip_math = true;
+            } else {
+                b.tip = entry.pattern.clone();
+                // Triangle and square take precedence over TipShape when rendering; clear them so
+                // the picked artwork is what actually paints. They are mode switches, not settings.
+                b.triangle = false;
+                b.square = false;
+            }
         }
     }
     let orig = b.tip.bitmap_size().map(|(w, h)| w.max(h) as f32);
     size_row(ui, tl!("Size"), &mut b.size, MAX_BRUSH_SIZE, orig);
-    if signed_pct(ui, tl!("Spacing"), &mut b.spacing, 0.01, 10.0) {
-        b.spacing_enabled = true;
-    }
     // The tip's own curve takes 60 % of the controls column, and its two numbers sit at the curve's
     // right: the dial reads as the brush's tip instead of a small gauge, and neither the Roundness
     // nor the Angle caption is cut short.
@@ -732,83 +868,222 @@ fn scattering(ui: &mut egui::Ui, b: &mut BrushSettings) {
     }
 }
 
-/// The pattern swatch: the (adjusted) texture as the stroke sees it.
-fn pattern_swatch(ui: &mut egui::Ui, tx: &paint::Texture) {
-    let t = Tokens::get(ui.ctx());
-    let n = 56u32;
-    let (rect, _) = ui.allocate_exact_size(vec2(n as f32, n as f32), Sense::hover());
-    let sig = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        serde_json::to_vec(&(
-            match &tx.pattern {
-                Pattern::Procedural { style, size, seed } => (*style as u32, *size, *seed, 0),
-                // A bitmap tile (a stored one's preview until it is loaded, #1843).
-                p => p.bitmap().map_or((0, 0, 0, 0), |g| {
-                    (g.width, g.height, g.data.len() as u32, g.data.iter().step_by((g.data.len() / 512).max(1)).map(|v| *v as u32).sum::<u32>())
-                }),
-            },
-            tx.invert,
-            tx.brightness,
-            tx.contrast,
-        ))
-        .unwrap_or_default()
-        .hash(&mut h);
-        h.finish()
+/// A square thumbnail of `pattern` with the texture's current Invert / Brightness / Contrast
+/// adjustments applied, cached per slot. Used by the texture picker grid for the built-in
+/// patterns, the scanned user assets and the current custom pattern.
+fn texture_thumb(ui: &egui::Ui, slot: &str, tx: &paint::Texture, pattern: &Pattern, n: u32) -> egui::TextureHandle {
+    let ctx = ui.ctx();
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match pattern {
+        Pattern::Procedural { style, size, seed } => (*style as u32, *size, *seed, 0u64).hash(&mut h),
+        p => p.bitmap().map_or((0, 0, 0, 0), |g| {
+            (g.width, g.height, g.data.len() as u32, g.data.iter().step_by((g.data.len() / 512).max(1)).map(|v| *v as u32).sum::<u32>())
+        })
+        .hash(&mut h),
+    }
+    tx.invert.hash(&mut h);
+    tx.brightness.to_bits().hash(&mut h);
+    tx.contrast.to_bits().hash(&mut h);
+    n.hash(&mut h);
+    let sig = h.finish();
+    let slot_name = format!("texture-thumb-{slot}");
+    let sample = {
+        let mut sample = tx.clone();
+        sample.pattern = pattern.clone();
+        sample
     };
-    let tex = brush_preview::with_cache(ui.ctx(), |c| {
-        c.get("texture-swatch", sig, || {
-            let img = match &tx.pattern {
+    brush_preview::with_cache(ctx, |c| {
+        c.get(&slot_name, sig, || {
+            let img = match &sample.pattern {
                 Pattern::Procedural { style, size, seed } => paint::procedural::pattern(*style, (*size).clamp(4, 1024), *seed),
                 p => match p.bitmap() {
-                    Some(g) if g.is_valid() => paint::tile::PatternImage { width: g.width as usize, height: g.height as usize, data: g.to_f32() },
+                    Some(g) if g.is_valid() => {
+                        paint::tile::PatternImage { width: g.width as usize, height: g.height as usize, data: g.to_f32() }
+                    }
                     _ => paint::tile::PatternImage { width: 1, height: 1, data: vec![0.5] },
                 },
             };
             let px: Vec<u8> = (0..n * n)
                 .flat_map(|i| {
-                    let x = tx.level(img.sample_wrap((i % n) as f32, (i / n) as f32));
+                    let x = sample.level(img.sample_wrap((i % n) as f32, (i / n) as f32));
                     let g = (x * 255.0).round() as u8;
                     [g, g, g, 255]
                 })
                 .collect();
             let img = egui::ColorImage::from_rgba_unmultiplied([n as usize, n as usize], &px);
-            ui.ctx().load_texture("texture-swatch", img, egui::TextureOptions::LINEAR)
+            ctx.load_texture(slot_name.clone(), img, egui::TextureOptions::LINEAR)
         })
-    });
-    ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
-    ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
+    })
 }
 
-fn texture(ui: &mut egui::Ui, b: &mut BrushSettings) {
-    let tx = &mut b.texture;
-    // The texture picker (swatch plus the style dropdown) is centred across the column.
-    const PATTERN_PICKER_W: f32 = 110.0;
-    centered_row(ui, 56.0 + 8.0 + PATTERN_PICKER_W, |ui| {
-        pattern_swatch(ui, tx);
-        ui.add_space(8.0);
-        ui.vertical(|ui| {
-            let mut style = match &tx.pattern {
-                Pattern::Procedural { style, .. } => Some(*style),
-                Pattern::Tile(_) | Pattern::Stored(_) => None,
+#[derive(Clone, Copy)]
+enum TextureChoice {
+    Procedural(PatternStyle),
+    Asset(usize),
+    /// The current pattern isn't in the list (a preset's packaged tile): selecting it is a no-op.
+    KeepCustom,
+}
+
+fn texture_pattern_key(pattern: &Pattern) -> Option<String> {
+    match pattern {
+        Pattern::Tile(g) => Some(photocraft_engine::preset_store::tip_hash(g)),
+        Pattern::Stored(r) => Some(r.key.clone()),
+        Pattern::Procedural { .. } => None,
+    }
+}
+
+fn texture_choice_pattern(tx: &paint::Texture, assets: &[photocraft_engine::texture_assets::TextureAsset], choice: TextureChoice) -> Option<Pattern> {
+    match choice {
+        TextureChoice::Procedural(style) => {
+            let size = match &tx.pattern {
+                Pattern::Procedural { size, .. } => *size,
+                _ => 128,
             };
-            let mut opts: Vec<(Option<PatternStyle>, &str)> = PATTERNS.iter().map(|(s, l)| (Some(*s), *l)).collect();
-            if style.is_none() {
-                opts.push((None, tl!("Custom")));
-            }
-            if widgets::dropdown(ui, "brush-pattern", "", &mut style, &opts, PATTERN_PICKER_W)
-                && let Some(s) = style
-            {
-                let size = match &tx.pattern {
-                    Pattern::Procedural { size, .. } => *size,
-                    Pattern::Tile(_) | Pattern::Stored(_) => 128,
-                };
-                tx.pattern = Pattern::Procedural { style: s, size, seed: 1 };
-            }
-            ui.add_space(4.0);
+            Some(Pattern::Procedural { style, size, seed: 1 })
+        }
+        TextureChoice::Asset(i) => {
+            let asset = assets.get(i)?;
+            photocraft_engine::texture_assets::load_tile(&asset.path).ok().map(Pattern::Tile)
+        }
+        TextureChoice::KeepCustom => None,
+    }
+}
+
+/// Scan the texture folder (cached on the egui context; `refresh` forces a rescan).
+fn texture_assets_cached(ctx: &egui::Context, dir: Option<&std::path::Path>, refresh: bool) -> Vec<photocraft_engine::texture_assets::TextureAsset> {
+    let Some(dir) = dir else { return Vec::new() };
+    let id = egui::Id::new("brush-texture-assets-cache");
+    if !refresh
+        && let Some((cached_dir, assets)) = ctx.data(|d| d.get_temp::<(std::path::PathBuf, Vec<photocraft_engine::texture_assets::TextureAsset>)>(id))
+        && cached_dir == dir
+    {
+        return assets;
+    }
+    let assets = photocraft_engine::texture_assets::scan_dir(dir);
+    ctx.data_mut(|d| d.insert_temp(id, (dir.to_path_buf(), assets.clone())));
+    assets
+}
+
+fn texture(ui: &mut egui::Ui, b: &mut BrushSettings, services: &crate::Services) {
+    let tx = &mut b.texture;
+    let t = Tokens::get(ui.ctx());
+    // Toolbar: Open Folder on the left, Refresh on the far right.
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    let dir = services.textures_dir.clone();
+    let mut refresh = false;
+    let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    left_ui.set_clip_rect(left_ui.clip_rect().union(bar));
+    let tint = if dir.is_some() { t.text } else { t.text_faint };
+    let open = left_ui.add_enabled(dir.is_some(), egui::Button::image_and_text(icons::image("folder-open", 13.0, tint), tl!("Open Folder")));
+    open.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, dir.is_some(), tl!("Open Folder")));
+    if open.clicked()
+        && let Some(dir) = &dir
+    {
+        let _ = std::fs::create_dir_all(dir);
+        if let Some(open_folder) = &services.open_folder {
+            let _ = open_folder(dir);
+        }
+    }
+    let refresh_rect = egui::Rect::from_min_size(pos2(bar.right() - 24.0, bar.top()), vec2(24.0, 24.0));
+    let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(refresh_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    right_ui.set_clip_rect(right_ui.clip_rect().union(bar));
+    if icons::button(&mut right_ui, "rotate-cw", 24.0, false, tl!("Refresh Textures")).clicked() {
+        refresh = true;
+    }
+    let assets = texture_assets_cached(ui.ctx(), dir.as_deref(), refresh);
+
+    // Grid entries: the four built-in procedural patterns, then the scanned folder assets, then
+    // (when needed) the current custom pattern. Mirrors the Tip grid's artwork + picker layout.
+    let current_key = texture_pattern_key(&tx.pattern);
+    let selected_style = match &tx.pattern {
+        Pattern::Procedural { style, .. } => Some(*style),
+        _ => None,
+    };
+    let proc_size = match &tx.pattern {
+        Pattern::Procedural { size, .. } => *size,
+        _ => 128,
+    };
+    struct TextureItem {
+        label: String,
+        choice: TextureChoice,
+        preview: Pattern,
+        selected: bool,
+    }
+    let mut items: Vec<TextureItem> = Vec::new();
+    for (style, label) in PATTERNS {
+        items.push(TextureItem {
+            label: tl!(label).to_string(),
+            choice: TextureChoice::Procedural(style),
+            preview: Pattern::Procedural { style, size: proc_size, seed: 1 },
+            selected: selected_style == Some(style),
+        });
+    }
+    for (i, asset) in assets.iter().enumerate() {
+        items.push(TextureItem {
+            label: asset.name.clone(),
+            choice: TextureChoice::Asset(i),
+            preview: Pattern::Tile((*asset.thumb).clone()),
+            selected: current_key.as_deref() == Some(asset.key.as_str()),
+        });
+    }
+    if matches!(tx.pattern, Pattern::Tile(_) | Pattern::Stored(_)) && !items.iter().any(|item| item.selected) {
+        items.push(TextureItem {
+            label: tl!("Custom").to_string(),
+            choice: TextureChoice::KeepCustom,
+            preview: tx.pattern.clone(),
+            selected: true,
+        });
+    }
+    let mut picked: Option<TextureChoice> = None;
+    let frame = egui::Frame::NONE.fill(t.field).stroke(Stroke::new(1.0, t.field_border)).corner_radius(t.radius_sm as u8).inner_margin(egui::Margin::same(3));
+    frame.show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("brush-texture-grid").max_height(104.0).auto_shrink([false, true]).show(ui, |ui| {
+            const GAP: f32 = 2.0;
+            let cell_w = ((ui.available_width() - 8.0 - 4.0 * GAP) / 5.0).floor().max(30.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+                for (i, item) in items.iter().enumerate() {
+                    let (cell, resp) = ui.allocate_exact_size(vec2(cell_w, 50.0), Sense::click());
+                    if !ui.is_rect_visible(cell) {
+                        continue;
+                    }
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &item.label));
+                    if item.selected {
+                        ui.painter().rect_filled(cell, 3.0, t.accent_soft);
+                        ui.painter().rect_stroke(cell, 3.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(cell, 3.0, t.hover);
+                    }
+                    let side = 36.0_f32.min(cell_w - 6.0);
+                    let ir = egui::Rect::from_center_size(cell.center(), vec2(side, side));
+                    let tex = texture_thumb(ui, &format!("item-{i}"), tx, &item.preview, 48);
+                    ui.painter().image(tex.id(), ir, egui::Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                    ui.painter().rect_stroke(ir, 0.0, Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
+                    if resp.on_hover_text(&item.label).clicked() {
+                        picked = Some(item.choice);
+                    }
+                }
+            });
         });
     });
     ui.add_space(6.0);
+    // Picker button below the grid, on the same caption + right-aligned control row as the rest.
+    let selected_idx = items.iter().position(|item| item.selected).unwrap_or(0);
+    let mut chosen = selected_idx;
+    let labels: Vec<String> = items.iter().map(|item| item.label.clone()).collect();
+    let options: Vec<(usize, &str)> = labels.iter().enumerate().map(|(i, label)| (i, label.as_str())).collect();
+    labeled_control_row(ui, tl!("Texture Pattern"), |ui, control_w| {
+        if widgets::dropdown_literal(ui, "brush-pattern", tl!("Texture Pattern"), &mut chosen, &options, control_w) && chosen != selected_idx {
+            picked = Some(items[chosen].choice);
+        }
+    });
+    if let Some(choice) = picked
+        && let Some(pattern) = texture_choice_pattern(tx, &assets, choice)
+    {
+        tx.pattern = pattern;
+    }
+    ui.add_space(2.0);
     if let Pattern::Procedural { size, .. } = &mut tx.pattern {
         let mut s = *size as f32;
         if num(ui, tl!("Pattern Size"), &mut s, 16.0..=1024.0, "px") {
@@ -825,26 +1100,18 @@ fn texture(ui: &mut egui::Ui, b: &mut BrushSettings) {
     if num(ui, tl!("Contrast"), &mut ct, -50.0..=100.0, "") {
         tx.contrast = if ct < 0.0 { ct / 50.0 } else { ct / 100.0 };
     }
-    ui.horizontal(|ui| {
-        dim(ui, tl!("Coordinates:"));
-        use paint::brush::TextureCoordinateMode as M;
-        widgets::dropdown(
-            ui,
-            "texture-coordinates",
-            "",
-            &mut tx.coordinate_mode,
-            &[(M::CanvasLocked, "Canvas Locked"), (M::StrokeLocked, "Stroke Locked"), (M::TipLocal, "Tip Local")],
-            130.0,
-        );
-    });
+    labeled_dropdown(
+        ui,
+        tl!("Coordinates:"),
+        "texture-coordinates",
+        &mut tx.coordinate_mode,
+        &[(paint::brush::TextureCoordinateMode::CanvasLocked, "Canvas Locked"), (paint::brush::TextureCoordinateMode::StrokeLocked, "Stroke Locked"), (paint::brush::TextureCoordinateMode::TipLocal, "Tip Local")],
+    );
     widgets::checkbox(ui, &mut tx.each_tip, tl!("Texture Each Tip"));
     widgets::checkbox(ui, &mut tx.invert, tl!("Invert"));
     widgets::checkbox(ui, &mut b.protect_texture, tl!("Protect Texture"));
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        dim(ui, tl!("Mode:"));
-        widgets::dropdown(ui, "brush-texture-mode", "", &mut tx.mode, &MASK_MODES, 130.0);
-    });
+    labeled_dropdown(ui, tl!("Mode:"), "brush-texture-mode", &mut tx.mode, &MASK_MODES);
     ui.add_space(4.0);
     parameter(ui, "brush-depth-ctl", tl!("Depth"), &mut tx.depth, &mut tx.depth_jitter, 0.0..=1.0, true, false, tx.each_tip);
 }
@@ -984,10 +1251,10 @@ fn pose(ui: &mut egui::Ui, b: &mut BrushSettings) {
 }
 
 fn material_control(ui: &mut egui::Ui, id: &str, control: &mut Control, fade_steps: &mut u32) {
-    ui.horizontal(|ui| {
-        let label_width = ui.available_width() * 0.31;
-        parameter_label(ui, tl!("Control:"), label_width);
-        widgets::dropdown(ui, id, "", control, &reference_controls(id), (ui.available_width() - if *control == Control::Fade { 64.0 } else { 0.0 }).max(60.0));
+    let gap = ui.spacing().item_spacing.x.max(ROW_LABEL_GAP);
+    labeled_control_row(ui, tl!("Control:"), |ui, control_w| {
+        let extras = if *control == Control::Fade { 56.0 + gap } else { 0.0 };
+        widgets::dropdown(ui, id, tl!("Control:"), control, &reference_controls(id), (control_w - extras).max(60.0));
         if *control == Control::Fade {
             let mut n = *fade_steps as f32;
             if widgets::value_field_integer_named(ui, tl!("Fade steps"), &mut n, 1.0..=9999.0, "", 56.0)
@@ -1022,75 +1289,65 @@ fn grain_settings(ui: &mut egui::Ui, settings: &mut Option<GrainSettings>) {
 fn wet_settings(ui: &mut egui::Ui, settings: &mut Option<WetEdgeSettings>) {
     let mut w = settings.clone().unwrap_or_default();
     let before = w.clone();
-    ui.horizontal(|ui| {
-        dim(ui, tl!("Wet Edge Mode"));
-        widgets::dropdown(
-            ui,
-            "wet-style",
-            "",
-            &mut w.style,
-            &[(WetStyle::Photoshop, "Photoshop"), (WetStyle::Watercolor, tl!("Watercolor")), (WetStyle::Watercolor2, tl!("Watercolor 2"))],
-            140.0,
-        );
-    });
+    labeled_dropdown(
+        ui,
+        tl!("Wet Edge Mode"),
+        "wet-style",
+        &mut w.style,
+        &[(WetStyle::Photoshop, "Photoshop"), (WetStyle::Watercolor, tl!("Watercolor")), (WetStyle::Watercolor2, tl!("Watercolor 2"))],
+    );
     // The three wet-edge amounts use the same 0..100 % display as the mixing strength and the
     // blur strength: 100 % is the reference range's top (strength 2, width 5, softness 5), which is
     // what C3's `percent1000` binding shows.
     scaled_pct_row(ui, tl!("Strength"), &mut w.minimum_strength, &mut w.strength, 2.0);
     material_control(ui, "wet-control", &mut w.control, &mut w.fade_steps);
-    ui.horizontal(|ui| {
-        dim(ui, tl!("Edge Control"));
-        widgets::dropdown(
-            ui,
-            "wet-edge",
-            "",
-            &mut w.edge_control,
-            &[(WetEdgeControl::Expansion, tl!("Expansion")), (WetEdgeControl::SoftCoverage, tl!("Soft Coverage"))],
-            140.0,
-        );
-    });
-    ui.horizontal(|ui| {
-        dim(ui, tl!("Outline"));
-        widgets::dropdown(ui, "wet-outline", "", &mut w.outline, &[(WetOutline::Stroke, tl!("Whole Stroke")), (WetOutline::Single, tl!("Single Tip"))], 140.0);
-    });
-    ui.horizontal(|ui| {
-        dim(ui, tl!("Color Mode"));
-        widgets::dropdown(
-            ui,
-            "wet-color",
-            "",
-            &mut w.color_mode,
-            &[
-                (WetColorMode::Normal, tl!("Normal")),
-                (WetColorMode::Hsl, "HSL"),
-                (WetColorMode::Multiply, tl!("Multiply")),
-                (WetColorMode::ColorBurn, tl!("Color Burn")),
-            ],
-            140.0,
-        );
-    });
+    labeled_dropdown(
+        ui,
+        tl!("Edge Control"),
+        "wet-edge",
+        &mut w.edge_control,
+        &[(WetEdgeControl::Expansion, tl!("Expansion")), (WetEdgeControl::SoftCoverage, tl!("Soft Coverage"))],
+    );
+    labeled_dropdown(
+        ui,
+        tl!("Outline"),
+        "wet-outline",
+        &mut w.outline,
+        &[(WetOutline::Stroke, tl!("Whole Stroke")), (WetOutline::Single, tl!("Single Tip"))],
+    );
+    labeled_dropdown(
+        ui,
+        tl!("Color Mode"),
+        "wet-color",
+        &mut w.color_mode,
+        &[
+            (WetColorMode::Normal, tl!("Normal")),
+            (WetColorMode::Hsl, "HSL"),
+            (WetColorMode::Multiply, tl!("Multiply")),
+            (WetColorMode::ColorBurn, tl!("Color Burn")),
+        ],
+    );
     scaled_pct(ui, tl!("Softness"), &mut w.softness, 5.0);
     pct(ui, tl!("Darkening"), &mut w.brightness, 1.0);
     pct(ui, tl!("Saturation Boost"), &mut w.saturation, 1.0);
     pct(ui, tl!("Maximum Opacity"), &mut w.internal_translucency, 1.0);
-    let control_row = ui.horizontal(|ui| {
-        dim(ui, tl!("Maximum Opacity Control"));
-        widgets::dropdown(
-            ui,
-            "wet-opacity-control",
-            tl!("Maximum Opacity Control"),
-            &mut w.internal_translucency_control,
-            &TRANSLUCENCY_CONTROLS,
-            160.0,
-        );
+    labeled_control_row(ui, tl!("Maximum Opacity Control"), |ui, control_w| {
+        let picked = ui
+            .scope(|ui| {
+                widgets::dropdown(ui, "wet-opacity-control", tl!("Maximum Opacity Control"), &mut w.internal_translucency_control, &TRANSLUCENCY_CONTROLS, control_w)
+            })
+            .response;
+        if w.internal_translucency_control == WetTranslucencyControl::Off {
+            picked.on_hover_text(tl!("Off only applies the Maximum Opacity cap"));
+        }
     });
-    if w.internal_translucency_control == WetTranslucencyControl::Off {
-        control_row.response.on_hover_text(tl!("Off only applies the Maximum Opacity cap"));
-    }
-    ui.horizontal(|ui| {
-        dim(ui, tl!("Width Mode"));
-        widgets::dropdown(ui, "wet-width", "", &mut w.width_mode, &[(WetWidthMode::Ratio, tl!("Ratio")), (WetWidthMode::Fixed, tl!("Fixed Size"))], 140.0);
-    });
+    labeled_dropdown(
+        ui,
+        tl!("Width Mode"),
+        "wet-width",
+        &mut w.width_mode,
+        &[(WetWidthMode::Ratio, tl!("Ratio")), (WetWidthMode::Fixed, tl!("Fixed Size"))],
+    );
     if before.width_mode != w.width_mode && w.width_mode == WetWidthMode::Ratio {
         w.minimum_width = w.minimum_width.min(5.0);
     }
@@ -1110,7 +1367,8 @@ fn wet_settings(ui: &mut egui::Ui, settings: &mut Option<WetEdgeSettings>) {
 /// Controls for section `i` (see [`crate::brush_panel::SECTIONS`]). `presets` feed the Tip grid;
 /// clicking a pattern edits `b` in place (only the artwork, never other preset values).
 pub fn section_body(ui: &mut egui::Ui, b: &mut BrushSettings, i: usize, presets: &[BrushPreset]) {
-    section_body_with_canvas(ui, b, i, presets, &[])
+    let services = crate::Services::default();
+    section_body_with_canvas(ui, b, i, presets, &[], &services);
 }
 
 /// Keep the hidden legacy `pressure_*` shortcuts in step with the visible Control dropdowns:
@@ -1135,6 +1393,7 @@ pub(crate) fn section_body_with_canvas(
     i: usize,
     presets: &[BrushPreset],
     _canvases: &[paint::canvas_material::CanvasPreset],
+    services: &crate::Services,
 ) {
     let t = Tokens::get(ui.ctx());
     let note = |ui: &mut egui::Ui, s: &str| {
@@ -1177,7 +1436,7 @@ pub(crate) fn section_body_with_canvas(
         }
         2 => motion_settings(ui, b),
         3 => {
-            ui.add_enabled_ui(b.texture.enabled, |ui| texture(ui, b));
+            ui.add_enabled_ui(b.texture.enabled, |ui| texture(ui, b, services));
         }
         4 => {
             color_attributes(ui, &mut b.color_attributes);
@@ -1337,7 +1596,7 @@ pub(crate) fn pigment_settings(ui: &mut egui::Ui, settings: &mut Option<paint::p
 
 fn mix_settings(ui: &mut egui::Ui, m: &mut paint::transport::BrushMixSettings) {
     use paint::transport::MixAlgorithm as A;
-    widgets::dropdown(ui, "mix-algorithm", "", &mut m.algorithm, &[(A::V1, "v1"), (A::V2, "v2"), (A::V3, "v3")], 130.0);
+    labeled_dropdown(ui, tl!("Mix Type"), "mix-algorithm", &mut m.algorithm, &[(A::V1, "v1"), (A::V2, "v2"), (A::V3, "v3")]);
     // Each curve is its effect's switch and strength at once: the tick turns mixing / blur on
     // and off, the curve sets the strength under pen pressure (flat 100 % for a mouse).
     // With no stored curve every section starts flat along the bottom (0 %), never at the top.
@@ -1378,11 +1637,9 @@ fn reference_effect_curve(ui: &mut egui::Ui, id: &str, label: &str, curve: &mut 
 
 pub(crate) fn color_attributes(ui: &mut egui::Ui, attributes: &mut paint::brush::ColorAttributes) {
     let modes: Vec<_> = paint::AttributeMode::ALL.into_iter().map(|m| (m, m.label())).collect();
-    ui.label(tl!("Blend Attribute"));
-    widgets::dropdown(ui, "blend-attribute", "", &mut attributes.blend, &modes, 130.0);
+    labeled_dropdown(ui, tl!("Blend Attribute"), "blend-attribute", &mut attributes.blend, &modes);
     pct(ui, tl!("Strength"), &mut attributes.blend_strength, 1.0);
-    ui.label(tl!("Color Attribute"));
-    widgets::dropdown(ui, "color-attribute", "", &mut attributes.color, &modes, 130.0);
+    labeled_dropdown(ui, tl!("Color Attribute"), "color-attribute", &mut attributes.color, &modes);
     ui.push_id("color-strength", |ui| pct(ui, tl!("Strength"), &mut attributes.color_strength, 1.0));
 }
 
@@ -1423,18 +1680,7 @@ fn motion_settings(ui: &mut egui::Ui, b: &mut BrushSettings) {
     let motion = &mut b.motion;
     ui.add_enabled_ui(motion.enabled, |ui| {
         anchor_pad(ui, &mut motion.anchor_point_x, &mut motion.anchor_point_y, brush_size);
-        ui.horizontal(|ui| {
-            let (label_width, _) = field_grid(ui, ui.available_width());
-            parameter_label(ui, tl!("Guide"), label_width);
-            widgets::dropdown(
-                ui,
-                "motion-guide-mode",
-                tl!("Guide"),
-                &mut motion.guide_mode,
-                &[(GuideMode::Off, "Off"), (GuideMode::Anchor, "Anchor")],
-                150.0,
-            );
-        });
+        labeled_dropdown(ui, tl!("Guide"), "motion-guide-mode", &mut motion.guide_mode, &[(GuideMode::Off, "Off"), (GuideMode::Anchor, "Anchor")]);
         pct(ui, tl!("Anchor Delay"), &mut motion.anchor_delay, 1.0);
         pct(ui, tl!("Anchor Smooth"), &mut motion.anchor_smooth, 1.0);
         pct(ui, tl!("Stroke Smoothing"), &mut motion.smoothing, 1.0);
@@ -1473,7 +1719,7 @@ fn inertia_settings(ui: &mut egui::Ui, b: &mut BrushSettings) {
     ) {
         inertia.amount = amount / 100.0;
     }
-    widgets::dropdown(ui, "inertia-control", "", &mut inertia.control, &reference_controls("inertia-control"), 160.0);
+    labeled_dropdown(ui, tl!("Control:"), "inertia-control", &mut inertia.control, &reference_controls("inertia-control"));
     if *inertia != before {
         inertia.enabled = inertia.amount > 0.0;
     }
@@ -1524,7 +1770,7 @@ fn canvas_settings(ui: &mut egui::Ui, b: &mut BrushSettings, presets: &[BrushPre
     .into_iter()
     .map(|m| (m, m.label()))
     .collect();
-    widgets::dropdown(ui, "canvas-material-mode", "", &mut m.blend_mode, &modes, 160.0);
+    widgets::dropdown(ui, "canvas-material-mode", tl!("Mode:"), &mut m.blend_mode, &modes, 160.0);
     let mut curve = canvas_edit_curve(&m.curve);
     if effect_curve_graph(ui, "canvas-color-curve", &mut curve, false) {
         m.set_curve(curve.points.to_vec());

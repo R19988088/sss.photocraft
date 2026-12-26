@@ -300,6 +300,9 @@ pub type AutomationCommandFn = Box<dyn Fn(&str, &Value) -> Result<(), String>>;
 /// Open a URL in the system browser (native) — reliable cross-platform, unlike `ctx.open_url`.
 pub type OpenUrlFn = Box<dyn Fn(&str) -> Result<(), String>>;
 
+/// Open a folder in the OS file manager (native).
+pub type OpenFolderFn = Box<dyn Fn(&std::path::Path) -> Result<(), String>>;
+
 pub type EncodePngFn = Box<dyn Fn(u32, u32, &[u8]) -> Result<Vec<u8>, String>>;
 
 /// Put an RGBA8 image (width, height, pixels) on the OS clipboard.
@@ -500,6 +503,11 @@ pub struct Services {
     pub thumbnail_cache_dir: Option<std::path::PathBuf>,
     /// Open a URL in the system browser (native). Falls back to `ctx.open_url` (web) when unset.
     pub open_url: Option<OpenUrlFn>,
+    /// Folder scanned for user brush-texture assets (`Presets/textures/`, native). `None` on the
+    /// web and in tests that don't exercise the texture picker.
+    pub textures_dir: Option<std::path::PathBuf>,
+    /// Open a folder in the OS file manager; the texture picker's "Open Folder" button.
+    pub open_folder: Option<OpenFolderFn>,
     /// Preferences ▸ General ▸ Beep When Done: the platform's default beep, played when a
     /// background job finishes successfully. `None` in the web build (and in tests).
     pub beep: Option<fn()>,

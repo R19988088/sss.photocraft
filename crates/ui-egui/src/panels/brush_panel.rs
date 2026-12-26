@@ -40,8 +40,8 @@ pub(crate) fn section_visible(section: usize) -> bool {
     section < SECTIONS.len()
 }
 
-/// Panel width and the stroke strip's size.
-pub(crate) const WIDTH: f32 = 340.0;
+/// Panel width, wide enough for the full caption column + a usable control column.
+pub(crate) const WIDTH: f32 = 420.0;
 const PANEL_PAD: f32 = 10.0;
 /// egui's floating scroll bar width and the half-width nudge moving it clear of the controls.
 const SCROLLBAR_WIDTH: f32 = 10.0;
@@ -325,20 +325,6 @@ fn section_list(app: &mut PhotocraftApp, ui: &mut egui::Ui, b: &mut BrushSetting
     ui.vertical(|ui| {
         ui.set_width(LIST_WIDTH);
         ui.spacing_mut().item_spacing.y = 1.0;
-        let (br_rect, br_resp) = ui.allocate_exact_size(vec2(LIST_WIDTH, 23.0), Sense::click());
-        if br_resp.hovered() {
-            ui.painter().rect_filled(br_rect, t.radius_sm, t.hover);
-        }
-        let icon_rect = egui::Rect::from_center_size(egui::pos2(br_rect.left() + 12.0, br_rect.center().y), vec2(13.0, 13.0));
-        icons::paint(ui, icon_rect, "brush", 12.0, if br_resp.hovered() { t.text } else { t.icon });
-        let galley = ui.painter().layout_no_wrap(tl!("Brushes").to_string(), theme::semibold(12.0), if br_resp.hovered() { t.text } else { t.text_dim });
-        ui.painter().galley(egui::pos2(br_rect.left() + 26.0, br_rect.center().y - galley.size().y / 2.0), galley, t.text);
-        if br_resp.clicked() {
-            let _ = crate::menus::invoke(app, ui.ctx(), "window.panel.brushes", json!({}));
-        }
-        ui.add_space(3.0);
-        widgets::hairline(ui);
-        ui.add_space(3.0);
         for (i, (name, has_box)) in SECTIONS.iter().enumerate() {
             if app.ui.tool == crate::Tool::Eraser && matches!(i, 4 | 6) {
                 continue;
@@ -477,6 +463,7 @@ fn settings_lane(app: &mut PhotocraftApp, ui: &mut egui::Ui, width: f32) {
                         section,
                         &app.session.tools.presets,
                         &app.session.tools.canvas_presets,
+                        &app.services,
                     );
                 });
             });
@@ -495,11 +482,40 @@ fn settings_lane(app: &mut PhotocraftApp, ui: &mut egui::Ui, width: f32) {
     ui.painter().rect_filled(strip, t.radius_sm, t.field);
     let tex = brush_preview::stroke_texture(ui.ctx(), "settings-strip", &b, (strip_w * 2.0) as u32, STRIP.1 * 2, t.text);
     ui.painter().image(tex.id(), strip, full_uv(), Color32::WHITE);
-    // The three buttons sit in a row under the strip, right-aligned to the strip's own edge: this
-    // column's available width runs past the panel's margin, so padding by width overshoots.
+    // One footer row under the strip: the drag-to-resize grip on the left, the three click-only
+    // action buttons on the right. Their hit rects are disjoint, so a drag that starts on a
+    // button never resizes the panel and the grip never swallows a button click.
     ui.add_space(8.0);
-    let (bar, _) = ui.allocate_exact_size(vec2(strip.width(), 24.0), Sense::hover());
-    let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    let (footer, _) = ui.allocate_exact_size(vec2(strip_w, 24.0), Sense::hover());
+    const BUTTONS_W: f32 = 94.0;
+    let buttons_rect = egui::Rect::from_min_max(
+        egui::pos2((footer.right() - BUTTONS_W).max(footer.left()), footer.top()),
+        footer.max,
+    );
+    let grip_rect = egui::Rect::from_min_max(footer.min, egui::pos2(buttons_rect.left().min(footer.right()), footer.max.y));
+    let grip = ui.interact(grip_rect, ui.id().with("brush-settings-grip"), Sense::drag());
+    if grip.hovered() || grip.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    ui.painter().rect_filled(
+        egui::Rect::from_center_size(grip_rect.center(), egui::vec2(56.0, 2.0)),
+        1.0,
+        if grip.hovered() || grip.dragged() { t.text } else { t.text_faint },
+    );
+    if grip.dragged() {
+        let height_id = egui::Id::new("brush-settings-height");
+        let canvas = app.last_canvas_rect;
+        let panel_height = ui.ctx().data(|d| d.get_temp::<f32>(height_id)).unwrap_or(DEFAULT_HEIGHT);
+        let dy = ui.ctx().input(|i| i.pointer.delta().y);
+        let next = (panel_height + dy).clamp(MIN_HEIGHT, (canvas.height() - 40.0).max(MIN_HEIGHT));
+        ui.ctx().data_mut(|d| d.insert_temp(height_id, next));
+    }
+    let mut bar_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(buttons_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    bar_ui.set_clip_rect(bar_ui.clip_rect().union(footer));
     // Overwrite the preset the current brush was picked from (Photoshop's "update the selected
     // brush"): no new preset, the brush keeps its place in the list. Laid out right to left, so
     // this one is added first and ends at the panel's margin.
@@ -653,51 +669,21 @@ fn row_rect(ui: &egui::Ui, width: f32, height: f32) -> egui::Rect {
     egui::Rect::from_min_size(ui.next_widget_position(), vec2(width, height))
 }
 
-/// The panel menu button's box, and the gap before each item of the lane row.
-const MENU_BOX: f32 = 20.0;
-/// How far the menu icon sits inside its own box.
-const MENU_GLYPH_INSET: f32 = 4.0;
 const LANE_GAP: f32 = 8.0;
 
-/// The lane tabs on the left, the blend mode picker and the panel menu on the right. Both ends are
-/// laid out in their own child rect: the tabs from the panel's left edge, the other two from its
-/// right edge, so the two margins come out equal however wide the translations make the tabs.
-fn lane_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, b: &mut BrushSettings, open: &mut bool, width: f32) {
+/// The lane tabs on the left and the blend mode picker on the right. Both ends are laid out in
+/// their own child rect from the panel's edges, so the two margins come out equal however wide
+/// the translations make the tabs.
+fn lane_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, b: &mut BrushSettings, _open: &mut bool, width: f32) {
     let row = row_rect(ui, width, 26.0);
     ui.allocate_rect(row, Sense::hover());
-    let group = LANE_GAP + MENU_BOX + LANE_GAP + MODE_PICKER_WIDTH;
-    let tabs = egui::Rect::from_min_max(row.min, egui::pos2(row.right() - group, row.max.y));
+    let tabs = egui::Rect::from_min_max(row.min, egui::pos2((row.right() - LANE_GAP - MODE_PICKER_WIDTH).max(row.left()), row.max.y));
     let mut tabs_ui = ui.new_child(egui::UiBuilder::new().max_rect(tabs).layout(egui::Layout::left_to_right(egui::Align::Center)));
     tabs_ui.spacing_mut().item_spacing.x = LANE_GAP;
     crate::brush_sections::dual_brush_header(&mut tabs_ui, &mut app.ui.brush_lane);
-    // Both end items get their own rect against the row's right edge: a right-to-left layout left
-    // them short of the margin by a few points.
-    // The icon inside its 20-point box is drawn a few points in, so the box is hung past the row's
-    // edge by that much: the glyph, not its invisible box, lands on the same inset as the tab.
-    let anchor = row.right() + MENU_GLYPH_INSET;
-    let menu_rect = egui::Rect::from_min_size(
-        egui::pos2(anchor - MENU_BOX, row.center().y - MENU_BOX / 2.0),
-        egui::vec2(MENU_BOX, MENU_BOX),
-    );
-    let mut menu_ui =
-        ui.new_child(egui::UiBuilder::new().max_rect(menu_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    let menu_btn = widgets::panel_menu_button(&mut menu_ui);
-    egui::Popup::menu(&menu_btn).show(|ui| {
-        widgets::style_spectrum_popup_menu(ui);
-        ui.set_min_width(180.0);
-        panel_menu(app, ui);
-        ui.separator();
-        if ui.button(tl!("Close")).clicked() {
-            *open = false;
-            ui.close();
-        }
-        if ui.button(tl!("Close Tab Group")).clicked() {
-            *open = false;
-            ui.close();
-        }
-    });
+    // The blend mode picker ends flush with the panel's right margin.
     let picker_rect = egui::Rect::from_min_size(
-        egui::pos2(anchor - group + LANE_GAP, row.min.y),
+        egui::pos2(row.right() - MODE_PICKER_WIDTH, row.min.y),
         egui::vec2(MODE_PICKER_WIDTH, row.height()),
     );
     let mut picker_ui =
@@ -824,24 +810,6 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
             settings_tab(app, ui, body);
             let content_height = ui.min_rect().height();
             ctx.data_mut(|d| d.insert_temp(overhead_id, (content_height - lane_height).max(0.0)));
-            // Grip along the bottom edge: drag it up to shorten the panel (the controls scroll
-            // instead of pushing the panel back open).
-            ui.add_space(2.0);
-            let grip_rect = row_rect(ui, body, 10.0);
-            let grip = ui.allocate_rect(grip_rect, egui::Sense::drag());
-            if grip.hovered() || grip.dragged() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-            }
-            ui.painter().rect_filled(
-                egui::Rect::from_center_size(grip_rect.center(), egui::vec2(56.0, 2.0)),
-                1.0,
-                if grip.hovered() || grip.dragged() { t.text } else { t.text_faint },
-            );
-            if grip.dragged() {
-                let dy = ui.ctx().input(|i| i.pointer.delta().y);
-                let next = (panel_height + dy).clamp(MIN_HEIGHT, (canvas.height() - 40.0).max(MIN_HEIGHT));
-                ui.ctx().data_mut(|d| d.insert_temp(height_id, next));
-            }
         });
     if !open {
         app.ui.panels.brush_settings = false;

@@ -480,6 +480,37 @@ fn harness(tab: usize, section: usize) -> Harness<'static, PhotocraftApp> {
     h
 }
 
+/// The unified panel layout: single-row labeled pickers, the Mix Type caption, the artwork tip
+/// grid without the old Sampled Tip dropdown, and the texture toolbar + patterned picker.
+#[test]
+fn brush_settings_unified_layout_controls() {
+    use egui_kittest::kittest::Queryable;
+
+    // Color Mode: mixed/color attribute labels sit on the same row as their pickers.
+    let mut h = harness(0, 4);
+    h.run_steps(2);
+    assert!(h.query_all_by_label("Blend Attribute").count() >= 1);
+    assert!(h.query_all_by_label("Color Attribute").count() >= 1);
+
+    // Mix: the algorithm picker is no longer unlabeled.
+    let mut h = harness(0, 6);
+    h.run_steps(2);
+    assert!(h.query_all_by_label("Mix Type").count() >= 1);
+
+    // Tip: the grid carries the Round/Triangle artwork itself; the extra dropdown is gone.
+    let mut h = harness(0, 0);
+    h.run_steps(2);
+    assert_eq!(h.query_all_by_label("Sampled Tip").count(), 0);
+    assert!(h.query_all_by_label("Triangle").count() >= 1);
+
+    // Texture: Open Folder + Refresh sit above the grid, and the pattern picker is a normal row.
+    let mut h = harness(0, 3);
+    h.run_steps(2);
+    assert!(h.query_all_by_label("Open Folder").count() >= 1);
+    assert!(h.query_all_by_label("Refresh Textures").count() >= 1);
+    assert!(h.query_all_by_label("Texture Pattern").count() >= 1);
+}
+
 fn toggle_value(app: &PhotocraftApp, section: usize) -> bool {
     section_enabled(&app.session.tools.brush, section)
 }
@@ -693,35 +724,18 @@ fn every_section_draws_without_issuing_commands() {
     }
 }
 
-/// The Brushes panel pages one group at a time, and its previews are cached across frames, pages
-/// and filters: paging to the next group draws only the presets that page brings, and the page's
-/// previews never render again while they stay.
+/// The old "Brushes" tab row at the top of the section list was a meaningless placeholder in the
+/// Brush Settings panel: it is gone, and the legacy `brush_tab` state no longer swaps the pane.
 #[test]
-fn brushes_panel_reuses_its_previews_across_pages_and_filters() {
-    let mut h = harness(1, 0);
-    let groups = grouped_presets(&h.state().session.tools.presets);
-    assert!(groups.len() >= 2, "{groups:?}");
-    let ctx = h.ctx.clone();
-    h.run_steps(3);
-    let first = brush_preview::render_count(&ctx);
-    assert!(first >= 1, "the page rendered its previews");
-    h.run_steps(4);
-    assert_eq!(brush_preview::render_count(&ctx), first, "idle frames re-rendered the page's previews");
-    // Paging to the next group draws its presets' previews once, then holds them.
-    h.get_by_label(crate::i18n::t("Next brush group")).click();
-    h.run_steps(3);
-    let paged = brush_preview::render_count(&ctx);
-    assert!(paged > first, "the next page needed its own previews: {first} -> {paged}");
-    h.run_steps(3);
-    assert_eq!(brush_preview::render_count(&ctx), paged);
-    // A filter searches every group and stacks the matches; they stay cached too.
-    let name = h.state().session.tools.presets[0].name.clone();
-    h.state_mut().ui.brushes_panel.filter = name.to_uppercase();
-    h.run_steps(3);
-    assert!(brush_preview::render_count(&ctx) >= paged);
-    let filtered = brush_preview::render_count(&ctx);
-    h.run_steps(3);
-    assert_eq!(brush_preview::render_count(&ctx), filtered, "the filtered matches stay cached");
+fn brush_settings_has_no_brushes_tab_placeholder() {
+    use egui_kittest::kittest::Queryable;
+
+    for tab in [0usize, 1] {
+        let mut h = harness(tab, 0);
+        assert_eq!(h.query_all_by_label("Brushes").count(), 0, "tab {tab}");
+        assert_eq!(h.query_all_by_label(crate::i18n::t("Next brush group")).count(), 0, "tab {tab}");
+        assert!(h.query_all_by_label(crate::i18n::t("Control:")).count() >= 1, "tab {tab} still shows the settings pane");
+    }
 }
 
 fn kit(name: &str, folder: &[&str]) -> paint::BrushPreset {
@@ -1127,91 +1141,29 @@ fn a_dynamic_gets_its_own_response_curve() {
 }
 
 #[test]
-fn brush_settings_hamburger_menu_actions() {
+fn brush_settings_has_no_hamburger_menu_and_title_closes() {
     use egui_kittest::kittest::Queryable;
 
-    // 1. Menu opens and offers Photoshop actions
+    // The top-right hamburger menu is gone: the lane row carries no "Panel menu" button and
+    // none of the old popup actions are present.
     let mut h = harness(0, 0);
-    h.get_by_label("Panel menu").click();
-    h.run_steps(2);
+    assert_eq!(h.query_all_by_label("Panel menu").count(), 0);
+    assert_eq!(h.query_all_by_label("Clear Brush Controls").count(), 0);
+    assert_eq!(h.query_all_by_label("Reset All Locked Settings").count(), 0);
+    assert_eq!(h.query_all_by_label("Copy Texture to Other Tools").count(), 0);
+    assert_eq!(h.query_all_by_label("Close Tab Group").count(), 0);
 
-    assert!(h.query_all_by_label("New Brush Preset…").count() > 0);
-    assert!(h.query_all_by_label("Clear Brush Controls").count() > 0);
-    assert!(h.query_all_by_label("Reset All Locked Settings").count() > 0);
-    assert!(h.query_all_by_label("Copy Texture to Other Tools").count() > 0);
-    assert!(h.query_all_by_label("Close").count() > 0);
-    assert!(h.query_all_by_label("Close Tab Group").count() > 0);
-
-    // 2. New Brush Preset… saves a preset
+    // Saving a preset still works through the command layer.
     let count0 = h.state().session.tools.presets.len();
-    h.get_by_label("New Brush Preset…").click();
-    h.run_steps(2);
+    h.state_mut().run("brush.presets.save", json!({"name": "Panel Test Preset"})).unwrap();
+    h.run_steps(1);
     assert_eq!(h.state().session.tools.presets.len(), count0 + 1);
     assert_eq!(last_journal(h.state()).unwrap().0, "brush.presets.save");
 
-    // 3. Clear Brush Controls resets dynamics and rope, keeping locked sections.
-    let mut h = harness(0, 0);
-    h.state_mut().session.tools.brush.size = 45.0;
-    h.state_mut().session.tools.brush.scattering.enabled = true;
-    h.state_mut().session.tools.brush.texture.enabled = true;
-    h.state_mut().session.tools.brush.locks.texture = true;
-    h.state_mut().session.tools.brush.smoothing.amount = 0.5;
-    h.run_steps(1);
-
-    h.get_by_label("Panel menu").click();
-    h.run_steps(2);
-    h.get_by_label("Clear Brush Controls").click();
-    h.run_steps(2);
-
-    let b = &h.state().session.tools.brush;
-    assert!(!b.scattering.enabled, "unlocked scattering cleared");
-    assert!(b.texture.enabled, "locked texture preserved");
-    assert_eq!(b.smoothing.amount, 0.0, "rope controls reset with the brush");
-    assert_eq!(b.size, 45.0, "tip size preserved");
-
-    // 4. Reset All Locked Settings clears all locks
-    assert!(b.locks.texture);
-    h.get_by_label("Panel menu").click();
-    h.run_steps(2);
-    h.get_by_label("Reset All Locked Settings").click();
-    h.run_steps(2);
-    assert_eq!(h.state().session.tools.brush.locks, photocraft_paint::brush::SectionLocks::default());
-
-    // 5. Copy Texture to Other Tools copies texture to other tools with texture enabled
-    let mut h = harness(0, 0);
-    h.state_mut().session.tools.brush.texture.enabled = true;
-    h.state_mut().session.tools.brush.texture.scale = 2.5;
-    let mut pencil_brush = BrushSettings::default();
-    pencil_brush.texture.enabled = true;
-    pencil_brush.texture.scale = 1.0;
-    h.state_mut().ui.tool_brushes = vec![(crate::state::Tool::Pencil, pencil_brush)];
-    h.run_steps(1);
-
-    h.get_by_label("Panel menu").click();
-    h.run_steps(2);
-    h.get_by_label("Copy Texture to Other Tools").click();
-    h.run_steps(2);
-
-    let pencil = h.state().ui.tool_brushes.iter().find(|(t, _)| *t == crate::state::Tool::Pencil).unwrap();
-    assert_eq!(pencil.1.texture.scale, 2.5);
-
-    // 6. Close closes the window
+    // The title-row close button still closes the window.
     let mut h = harness(0, 0);
     assert!(h.state().ui.panels.brush_settings);
-    h.get_by_label("Panel menu").click();
-    h.run_steps(2);
-    let close_buttons: Vec<_> = h.query_all_by_label("Close").collect();
-    assert!(close_buttons.len() >= 2);
-    close_buttons.last().unwrap().click();
-    h.run_steps(2);
-    assert!(!h.state().ui.panels.brush_settings);
-
-    // 7. Close Tab Group closes the window
-    let mut h = harness(0, 0);
-    assert!(h.state().ui.panels.brush_settings);
-    h.get_by_label("Panel menu").click();
-    h.run_steps(2);
-    h.get_by_label("Close Tab Group").click();
+    h.get_by_label("Close").click();
     h.run_steps(2);
     assert!(!h.state().ui.panels.brush_settings);
 }
