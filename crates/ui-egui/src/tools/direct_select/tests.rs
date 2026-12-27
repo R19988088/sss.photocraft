@@ -1063,3 +1063,135 @@ fn curvature_pen_press_near_an_anchor_grabs_it_instead_of_adding_a_point() {
     assert_eq!(sp.knots[1].anchor, Point::new(160.0, 10.0), "the corner anchor itself moved");
     assert_eq!(steps(&app), n + 1, "one history step");
 }
+
+/// 2026-12-27: the Curvature Pen with several anchors already selected moves the whole selection
+/// when pressed on one of them; it must not collapse the selection, add an anchor or curve only
+/// the pressed point.
+#[test]
+fn curvature_pen_drag_selected_anchors_moves_them_without_adding() {
+    let mut app = app(Tool::CurvaturePen);
+    with_path(&mut app);
+    let n = steps(&app);
+    drag(&mut app, [20.0, 30.0], [130.0, 50.0], mods_ctrl_only());
+    assert_eq!(app.ui.direct_selection.anchors, vec![[0, 0], [0, 1]]);
+    drag(&mut app, [120.0, 40.0], [140.0, 60.0], Modifiers::NONE);
+    let sp = &work(&app).subpaths[0];
+    assert_eq!(sp.knots.len(), 4, "no anchor added");
+    assert_eq!(sp.knots[0].anchor, Point::new(60.0, 60.0), "the other selected anchor moved too");
+    assert_eq!(sp.knots[1].anchor, Point::new(140.0, 60.0), "the pressed anchor moved");
+    assert_eq!(sp.knots[2].anchor, Point::new(120.0, 120.0), "unselected anchors stay");
+    assert_eq!(app.ui.direct_selection.anchors, vec![[0, 0], [0, 1]], "the selection stays intact");
+    assert_eq!(steps(&app), n + 1, "the box selection adds no history step; the drag is one step");
+}
+
+/// A path whose smooth anchor 1 at (120, 40) has short handles 5 px either side, inside the
+/// 6 pt anchor grab radius (the rounded-corner / zoomed-out situation).
+fn with_short_handle_path(app: &mut PhotocraftApp) {
+    let path = json!({"subpaths": [{"closed": true, "knots": [
+        [40, 40],
+        {"anchor": [120, 40], "in": [115, 40], "out": [125, 40], "smooth": true},
+        [120, 120],
+        [40, 120],
+    ]}]});
+    app.run("path.set", json!({"name": "work", "path": path})).unwrap();
+}
+
+/// 2026-12-27: clicking an anchor selects it and shows its handles; dragging the selected anchor
+/// again must move the anchor, not the short handle that sits inside the same grab circle.
+#[test]
+fn selected_anchor_drag_wins_over_shown_handle() {
+    let mut app = app(Tool::DirectSelection);
+    with_short_handle_path(&mut app);
+    click(&mut app, [120.0, 40.0], Modifiers::NONE);
+    assert_eq!(app.ui.direct_selection.anchors, vec![[0, 1]], "the anchor is selected and its handles show");
+    let n = steps(&app);
+    drag(&mut app, [120.0, 40.0], [140.0, 50.0], Modifiers::NONE);
+    let sp = &work(&app).subpaths[0];
+    assert_eq!(sp.knots.len(), 4, "no anchor added or moved to a new position");
+    let k = sp.knots[1];
+    assert_eq!(k.anchor, Point::new(140.0, 50.0), "the anchor itself moved, not a handle");
+    assert_eq!((k.in_ctrl, k.out_ctrl), (Point::new(135.0, 50.0), Point::new(145.0, 50.0)), "handles translated with the anchor");
+    assert_eq!(steps(&app), n + 1, "one history step");
+}
+
+/// 2026-12-27: with several anchors selected (some with short shown handles), dragging one of
+/// the selected anchors moves the whole selected set, never a single handle.
+#[test]
+fn multi_selected_anchors_with_handles_drag_together() {
+    let mut app = app(Tool::DirectSelection);
+    with_short_handle_path(&mut app);
+    click(&mut app, [40.0, 40.0], Modifiers::NONE);
+    click(&mut app, [120.0, 40.0], Modifiers::SHIFT);
+    assert_eq!(app.ui.direct_selection.anchors, vec![[0, 0], [0, 1]]);
+    let n = steps(&app);
+    drag(&mut app, [120.0, 40.0], [140.0, 50.0], Modifiers::NONE);
+    let sp = &work(&app).subpaths[0];
+    assert_eq!(sp.knots.len(), 4, "no anchor added");
+    assert_eq!(sp.knots[0].anchor, Point::new(60.0, 50.0), "the other selected anchor moved too");
+    assert_eq!(sp.knots[1].anchor, Point::new(140.0, 50.0));
+    assert_eq!(sp.knots[2].anchor, Point::new(120.0, 120.0), "unselected anchors stay");
+    assert_eq!(steps(&app), n + 1, "one history step for both anchors");
+}
+
+/// 2026-12-27: ⌘/Ctrl-dragging selected anchors never creates or moves a handle; the handles of
+/// a selected smooth anchor just translate with it and corner anchors keep retracted handles.
+#[test]
+fn command_drag_selected_anchors_never_creates_or_moves_handles() {
+    for mods in [Modifiers::COMMAND, mods_ctrl_only()] {
+        let mut app = app(Tool::DirectSelection);
+        with_short_handle_path(&mut app);
+        click(&mut app, [40.0, 40.0], Modifiers::NONE);
+        click(&mut app, [120.0, 40.0], Modifiers::SHIFT);
+        let n = steps(&app);
+        drag(&mut app, [120.0, 40.0], [120.0, 60.0], mods);
+        let sp = &work(&app).subpaths[0];
+        assert_eq!(sp.knots.len(), 4, "no anchor added with {mods:?}");
+        assert_eq!(sp.knots[0].anchor, Point::new(40.0, 60.0), "the selected corner moved with {mods:?}");
+        assert_eq!(sp.knots[1].anchor, Point::new(120.0, 60.0), "the selected smooth anchor moved with {mods:?}");
+        assert_eq!((sp.knots[0].in_ctrl, sp.knots[0].out_ctrl), (Point::new(40.0, 60.0), Point::new(40.0, 60.0)), "the corner stays without handles with {mods:?}");
+        assert_eq!((sp.knots[1].in_ctrl, sp.knots[1].out_ctrl), (Point::new(115.0, 60.0), Point::new(125.0, 60.0)), "handles translated, never turned or created with {mods:?}");
+        assert_eq!(steps(&app), n + 1, "one history step with {mods:?}");
+    }
+}
+
+/// 2026-12-27: with selected anchors, ⌘/Ctrl+arrows nudge only the selected anchors (⇧ 10 px),
+/// instead of doing nothing; each press is one history step and unselected anchors/layers stay.
+#[test]
+fn ctrl_arrow_keys_nudge_selected_anchors() {
+    for mods in [Modifiers::COMMAND, mods_ctrl_only()] {
+        let mut app = app(Tool::DirectSelection);
+        with_path(&mut app);
+        click(&mut app, [40.0, 40.0], Modifiers::NONE);
+        click(&mut app, [40.0, 120.0], Modifiers::SHIFT);
+        let n = steps(&app);
+        assert!(press(&mut app, egui::Key::ArrowRight, mods), "⌘/Ctrl+→ nudges with {mods:?}");
+        assert_eq!((anchor(&app, 0), anchor(&app, 3)), (Point::new(41.0, 40.0), Point::new(41.0, 120.0)));
+        assert_eq!(anchor(&app, 1), Point::new(120.0, 40.0), "unselected anchors stay");
+        assert_eq!(steps(&app), n + 1, "one history step per press");
+        assert!(press(&mut app, egui::Key::ArrowDown, mods | Modifiers::SHIFT));
+        assert_eq!((anchor(&app, 0), anchor(&app, 3)), (Point::new(41.0, 50.0), Point::new(41.0, 130.0)), "⌘/Ctrl+⇧+arrow nudges 10 px");
+        assert_eq!(steps(&app), n + 2);
+    }
+}
+
+/// 2026-12-27: Path Selection + ⌘/Ctrl boxes anchors on blank canvas, then the same modifier
+/// with arrow keys nudges the boxed anchors directly (not the whole shape/layer).
+#[test]
+fn path_selection_ctrl_arrow_keys_nudge_selected_anchors() {
+    for mods in [Modifiers::COMMAND, mods_ctrl_only()] {
+        let mut app = app(Tool::PathSelection);
+        let id = photocraft_doc::LayerId(app.run("shape.create", json!({"kind": "rect", "rect": [40, 40, 80, 60], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap());
+        app.ui.extras.snap = false;
+        app.ui.view.show.smart_guides = false;
+        drag(&mut app, [20.0, 30.0], [130.0, 50.0], mods);
+        assert_eq!(app.ui.direct_selection.anchors, vec![[0, 0], [0, 1]]);
+        let n = steps(&app);
+        assert!(press(&mut app, egui::Key::ArrowRight, mods), "⌘/Ctrl+→ nudges Path Selection anchors with {mods:?}");
+        assert_eq!(
+            shape_anchors(&app, id),
+            vec![Point::new(41.0, 40.0), Point::new(121.0, 40.0), Point::new(120.0, 100.0), Point::new(40.0, 100.0)],
+            "only the boxed anchors moved; the shape was not moved as a layer with {mods:?}"
+        );
+        assert_eq!(steps(&app), n + 1, "one history step per press");
+    }
+}

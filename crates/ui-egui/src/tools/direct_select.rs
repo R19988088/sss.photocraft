@@ -401,6 +401,13 @@ pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: Modifiers) -> bool 
     let tool = app.ui.tool;
     match ev {
         ToolEvent::Down { x, y, .. } => {
+            // A press on an already selected anchor always moves the whole selection. It wins
+            // over shown handles, segments, the Curvature Pen's add-anchor path and component
+            // picking, so a drag on the points never turns into a handle edit or a new point.
+            // ⇧ toggles an anchor and ⌥ keeps its own convert/selection behaviour.
+            if !mods.shift && !mods.alt && press_selected_anchor(app, [x, y]) {
+                return true;
+            }
             if curvature_idle(app, mods) {
                 return curvature_press(app, [x, y]);
             }
@@ -469,6 +476,38 @@ fn hits_pen(app: &PhotocraftApp, p: [f64; 2]) -> bool {
     hit_target(app, p, true).is_some_and(|(r, ..)| r == PathRef::Pen)
 }
 
+/// Pressing an already selected anchor starts a drag of every selected anchor at once. This is
+/// the highest-priority edit: it does not look at handles or segments, never adds an anchor and
+/// keeps the selection untouched (⌘/Ctrl stays a plain anchor move, without creating handles).
+fn press_selected_anchor(app: &mut PhotocraftApp, p: [f64; 2]) -> bool {
+    let selected = {
+        let ds = &app.ui.direct_selection;
+        !ds.anchors.is_empty() && ds.drag.is_none() && still_valid(app, ds)
+    };
+    if !selected {
+        return false;
+    }
+    let Some(target) = app.ui.direct_selection.target.clone().filter(|t| writable(app, t)) else { return false };
+    let Some((_, base)) = candidates(app).into_iter().find(|(r, _)| *r == target) else { return false };
+    let tol = 6.0 / f64::from(app.point_zoom().max(0.01));
+    let on_selected = app.ui.direct_selection.anchors.iter().any(|&a| {
+        base.subpaths
+            .get(a[0])
+            .and_then(|sp| sp.knots.get(a[1]))
+            .is_some_and(|k| (k.anchor.x - p[0]).hypot(k.anchor.y - p[1]) <= tol)
+    });
+    if !on_selected {
+        return false;
+    }
+    let owner = Owner::current(app);
+    let ds = &mut app.ui.direct_selection;
+    ds.owner = owner;
+    ds.segment = None;
+    let edit = Edit::Anchors(ds.anchors.clone());
+    ds.drag = Some(Drag::Edit { target, base, edit, start: p, end: p, preview: None });
+    true
+}
+
 /// A press: pick what's under the pointer and start a drag. False lets the Pen handle a ⌥-press
 /// that hit nothing; the Convert Point tool has nothing else to do, so it keeps the press.
 fn press(app: &mut PhotocraftApp, p: [f64; 2], mods: Modifiers, convert: bool) -> bool {
@@ -482,6 +521,20 @@ fn press(app: &mut PhotocraftApp, p: [f64; 2], mods: Modifiers, convert: bool) -
         ds.drag = Some(Drag::Marquee { start: p, end: p, add: mods.shift });
         ds.owner = owner;
         return true;
+    };
+    // With ⌘/Ctrl a press on an anchor is an anchor drag even when a short shown handle of that
+    // anchor lies inside the same 6 pt grab circle: ⌘/Ctrl never creates or turns a handle.
+    let hit = match hit {
+        Hit::Handle(k, h) if cmd_held(mods) => {
+            let tol = 6.0 / f64::from(app.point_zoom().max(0.01));
+            let near_anchor = base
+                .subpaths
+                .get(k[0])
+                .and_then(|sp| sp.knots.get(k[1]))
+                .is_some_and(|kn| (kn.anchor.x - p[0]).hypot(kn.anchor.y - p[1]) <= tol);
+            if near_anchor { Hit::Anchor(k) } else { Hit::Handle(k, h) }
+        }
+        h => h,
     };
     if let PathRef::Layer(id) | PathRef::TypePath(id) = target
         && app.session.active().and_then(|st| st.active_layer).map(|l| l.0) != Some(id)
@@ -719,13 +772,19 @@ fn marquee(app: &mut PhotocraftApp, start: [f64; 2], end: [f64; 2], add: bool) {
     ds.owner = owner;
 }
 
-/// Arrow keys with Direct Selection and selected anchors (#4486), as in Photoshop: nudge them
-/// 1 px (⇧ 10 px) through `path.moveAnchors`, one history step per press. Not while a drag is
-/// in progress. Returns true when a key was used.
+/// Arrow keys with selected anchors (#4486), as in Photoshop: nudge them 1 px (⇧ 10 px)
+/// through `path.moveAnchors`, one history step per press. ⌘/Ctrl stays a plain anchor nudge
+/// (it is the temporary Direct Selection modifier of Path Selection and the Pen tools), and when
+/// anchors are selected it must beat the Move tool's ⌘-arrow layer nudge. Not while a drag is in
+/// progress. Returns true when a key was used.
 pub fn arrow_keys(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
     cancel_stale(app);
+    let mods_now = ctx.input(|i| i.modifiers);
+    let editing = direct(app.ui.tool, mods_now)
+        || curvature_idle(app, mods_now)
+        || (cmd_held(mods_now) && crate::vector_ui::is_shape_tool(app.ui.tool));
     let ds = &app.ui.direct_selection;
-    let Some(target) = ds.target.filter(|_| app.ui.tool == Tool::DirectSelection && !ds.anchors.is_empty() && ds.drag.is_none()) else {
+    let Some(target) = ds.target.filter(|_| editing && !ds.anchors.is_empty() && ds.drag.is_none() && still_valid(app, ds)) else {
         return false;
     };
     // The anchors belong to a path the canvas no longer offers (another saved path picked in the
@@ -738,11 +797,13 @@ pub fn arrow_keys(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
     let anchors = app.ui.direct_selection.anchors.clone();
     use egui::Key;
     let keys = [(Key::ArrowLeft, -1.0, 0.0), (Key::ArrowRight, 1.0, 0.0), (Key::ArrowUp, 0.0, -1.0), (Key::ArrowDown, 0.0, 1.0)];
+    // `consume_key` ignores extra ⇧/⌥ but never an extra ⌘/Ctrl: keep the actual command/ctrl
+    // bits as the base and test the ⇧ pattern first, so ⌘/Ctrl+⇧ is 10 px.
+    let base = Modifiers { alt: false, shift: false, ..mods_now };
     for (key, ux, uy) in keys {
-        // ⇧ first: `consume_key` ignores an extra ⇧.
-        for mods in [Modifiers::SHIFT, Modifiers::NONE] {
+        for (shift, mods) in [(true, base | Modifiers::SHIFT), (false, base)] {
             if ctx.input_mut(|i| i.consume_key(mods, key)) {
-                let k = if mods.shift { 10.0 } else { 1.0 };
+                let k = if shift { 10.0 } else { 1.0 };
                 let mut params = json!({"anchors": anchors, "move": [ux * k, uy * k]});
                 if let (Some(p), Some(t)) = (params.as_object_mut(), target.params(app).as_object()) {
                     p.extend(t.clone());
