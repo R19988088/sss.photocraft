@@ -1350,8 +1350,8 @@ mod toolbar_hidden_tests {
         let slots: usize = TOOL_SECTIONS.iter().map(|section| section.len()).sum();
         hide(&mut app, &Tool::ALL);
         // The pinned paint section stays put (Edit › Toolbar cannot hide it), so the missing
-        // buttons are every slot but that section's.
-        assert_eq!(tool_buttons(&mut app), all - (slots - TOOL_SECTIONS[0].len()), "every hideable tool slot is gone");
+        // buttons are every hideable drawn slot; the Mixer Brush slot draws no button at all.
+        assert_eq!(tool_buttons(&mut app), all - (slots - TOOL_SECTIONS[0].len() - 1), "every hideable tool slot is gone");
         hide(&mut app, &[Tool::Brush, Tool::Pencil, Tool::MixerBrush, Tool::ColorReplacement]);
         assert_eq!(tool_buttons(&mut app), all, "the pinned paint slots cannot be hidden");
         hide(&mut app, &[Tool::ArtHistoryBrush]);
@@ -1379,7 +1379,8 @@ mod toolbar_hidden_tests {
         let slot = sections.iter().flatten().find(|(i, _)| *i == index).map(|(_, tools)| tools.clone());
         assert_eq!(slot, Some(vec![Tool::Dodge, Tool::Burn]));
         assert!(sections.iter().flatten().all(|(_, tools)| !tools.contains(&Tool::Move) && !tools.contains(&Tool::Sponge)));
-        assert_eq!(visible_sections(&[]).iter().map(Vec::len).sum::<usize>(), TOOL_SECTIONS.iter().map(|section| section.len()).sum::<usize>());
+        // Every slot draws, except the Mixer Brush's (no button in this build).
+        assert_eq!(visible_sections(&[]).iter().map(Vec::len).sum::<usize>(), TOOL_SECTIONS.iter().map(|section| section.len()).sum::<usize>() - 1);
         let by_command = visible_sections(&["sponge".to_string(), "move".to_string(), "artboard".to_string()]);
         assert_eq!(by_command, sections, "edit.toolbar names are read like `ui.set {{tool}}` names");
     }

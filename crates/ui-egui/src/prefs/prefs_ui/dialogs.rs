@@ -198,6 +198,11 @@ pub(super) fn toolbar_tab(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
     egui::ScrollArea::vertical().max_height(380.0).id_salt("toolbar-scroll").show(ui, |ui| {
         egui::Grid::new("toolbar-grid").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
             for tool in crate::state::Tool::ALL {
+                // The Mixer Brush has no toolbar button in this build: keep it out of the list
+                // instead of showing a switch that changes nothing.
+                if tool == crate::state::Tool::MixerBrush {
+                    continue;
+                }
                 let name = format!("{tool:?}");
                 let mut on = !hidden.contains(&name);
                 crate::widgets::checkbox(ui, &mut on, tl!(tool.label()));

@@ -313,15 +313,14 @@ impl PhotocraftApp {
         // nothing else is docked beside it. A panel already beside the canvas keeps the standard
         // layout so it stays visible and dockable. The layout must not change once a drag starts:
         // craft-ui records the areas on the press, and swapping the shape cancels the drag.
-        let dock_edge_layout = toolbar_shown && docking && toolbar_at_dock_edge && self.ui.panels.toolbar_float.is_none() && crate::panel_docking::canvas_alone(self);
+        let dock_edge_layout = toolbar_shown && docking && toolbar_at_dock_edge && crate::panel_docking::canvas_alone(self);
         // The canvas's own rect, below the menu and the tab strip: the floating panels live inside
         // it, so none of them can be placed over the window's chrome.
         let mut body_rect = egui::Rect::NOTHING;
         if dock_edge_layout {
-            // Dock outermost, then its rail, then the toolbox, then the canvas: the toolbox sits
-            // between the canvas and the dock, not outside the dock at the window edge.
+            // Dock outermost, then its rail, then the canvas. The toolbox is a floating card over
+            // the canvas now (drawn after it, below).
             panels::dock_panel(self, ui);
-            panels::toolbar(self, ui);
             let t = theme::Tokens::get(&ctx);
             let backdrop = if chrome { prefs_ui::pasteboard_color(self).unwrap_or(t.canvas) } else { egui::Color32::BLACK };
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(backdrop)).show(ui, |ui| {
@@ -334,9 +333,6 @@ impl PhotocraftApp {
                 canvas::document_area(self, ui);
             });
         } else {
-            if toolbar_shown && self.ui.panels.toolbar_float.is_none() {
-                panels::toolbar(self, ui);
-            }
             if docking {
                 panels::dock_area(self, ui);
             } else {
@@ -357,6 +353,15 @@ impl PhotocraftApp {
         // The four panels as windows of their own, drawn after the canvas: the editor keeps one
         // pass a frame, each panel draws into its own window (panels::floats).
         panels::floats::show(self, ui, body_rect);
+        // The toolbox is a floating card over the canvas: on the canvas's side edge the toolbar
+        // belongs to and vertically centred there. The document tab strip keeps its column clear
+        // (`toolbar::floating_clearance`), so the two never share a point.
+        if toolbar_shown {
+            let area = if body_rect.is_finite() { body_rect } else { ui.max_rect() };
+            let canvas_rect = self.last_canvas_rect;
+            let area = if canvas_rect.is_positive() && area.contains_rect(canvas_rect) { canvas_rect } else { area };
+            panels::toolbar::floating_card(self, ui, area);
+        }
         // The floating editor windows belong to the editor: Home covers them (dialogs and notices
         // below stay).
         if !home {

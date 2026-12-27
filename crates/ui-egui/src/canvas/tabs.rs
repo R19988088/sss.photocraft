@@ -88,14 +88,18 @@ fn documents(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         // strip between the tabs.
         let rect = ui.available_rect_before_wrap();
         let ctx = ui.ctx().clone();
+        // The floating toolbox's card sits on the canvas's side edge; the strip starts past its
+        // column (ends at the opposite edge when the toolbar belongs there) so no tab runs under it.
+        let (keep_left, keep_right) = crate::panels::toolbar::floating_clearance(app, &ctx);
+        let strip_rect = Rect::from_min_max(egui::pos2(rect.left() + keep_left, rect.top()), egui::pos2((rect.right() - keep_right).max(rect.left() + keep_left), rect.bottom()));
         egui::Area::new(egui::Id::new("document-tabs"))
             .order(egui::Order::Foreground)
-            .fixed_pos(rect.min)
-            .default_size(egui::vec2(rect.width(), 0.0))
+            .fixed_pos(strip_rect.min)
+            .default_size(egui::vec2(strip_rect.width(), 0.0))
             .movable(false)
             .enabled(ui.is_enabled())
             .show(&ctx, |ui| {
-                ui.set_width(rect.width());
+                ui.set_width(strip_rect.width());
                 app.tab_strip = Some(tabs(app, ui));
             });
         drop_slot_line(app, ui);

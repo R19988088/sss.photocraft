@@ -45,10 +45,11 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, body_rect: Rect) {
     let t = Tokens::get(&ctx);
     let pro = t.pro;
     let narrow = app.session.prefs().workspace.narrow_options_bar();
-    // Neither the dock nor the toolbox strip floats in this build (the owner's layout): earlier
-    // builds could save a place for them, and that place is dropped here so they always draw
-    // docked. The rail beside the dock does float — its card holds only the panels that are not on
-    // screen.
+    // Neither the dock nor the toolbox is a draggable palette in this build (the owner's layout):
+    // the dock is always docked and the toolbox is an anchored floating card (left-aligned on the
+    // canvas's side edge, vertically centred) drawn by `toolbar::floating_card` after these
+    // palettes. A place saved by an earlier build is dropped here. The rail beside the dock does
+    // float — its card holds only the panels that are not on screen.
     app.ui.panels.dock_float = None;
     app.ui.panels.toolbar_float = None;
     ensure(app, frame_rect);

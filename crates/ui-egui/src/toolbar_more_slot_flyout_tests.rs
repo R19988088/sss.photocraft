@@ -29,8 +29,8 @@ fn setup() -> (PhotocraftApp, egui::Context, Pos2) {
         v.prev_pass.widgets.layers().flat_map(|(_, w)| w.iter()).filter(|w| w.rect.size() == vec2(bx, bx) && w.sense.senses_click()).map(|w| w.rect).collect()
     });
     buttons.sort_by(|a, b| a.top().total_cmp(&b.top()));
-    // The "…" button sits right below the last tool slot.
-    let slots = TOOL_SECTIONS.iter().map(|s| s.len()).sum::<usize>();
+    // The "…" button sits right below the last drawn tool slot (the Mixer Brush slot draws none).
+    let slots = TOOL_SECTIONS.iter().map(|s| s.len()).sum::<usize>() - 1;
     let at = buttons[slots].center();
     (app, ctx, at)
 }

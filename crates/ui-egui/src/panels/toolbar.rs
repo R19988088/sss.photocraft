@@ -23,8 +23,6 @@ pub(crate) const TOOL_SECTIONS: &[&[&[Tool]]] = &[
     // and puts the liquify group in the fourth slot so it is one click away.
     &[
         &[Tool::Brush, Tool::Pencil],
-        // The Mixer Brush stands right under the Brush (the owner's order).
-        &[Tool::MixerBrush],
         // The magic eraser is no separate button: it sits beside the two erasers, in their panel.
         &[Tool::Eraser, Tool::BackgroundEraser, Tool::MagicEraser],
         &[Tool::Smudge],
@@ -68,7 +66,10 @@ pub(crate) const TOOL_SECTIONS: &[&[&[Tool]]] = &[
         &[Tool::PathSelection, Tool::DirectSelection],
         &[Tool::Rectangle, Tool::EllipseShape, Tool::Triangle, Tool::Polygon, Tool::Star, Tool::Line, Tool::CustomShape],
     ],
-    &[&[Tool::Hand, Tool::RotateView], &[Tool::Zoom]],
+    // The Mixer Brush draws no button and no Edit › Toolbar row in this build, but its slot stays
+    // in the table so B / ⇧B keep cycling into it. It sits last so the drawn slots' indices match
+    // the table.
+    &[&[Tool::Hand, Tool::RotateView], &[Tool::Zoom], &[Tool::MixerBrush]],
 ];
 
 /// The tool a slot shows: the current tool if it belongs to the slot, else the last one used
@@ -105,11 +106,13 @@ pub(super) fn visible_sections(hidden: &[String]) -> Vec<Vec<(usize, Vec<Tool>)>
     for (section_index, section) in TOOL_SECTIONS.iter().enumerate() {
         let mut slots = Vec::new();
         for slot in section.iter() {
-            // The two single-line marquees stay in the flyout's data but never occupy a button.
+            // The single-line marquees stay in the flyout's data but never occupy a button. The
+            // Mixer Brush has no toolbar button in this build (its key and tool stay, only the
+            // button and the Edit › Toolbar row are gone).
             let tools: Vec<Tool> = slot
                 .iter()
                 .copied()
-                .filter(|tool| !matches!(tool, Tool::SingleRowMarquee | Tool::SingleColumnMarquee))
+                .filter(|tool| !matches!(tool, Tool::SingleRowMarquee | Tool::SingleColumnMarquee | Tool::MixerBrush))
                 // The pinned paint section cannot be hidden (Edit › Toolbar skips it too).
                 .filter(|tool| section_index == 0 || !hidden.contains(tool))
                 .collect();
@@ -257,10 +260,101 @@ pub fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     bar(app, ui, "toolbar");
 }
 
+/// The toolbox's place over the canvas: a gap from the canvas's side edge, and the gap the
+/// document tabs keep between themselves and the card's column.
+pub(crate) const FLOAT_GAP: f32 = 4.0;
+
+/// Corner radius of the floating toolbox card: the same 4-point corners, hairline and shadow as
+/// the standard floating bars (the options bar, the rail's palettes).
+const FLOAT_RADIUS: u8 = 4;
+
+
 fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
     let t = Tokens::get(ui.ctx());
     let (_, bx) = toolbar_columns(t.pro);
     let m = if t.pro { 5i8 } else { 7i8 };
+    // Two columns when the header chevron asks for them; a column that doesn't fit scrolls.
+    let double = app.ui.panels.toolbar_double;
+    let w = toolbar_width(t.pro, double);
+    let side = app.ui.panels.toolbar_side.resolve();
+    let panel = if side == ToolbarSide::Right { egui::Panel::right(id) } else { egui::Panel::left(id) };
+    panel.resizable(false).exact_size(w).frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(m, 8))).show(ui, |ui| {
+        column(app, ui, id, &t, bx, double, side, true);
+    });
+}
+
+/// The toolbox as an in-window floating card over the canvas: left-aligned on the canvas's side
+/// edge the toolbar belongs to and vertically centred there, with no grip — its place is fixed.
+/// The card hugs its content (the same 8-point gap above the first tool and below the Quick Mask);
+/// a column taller than the canvas takes the whole canvas height and scrolls inside the card.
+pub(crate) fn floating_card(app: &mut PhotocraftApp, ui: &mut egui::Ui, area: Rect) {
+    let ctx = ui.ctx().clone();
+    let t = Tokens::get(&ctx);
+    let (_, bx) = toolbar_columns(t.pro);
+    let m = if t.pro { 5i8 } else { 7i8 };
+    let double = app.ui.panels.toolbar_double;
+    let w = toolbar_width(t.pro, double);
+    let side = app.ui.panels.toolbar_side.resolve();
+    let room = (area.height() - 2.0 * FLOAT_GAP).max(60.0);
+    // The card's height is the height its column laid out on the previous pass (the tools' full
+    // height plus the colour chips and Quick Mask, with the frame's margins), or the full room when
+    // the tools were clipped and scroll: never the viewport the tools happened to get, which would
+    // keep a first pass that laid out short (no fonts yet) locked at zero tools.
+    let natural = ctx.data(|d| d.get_temp::<f32>(egui::Id::new(("toolbar-float", "natural-height")))).unwrap_or(f32::INFINITY);
+    let h = natural.clamp(60.0, room);
+    let x = if side == ToolbarSide::Right { area.right() - FLOAT_GAP - w } else { area.left() + FLOAT_GAP };
+    let y = area.top() + ((area.height() - h) / 2.0).max(FLOAT_GAP);
+    let rect = Rect::from_min_size(pos2(x, y), vec2(w, h));
+    if let Ok(path) = std::env::var("PHOTOCRAFT_FLOAT_DEBUG") {
+        let _ = std::fs::write(
+            path,
+            format!(
+                "area={:?} canvas={:?} max={:?} screen={:?} ppp={} natural={} h={} y={}",
+                area,
+                app.last_canvas_rect,
+                ui.max_rect(),
+                ctx.input(|i| i.viewport().inner_rect),
+                ctx.pixels_per_point(),
+                natural,
+                h,
+                y
+            ),
+        );
+    }
+    crate::pointer_guard::mark(&ctx, rect);
+    ui.painter().add(crate::panel_docking::float_shadow(&t).as_shape(rect, FLOAT_RADIUS));
+    ui.painter().rect_filled(rect, FLOAT_RADIUS, t.chrome);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    // Nothing of the column paints past the rounded card.
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(m, 8)).show(&mut child, |ui| {
+        column(app, ui, "toolbar-float", &t, bx, double, side, false);
+    });
+    // The hairline is painted after the content, like every other floating card.
+    ui.painter().rect_stroke(rect, FLOAT_RADIUS, crate::panel_docking::float_stroke(&t), egui::StrokeKind::Inside);
+    // Where the card was drawn this pass (the same [x, y, w, h] shape the other floating places
+    // have), for tests and for anything that needs the toolbox's column.
+    app.ui.panels.toolbar_float = Some([rect.left(), rect.top(), rect.width(), rect.height()]);
+}
+
+/// Horizontal room the document tab strip leaves for the floating toolbox, so the tabs never run
+/// under the card's column: (left, right) in points from the canvas's own edges.
+pub(crate) fn floating_clearance(app: &PhotocraftApp, ctx: &egui::Context) -> (f32, f32) {
+    let shown = app.ui.panels.toolbar || app.ui.panels.full_screen_chrome;
+    if !shown {
+        return (0.0, 0.0);
+    }
+    let t = Tokens::get(ctx);
+    let w = toolbar_width(t.pro, app.ui.panels.toolbar_double) + 2.0 * FLOAT_GAP;
+    match app.ui.panels.toolbar_side.resolve() {
+        ToolbarSide::Right => (0.0, w),
+        _ => (w, 0.0),
+    }
+}
+
+/// The toolbox column itself: header buttons, tool slots, colour chips and Quick Mask, with no
+/// panel or card around it. The docked [`toolbar`] panel and [`floating_card`] both draw from it.
+fn column(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str, t: &Tokens, bx: f32, double: bool, side: ToolbarSide, header: bool) {
     // The D workspace is a painting layout: its Hand / Rotate View and Zoom groups stay off,
     // whatever the toolbar customisation says, so the column holds the editing tools alone.
     let mut hidden = app.session.prefs().toolbar.hidden.clone();
@@ -268,39 +362,39 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
         hidden.extend(["Hand".to_string(), "RotateView".to_string(), "Zoom".to_string()]);
     }
     let sections = visible_sections(&hidden);
-    // Two columns when the header chevron asks for them; a column that doesn't fit scrolls.
-    let double = app.ui.panels.toolbar_double;
-    let w = toolbar_width(t.pro, double);
-    let side = app.ui.panels.toolbar_side.resolve();
-    let panel = if side == ToolbarSide::Right { egui::Panel::right(id) } else { egui::Panel::left(id) };
-    panel.resizable(false).exact_size(w).frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(m, 8))).show(ui, |ui| {
-        // Toolbar width is a user preference, not a Pro-only feature. The two header buttons share
-        // the narrow toolbar column (14-point targets in every theme, including RTL layouts), so
-        // their tooltips carry the full names.
-        ui.allocate_ui_with_layout(vec2(bx, 14.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            let (cr, resp) = ui.allocate_exact_size(vec2(bx.min(14.0), 14.0), Sense::click());
-            let (shrink, grow) = if side == ToolbarSide::Right { ("chevrons-right", "chevrons-left") } else { ("chevrons-left", "chevrons-right") };
-            icons::paint(ui, cr, if double { shrink } else { grow }, 11.0, if resp.hovered() { t.text } else { t.text_faint });
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Toolbar")));
-            if resp.clicked() {
-                app.ui.panels.toolbar_double = !double;
-            }
-            let other = side.other();
-            let (dock_tip, dock_icon) = match other {
-                ToolbarSide::Right => (tl!("Move Toolbar to the Right"), "panel-right"),
-                _ => (tl!("Move Toolbar to the Left"), "panel-left"),
-            };
-            let (dr, dock) = ui.allocate_exact_size(vec2((bx - 16.0).max(14.0), 14.0), Sense::click());
-            icons::paint(ui, dr, dock_icon, 11.0, if dock.hovered() { t.text } else { t.text_faint });
-            dock.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, dock_tip));
-            if dock.on_hover_text(dock_tip).clicked() {
-                app.ui.panels.toolbar_side = other;
-                // Persist the side as a discrete change; the dock may not be drawn this frame.
-                crate::dock::persist_panels(app, ui.ctx());
-            }
-        });
-        ui.add_space(4.0);
+    {
+        // The floating card carries no header: the topmost row is the first tool, so the card's
+        // top and bottom gaps around the content are the same 8 points. Only a docked bar keeps
+        // the width / side toggles.
+        if header {
+            // Toolbar width is a user preference, not a Pro-only feature. The two header buttons share
+            // the narrow toolbar column (14-point targets in every theme, including RTL layouts), so
+            // their tooltips carry the full names.
+            ui.allocate_ui_with_layout(vec2(bx, 14.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let (cr, resp) = ui.allocate_exact_size(vec2(bx.min(14.0), 14.0), Sense::click());
+                let (shrink, grow) = if side == ToolbarSide::Right { ("chevrons-right", "chevrons-left") } else { ("chevrons-left", "chevrons-right") };
+                icons::paint(ui, cr, if double { shrink } else { grow }, 11.0, if resp.hovered() { t.text } else { t.text_faint });
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Toolbar")));
+                if resp.clicked() {
+                    app.ui.panels.toolbar_double = !double;
+                }
+                let other = side.other();
+                let (dock_tip, dock_icon) = match other {
+                    ToolbarSide::Right => (tl!("Move Toolbar to the Right"), "panel-right"),
+                    _ => (tl!("Move Toolbar to the Left"), "panel-left"),
+                };
+                let (dr, dock) = ui.allocate_exact_size(vec2((bx - 16.0).max(14.0), 14.0), Sense::click());
+                icons::paint(ui, dr, dock_icon, 11.0, if dock.hovered() { t.text } else { t.text_faint });
+                dock.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, dock_tip));
+                if dock.on_hover_text(dock_tip).clicked() {
+                    app.ui.panels.toolbar_side = other;
+                    // Persist the side as a discrete change; the dock may not be drawn this frame.
+                    crate::dock::persist_panels(app, ui.ctx());
+                }
+            });
+            ui.add_space(4.0);
+        }
         // Subtle violet wash at the bottom of the toolbar.
         let full = ui.max_rect();
         if !t.bevel && !t.pro && t.dark() {
@@ -327,15 +421,18 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
         // doesn't hide them.)
         let tool_tips = ui.data(|d| d.get_temp::<(egui::Id, Rect)>(flyout_id)).is_none() && !ui.input(|i| i.pointer.primary_down());
         let ctx = ui.ctx().clone();
+        // Exactly what stands under the tools: the gap, the colour chips, the gap and the Quick Mask
+        // row. Reserving more leaves blank space at the card's foot and makes the tools look
+        // scrollable when they fit.
         let footer = (if t.pro { 8.0 } else { 14.0 })
             + chips_height(t.pro, t.round_chips, t.round_chips && double)
             + 8.0
-            + if double { bx } else { bx * 2.0 + 3.0 }
-            + 6.0;
+            + bx;
         // What stands under the tools (the colour chips), for the window that floats the strip.
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new((id, "toolbar-footer")), footer));
         // As tall as the tools, so the colour chips sit right under them (Photoshop); a column
         // taller than the window scrolls and keeps the chips at the bottom.
+        let mut inner_content_h = 0.0f32;
         let scroll = egui::ScrollArea::vertical()
             .id_salt("toolbar-columns")
             .auto_shrink([false, true])
@@ -365,7 +462,7 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
                                 };
                                 let resp = icons::button_with_icon_size_tip(ui, icons::tool_icon(tool), bx, toolbar_icon_size(bx, t.pro), sel, &tip, tool_tips);
                                 if slot.len() > 1 {
-                                    paint_toolbar_flyout_indicator(ui, &t, &resp, side);
+                                    paint_toolbar_flyout_indicator(ui, t, &resp, side);
                                 }
                                 // Plain click selects the shown tool; Alt/Option-click cycles the
                                 // flyout slot to the next tool, as Shift+letter does for the key group.
@@ -551,12 +648,15 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
                     app.ui.status = e;
                     app.ui.status_error = true;
                 }
-                more_slot_flyout(app, ui, &more, &t, side);
+                more_slot_flyout(app, ui, &more, t, side);
                 reveal_focused_control(ui);
+                // The tools' own laid-out height (not egui's reported content size, which can keep
+                // room for a row that no longer draws): the floating card is exactly this tall.
+                inner_content_h = ui.min_rect().height();
             });
-        // The tools' own size, for the window that floats the toolbar: its card is that size on
-        // the next frame, so the strip is exactly as wide and as tall as the tools in it.
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new((id, "scroll-content")), scroll.content_size));
+        let content_h = if inner_content_h > 0.0 { inner_content_h } else { scroll.content_size.y };
+        let scroll_viewport = scroll.inner_rect.height();
+        let scroll_clipped = scroll_viewport + 0.5 < content_h;
         ui.add_space(if t.pro { 8.0 } else { 14.0 });
         // Centred in the tool column as it is before the tools scroll: a scroll bar widens the
         // UI it is in, and the chips moved over by its width (#7316).
@@ -582,7 +682,13 @@ fn bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &'static str) {
             }
             // The screen-mode control moved up to the title bar (the owner's layout).
         });
-    });
+        // The height the column laid out when its tools were not clipped: the tools' full height
+        // plus the colour chips and Quick Mask, with the frame's 8-point top and bottom margins. A
+        // clipped pass means the tools scroll, so the card takes the whole room; the column's
+        // viewport is never used as a height.
+        let natural = if scroll_clipped { f32::INFINITY } else { ui.min_rect().height() + 16.0 };
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new((id, "natural-height")), natural));
+    }
 }
 
 /// Glyph size of a toolbar tool button. Pro fills two thirds of the button, close to Photoshop's
