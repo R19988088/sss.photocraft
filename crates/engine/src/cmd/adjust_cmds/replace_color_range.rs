@@ -136,11 +136,13 @@ pub(super) fn apply(s: &mut Session, p: &Value) -> Result<Option<Value>> {
         let default_selected = selected.as_ref().map_or(1.0, |mask| mask.default_pixel()[0]);
         let default_changes = replace_sample(&format, &mut default, &default_lab[0], &range, fuzz, [h, sat, l], default_selected);
         let tiles = work_tiles(surface, selected.as_ref(), bounds, default_changes)?;
-        // Matching and tone changes are pointwise, so pixel work stays tile-sized.
-        let mut process_tile = |tile: TileCoord| -> Result<()> {
+        // Matching and tone changes are pointwise, so pixel work stays tile-sized. Tiles are
+        // independent: compute a batch in parallel (same per-pixel maths), then write it back
+        // in order to keep the surface's write path single-threaded and the memory bounded.
+        let process_tile = |surface: &Surface, tile: TileCoord| -> Result<Option<(Rect, Vec<f32>)>> {
             let rect = tile.rect().intersect(&bounds);
             if rect.is_empty() {
-                return Ok(());
+                return Ok(None);
             }
             let mut raw = crate::allocation::read_region(surface, rect, "Replace Color")?;
             let mut lab = crate::allocation::filled(raw.len() / format.channels(), [0.0, 0.0, 0.0, 1.0], "Replace Color")?;
@@ -156,18 +158,25 @@ pub(super) fn apply(s: &mut Session, p: &Value) -> Result<Option<Value>> {
                     changed |= replace_sample(&format, pixel, sample, &range, fuzz, [h, sat, l], *selected);
                 }
             }
-            if changed {
-                surface.try_write_region(rect, &raw).map_err(|e| crate::allocation::error("Replace Color", &e.to_string()))?;
-            }
-            Ok(())
+            Ok(changed.then_some((rect, raw)))
         };
-        if let Some(tiles) = tiles {
-            for tile in tiles {
-                process_tile(tile)?;
-            }
-        } else {
-            for tile in bounds.tiles() {
-                process_tile(tile)?;
+        let list: Vec<TileCoord> = match tiles {
+            Some(tiles) => tiles,
+            None => bounds.tiles().collect(),
+        };
+        for batch in list.chunks(32) {
+            #[cfg(not(target_arch = "wasm32"))]
+            let computed: Vec<Result<Option<(Rect, Vec<f32>)>>> = {
+                use rayon::prelude::*;
+                let surf: &Surface = surface;
+                batch.par_iter().map(|&tile| process_tile(surf, tile)).collect()
+            };
+            #[cfg(target_arch = "wasm32")]
+            let computed: Vec<Result<Option<(Rect, Vec<f32>)>>> = batch.iter().map(|&tile| process_tile(surface, tile)).collect();
+            for result in computed {
+                if let Some((rect, raw)) = result? {
+                    surface.try_write_region(rect, &raw).map_err(|e| crate::allocation::error("Replace Color", &e.to_string()))?;
+                }
             }
         }
         Ok(Value::Null)

@@ -515,15 +515,14 @@ pub fn combine_region(old: Option<&Surface>, new: Option<&Region>, mode: Selecti
 /// distance; `fuzziness` in levels (0–200).
 pub fn color_range(px: &[[f32; 4]], color: [f32; 3], fuzziness: f32) -> Vec<f32> {
     let f = fuzziness.max(0.0) + 1.0;
-    px.iter()
-        .map(|p| {
-            if p[3] <= 0.0 {
-                return 0.0;
-            }
-            let d = (0..3).map(|c| (p[c] - color[c]).abs() * 255.0).fold(0.0f32, f32::max);
-            (1.0 - d / f).clamp(0.0, 1.0)
-        })
-        .collect()
+    par_map(px.len(), |i| {
+        let p = px[i];
+        if p[3] <= 0.0 {
+            return 0.0;
+        }
+        let d = (0..3).map(|c| (p[c] - color[c]).abs() * 255.0).fold(0.0f32, f32::max);
+        (1.0 - d / f).clamp(0.0, 1.0)
+    })
 }
 
 /// One Color Range sample (Sampled Colors): an eyedropper colour, and where it was picked
@@ -541,24 +540,29 @@ pub struct RangeSample {
 /// samples without a position aren't localized. `w` is the row width of `px`.
 pub fn color_range_samples(px: &[[f32; 4]], w: usize, samples: &[RangeSample], fuzziness: f32, localized: Option<f32>) -> Vec<f32> {
     let f = fuzziness.max(0.0) + 1.0;
-    px.iter()
-        .enumerate()
-        .map(|(i, &[r, g, b, a])| {
+    let w = w.max(1);
+    let mut out = vec![0.0f32; px.len()];
+    par_rows(&mut out, w, 1, |y, row| {
+        let base = y * w;
+        let yf = y as f32;
+        for (x, o) in row.iter_mut().enumerate() {
+            let Some(&[r, g, b, a]) = px.get(base + x) else { continue };
             if a <= 0.0 {
-                return 0.0;
+                continue;
             }
-            let (x, y) = ((i % w.max(1)) as f32, (i / w.max(1)) as f32);
-            samples.iter().fold(0.0f32, |best, s| {
+            let xf = x as f32;
+            *o = samples.iter().fold(0.0f32, |best, s| {
                 let d = [r, g, b].iter().zip(&s.color).map(|(v, c)| (v - c).abs() * 255.0).fold(0.0f32, f32::max);
                 let mut k = (1.0 - d / f).clamp(0.0, 1.0);
                 if let (Some(radius), Some((sx, sy))) = (localized, s.at) {
-                    let dist = ((x - sx).powi(2) + (y - sy).powi(2)).sqrt();
+                    let dist = ((xf - sx).powi(2) + (yf - sy).powi(2)).sqrt();
                     k *= (1.0 - dist / radius.max(1.0)).clamp(0.0, 1.0);
                 }
                 best.max(k)
-            })
-        })
-        .collect()
+            });
+        }
+    });
+    out
 }
 
 /// The colours of Color Range › Sampled Colors: the Lab box spanned by the eyedropper samples

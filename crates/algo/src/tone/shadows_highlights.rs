@@ -53,41 +53,83 @@ fn neighbourhood(lum: &[f32], w: usize, h: usize, radius: f32) -> Vec<f32> {
     let (rw, rh) = (w.div_ceil(d), h.div_ceil(d));
     let cells = rw * rh;
     let step = 1.0 / (LEVELS - 1) as f32;
-    let mut avg = vec![0.0f32; LEVELS * cells];
-    let mut buf = vec![0.0f32; 2 * cells];
-    for (k, out) in avg.chunks_exact_mut(cells).enumerate() {
-        let g = k as f32 * step;
-        buf.fill(0.0);
-        for (i, &l) in lum.iter().enumerate() {
-            let wgt = (1.0 - (l - g).abs() / RANGE).max(0.0);
-            let c = 2 * ((i / w) / d * rw + (i % w) / d);
-            buf[c] += wgt * l;
-            buf[c + 1] += wgt;
+    // Accumulate every cell once over all brightness levels (each cell's pixels in row-major
+    // order, so every level's sum is bit-identical to a global scan), then blur the level grids.
+    let mut cell_acc = vec![0.0f32; cells * LEVELS * 2];
+    const PAD: usize = LEVELS;
+    let gtab: [f32; PAD] = std::array::from_fn(|k| k as f32 * step);
+    let inv_range = 1.0 / RANGE;
+    let cell_work = |cy: usize, crows: &mut [f32]| {
+        let y0 = cy * d;
+        let y1 = (y0 + d).min(h);
+        for cx in 0..rw {
+            let x0 = cx * d;
+            let x1 = (x0 + d).min(w);
+            let mut sums = [0.0f32; PAD];
+            let mut wts = [0.0f32; PAD];
+            for y in y0..y1 {
+                let row = &lum[y * w..(y + 1) * w];
+                for &l in &row[x0..x1] {
+                    for k in 0..PAD {
+                        let wgt = (1.0 - (l - gtab[k]).abs() * inv_range).max(0.0);
+                        sums[k] += wgt * l;
+                        wts[k] += wgt;
+                    }
+                }
+            }
+            let acc = &mut crows[cx * LEVELS * 2..(cx + 1) * LEVELS * 2];
+            for k in 0..LEVELS {
+                acc[2 * k] = sums[k];
+                acc[2 * k + 1] = wts[k];
+            }
         }
-        gauss_blur_n(&mut buf, rw, rh, 2, sigma / d as f32);
-        for (o, b) in out.iter_mut().zip(buf.as_chunks::<2>().0) {
-            *o = if b[1] > 1e-6 { b[0] / b[1] } else { g };
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        cell_acc.par_chunks_mut(rw * LEVELS * 2).enumerate().for_each(|(cy, crows)| cell_work(cy, crows));
+    }
+    #[cfg(target_arch = "wasm32")]
+    for cy in 0..rh {
+        cell_work(cy, &mut cell_acc[cy * rw * LEVELS * 2..(cy + 1) * rw * LEVELS * 2]);
+    }
+    gauss_blur_n(&mut cell_acc, rw, rh, LEVELS * 2, sigma / d as f32);
+    let mut avg = vec![0.0f32; LEVELS * cells];
+    for c in 0..cells {
+        let base = c * LEVELS * 2;
+        for k in 0..LEVELS {
+            let g = k as f32 * step;
+            let s = cell_acc[base + 2 * k];
+            let w = cell_acc[base + 2 * k + 1];
+            avg[k * cells + c] = if w > 1e-6 { s / w } else { g };
         }
     }
+    let xlut: Vec<(usize, usize, f32)> = (0..w)
+        .map(|x| {
+            let fx = ((x as f32 + 0.5) / d as f32 - 0.5).clamp(0.0, (rw - 1) as f32);
+            let x0 = fx.floor() as usize;
+            (x0, (x0 + 1).min(rw - 1), fx.fract())
+        })
+        .collect();
     let mut out = vec![0.0f32; lum.len()];
     par_rows(&mut out, w, 1, |y, row| {
         let fy = ((y as f32 + 0.5) / d as f32 - 0.5).clamp(0.0, (rh - 1) as f32);
         let (y0, ty) = (fy.floor() as usize, fy.fract());
         let y1 = (y0 + 1).min(rh - 1);
+        let (y0r, y1r) = (y0 * rw, y1 * rw);
         for (x, o) in row.iter_mut().enumerate() {
-            let fx = ((x as f32 + 0.5) / d as f32 - 0.5).clamp(0.0, (rw - 1) as f32);
-            let (x0, tx) = (fx.floor() as usize, fx.fract());
-            let x1 = (x0 + 1).min(rw - 1);
-            let at = |k: usize| {
-                let a = &avg[k * cells..(k + 1) * cells];
-                let top = a[y0 * rw + x0] + (a[y0 * rw + x1] - a[y0 * rw + x0]) * tx;
-                let bot = a[y1 * rw + x0] + (a[y1 * rw + x1] - a[y1 * rw + x0]) * tx;
-                top + (bot - top) * ty
-            };
+            let (x0, x1, tx) = xlut[x];
+            let (i00, i01, i10, i11) = (y0r + x0, y0r + x1, y1r + x0, y1r + x1);
             let t = (guide[y * w + x].clamp(0.0, 1.0) / step).min((LEVELS - 1) as f32 - 1e-4);
             let k = t.floor() as usize;
             let f = t - k as f32;
-            *o = at(k) * (1.0 - f) + at(k + 1) * f;
+            let sample = |k: usize| -> f32 {
+                let a = &avg[k * cells..(k + 1) * cells];
+                let top = a[i00] + (a[i01] - a[i00]) * tx;
+                let bot = a[i10] + (a[i11] - a[i10]) * tx;
+                top + (bot - top) * ty
+            };
+            *o = sample(k) * (1.0 - f) + sample(k + 1) * f;
         }
     });
     out
@@ -207,14 +249,68 @@ const MIDTONE: [(f32, f32, f32); 11] = [
     (100.0, 1.9032, 4.850),
 ];
 
+fn midtone_params(m: f32) -> (f32, f32) {
+    let ks: [(f32, f32); 11] = std::array::from_fn(|i| (MIDTONE[i].0, MIDTONE[i].1));
+    let ps: [(f32, f32); 11] = std::array::from_fn(|i| (MIDTONE[i].0, MIDTONE[i].2));
+    (interp(&ks, m), interp(&ps, m))
+}
+
+#[inline]
+fn midtone_at(k: f32, p: f32, y: f32) -> f32 {
+    let base = (4.0 * y * (1.0 - y)).max(0.0);
+    let pw = if base > 0.0 { super::pow_f64(base as f64, p as f64) as f32 } else { 0.0 };
+    (y + k * (y - 0.5) * pw).clamp(0.0, 1.0)
+}
+
+#[inline(always)]
+fn lift_params(s: f32) -> (i32, f32) {
+    let n = (s.floor() as i32).clamp(0, 2);
+    (n, (s - n as f32).clamp(0.0, 1.0))
+}
+
+#[inline(always)]
+fn lift_st(n: i32, t: f32, v: f32) -> f32 {
+    let c = (1.0 - v).clamp(0.0, 1.0);
+    let lo = match n {
+        0 => c,
+        1 => c * c,
+        _ => {
+            let c2 = c * c;
+            c2 * c2
+        }
+    };
+    let hi = lo * lo;
+    1.0 - ((1.0 - t) * lo + t * hi)
+}
+
+#[inline(always)]
+fn near_edge(v: f32) -> bool {
+    let b = v.clamp(0.0, 1.0) * 255.0;
+    (b - b.round()).abs() < 0.08
+}
+
+#[inline(always)]
+fn color_apply(q: &[f32; 4], yn: f32, g: f32) -> [f32; 3] {
+    let y1 = luma([q[0], q[1], q[2]]);
+    let d = [(q[0] - y1) * g, (q[1] - y1) * g, (q[2] - y1) * g];
+    let mut k = 1.0f32;
+    for v in d {
+        if v > 1e-9 {
+            k = k.min((1.0 - yn) / v);
+        } else if v < -1e-9 {
+            k = k.min(yn / -v);
+        }
+    }
+    let k = k.clamp(0.0, 1.0);
+    [(yn + k * d[0]).clamp(0.0, 1.0), (yn + k * d[1]).clamp(0.0, 1.0), (yn + k * d[2]).clamp(0.0, 1.0)]
+}
+#[allow(dead_code)]
 fn midtone(m: f32, y: f32) -> f32 {
     if m == 0.0 {
         return y;
     }
-    let ks: Vec<(f32, f32)> = MIDTONE.iter().map(|r| (r.0, r.1)).collect();
-    let ps: Vec<(f32, f32)> = MIDTONE.iter().map(|r| (r.0, r.2)).collect();
-    let (k, p) = (interp(&ks, m), interp(&ps, m));
-    (y + k * (y - 0.5) * (4.0 * y * (1.0 - y)).max(0.0).powf(p)).clamp(0.0, 1.0)
+    let (k, p) = midtone_params(m);
+    midtone_at(k, p, y)
 }
 
 fn level(v: f32) -> usize {
@@ -227,16 +323,76 @@ pub fn shadows_highlights(px: &mut [[f32; 4]], w: usize, h: usize, p: &ShadowsHi
         return;
     }
     let (sa, ha) = (p.shadow_amount, p.highlight_amount);
-    let lum: Vec<f32> = px.iter().map(|q| (q[0].max(q[1]).max(q[2]) + luma([q[0], q[1], q[2]])) / 2.0).collect();
-    let ls = (sa > 0.0).then(|| neighbourhood(&lum, w, h, p.shadow_radius));
-    let lh = (ha > 0.0).then(|| match &ls {
-        Some(l) if (p.highlight_radius - p.shadow_radius).abs() < 1e-3 => l.clone(),
-        _ => neighbourhood(&lum, w, h, p.highlight_radius),
+    let mut lum = vec![0.0f32; px.len()];
+    let px_src: &[[f32; 4]] = px;
+    par_rows(&mut lum, w, 1, |y, row| {
+        let src = &px_src[y * w..(y + 1) * w];
+        for (o, q) in row.iter_mut().zip(src) {
+            *o = (q[0].max(q[1]).max(q[2]) + luma([q[0], q[1], q[2]])) / 2.0;
+        }
     });
+    let ls = (sa > 0.0).then(|| neighbourhood(&lum, w, h, p.shadow_radius));
+    let same = (p.highlight_radius - p.shadow_radius).abs() < 1e-3;
+    let lh = (ha > 0.0 && (sa <= 0.0 || !same)).then(|| neighbourhood(&lum, w, h, p.highlight_radius));
+    let lh_ref: Option<&Vec<f32>> = if ha > 0.0 { if sa > 0.0 && same { ls.as_ref() } else { lh.as_ref() } } else { None };
     let (ms, mh) = (tonal_mask(p.shadow_tone), tonal_mask(p.highlight_tone));
     let (ss, hs) = (strength(sa), strength(ha));
-    // The new luma of every pixel.
+    let (sn, st) = lift_params(ss);
+    let (hn, ht) = lift_params(hs);
+    let use_mid = p.midtone != 0.0;
+    let (mk, mp) = if use_mid { midtone_params(p.midtone) } else { (0.0, 0.0) };
+    // The new luma of every pixel. The result depends only on the pixel's RGB bits and the two
+    // (already quantised) neighbourhood levels, so a per-chunk direct-mapped cache computes the
+    // exact same expression once per repeated colour/level pair (flat colour areas hit en masse).
     let mut y2 = vec![0.0f32; px.len()];
+    let px_src: &[[f32; 4]] = px;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        const YC: usize = 1024;
+        const CHROWS: usize = 64;
+        let chunk = (w * CHROWS).max(1);
+        let ls_ref: Option<&[f32]> = ls.as_deref();
+        let lh_ref2: Option<&[f32]> = lh_ref.map(|v| v.as_slice());
+        y2.par_chunks_mut(chunk).enumerate().for_each(|(ci, out)| {
+            let start = ci * chunk;
+            let part = &px_src[start..start + out.len()];
+            let mut keys = [[u32::MAX; 4]; YC];
+            let mut vals = [0.0f32; YC];
+            for (off, o) in out.iter_mut().enumerate() {
+                let i = start + off;
+                let q = part[off];
+                let lsv = ls_ref.map_or(256u32, |l| level(l[i]) as u32);
+                let lhv = lh_ref2.map_or(256u32, |l| level(l[i]) as u32);
+                let key = [q[0].to_bits(), q[1].to_bits(), q[2].to_bits(), lsv | (lhv << 16)];
+                let hsh = key[0].wrapping_mul(0x9E37_79B1) ^ key[1].rotate_left(7) ^ key[2].wrapping_mul(0x85EB_CA6B) ^ key[3].rotate_left(13);
+                let slot = (hsh as usize) & (YC - 1);
+                *o = if keys[slot] == key {
+                    vals[slot]
+                } else {
+                    let mut adj = [q[0], q[1], q[2]];
+                    if let Some(l) = ls_ref {
+                        let m = ms[level(l[i])];
+                        for v in &mut adj {
+                            *v += m * (lift_st(sn, st, *v) - *v);
+                        }
+                    }
+                    if let Some(l) = lh_ref2 {
+                        let m = mh[255 - level(l[i])];
+                        for (v, &orig) in adj.iter_mut().zip(&q[..3]) {
+                            *v -= m * (lift_st(hn, ht, 1.0 - orig) - (1.0 - orig));
+                        }
+                    }
+                    let yy = luma(adj).clamp(0.0, 1.0);
+                    let v = if use_mid { midtone_at(mk, mp, yy) } else { yy };
+                    keys[slot] = key;
+                    vals[slot] = v;
+                    v
+                };
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
     par_rows(&mut y2, w, 1, |y, row| {
         for (x, out) in row.iter_mut().enumerate() {
             let i = y * w + x;
@@ -245,22 +401,66 @@ pub fn shadows_highlights(px: &mut [[f32; 4]], w: usize, h: usize, p: &ShadowsHi
             if let Some(l) = &ls {
                 let m = ms[level(l[i])];
                 for v in &mut adj {
-                    *v += m * (lift(ss, *v) - *v);
+                    *v += m * (lift_st(sn, st, *v) - *v);
                 }
             }
-            if let Some(l) = &lh {
+            if let Some(l) = lh_ref {
                 let m = mh[255 - level(l[i])];
                 for (v, &o) in adj.iter_mut().zip(&q[..3]) {
-                    *v -= m * (lift(hs, 1.0 - o) - (1.0 - o));
+                    *v -= m * (lift_st(hn, ht, 1.0 - o) - (1.0 - o));
                 }
             }
-            *out = midtone(p.midtone, luma(adj).clamp(0.0, 1.0));
+            let yy = luma(adj).clamp(0.0, 1.0);
+            *out = if use_mid { midtone_at(mk, mp, yy) } else { yy };
         }
-    });
-    clip_levels(&mut y2, px, p.black_clip, p.white_clip);
-    let gain = |f: f32| {
-        if p.color >= 0.0 { (interp(&COLOR_UP, p.color) * f).exp() } else { 1.0 + interp(&COLOR_DOWN, -p.color) * f }
-    };
+    });    clip_levels(&mut y2, px, p.black_clip, p.white_clip);
+    let up = interp(&COLOR_UP, p.color);
+    let down = interp(&COLOR_DOWN, -p.color);
+    let color_up = p.color >= 0.0;
+    let y2_ref: &[f32] = &y2;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        const CC: usize = 1024;
+        const CHROWS: usize = 64;
+        let chunk = (w * CHROWS).max(1);
+        px.par_chunks_mut(chunk).enumerate().for_each(|(ci, part)| {
+            let start = ci * chunk;
+            let mut keys = [[u32::MAX; 4]; CC];
+            let mut vals = [[0.0f32; 3]; CC];
+            for (off, q) in part.iter_mut().enumerate() {
+                if q[3] <= 0.0 {
+                    continue;
+                }
+                let i = start + off;
+                let yn = y2_ref[i];
+                let key = [q[0].to_bits(), q[1].to_bits(), q[2].to_bits(), yn.to_bits()];
+                let hsh = key[0].wrapping_mul(0x9E37_79B1) ^ key[1].rotate_left(7) ^ key[2].wrapping_mul(0x85EB_CA6B) ^ key[3].rotate_left(13);
+                let slot = (hsh as usize) & (CC - 1);
+                let out = if keys[slot] == key {
+                    vals[slot]
+                } else {
+                    let y1 = luma([q[0], q[1], q[2]]);
+                    let f = (yn - y1).abs() / yn.max(y1).max(1e-6);
+                    let mut g = if color_up { super::fast_exp_32(up * f) } else { 1.0 + down * f };
+                    let mut out = color_apply(q, yn, g);
+                    if near_edge(out[0]) || near_edge(out[1]) || near_edge(out[2]) {
+                        if color_up {
+                            g = super::fast_exp_f32(up * f);
+                            out = color_apply(q, yn, g);
+                        }
+                    }
+                    keys[slot] = key;
+                    vals[slot] = out;
+                    out
+                };
+                q[0] = out[0];
+                q[1] = out[1];
+                q[2] = out[2];
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
     par_rows(px, w, 1, |y, row| {
         for (x, q) in row.iter_mut().enumerate() {
             if q[3] <= 0.0 {
@@ -269,20 +469,16 @@ pub fn shadows_highlights(px: &mut [[f32; 4]], w: usize, h: usize, p: &ShadowsHi
             let y1 = luma([q[0], q[1], q[2]]);
             let yn = y2[y * w + x];
             let f = (yn - y1).abs() / yn.max(y1).max(1e-6);
-            let g = gain(f);
-            let d = [(q[0] - y1) * g, (q[1] - y1) * g, (q[2] - y1) * g];
-            // Shorten the colour difference where it would leave 0..=1.
-            let mut k = 1.0f32;
-            for v in d {
-                if v > 1e-9 {
-                    k = k.min((1.0 - yn) / v);
-                } else if v < -1e-9 {
-                    k = k.min(yn / -v);
+            let mut g = if color_up { super::fast_exp_32(up * f) } else { 1.0 + down * f };
+            let mut out = color_apply(q, yn, g);
+            if near_edge(out[0]) || near_edge(out[1]) || near_edge(out[2]) {
+                if color_up {
+                    g = super::fast_exp_f32(up * f);
+                    out = color_apply(q, yn, g);
                 }
             }
-            let k = k.clamp(0.0, 1.0);
             for c in 0..3 {
-                q[c] = (yn + k * d[c]).clamp(0.0, 1.0);
+                q[c] = out[c];
             }
         }
     });
@@ -295,6 +491,33 @@ fn clip_levels(y2: &mut [f32], px: &[[f32; 4]], black: f32, white: f32) {
     }
     let mut hist = vec![0u32; 4096];
     let mut n = 0u32;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        const CH: usize = 1 << 20;
+        let parts: Vec<(Vec<u32>, u32)> = y2
+            .par_chunks(CH)
+            .zip(px.par_chunks(CH))
+            .map(|(ys, ps)| {
+                let mut h = vec![0u32; 4096];
+                let mut cnt = 0u32;
+                for (&y, q) in ys.iter().zip(ps) {
+                    if q[3] > 0.0 {
+                        h[(y.clamp(0.0, 1.0) * 4095.0).round() as usize] += 1;
+                        cnt += 1;
+                    }
+                }
+                (h, cnt)
+            })
+            .collect();
+        for (h, cnt) in parts {
+            for (a, b) in hist.iter_mut().zip(h) {
+                *a += b;
+            }
+            n += cnt;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
     for (&y, q) in y2.iter().zip(px) {
         if q[3] > 0.0 {
             hist[(y.clamp(0.0, 1.0) * 4095.0).round() as usize] += 1;
@@ -320,6 +543,14 @@ fn clip_levels(y2: &mut [f32], px: &[[f32; 4]], black: f32, white: f32) {
     if hi - lo < 1e-3 {
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        y2.par_iter_mut().for_each(|y| {
+            *y = ((*y - lo) / (hi - lo)).clamp(0.0, 1.0);
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
     for y in y2.iter_mut() {
         *y = ((*y - lo) / (hi - lo)).clamp(0.0, 1.0);
     }

@@ -5,6 +5,9 @@ use photocraft_doc::{Adjustment, Document, Layer, LayerContent};
 use photocraft_geom::{Rect, TILE_SIZE};
 use photocraft_raster::{Surface, to_rgba};
 
+mod fast_adjust;
+pub(crate) mod replace_color_u8;
+
 /// Composite `layers` inside their visible composite bounds (effects included) and write the result directly into a
 /// tiled surface. Large merges used to hold both a full-canvas RGBA buffer and a second converted
 /// float buffer at once; banded rendering keeps only one compositor band plus the destination.
@@ -88,6 +91,61 @@ pub(crate) fn check_adjustment_tile_budget(area: Rect, stored: usize, format: &p
     if unstored_bytes(area, stored as u64, format) > MAX_UNSTORED_BYTES { Err(TOO_SPARSE.into()) } else { Ok(()) }
 }
 
+/// Applies a byte-domain operation `op` to every taken tile of a U8 RGB surface, clipped to its
+/// content bounds. Returns `false` (leaving the surface empty) when the format is not U8 RGB, or
+/// when the content bounds would materialize too many unstored tiles.
+pub fn edit_u8_surface(s: &mut Surface, mode: photocraft_color::ColorMode, op: &(impl Fn(&mut adjust::U8Region) + Sync)) -> bool {
+    let fmt = s.format();
+    if mode != photocraft_color::ColorMode::Rgb || fmt.mode != photocraft_color::ColorMode::Rgb || fmt.sample != photocraft_color::SampleType::U8 {
+        return false;
+    }
+    let r = s.content_bounds();
+    if r.is_empty() {
+        return true;
+    }
+    let stored: Vec<_> = s.tiles().map(|(c, _)| *c).filter(|c| !c.rect().intersect(&r).is_empty()).collect();
+    let transparent = fmt.alpha && s.default_pixel().last().is_some_and(|a| *a <= 0.0);
+    let over = unstored_bytes(r, stored.len() as u64, &fmt) > MAX_UNSTORED_BYTES;
+    if over && !transparent {
+        return false;
+    }
+    let taken = if over { stored.into_iter().flat_map(|c| s.take_tiles(c.rect())).collect() } else { s.take_tiles(r) };
+    let bpp = fmt.bytes_per_pixel();
+    let done: Vec<_> = {
+        use rayon::prelude::*;
+        taken
+            .into_par_iter()
+            .map(|(tc, tile)| {
+                let tr = tc.rect().intersect(&r);
+                if tr.is_empty() {
+                    return (tc, tile);
+                }
+                let mut tile = std::sync::Arc::unwrap_or_clone(tile);
+                let lx0 = (tr.x0 - tc.tx * TILE_SIZE) as usize;
+                let ly0 = (tr.y0 - tc.ty * TILE_SIZE) as usize;
+                {
+                    let mut bytes = tile.bytes_mut();
+                    let mut reg = adjust::U8Region {
+                        data: &mut bytes,
+                        stride: TILE_SIZE as usize,
+                        bpp,
+                        x0: lx0,
+                        y0: ly0,
+                        w: tr.width() as usize,
+                        h: tr.height() as usize,
+                        doc_x: tr.x0,
+                        doc_y: tr.y0,
+                    };
+                    op(&mut reg);
+                }
+                (tc, std::sync::Arc::new(tile))
+            })
+            .collect()
+    };
+    s.put_tiles(done);
+    true
+}
+
 /// Apply an adjustment destructively to a surface, weighted by an optional selection.
 /// Applies `adj` to a surface (any colour model and depth, via straight RGBA) through the
 /// selection; `mode` is the document's, for the tone transfer (e.g. Exposure in Grayscale).
@@ -111,6 +169,12 @@ pub fn adjust_surface(s: &mut Surface, adj: &Adjustment, selection: Option<&Surf
         return Err(TOO_SPARSE.into());
     }
     let taken = if over { stored.into_iter().flat_map(|c| s.take_tiles(c.rect())).collect() } else { s.take_tiles(r) };
+    // RGB documents without a selection take the byte-domain fast path for point adjustments.
+    if selection.is_none() && fast_adjust::supported(adj, &fmt, mode) {
+        let done = fast_adjust::apply_tiles(adj, &fmt, taken, r);
+        s.put_tiles(done);
+        return Ok(());
+    }
     let done: Vec<_> = taken
         .into_par_iter()
         .flat_map_iter(|(tc, tile)| {
@@ -340,6 +404,32 @@ pub(crate) fn mix_through_selection(
             out.extend_from_slice(&enc[..m]);
         }
     }
+    out
+}
+
+/// Encodes straight RGBA pixels (`r` row-major, `fmt.channels()` values each) with no selection
+/// mix, in parallel; same output as `mix_through_selection` with no selection.
+pub(crate) fn encode_rgba_par(fmt: &photocraft_color::PixelFormat, px: &[[f32; 4]], r: Rect) -> Vec<f32> {
+    let n = fmt.channels();
+    let mut out = vec![0.0f32; px.len() * n];
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        px.par_chunks(4096).zip(out.par_chunks_mut(4096 * n)).for_each(|(ps, os)| {
+            for (p, slot) in ps.iter().zip(os.chunks_exact_mut(n)) {
+                let m = photocraft_raster::from_rgba_into(fmt, *p, slot);
+                debug_assert_eq!(m, n);
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = r;
+        for (p, slot) in px.iter().zip(out.chunks_exact_mut(n)) {
+            photocraft_raster::from_rgba_into(fmt, *p, slot);
+        }
+    }
+    let _ = r;
     out
 }
 

@@ -307,11 +307,19 @@ impl Transform {
     pub fn convert_f32(&self, src: &[f32], src_stride: usize, dst: &mut [f32], dst_stride: usize, copy_extra: bool) {
         self.check(src_stride, dst_stride);
         let extra = extra_channels(self, src_stride, dst_stride, copy_extra);
-        par_rows(src, src_stride, dst, dst_stride, |s, d| self.run_f32(s, src_stride, d, dst_stride, extra));
+        par_rows(src, src_stride, dst, dst_stride, |s, d| self.run_f32(s, src_stride, d, dst_stride, extra, false));
     }
 
-    fn run_f32(&self, s: &[f32], ss: usize, d: &mut [f32], ds: usize, extra: usize) {
-        let precise = self.opts.precise_float || matches!(self.core, Core::Exact);
+    /// Like [`Transform::convert_f32`] but allows the lookup-table evaluation even when the
+    /// transform was built for precise floats (callers comparing on a quantised grid).
+    pub fn convert_f32_fast(&self, src: &[f32], src_stride: usize, dst: &mut [f32], dst_stride: usize, copy_extra: bool) {
+        self.check(src_stride, dst_stride);
+        let extra = extra_channels(self, src_stride, dst_stride, copy_extra);
+        par_rows(src, src_stride, dst, dst_stride, |s, d| self.run_f32(s, src_stride, d, dst_stride, extra, true));
+    }
+
+    fn run_f32(&self, s: &[f32], ss: usize, d: &mut [f32], ds: usize, extra: usize, force_fast: bool) {
+        let precise = !force_fast && (self.opts.precise_float || matches!(self.core, Core::Exact));
         for (sp, dp) in s.chunks_exact(ss).zip(d.chunks_exact_mut(ds)) {
             if precise {
                 self.pipeline.eval(sp, dp);
@@ -567,7 +575,7 @@ impl Transform {
             SampleKind::F32 => {
                 let a: Vec<f32> = s.as_chunks::<4>().0.iter().map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]])).collect();
                 let mut o: Vec<f32> = d.as_chunks::<4>().0.iter().map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]])).collect();
-                self.run_f32(&a, src_stride, &mut o, dst_stride, extra);
+                self.run_f32(&a, src_stride, &mut o, dst_stride, extra, false);
                 for (b, v) in d.as_chunks_mut::<4>().0.iter_mut().zip(o) {
                     b.copy_from_slice(&v.to_ne_bytes());
                 }

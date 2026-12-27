@@ -7,12 +7,130 @@
 //! derived from its manual and observation, not from its implementation; Shadows/Highlights is
 //! measured on Photoshop (see [`shadows_highlights`]).
 
-use photocraft_color::convert::{lab_to_srgb, srgb_to_lab};
+use photocraft_color::convert::{D50, SRGB_TO_XYZ_D50, XYZ_D50_TO_SRGB, mat3_mul};
 use serde::{Deserialize, Serialize};
 
 use crate::fxutil::gauss_blur_n;
 use crate::other2::{hsl_to_rgb, rgb_to_hsl};
 use crate::photo_util::{par_map, par_rows};
+
+// ---- fast scalar math (~1e-14 relative accuracy in f64) used by the heavy Lab tone kernels ----
+
+#[inline]
+fn exp2_f64(x: f64) -> f64 {
+    if x <= -1074.0 {
+        return 0.0;
+    }
+    let xi = x.floor();
+    let f = x - xi;
+    let p = 1.0
+        + f * (0.693_147_180_559_945_3
+            + f * (0.240_226_506_959_100_7
+                + f * (0.055_504_108_664_821_58
+                    + f * (0.009_618_129_107_628_477
+                        + f * (0.001_333_355_814_642_844_3
+                            + f * (0.000_154_035_303_933_816_08
+                                + f * (1.525_273_380_405_984e-5
+                                    + f * (1.321_548_679_014_430_9e-6
+                                        + f * (1.017_808_600_923_969_9e-7
+                                            + f * (7.054_911_620_801_235e-9 + f * (4.445_538_271_870_882e-10 + f * 2.567_843_599_348_819_7e-11)))))))))));
+    let n = xi as i32;
+    if n >= -1022 && n <= 1023 {
+        p * f64::from_bits(((n + 1023) as u64) << 52)
+    } else {
+        p * 2f64.powi(n)
+    }
+}
+
+#[inline]
+fn log2_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    let bits = x.to_bits();
+    let mut e = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    if m > std::f64::consts::SQRT_2 {
+        m *= 0.5;
+        e += 1;
+    }
+    let y = (m - 1.0) / (m + 1.0);
+    let y2 = y * y;
+    let series = y
+        * (1.0
+            + y2 * (1.0 / 3.0
+                + y2 * (1.0 / 5.0
+                    + y2 * (1.0 / 7.0 + y2 * (1.0 / 9.0 + y2 * (1.0 / 11.0 + y2 * (1.0 / 13.0 + y2 * (1.0 / 15.0))))))));
+    e as f64 + series * (2.0 / std::f64::consts::LN_2)
+}
+
+#[inline]
+fn pow_f64(x: f64, p: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    exp2_f64(log2_f64(x) * p)
+}
+
+#[inline]
+fn fast_exp_f32(x: f32) -> f32 {
+    exp2_f64((x as f64) * std::f64::consts::LOG2_E) as f32
+}
+
+#[inline]
+fn fast_pow_f32(x: f32, p: f32) -> f32 {
+    if x <= 0.0 {
+        0.0
+    } else {
+        pow_f64(x as f64, p as f64) as f32
+    }
+}
+
+#[inline]
+fn srgb_to_linear_fast(v: f32) -> f32 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        pow_f64(((v as f64) + 0.055) / 1.055, 2.4) as f32
+    }
+}
+
+#[inline]
+fn linear_to_srgb_fast(v: f32) -> f32 {
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        let p = pow_f64(v.clamp(0.0, 1.0) as f64, (1.0f32 / 2.4f32) as f64) as f32;
+        1.055 * p - 0.055
+    }
+}
+
+#[inline]
+fn cbrt_fast(t: f32) -> f32 {
+    exp2_f64(log2_f64(t as f64) / 3.0) as f32
+}
+
+/// [`srgb_to_lab`] with the fast scalar math above.
+#[inline]
+fn srgb_to_lab_fast(rgb: [f32; 3]) -> [f32; 3] {
+    let lin = rgb.map(srgb_to_linear_fast);
+    let xyz = mat3_mul(&SRGB_TO_XYZ_D50, lin);
+    let f = |t: f32| if t > (6.0f32 / 29.0).powi(3) { cbrt_fast(t) } else { t / (3.0 * (6.0f32 / 29.0).powi(2)) + 4.0 / 29.0 };
+    let (fx, fy, fz) = (f(xyz[0] / D50[0]), f(xyz[1] / D50[1]), f(xyz[2] / D50[2]));
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+/// [`lab_to_srgb`] with the fast scalar math above.
+#[inline]
+fn lab_to_srgb_fast(lab: [f32; 3]) -> [f32; 3] {
+    let [l, a, b] = lab;
+    let fy = (l + 16.0) / 116.0;
+    let fx = fy + a / 500.0;
+    let fz = fy - b / 200.0;
+    let finv = |t: f32| if t > 6.0 / 29.0 { t * t * t } else { 3.0 * (6.0f32 / 29.0).powi(2) * (t - 4.0 / 29.0) };
+    let xyz = [finv(fx) * D50[0], finv(fy) * D50[1], finv(fz) * D50[2]];
+    mat3_mul(&XYZ_D50_TO_SRGB, xyz).map(|lin| linear_to_srgb_fast(lin.clamp(0.0, 1.0)))
+}
 
 fn luma(c: [f32; 3]) -> f32 {
     0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
@@ -97,9 +215,9 @@ pub fn replace_color_shift(from: [f32; 3], to: [f32; 3]) -> (f32, f32, f32) {
 /// Replace Color's hue, saturation and lightness shift, applied to each pixel as far as `mask`
 /// (`0..=1`, one per pixel: the colour match, localized or not) covers it.
 pub fn replace_color_masked(px: &mut [[f32; 4]], mask: &[f32], hue: f32, saturation: f32, lightness: f32) {
-    for (q, &k) in px.iter_mut().zip(mask) {
+    let shift = |q: &mut [f32; 4], k: f32| {
         if k <= 0.0 {
-            continue;
+            return;
         }
         let c = [q[0], q[1], q[2]];
         let [hh, ss, ll] = rgb_to_hsl(c);
@@ -109,6 +227,27 @@ pub fn replace_color_masked(px: &mut [[f32; 4]], mask: &[f32], hue: f32, saturat
         for i in 0..3 {
             q[i] = (c[i] + (o[i] - c[i]) * k).clamp(0.0, 1.0);
         }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if px.len() >= 4096 {
+            use rayon::prelude::*;
+            px.par_chunks_mut(4096)
+                .zip(mask.par_chunks(4096))
+                .for_each(|(ps, ms)| {
+                    for (q, &k) in ps.iter_mut().zip(ms) {
+                        shift(q, k);
+                    }
+                });
+        } else {
+            for (q, &k) in px.iter_mut().zip(mask) {
+                shift(q, k);
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    for (q, &k) in px.iter_mut().zip(mask) {
+        shift(q, k);
     }
 }
 
@@ -121,18 +260,43 @@ pub struct LabStats {
 
 /// Statistics for Match Color (pixels weighted by alpha × optional mask).
 pub fn lab_stats(px: &[[f32; 4]], mask: Option<&[f32]>) -> Option<LabStats> {
-    let mut sum = [0.0f64; 3];
-    let mut sq = [0.0f64; 3];
-    let mut wsum = 0.0f64;
-    for (i, q) in px.iter().enumerate() {
-        let w = f64::from(q[3] * mask.map_or(1.0, |m| m.get(i).copied().unwrap_or(0.0)));
-        if w <= 0.0 {
-            continue;
+    const CH: usize = 16384;
+    let partial = |ps: &[[f32; 4]], ms: Option<&[f32]>| -> ([f64; 3], [f64; 3], f64) {
+        let mut sum = [0.0f64; 3];
+        let mut sq = [0.0f64; 3];
+        let mut wsum = 0.0f64;
+        for (i, q) in ps.iter().enumerate() {
+            let w = f64::from(q[3] * ms.map_or(1.0, |m| m.get(i).copied().unwrap_or(0.0)));
+            if w <= 0.0 {
+                continue;
+            }
+            let lab = srgb_to_lab_fast([q[0], q[1], q[2]]);
+            for k in 0..3 {
+                sum[k] += w * f64::from(lab[k]);
+                sq[k] += w * f64::from(lab[k]) * f64::from(lab[k]);
+            }
+            wsum += w;
         }
-        let lab = srgb_to_lab([q[0], q[1], q[2]]);
+        (sum, sq, wsum)
+    };
+    let parts: Vec<([f64; 3], [f64; 3], f64)>;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        parts = match mask {
+            Some(m) => px.par_chunks(CH).zip(m.par_chunks(CH)).map(|(ps, ms)| partial(ps, Some(ms))).collect(),
+            None => px.par_chunks(CH).map(|ps| partial(ps, None)).collect(),
+        };
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        parts = px.chunks(CH).enumerate().map(|(c, ps)| partial(ps, mask.map(|m| &m[c * CH..(c * CH + ps.len()).min(m.len())]))).collect();
+    }
+    let (mut sum, mut sq, mut wsum) = ([0.0f64; 3], [0.0f64; 3], 0.0f64);
+    for (s, q, w) in parts {
         for k in 0..3 {
-            sum[k] += w * f64::from(lab[k]);
-            sq[k] += w * f64::from(lab[k]) * f64::from(lab[k]);
+            sum[k] += s[k];
+            sq[k] += q[k];
         }
         wsum += w;
     }
@@ -171,25 +335,137 @@ pub fn match_color(px: &mut [[f32; 4]], target: &LabStats, source: Option<&LabSt
     let lum = o.luminance / 100.0;
     let inten = o.intensity / 100.0;
     let fade = (o.fade / 100.0).clamp(0.0, 1.0);
-    let scale = |k: usize| {
-        if target.std[k] > 1e-4 { src.std[k] / target.std[k] } else { 1.0 }
-    };
+    let scale = |k: usize| if target.std[k] > 1e-4 { src.std[k] / target.std[k] } else { 1.0 };
+    let (s0, s1, s2) = (scale(0), scale(1), scale(2));
     let mut dst_mean = src.mean;
     if o.neutralize {
         dst_mean[1] = 0.0;
         dst_mean[2] = 0.0;
     }
-    for q in px.iter_mut().filter(|q| q[3] > 0.0) {
+    let (tm, dm) = (target.mean, dst_mean);
+    let one = |q: &mut [f32; 4]| {
+        if q[3] <= 0.0 {
+            return;
+        }
         let c = [q[0], q[1], q[2]];
-        let lab = srgb_to_lab(c);
-        let l = ((lab[0] - target.mean[0]) * scale(0) + dst_mean[0]) * lum;
-        let a = ((lab[1] - target.mean[1]) * scale(1) + dst_mean[1]) * inten;
-        let b = ((lab[2] - target.mean[2]) * scale(2) + dst_mean[2]) * inten;
-        let o = lab_to_srgb([l.clamp(0.0, 100.0), a, b]);
+        let lab = srgb_to_lab_fast(c);
+        let l = ((lab[0] - tm[0]) * s0 + dm[0]) * lum;
+        let a = ((lab[1] - tm[1]) * s1 + dm[1]) * inten;
+        let b = ((lab[2] - tm[2]) * s2 + dm[2]) * inten;
+        let o = lab_to_srgb_fast([l.clamp(0.0, 100.0), a, b]);
         for i in 0..3 {
             q[i] = (o[i] + (c[i] - o[i]) * fade).clamp(0.0, 1.0);
         }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        px.par_chunks_mut(4096).for_each(|ps| {
+            for q in ps.iter_mut() {
+                one(q);
+            }
+        });
     }
+    #[cfg(target_arch = "wasm32")]
+    for q in px.iter_mut() {
+        one(q);
+    }
+}
+
+/// Target statistics plus the transfer of [`match_color`] in one pass: each pixel is converted
+/// to Lab once (the second conversion would otherwise repeat the expensive sRGB→Lab work).
+/// Returns the target statistics, or `None` (leaving `px` untouched) when no pixel is opaque.
+pub fn match_color_with_stats(px: &mut [[f32; 4]], mask: Option<&[f32]>, source: Option<&LabStats>, o: &MatchColor) -> Option<LabStats> {
+    const CH: usize = 16384;
+    let mut labs: Vec<[f32; 3]> = vec![[0.0; 3]; px.len()];
+    let partial = |ps: &[[f32; 4]], ls: &mut [[f32; 3]], ms: Option<&[f32]>| -> ([f64; 3], [f64; 3], f64) {
+        let mut sum = [0.0f64; 3];
+        let mut sq = [0.0f64; 3];
+        let mut wsum = 0.0f64;
+        for (i, q) in ps.iter().enumerate() {
+            if q[3] <= 0.0 {
+                continue;
+            }
+            let lab = srgb_to_lab_fast([q[0], q[1], q[2]]);
+            ls[i] = lab;
+            let w = f64::from(q[3] * ms.map_or(1.0, |m| m.get(i).copied().unwrap_or(0.0)));
+            if w <= 0.0 {
+                continue;
+            }
+            for k in 0..3 {
+                sum[k] += w * f64::from(lab[k]);
+                sq[k] += w * f64::from(lab[k]) * f64::from(lab[k]);
+            }
+            wsum += w;
+        }
+        (sum, sq, wsum)
+    };
+    let parts: Vec<([f64; 3], [f64; 3], f64)>;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        parts = match mask {
+            Some(m) => px.par_chunks_mut(CH).zip(labs.par_chunks_mut(CH)).zip(m.par_chunks(CH)).map(|((ps, ls), ms)| partial(ps, ls, Some(ms))).collect(),
+            None => px.par_chunks_mut(CH).zip(labs.par_chunks_mut(CH)).map(|(ps, ls)| partial(ps, ls, None)).collect(),
+        };
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        parts = px.chunks_mut(CH).zip(labs.chunks_mut(CH)).enumerate().map(|(c, (ps, ls))| partial(ps, ls, mask.map(|m| &m[c * CH..(c * CH + ps.len()).min(m.len())]))).collect();
+    }
+    let (mut sum, mut sq, mut wsum) = ([0.0f64; 3], [0.0f64; 3], 0.0f64);
+    for (s, q, w) in parts {
+        for k in 0..3 {
+            sum[k] += s[k];
+            sq[k] += q[k];
+        }
+        wsum += w;
+    }
+    if wsum <= 0.0 {
+        return None;
+    }
+    let mean: [f32; 3] = std::array::from_fn(|k| (sum[k] / wsum) as f32);
+    let std_arr = std::array::from_fn(|k| ((sq[k] / wsum - (sum[k] / wsum).powi(2)).max(0.0).sqrt()) as f32);
+    let target = LabStats { mean, std: std_arr };
+    let src = source.copied().unwrap_or(target);
+    let lum = o.luminance / 100.0;
+    let inten = o.intensity / 100.0;
+    let fade = (o.fade / 100.0).clamp(0.0, 1.0);
+    let scale = |k: usize| if target.std[k] > 1e-4 { src.std[k] / target.std[k] } else { 1.0 };
+    let (s0, s1, s2) = (scale(0), scale(1), scale(2));
+    let mut dst_mean = src.mean;
+    if o.neutralize {
+        dst_mean[1] = 0.0;
+        dst_mean[2] = 0.0;
+    }
+    let (tm, dm) = (target.mean, dst_mean);
+    let one = |q: &mut [f32; 4], lab: [f32; 3]| {
+        if q[3] <= 0.0 {
+            return;
+        }
+        let c = [q[0], q[1], q[2]];
+        let l = ((lab[0] - tm[0]) * s0 + dm[0]) * lum;
+        let a = ((lab[1] - tm[1]) * s1 + dm[1]) * inten;
+        let b = ((lab[2] - tm[2]) * s2 + dm[2]) * inten;
+        let out = lab_to_srgb_fast([l.clamp(0.0, 100.0), a, b]);
+        for i in 0..3 {
+            q[i] = (out[i] + (c[i] - out[i]) * fade).clamp(0.0, 1.0);
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        px.par_chunks_mut(4096).zip(labs.par_chunks(4096)).for_each(|(ps, ls)| {
+            for (q, &lab) in ps.iter_mut().zip(ls) {
+                one(q, lab);
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    for (q, &lab) in px.iter_mut().zip(&labs) {
+        one(q, lab);
+    }
+    Some(target)
 }
 
 /// Image › Adjustments › HDR Toning ("Local Adaptation" method) parameters.
@@ -252,42 +528,160 @@ fn curve_eval(pts: &[(f32, f32)], x: f32) -> f32 {
 /// detail is boosted; then exposure, gamma, shadow/highlight lift, the toning curve, and
 /// vibrance/saturation. Like Photoshop the result is a flattened, low-dynamic-range image.
 pub fn hdr_toning(px: &mut [[f32; 4]], w: usize, h: usize, p: &HdrToning) {
+    hdr_toning_inner(px, w, h, p, false);
+}
+
+/// [`hdr_toning`] for 8-bit documents: evaluates exp/pow with fast f32 approximations and
+/// recomputes any pixel whose result lands near an 8-bit rounding boundary with the exact
+/// f64 series, so the encoded bytes stay identical.
+pub fn hdr_toning_fast(px: &mut [[f32; 4]], w: usize, h: usize, p: &HdrToning) {
+    hdr_toning_inner(px, w, h, p, true);
+}
+
+#[inline(always)]
+fn fast_exp2_32(x: f32) -> f32 {
+    if x < -126.0 {
+        return 0.0;
+    }
+    let x = x.min(127.0);
+    let n = (x + 0.5).floor();
+    let f = x - n;
+    let p = 1.0 + f * (0.693_147_18 + f * (0.240_226_5 + f * (0.055_504_11 + f * (0.009_618_129 + f * (0.001_333_355_8 + f * (0.000_154_035_3 + f * 1.525_273_4e-5))))));
+    let scale = f32::from_bits((((n as i32) + 127) << 23) as u32);
+    p * scale
+}
+
+#[inline(always)]
+fn fast_log2_32(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let mut e = (((bits >> 23) & 0xff) as i32 - 127) as f32;
+    let mut m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+    if m > 1.414_213_5 {
+        m *= 0.5;
+        e += 1.0;
+    }
+    let z = (m - 1.0) / (m + 1.0);
+    let z2 = z * z;
+    let s = z * (1.0 + z2 * (0.333_333_34 + z2 * (0.2 + z2 * (0.142_857_14 + z2 * (0.111_111_11 + z2 * 0.090_909_09)))));
+    e + s * 2.885_390_1
+}
+
+#[inline(always)]
+fn fast_pow_32(x: f32, p: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if p == 1.0 {
+        return x;
+    }
+    if x == 1.0 {
+        return 1.0;
+    }
+    fast_exp2_32(fast_log2_32(x) * p)
+}
+
+#[inline(always)]
+fn fast_exp_32(x: f32) -> f32 {
+    if x < -87.0 {
+        return 0.0;
+    }
+    if x > 88.7 {
+        return f32::INFINITY;
+    }
+    fast_exp2_32(x * 1.442_695)
+}
+
+#[inline(always)]
+fn hdr_near_byte_edge(v: f32) -> bool {
+    let x = v.clamp(0.0, 1.0) * 255.0 + 0.5;
+    let f = x - x.floor();
+    f < 2e-4 || f > 1.0 - 2e-4
+}
+
+fn hdr_toning_inner(px: &mut [[f32; 4]], w: usize, h: usize, p: &HdrToning, fast: bool) {
     if px.is_empty() {
         return;
     }
     const EPS: f32 = 1e-4;
-    let logl: Vec<f32> = par_map(px.len(), |i| {
-        let q = px[i];
-        (luma([q[0], q[1], q[2]]).max(0.0) + EPS).ln()
-    });
+    let log_of = |q: &[f32; 4]| -> f32 { (luma([q[0], q[1], q[2]]).max(0.0) + EPS).ln() };
+    let mut logl = vec![0.0f32; px.len()];
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        const LC: usize = 512;
+        const CHROWS: usize = 64;
+        let chunk = (w * CHROWS).max(1);
+        let src: &[[f32; 4]] = px;
+        logl.par_chunks_mut(chunk).enumerate().for_each(|(ci, out)| {
+            let start = ci * chunk;
+            let part = &src[start..start + out.len()];
+            let mut keys = [[u32::MAX; 3]; LC];
+            let mut vals = [0.0f32; LC];
+            for (k, q) in part.iter().enumerate() {
+                let key = [q[0].to_bits(), q[1].to_bits(), q[2].to_bits()];
+                let hsh = key[0].wrapping_mul(0x9E37_79B1) ^ key[1].rotate_left(7) ^ key[2].wrapping_mul(0x85EB_CA6B);
+                let slot = (hsh as usize) & (LC - 1);
+                let v = if keys[slot] == key {
+                    vals[slot]
+                } else {
+                    let v = log_of(q);
+                    keys[slot] = key;
+                    vals[slot] = v;
+                    v
+                };
+                out[k] = v;
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    for (slot, q) in logl.iter_mut().zip(px.iter()) {
+        *slot = log_of(q);
+    }
     let mut base = logl.clone();
     gauss_blur_n(&mut base, w, h, 1, p.radius.max(1.0) / 2.0);
-    let n = px.iter().filter(|q| q[3] > 0.0).count().max(1) as f32;
-    let mean = base.iter().zip(px.iter()).filter(|(_, q)| q[3] > 0.0).map(|(b, _)| *b).sum::<f32>() / n;
-    let compress = 1.0 / (1.0 + p.strength.max(0.0));
+    let mut _cnt = 0u64;
+    let mut _sum = 0.0f32;
+    for (&b, q) in base.iter().zip(px.iter()) {
+        if q[3] > 0.0 {
+            _cnt += 1;
+            _sum += b;
+        }
+    }
+    let n = _cnt.max(1) as f32;
+    let mean = _sum / n;    let compress = 1.0 / (1.0 + p.strength.max(0.0));
     let detail = 1.0 + p.detail / 100.0;
     let exposure = 2f32.powf(p.exposure);
     let gamma = p.gamma.clamp(0.1, 4.0);
+    let inv_gamma = 1.0 / gamma;
     let mut sorted = p.curve.clone();
     sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // Per-pixel tone map: embarrassingly parallel (base/logl read by index).
-    par_rows(px, w, 1, |y, row| {
-        for (x, q) in row.iter_mut().enumerate() {
-            let i = y * w + x;
-            if q[3] <= 0.0 {
-                continue;
-            }
-            let c = [q[0], q[1], q[2]];
-            let l0 = luma(c).max(0.0) + EPS;
-            let new_log = mean + (base[i] - mean) * compress + (logl[i] - base[i]) * detail;
-            // The contract is "lower = more contrast", i.e. gamma is the divisor of
-            // the exponent, matching the crate's other gamma controls (hdr.rs, proof_sim.rs).
-            let mut l1 = (new_log.exp() * exposure).max(0.0).powf(1.0 / gamma);
+    let tone_rgb = |c: [f32; 3], base_i: f32, logl_i: f32, is_fast: bool| -> [f32; 3] {
+        let l0 = luma(c).max(0.0) + EPS;
+        let new_log = mean + (base_i - mean) * compress + (logl_i - base_i) * detail;
+        let mut l1 = if is_fast {
+            fast_pow_32((fast_exp_32(new_log) * exposure).max(0.0), inv_gamma)
+        } else {
+            fast_pow_f32((fast_exp_f32(new_log) * exposure).max(0.0), inv_gamma)
+        };
+        l1 += p.shadow / 100.0 * (1.0 - l1).powi(3) * 0.5 - p.highlight / 100.0 * l1.powi(3) * 0.5;
+        l1 = curve_eval(&sorted, l1.clamp(0.0, 1.0));
+        let ratio = l1 / l0;
+        let mut out = c.map(|v| v * ratio);
+        let ll = luma(out);
+        let sat_now = {
+            let (mx, mn) = (out[0].max(out[1]).max(out[2]), out[0].min(out[1]).min(out[2]));
+            if mx > 0.0 { (mx - mn) / mx } else { 0.0 }
+        };
+        let s = 1.0 + p.saturation / 100.0 + p.vibrance / 100.0 * (1.0 - sat_now);
+        out = out.map(|v| ll + (v - ll) * s.max(0.0));
+        let out = [out[0].clamp(0.0, 1.0), out[1].clamp(0.0, 1.0), out[2].clamp(0.0, 1.0)];
+        if is_fast && (hdr_near_byte_edge(out[0]) || hdr_near_byte_edge(out[1]) || hdr_near_byte_edge(out[2])) {
+            // Recompute this pixel with the exact f64 series.
+            let mut l1 = fast_pow_f32((fast_exp_f32(new_log) * exposure).max(0.0), inv_gamma);
             l1 += p.shadow / 100.0 * (1.0 - l1).powi(3) * 0.5 - p.highlight / 100.0 * l1.powi(3) * 0.5;
             l1 = curve_eval(&sorted, l1.clamp(0.0, 1.0));
             let ratio = l1 / l0;
             let mut out = c.map(|v| v * ratio);
-            // Saturation then vibrance (less saturated colours move more), around the new luminance.
             let ll = luma(out);
             let sat_now = {
                 let (mx, mn) = (out[0].max(out[1]).max(out[2]), out[0].min(out[1]).min(out[2]));
@@ -295,13 +689,78 @@ pub fn hdr_toning(px: &mut [[f32; 4]], w: usize, h: usize, p: &HdrToning) {
             };
             let s = 1.0 + p.saturation / 100.0 + p.vibrance / 100.0 * (1.0 - sat_now);
             out = out.map(|v| ll + (v - ll) * s.max(0.0));
-            q[0] = out[0].clamp(0.0, 1.0);
-            q[1] = out[1].clamp(0.0, 1.0);
-            q[2] = out[2].clamp(0.0, 1.0);
+            [out[0].clamp(0.0, 1.0), out[1].clamp(0.0, 1.0), out[2].clamp(0.0, 1.0)]
+        } else {
+            out
         }
-    });
+    };
+    if fast {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use rayon::prelude::*;
+            const MC: usize = 512;
+            const CHROWS: usize = 64;
+            let chunk = (w * CHROWS).max(1);
+            let base_ref = &base;
+            let logl_ref = &logl;
+            px.par_chunks_mut(chunk).enumerate().for_each(|(ci, part)| {
+                let start = ci * chunk;
+                let mut keys = [[u32::MAX; 5]; MC];
+                let mut vals = [[0.0f32; 3]; MC];
+                for (off, q) in part.iter_mut().enumerate() {
+                    if q[3] <= 0.0 {
+                        continue;
+                    }
+                    let i = start + off;
+                    let key = [q[0].to_bits(), q[1].to_bits(), q[2].to_bits(), base_ref[i].to_bits(), logl_ref[i].to_bits()];
+                    let hsh = key[0].wrapping_mul(0x9E37_79B1)
+                        ^ key[1].rotate_left(7)
+                        ^ key[2].wrapping_mul(0x85EB_CA6B)
+                        ^ key[3].rotate_left(13)
+                        ^ key[4].wrapping_mul(0xC2B2_AE35);
+                    let slot = (hsh as usize) & (MC - 1);
+                    let o = if keys[slot] == key {
+                        vals[slot]
+                    } else {
+                        let o = tone_rgb([q[0], q[1], q[2]], base_ref[i], logl_ref[i], true);
+                        keys[slot] = key;
+                        vals[slot] = o;
+                        o
+                    };
+                    q[0] = o[0];
+                    q[1] = o[1];
+                    q[2] = o[2];
+                }
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        par_rows(px, w, 1, |y, row| {
+            let base_i = y * w;
+            for (x, q) in row.iter_mut().enumerate() {
+                let i = base_i + x;
+                if q[3] > 0.0 {
+                    let o = tone_rgb([q[0], q[1], q[2]], base[i], logl[i], true);
+                    q[0] = o[0];
+                    q[1] = o[1];
+                    q[2] = o[2];
+                }
+            }
+        });
+    } else {
+        par_rows(px, w, 1, |y, row| {
+            let base_i = y * w;
+            for (x, q) in row.iter_mut().enumerate() {
+                let i = base_i + x;
+                if q[3] > 0.0 {
+                    let o = tone_rgb([q[0], q[1], q[2]], base[i], logl[i], false);
+                    q[0] = o[0];
+                    q[1] = o[1];
+                    q[2] = o[2];
+                }
+            }
+        });
+    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

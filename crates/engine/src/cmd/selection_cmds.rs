@@ -189,13 +189,59 @@ fn colour_to_lab(t: &photocraft_cms::Transform, rgb: [f32; 3]) -> [f32; 3] {
 }
 
 /// RGBA pixels → Lab + alpha (L, a, b, alpha).
-fn pixels_to_lab(t: &photocraft_cms::Transform, px: &[[f32; 4]]) -> Vec<[f32; 4]> {
-    let src: Vec<[f32; 4]> = px.iter().map(|p| [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0), p[2].clamp(0.0, 1.0), p[3]]).collect();
+fn pixels_to_lab(t: &photocraft_cms::Transform, px: &[[f32; 4]], grid: bool) -> Vec<[f32; 4]> {
     let mut out = vec![[0.0f32; 4]; px.len()];
-    t.convert_f32(src.as_flattened(), 4, out.as_flattened_mut(), 4, true);
-    for p in &mut out {
+    let clamp = |p: &[f32; 4]| [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0), p[2].clamp(0.0, 1.0), p[3]];
+    let clean = px.iter().all(|p| (0.0..=1.0).contains(&p[0]) && (0.0..=1.0).contains(&p[1]) && (0.0..=1.0).contains(&p[2]));
+    let finish = |p: &mut [f32; 4]| {
         let [l, a, b] = decode_lab([p[0], p[1], p[2]]);
-        *p = [l, a, b, p[3]];
+        *p = if grid {
+            let [l, a, b] = sel::quantize_lab8([l, a, b]);
+            [l, a, b, p[3]]
+        } else {
+            [l, a, b, p[3]]
+        };
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        if clean {
+            out.par_chunks_mut(4096).zip(px.par_chunks(4096)).for_each(|(o, s)| {
+                if grid {
+                    t.convert_f32_fast(s.as_flattened(), 4, o.as_flattened_mut(), 4, true);
+                } else {
+                    t.convert_f32(s.as_flattened(), 4, o.as_flattened_mut(), 4, true);
+                }
+                for p in o.iter_mut() {
+                    finish(p);
+                }
+            });
+        } else {
+            let src: Vec<[f32; 4]> = px.iter().map(clamp).collect();
+            out.par_chunks_mut(4096).zip(src.par_chunks(4096)).for_each(|(o, s)| {
+                if grid {
+                    t.convert_f32_fast(s.as_flattened(), 4, o.as_flattened_mut(), 4, true);
+                } else {
+                    t.convert_f32(s.as_flattened(), 4, o.as_flattened_mut(), 4, true);
+                }
+                for p in o.iter_mut() {
+                    finish(p);
+                }
+            });
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let src: Vec<[f32; 4]> = px.iter().map(clamp).collect();
+        let _ = clean;
+        if grid {
+            t.convert_f32_fast(src.as_flattened(), 4, out.as_flattened_mut(), 4, true);
+        } else {
+            t.convert_f32(src.as_flattened(), 4, out.as_flattened_mut(), 4, true);
+        }
+        for p in out.iter_mut() {
+            finish(p);
+        }
     }
     out
 }
@@ -325,16 +371,97 @@ impl ColorRangeSamples {
         Ok(Self { to_lab, range, grid, fuzziness: fuzz(40.0), localized, plus_at })
     }
 
+    /// Coverage of an 8-bit RGB tile, using a per-tile unique-colour cache so the document's
+    /// colour transform runs once per distinct colour instead of once per pixel.
+    pub fn coverage_u8(&self, reg: &photocraft_compose::adjust::U8Region, origin: [f32; 2]) -> Vec<f32> {
+        let (w, h, bpp) = (reg.w, reg.h, reg.bpp);
+        let mut out = vec![0.0f32; w * h];
+        const SLOTS: usize = 1 << 17;
+        const MASK: usize = SLOTS - 1;
+        let mut keys = vec![u32::MAX; SLOTS];
+        let mut vals = vec![0u32; SLOTS];
+        let mut uniq: Vec<[f32; 4]> = Vec::new();
+        let mut idx = vec![u32::MAX; w * h];
+        let stride = reg.stride * bpp;
+        for ry in 0..h {
+            let rs = (reg.y0 + ry) * stride + reg.x0 * bpp;
+            let row = &reg.data[rs..rs + w * bpp];
+            for (x, p) in row.chunks_exact(bpp).enumerate() {
+                let i = ry * w + x;
+                if bpp == 4 && p[3] == 0 {
+                    continue;
+                }
+                let key = (p[0] as u32) | ((p[1] as u32) << 8) | ((p[2] as u32) << 16);
+                let mut slot = (key.wrapping_mul(0x9E37_79B1) >> 15) as usize & MASK;
+                let u = loop {
+                    if keys[slot] == key {
+                        break vals[slot];
+                    }
+                    if keys[slot] == u32::MAX {
+                        let u = uniq.len() as u32;
+                        keys[slot] = key;
+                        vals[slot] = u;
+                        uniq.push([p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0, 1.0]);
+                        break u;
+                    }
+                    slot = (slot + 1) & MASK;
+                };
+                idx[i] = u;
+            }
+        }
+        if uniq.is_empty() {
+            return out;
+        }
+        let mut lab = vec![[0.0f32; 4]; uniq.len()];
+        {
+            use rayon::prelude::*;
+            if uniq.len() >= 4096 {
+                lab.par_chunks_mut(4096).zip(uniq.par_chunks(4096)).for_each(|(o, s)| {
+                    self.to_lab.convert_f32_fast(s.as_flattened(), 4, o.as_flattened_mut(), 4, true);
+                    for p in o.iter_mut() {
+                        let [l, a, b] = sel::quantize_lab8(decode_lab([p[0], p[1], p[2]]));
+                        *p = [l, a, b, p[3]];
+                    }
+                });
+            } else {
+                self.to_lab.convert_f32_fast(uniq.as_flattened(), 4, lab.as_flattened_mut(), 4, true);
+                for p in lab.iter_mut() {
+                    let [l, a, b] = sel::quantize_lab8(decode_lab([p[0], p[1], p[2]]));
+                    *p = [l, a, b, p[3]];
+                }
+            }
+        }
+        let points: Vec<(f32, f32)> = self.plus_at.iter().map(|&(x, y)| (x - origin[0], y - origin[1])).collect();
+        let localized = self.localized.filter(|_| !points.is_empty());
+        for ry in 0..h {
+            let yf = (reg.doc_y + ry as i32) as f32 - origin[1];
+            for x in 0..w {
+                let i = ry * w + x;
+                let u = idx[i];
+                if u == u32::MAX {
+                    continue;
+                }
+                let q = lab[u as usize];
+                let mut k = sel::lab_range_coverage_8bit([q[0], q[1], q[2]], &self.range, self.fuzziness);
+                if let Some(radius) = localized
+                    && k > 0.0
+                {
+                    let xf = (reg.doc_x + x as i32) as f32 - origin[0];
+                    let near = points
+                        .iter()
+                        .map(|&(sx, sy)| (1.0 - ((xf - sx).powi(2) + (yf - sy).powi(2)).sqrt() / radius.max(1.0)).clamp(0.0, 1.0))
+                        .fold(0.0f32, f32::max);
+                    k *= near;
+                }
+                out[i] = k;
+            }
+        }
+        out
+    }
     /// Coverage of a composite rectangle. `scale` is the original document pixels represented
     /// by one input pixel; `origin` is in original document pixels (for a visible canvas crop).
     pub fn coverage(&self, px: &[[f32; 4]], width: usize, scale: f32, origin: [f32; 2]) -> Vec<f32> {
-        let mut lab = pixels_to_lab(&self.to_lab, px);
-        if self.grid {
-            for p in &mut lab {
-                let [l, a, b] = sel::quantize_lab8([p[0], p[1], p[2]]);
-                *p = [l, a, b, p[3]];
-            }
-        }
+        let lab = pixels_to_lab(&self.to_lab, px, self.grid);
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let points: Vec<_> = self.plus_at.iter().map(|(x, y)| ((x - origin[0]) / scale, (y - origin[1]) / scale)).collect();
         sel::color_range_lab(&lab, width, &self.range, self.fuzziness, self.grid, self.localized.map(|r| (r / scale, points.as_slice())))

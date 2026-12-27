@@ -15,6 +15,22 @@ pub fn hue_range_tables(ranges: &[HueRange; 6]) -> [Vec<f32>; 3] {
     std::array::from_fn(|i| rows.iter().map(|r| r[i]).collect())
 }
 
+/// `x.rem_euclid(1.0)` without the fmod call for the common `x` in (-1, 2): exact in that range.
+#[inline]
+fn wrap_unit(x: f32) -> f32 {
+    if x >= -1.0 && x < 2.0 {
+        if x < 0.0 {
+            x + 1.0
+        } else if x >= 1.0 {
+            x - 1.0
+        } else {
+            x
+        }
+    } else {
+        x.rem_euclid(1.0)
+    }
+}
+
 /// Hue/Saturation's saturation `s` (-1..1) as [`hue_saturation`] takes it in a document of
 /// `depth`. A 32-bit Colorize builds its colour with the saturation times `1 - |lightness|`:
 /// the photoshop corpus's rgb32 hue-saturation-colorize.psd (Saturation 40, Lightness +5) has 0.95
@@ -52,7 +68,7 @@ pub fn hue_saturation_in(c: [f32; 3], hue: f32, s: f32, l: f32, colorize: bool, 
     // (168, 230, 14) (Photoshop 27.11 corpus file adjustments/rgb8/hue-saturation).
     let lc = c.map(lighten);
     let (hh, ss, ll) = rgb_to_hsl(lc);
-    let hh = (hh + hue / 360.0).rem_euclid(1.0);
+    let hh = wrap_unit(hh + hue / 360.0);
     if hdr {
         // The chroma, not the HSL saturation, whose `2 - max - min` divisor is 0 at lightness 1
         // and negative above it: (2, 0, 0) with Hue +40 becomes (2, 1.333, 0) in Photoshop.
@@ -162,6 +178,62 @@ pub fn lut3d_sample(lut: &[f32], n: usize, c: [f32; 3], tetrahedral: bool) -> [f
         let c10 = lerp(at(0, 1, 0), at(1, 1, 0), fr);
         let c01 = lerp(at(0, 0, 1), at(1, 0, 1), fr);
         let c11 = lerp(at(0, 1, 1), at(1, 1, 1), fr);
+        lerp(lerp(c00, c10, fg), lerp(c01, c11, fg), fb)
+    }
+}
+
+/// [`lut3d_sample`] assuming a valid table (`n >= 2`, `lut.len() >= 3·n³`), with the index
+/// arithmetic inlined; the arithmetic and summation order are identical.
+#[inline]
+pub fn lut3d_sample_fast(lut: &[f32], n: usize, c: [f32; 3], tetrahedral: bool) -> [f32; 3] {
+    let m = (n - 1) as f32;
+    let pr = c[0].clamp(0.0, 1.0) * m;
+    let pg = c[1].clamp(0.0, 1.0) * m;
+    let pb = c[2].clamp(0.0, 1.0) * m;
+    let ir = (pr.floor() as usize).min(n - 2);
+    let ig = (pg.floor() as usize).min(n - 2);
+    let ib = (pb.floor() as usize).min(n - 2);
+    let fr = pr - ir as f32;
+    let fg = pg - ig as f32;
+    let fb = pb - ib as f32;
+    let base = ((ib * n + ig) * n + ir) * 3;
+    let sg = n * 3;
+    let sb = n * n * 3;
+    #[inline(always)]
+    fn at(lut: &[f32], idx: usize) -> [f32; 3] {
+        [lut[idx], lut[idx + 1], lut[idx + 2]]
+    }
+    if tetrahedral {
+        let (c000, c111) = (at(lut, base), at(lut, base + 3 + sg + sb));
+        let w = |a: f32, v: [f32; 3]| [a * v[0], a * v[1], a * v[2]];
+        let mix4 = |x0: (f32, [f32; 3]), x1: (f32, [f32; 3]), x2: (f32, [f32; 3]), x3: (f32, [f32; 3])| -> [f32; 3] {
+            let a = w(x0.0, x0.1);
+            let b = w(x1.0, x1.1);
+            let c = w(x2.0, x2.1);
+            let d = w(x3.0, x3.1);
+            [a[0] + b[0] + c[0] + d[0], a[1] + b[1] + c[1] + d[1], a[2] + b[2] + c[2] + d[2]]
+        };
+        if fr > fg {
+            if fg > fb {
+                mix4((1.0 - fr, c000), (fr - fg, at(lut, base + 3)), (fg - fb, at(lut, base + 3 + sg)), (fb, c111))
+            } else if fr > fb {
+                mix4((1.0 - fr, c000), (fr - fb, at(lut, base + 3)), (fb - fg, at(lut, base + 3 + sb)), (fg, c111))
+            } else {
+                mix4((1.0 - fb, c000), (fb - fr, at(lut, base + sb)), (fr - fg, at(lut, base + 3 + sb)), (fg, c111))
+            }
+        } else if fb > fg {
+            mix4((1.0 - fb, c000), (fb - fg, at(lut, base + sb)), (fg - fr, at(lut, base + sg + sb)), (fr, c111))
+        } else if fb > fr {
+            mix4((1.0 - fg, c000), (fg - fb, at(lut, base + sg)), (fb - fr, at(lut, base + sg + sb)), (fr, c111))
+        } else {
+            mix4((1.0 - fg, c000), (fg - fr, at(lut, base + sg)), (fr - fb, at(lut, base + 3 + sg)), (fb, c111))
+        }
+    } else {
+        let lerp = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t] };
+        let c00 = lerp(at(lut, base), at(lut, base + 3), fr);
+        let c10 = lerp(at(lut, base + sg), at(lut, base + sg + 3), fr);
+        let c01 = lerp(at(lut, base + sb), at(lut, base + sb + 3), fr);
+        let c11 = lerp(at(lut, base + sg + sb), at(lut, base + sg + sb + 3), fr);
         lerp(lerp(c00, c10, fg), lerp(c01, c11, fg), fb)
     }
 }
@@ -345,7 +417,8 @@ pub fn photo_filter_matrix(color: [f32; 3], density: f32, normalize_y: bool) -> 
 pub fn vibrance_px(c: [f32; 3], v: f32, s: f32, transfer: Transfer, hi: f32) -> [f32; 3] {
     let mut l = c.map(|x| transfer.decode(x));
     if v != 0.0 {
-        l = vibrance_lin(l, v);
+        // `v^1.6` depends on the slider only: work it out once per call.
+        l = vibrance_lin_v(l, v, v.powf(1.6));
     }
     if s != 0.0 {
         let g = VIBRANCE_GREY[0] * l[0] + VIBRANCE_GREY[1] * l[1];
@@ -369,6 +442,12 @@ pub const VIBRANCE_BOOST: [f32; 7] = [0.5001, 0.0887, 0.4374, 0.7573, -0.8113, 0
 ///   grows as `t` and `V` fall, damped on reds and skin (HSV hue 0–30°, fading out by 45° and in
 ///   from 300°): a fit, 0.4 (+10) to 5 (+100) /255 off on average.
 pub fn vibrance_lin(c: [f32; 3], v: f32) -> [f32; 3] {
+    vibrance_lin_v(c, v, if v > 0.0 { v.powf(1.6) } else { 0.0 })
+}
+
+/// [`vibrance_lin`] with `vp` = `v^1.6` worked out by the caller (constant across pixels).
+#[inline]
+pub(super) fn vibrance_lin_v(c: [f32; 3], v: f32, vp: f32) -> [f32; 3] {
     let mx = c[0].max(c[1]).max(c[2]);
     let mn = c[0].min(c[1]).min(c[2]);
     if mx <= 0.0 || mx - mn <= 1e-9 {
@@ -382,7 +461,7 @@ pub fn vibrance_lin(c: [f32; 3], v: f32) -> [f32; 3] {
     } else {
         let [c0, c1, p, q, r0, ra, rt] = VIBRANCE_BOOST;
         let w = vibrance_skin(hsv_hue(c, mx, mn));
-        let a = v * (1.0 - w) + 0.64 * v.powf(1.6) * w;
+        let a = v * (1.0 - w) + 0.64 * vp * w;
         let boost = (c0 * a + c1 * a * a) * t.powf(p) * (1.0 - t).powf(q) * ((r0 + ra * a + rt * (1.0 - t)) * (1.0 - mx).max(0.0)).exp();
         ((t * (1.0 + boost)).min(1.0), mx + v / 4.0 * shape)
     };
@@ -393,7 +472,7 @@ pub fn vibrance_lin(c: [f32; 3], v: f32) -> [f32; 3] {
 
 /// How much positive Vibrance treats a hue (degrees) as skin: 1 on 0–30°, fading to 0 by 45° and
 /// in again from 300°.
-fn vibrance_skin(h: f32) -> f32 {
+pub(super) fn vibrance_skin(h: f32) -> f32 {
     if h <= 30.0 {
         1.0
     } else if h < 45.0 {
@@ -406,10 +485,13 @@ fn vibrance_skin(h: f32) -> f32 {
 }
 
 /// HSV hue in degrees of `c` (its max `mx` and min `mn` given, `mx > mn`).
+#[inline]
 fn hsv_hue(c: [f32; 3], mx: f32, mn: f32) -> f32 {
     let d = mx - mn;
     let h = if mx == c[0] {
-        ((c[1] - c[2]) / d).rem_euclid(6.0)
+        // rem_euclid(6.0) for a value in [-1, 1]: exact either way, without the fmod call.
+        let x = (c[1] - c[2]) / d;
+        if x < 0.0 { x + 6.0 } else { x }
     } else if mx == c[1] {
         (c[2] - c[0]) / d + 2.0
     } else {
@@ -447,7 +529,9 @@ pub fn rgb_to_hsl(c: [f32; 3]) -> (f32, f32, f32) {
     let d = max - min;
     let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
     let h = if max == c[0] {
-        ((c[1] - c[2]) / d).rem_euclid(6.0)
+        // rem_euclid(6.0) for a value in [-1, 1]: exact either way, without the fmod call.
+        let x = (c[1] - c[2]) / d;
+        if x < 0.0 { x + 6.0 } else { x }
     } else if max == c[1] {
         (c[2] - c[0]) / d + 2.0
     } else {
@@ -466,8 +550,15 @@ pub fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
 
 /// The colour of hue `h` (0..1) with its smallest channel at `p` and its largest at `q`.
 fn hue_rgb(h: f32, p: f32, q: f32) -> [f32; 3] {
-    let f = |mut t: f32| {
-        t = t.rem_euclid(1.0);
+    #[inline]
+    fn f(mut t: f32, p: f32, q: f32) -> f32 {
+        // The callers pass t in [-1/3, 4/3]: wrapping there is a single conditional,
+        // bit-identical to rem_euclid(1.0) (both are exact in that range) and no fmod call.
+        if t < 0.0 {
+            t += 1.0;
+        } else if t >= 1.0 {
+            t -= 1.0;
+        }
         if t < 1.0 / 6.0 {
             p + (q - p) * 6.0 * t
         } else if t < 0.5 {
@@ -477,6 +568,6 @@ fn hue_rgb(h: f32, p: f32, q: f32) -> [f32; 3] {
         } else {
             p
         }
-    };
-    [f(h + 1.0 / 3.0), f(h), f(h - 1.0 / 3.0)]
+    }
+    [f(h + 1.0 / 3.0, p, q), f(h, p, q), f(h - 1.0 / 3.0, p, q)]
 }

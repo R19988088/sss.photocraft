@@ -122,7 +122,25 @@ impl Buffer {
     pub fn into_px(mut self) -> Vec<[f32; 4]> {
         std::mem::take(&mut self.px)
     }
-    #[inline]
+    /// Flatten over an opaque background colour, reusing this buffer's storage instead of
+    /// cloning the whole canvas first.
+    pub fn into_over_background(mut self, bg: [f32; 3]) -> Buffer {
+        let body = |p: &mut [f32; 4]| {
+            let a = p[3];
+            for i in 0..3 {
+                p[i] = p[i] * a + bg[i] * (1.0 - a);
+            }
+            p[3] = 1.0;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use rayon::prelude::*;
+            self.px.par_chunks_mut(16 * 1024).for_each(|c| c.iter_mut().for_each(&body));
+        }
+        #[cfg(target_arch = "wasm32")]
+        self.px.iter_mut().for_each(&body);
+        self
+    }    #[inline]
     pub fn get(&self, x: i32, y: i32) -> [f32; 4] {
         self.px[((y - self.rect.y0) as usize) * self.rect.width() as usize + (x - self.rect.x0) as usize]
     }
@@ -150,13 +168,20 @@ impl Buffer {
     /// Flatten over an opaque background colour.
     pub fn over_background(&self, bg: [f32; 3]) -> Buffer {
         let mut out = self.clone();
-        for p in &mut out.px {
+        let body = |p: &mut [f32; 4]| {
             let a = p[3];
             for i in 0..3 {
                 p[i] = p[i] * a + bg[i] * (1.0 - a);
             }
             p[3] = 1.0;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use rayon::prelude::*;
+            out.px.par_chunks_mut(16 * 1024).for_each(|c| c.iter_mut().for_each(&body));
         }
+        #[cfg(target_arch = "wasm32")]
+        out.px.iter_mut().for_each(&body);
         out
     }
 }

@@ -274,11 +274,37 @@ fn process_surface(surf: &mut Surface, selection: Option<&Surface>, f: &mut dyn 
     }
     let fmt = surf.format();
     let n = fmt.channels();
-    let raw = surf.read_region(r);
-    let mut px: Vec<[f32; 4]> = raw.chunks_exact(n).map(|q| to_rgba(&fmt, q)).collect();
-    let orig = px.clone();
-    f(&mut px, r);
-    surf.write_region(r, &crate::pixels::mix_through_selection(&fmt, r, &orig, &px, selection));
+    let w = r.width() as usize;
+    let npix = w * r.height() as usize;
+    let mut px: Vec<[f32; 4]> = vec![[0.0; 4]; npix];
+    // Read the region directly as RGBA in row bands on all cores (no intermediate raw sample
+    // buffer and a single pass from tile bytes to RGBA floats).
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        let band_rows = (524_288 / w.max(1)).max(1);
+        px.par_chunks_mut(band_rows * w).enumerate().for_each(|(bi, chunk)| {
+            let rows = chunk.len() / w;
+            if rows == 0 {
+                return;
+            }
+            let y0 = r.y0 + (bi * band_rows) as i32;
+            surf.read_rgba_into(Rect::new(r.x0, y0, r.x1, y0 + rows as i32), chunk);
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = n;
+        surf.read_rgba_into(r, &mut px);
+    }
+    if selection.is_none() {
+        f(&mut px, r);
+        surf.write_region_par(r, &crate::pixels::encode_rgba_par(&fmt, &px, r));
+    } else {
+        let orig = px.clone();
+        f(&mut px, r);
+        surf.write_region_par(r, &crate::pixels::mix_through_selection(&fmt, r, &orig, &px, selection));
+    }
 }
 
 /// One history step running `f` on the active pixel layer (or targeted channel or layer mask).
@@ -456,6 +482,37 @@ fn replace_color(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let samples = crate::selection_cmds::ColorRangeSamples::new(s, &q).map_err(|e| bad(CMD, e.to_string()))?;
+        let active_id = crate::commands::layer_param(s, p).ok();
+        let fast_ok = p.get("layer").is_none()
+            && active_id.is_some()
+            && crate::channel_cmds::target_of(p) == crate::channel_cmds::Target::Pixels
+            && s.active().is_some_and(|d| {
+                d.doc.selection.is_none()
+                    && d.doc.mode == photocraft_color::ColorMode::Rgb
+                    && active_id.and_then(|id| d.doc.layer(id)).is_some_and(|l| match &l.content {
+                        LayerContent::Raster(surf) => {
+                            let f = surf.format();
+                            f.mode == photocraft_color::ColorMode::Rgb && f.sample == photocraft_color::SampleType::U8
+                        }
+                        _ => false,
+                    })
+            });
+        if fast_ok {
+            return s.edit("Replace Color", |doc, _| {
+                let id = active_id.ok_or_else(|| EngineError::Other("no active layer".into()))?;
+                let surf = crate::commands::paint_surface(doc, id, &Value::Null)?;
+                let area = surf.content_bounds();
+                let origin = [area.x0 as f32, area.y0 as f32];
+                let ok = crate::pixels::edit_u8_surface(surf, photocraft_color::ColorMode::Rgb, &|reg| {
+                    let mask = samples.coverage_u8(reg, origin);
+                    crate::pixels::replace_color_u8::masked(reg, &mask, h, sat, l);
+                });
+                if !ok {
+                    return Err(EngineError::Other("replaceColor: layer cannot take the 8-bit tile path".into()));
+                }
+                Ok(Value::Null)
+            });
+        }
         return rgba_edit(s, "Replace Color", p, |px, r| {
             let mask = samples.coverage(px, r.width() as usize, 1.0, [r.x0 as f32, r.y0 as f32]);
             tone::replace_color_masked(px, &mask, h, sat, l);
@@ -470,6 +527,41 @@ fn replace_color(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         None
     };
+    // 8-bit RGB pixel layers without a selection: byte-domain tile pass with a per-colour result
+    // cache, identical to the RGBA path below but without a full-layer float round trip.
+    let active_id = crate::commands::layer_param(s, p).ok();
+    let fast_ok = p.get("layer").is_none()
+        && active_id.is_some()
+        && crate::channel_cmds::target_of(p) == crate::channel_cmds::Target::Pixels
+        && s.active().is_some_and(|d| {
+            d.doc.selection.is_none()
+                && d.doc.mode == photocraft_color::ColorMode::Rgb
+                && active_id.and_then(|id| d.doc.layer(id)).is_some_and(|l| match &l.content {
+                    LayerContent::Raster(surf) => {
+                        let f = surf.format();
+                        f.mode == photocraft_color::ColorMode::Rgb && f.sample == photocraft_color::SampleType::U8
+                    }
+                    _ => false,
+                })
+        });
+    if fast_ok {
+        let ok = s.edit("Replace Color", |doc, _| {
+            let id = active_id.ok_or_else(|| EngineError::Other("no active layer".into()))?;
+            let surf = crate::commands::paint_surface(doc, id, &Value::Null)?;
+            let area = surf.content_bounds();
+            let origin = [area.x0 as f32, area.y0 as f32];
+            let pts: Vec<(f32, f32)> = points.iter().map(|&(x, y)| (x - origin[0], y - origin[1])).collect();
+            let ok = crate::pixels::edit_u8_surface(surf, photocraft_color::ColorMode::Rgb, &|reg| match localized {
+                Some(radius) => crate::pixels::replace_color_u8::localized(reg, [c[0], c[1], c[2]], fuzz, h, sat, l, radius, origin, &pts),
+                None => crate::pixels::replace_color_u8::single(reg, [c[0], c[1], c[2]], fuzz, h, sat, l),
+            });
+            if !ok {
+                return Err(EngineError::Other("replaceColor: layer cannot take the 8-bit tile path".into()));
+            }
+            Ok(Value::Null)
+        });
+        return ok;
+    }
     rgba_edit(s, "Replace Color", p, |px, r| match localized {
         Some(radius) => {
             let samples: Vec<_> = points
@@ -543,10 +635,7 @@ fn match_color(s: &mut Session, p: &Value) -> Result<Value> {
     let sel = s.active().and_then(|d| d.doc.selection.clone());
     rgba_edit(s, "Match Color", p, |px, r| {
         let mask: Option<Vec<f32>> = sel.as_ref().filter(|_| target_sel).map(|sel| photocraft_algo::selection::mask_from_surface(Some(sel), r));
-        let Some(target) = tone::lab_stats(px, mask.as_deref()) else {
-            return;
-        };
-        tone::match_color(px, &target, source.as_ref(), &o);
+        let _ = tone::match_color_with_stats(px, mask.as_deref(), source.as_ref(), &o);
     })
 }
 
@@ -571,16 +660,35 @@ fn hdr_toning(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Like Photoshop, HDR Toning flattens the image first (one history step).
     s.edit("HDR Toning", |doc, active| {
-        let buf = photocraft_compose::flatten(doc).over_background([1.0, 1.0, 1.0]);
+        let buf = photocraft_compose::flatten(doc).into_over_background([1.0, 1.0, 1.0]);
         let (w, hgt) = (buf.rect.width() as usize, buf.rect.height() as usize);
         let mut px = buf.into_px();
-        tone::hdr_toning(&mut px, w, hgt, &h);
         let fmt = doc.pixel_format();
-        let data: Vec<f32> = px.iter().flat_map(|q| photocraft_raster::from_rgba(&fmt, *q)).collect();
+        if fmt.sample == photocraft_color::SampleType::U8 {
+            tone::hdr_toning_fast(&mut px, w, hgt, &h);
+        } else {
+            tone::hdr_toning(&mut px, w, hgt, &h);
+        }
+        let fmt = doc.pixel_format();
+        let n = fmt.channels();
+        let mut data = vec![0.0f32; px.len() * n];
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use rayon::prelude::*;
+            px.par_chunks(2048).zip(data.par_chunks_mut(2048 * n)).for_each(|(ps, os)| {
+                for (q, slot) in ps.iter().zip(os.chunks_exact_mut(n)) {
+                    photocraft_raster::from_rgba_into(&fmt, *q, slot);
+                }
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        for (q, slot) in px.iter().zip(data.chunks_exact_mut(n)) {
+            photocraft_raster::from_rgba_into(&fmt, *q, slot);
+        }
         let mut bg = Layer::raster("Background", fmt);
         bg.locks.transparency = true;
         bg.locks.position = true;
-        crate::pixels_mut(&mut bg)?.write_region(doc.bounds(), &data);
+        crate::pixels_mut(&mut bg)?.write_region_par(doc.bounds(), &data);
         *active = Some(bg.id);
         doc.layers = vec![bg];
         doc.selection = None;

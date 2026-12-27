@@ -111,12 +111,12 @@ pub(crate) fn unpremul_px(px: &mut [f32], alpha: bool) {
 
 /// In-place running-sum box blur of every row of a `w × h × n` interleaved
 /// buffer with radius `r` (edges clamped). `scratch` must hold `w × n`.
-fn box_rows_n(buf: &mut [f32], w: usize, n: usize, r: usize, scratch: &mut Vec<f32>) {
+fn box_rows_n(buf: &mut [f32], w: usize, n: usize, r: usize, _scratch: &mut Vec<f32>) {
     if r == 0 || w == 0 {
         return;
     }
     let norm = 1.0 / (2 * r + 1) as f64;
-    for row in buf.chunks_exact_mut(w * n) {
+    let work = |scratch: &mut Vec<f32>, row: &mut [f32]| {
         scratch.clear();
         scratch.extend_from_slice(row);
         // f64 sums: rounding must not depend on where a window starts (tile independence).
@@ -128,30 +128,108 @@ fn box_rows_n(buf: &mut [f32], w: usize, n: usize, r: usize, scratch: &mut Vec<f
                 acc += at(x as isize + r as isize + 1, c) - at(x as isize - r as isize, c);
             }
         }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        buf.par_chunks_mut(w * n).for_each_init(|| Vec::with_capacity(w * n), work);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut scratch = Vec::with_capacity(w * n);
+        for row in buf.chunks_exact_mut(w * n) {
+            work(&mut scratch, row);
+        }
     }
 }
 
-/// Same as [`box_rows_n`] over columns (no transpose; walks with a stride).
-fn box_cols_n(buf: &mut [f32], w: usize, h: usize, n: usize, r: usize, scratch: &mut Vec<f32>) {
-    if r == 0 || h == 0 {
-        return;
-    }
-    let norm = 1.0 / (2 * r + 1) as f64;
-    for x in 0..w {
-        scratch.clear();
-        for y in 0..h {
-            scratch.extend_from_slice(&buf[(y * w + x) * n..(y * w + x + 1) * n]);
+/// Same as [`box_rows_n`] over columns. Walks rows top to bottom over all `w×n` channels at
+    /// once (contiguous, vectorisable), keeping the last `r+1` original rows in a small ring so
+    /// every column keeps the exact same summation order as a per-column scan.
+    fn box_cols_n(buf: &mut [f32], w: usize, h: usize, n: usize, r: usize, _scratch: &mut Vec<f32>) {
+        if r == 0 || h == 0 {
+            return;
         }
-        let at = |y: isize, c: usize| scratch[(y.clamp(0, h as isize - 1) as usize) * n + c] as f64;
-        for c in 0..n {
-            let mut acc: f64 = (-(r as isize)..=r as isize).map(|y| at(y, c)).sum();
-            for y in 0..h {
-                buf[(y * w + x) * n + c] = (acc * norm) as f32;
-                acc += at(y as isize + r as isize + 1, c) - at(y as isize - r as isize, c);
+        let norm = 1.0 / (2 * r + 1) as f64;
+        let row_len = w * n;
+        let r_i = r as isize;
+        let h_i = h as isize;
+        let at_row = |y: isize| y.clamp(0, h_i - 1) as usize;
+        // Each column's running sum is independent of every other column, and the per-column
+        // sequence of f64 additions below is identical to the serial row sweep, so splitting into
+        // vertical strips is bit-exact while using every core.
+        #[cfg(not(target_arch = "wasm32"))]
+        if row_len >= 2048 && h > 1 {
+            use rayon::prelude::*;
+            let threads = rayon::current_num_threads().max(1);
+            let strip_len = row_len.div_ceil((threads * 4).min(row_len)).max(1);
+            let ranges: Vec<(usize, usize)> = (0..row_len).step_by(strip_len).map(|s| (s, (s + strip_len).min(row_len))).collect();
+            let orig: &[f32] = buf;
+            let parts: Vec<Vec<f32>> = ranges
+                .par_iter()
+                .map(|&(c0, c1)| {
+                    let len = c1 - c0;
+                    let mut out = vec![0.0f32; len * h];
+                    let mut acc = vec![0.0f64; len];
+                    for y in -r_i..=r_i {
+                        let yy = at_row(y);
+                        let src = &orig[yy * row_len + c0..yy * row_len + c1];
+                        for (a, &v) in acc.iter_mut().zip(src) {
+                            *a += f64::from(v);
+                        }
+                    }
+                    for y in 0..h {
+                        let lo_y = at_row(y as isize - r_i);
+                        let up_y = at_row(y as isize + r_i + 1);
+                        let lo = &orig[lo_y * row_len + c0..lo_y * row_len + c1];
+                        let up = &orig[up_y * row_len + c0..up_y * row_len + c1];
+                        let dst = &mut out[y * len..(y + 1) * len];
+                        for i in 0..len {
+                            dst[i] = (acc[i] * norm) as f32;
+                            acc[i] += f64::from(up[i]) - f64::from(lo[i]);
+                        }
+                    }
+                    out
+                })
+                .collect();
+            for (&(c0, c1), part) in ranges.iter().zip(parts) {
+                let len = c1 - c0;
+                for y in 0..h {
+                    buf[y * row_len + c0..y * row_len + c1].copy_from_slice(&part[y * len..(y + 1) * len]);
+                }
+            }
+            return;
+        }
+        let mut acc = vec![0.0f64; row_len];
+        for y in -(r as isize)..=r as isize {
+            let src = &buf[at_row(y) * row_len..(at_row(y) + 1) * row_len];
+            for (a, &v) in acc.iter_mut().zip(src) {
+                *a += f64::from(v);
+            }
+        }
+        let mut ring = vec![0.0f32; (r + 1) * row_len];
+        for y in 0..h {
+            let slot = (y % (r + 1)) * row_len;
+            ring[slot..slot + row_len].copy_from_slice(&buf[y * row_len..(y + 1) * row_len]);
+            let lo_y = at_row(y as isize - r_i);
+            let lo_slot = if y >= r { (lo_y % (r + 1)) * row_len } else { 0 };
+            let up_y = at_row(y as isize + r_i + 1);
+            // When the upper neighbour clamps onto the current row, read it before writing.
+            let same_row = up_y == y;
+            let base = y * row_len;
+            for i in 0..row_len {
+                let out = (acc[i] * norm) as f32;
+                let lo = f64::from(ring[lo_slot + i]);
+                let up = if same_row {
+                    f64::from(buf[base + i])
+                } else {
+                    f64::from(buf[up_y * row_len + i])
+                };
+                acc[i] += up - lo;
+                buf[base + i] = out;
             }
         }
     }
-}
 
 /// Box blur of an interleaved buffer (radius `r` in both directions).
 pub(crate) fn box_blur_n(buf: &mut [f32], w: usize, h: usize, n: usize, r: usize) {

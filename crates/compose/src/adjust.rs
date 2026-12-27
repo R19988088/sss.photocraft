@@ -17,6 +17,7 @@ mod color;
 mod details;
 mod halftone;
 mod line_art;
+mod quantized;
 mod tone;
 
 pub use chromatic_aberration::Params as ChromaticAberrationParams;
@@ -435,6 +436,90 @@ pub fn apply_in(adj: &Adjustment, buf: &mut Buffer, transfer: Transfer, depth: O
         apply_depth_mode(adj, buf, transfer, depth, mode);
     }
 }
+
+/// Per-channel output tables of the adjustments that act on each RGB channel on its own
+/// (Invert, Posterize, Brightness/Contrast, Exposure, RGB Levels/Curves, Color Balance):
+/// `out[c][i]` is channel `c`'s result (before encoding/clipping) for the input level `i / levels`.
+/// The values are exactly what [`apply_in`] computes for a pixel of that level in all channels,
+/// so quantising them gives the same bytes as evaluating every pixel. Returns false for any other
+/// adjustment (`out` untouched).
+pub fn channel_tables(adj: &Adjustment, transfer: Transfer, depth: Option<SampleType>, mode: ColorMode, levels: usize, out: &mut [Vec<f32>; 3]) -> bool {
+    if mode != ColorMode::Rgb || levels == 0 {
+        return false;
+    }
+    let n = levels + 1;
+    let input = |i: usize| i as f32 / levels as f32;
+    match adj {
+        Adjustment::Invert => {
+            for c in out.iter_mut() {
+                *c = (0..n).map(|i| 1.0 - input(i)).collect();
+            }
+        }
+        Adjustment::Posterize { levels: l } => {
+            let row: Vec<f32> = (0..n).map(|i| posterize_in(input(i), *l, depth)).collect();
+            for c in out.iter_mut() {
+                *c = row.clone();
+            }
+        }
+        Adjustment::BrightnessContrast { brightness, contrast, legacy: true } => {
+            let f: Box<dyn Fn(f32) -> f32> =
+                if depth == Some(SampleType::F32) { Box::new(legacy_brightness_contrast_hdr(*brightness, *contrast)) } else { Box::new(legacy_brightness_contrast(*brightness, *contrast)) };
+            let row: Vec<f32> = (0..n).map(|i| f(input(i))).collect();
+            for c in out.iter_mut() {
+                *c = row.clone();
+            }
+        }
+        Adjustment::BrightnessContrast { brightness, contrast, .. } => {
+            let table = modern_lut(*brightness, *contrast);
+            let row: Vec<f32> = (0..n).map(|i| lut(&table, input(i))).collect();
+            for c in out.iter_mut() {
+                *c = row.clone();
+            }
+        }
+        Adjustment::Exposure { exposure, offset, gamma } => {
+            let m = 2f32.powf(*exposure);
+            let g = gamma.max(0.01);
+            let transfer = transfer.for_exposure();
+            let hdr = depth == Some(SampleType::F32);
+            let row: Vec<f32> = (0..n)
+                .map(|i| {
+                    let v = input(i);
+                    if hdr {
+                        let lin = v * m + offset;
+                        return if g == 1.0 { lin } else { lin.signum() * lin.abs().powf(1.0 / g) };
+                    }
+                    let lin = (transfer.decode(v) * m + offset).max(0.0);
+                    let lin = if g == 1.0 { lin } else { lin.powf(1.0 / g) };
+                    transfer.encode(lin).clamp(0.0, 1.0)
+                })
+                .collect();
+            for c in out.iter_mut() {
+                *c = row.clone();
+            }
+        }
+        Adjustment::Levels { space: ToneSpace::Rgb, .. } | Adjustment::Curves { space: ToneSpace::Rgb, .. } => {
+            if depth == Some(SampleType::F32) && matches!(adj, Adjustment::Levels { .. }) {
+                return false;
+            }
+            let identity = float_tone_identity(adj, depth);
+            let luts = tone_luts_depth(adj, depth);
+            for (ch, c) in out.iter_mut().enumerate() {
+                *c = (0..n).map(|i| if identity[ch] { input(i) } else { lut(&luts[ch], input(i)) }).collect();
+            }
+        }
+        Adjustment::ColorBalance { shadows, midtones, highlights, preserve_luminosity } => {
+            let curves = BalanceCurve::rgb([*shadows, *midtones, *highlights], *preserve_luminosity);
+            for (ch, c) in out.iter_mut().enumerate() {
+                *c = (0..n).map(|i| curves[ch].eval(input(i))).collect();
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The 8-bit fast path for point adjustments over RGB/RGBA tiles (see [`quantized::apply_u8`]).
+pub use quantized::{U8Region, apply_u8};
 
 #[cfg(test)]
 mod lookup_tests {
