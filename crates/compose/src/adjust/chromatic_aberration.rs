@@ -66,8 +66,182 @@ fn sample(src: &[[f32; 4]], rect: Rect, x: f32, y: f32) -> [f32; 3] {
     mix3(top, bottom, ty)
 }
 
+#[inline]
 fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+}
+
+/// Decoded-tile / sample-grid fast path.
+///
+/// Every sample in the non-blur branch reads whole document pixels (the split offset is rounded
+/// before sampling, and the edge taps sit one whole pixel away). Sampling a whole pixel on the
+/// half-texel grid is a 2×2 bilinear average of the neighbouring texels, so the tile can be
+/// resampled once into a `(w+1) × (h+1)` grid of integer-coordinate samples — including the
+/// clamped left/top (`0`) and right/bottom (`w`/`h`) border columns. The per-pixel pass then
+/// becomes a handful of grid lookups with the exact same floats as [`sample`] produces.
+pub(super) fn apply_u8(reg: &mut super::quantized::U8Region<'_>, params: &Params) {
+    let strength = params.strength.clamp(0.0, 100.0);
+    if strength <= 1e-6 {
+        return;
+    }
+    let dynamic_blur = params.dynamic_blur.clamp(0.0, 100.0) / 100.0;
+    let (bpp, stride, w, h) = (reg.bpp, reg.stride, reg.w, reg.h);
+    let (rx0, ry0, doc_x, doc_y) = (reg.x0, reg.y0, reg.doc_x, reg.doc_y);
+    if w == 0 || h == 0 {
+        return;
+    }
+    // A one-colour tile samples back to itself everywhere (all splits/blur taps read the same
+    // colour, and every centre/edge luma difference is zero), so nothing needs to be done.
+    let first = {
+        let start = (ry0 * stride + rx0) * bpp;
+        let p0 = &reg.data[start..start + 3];
+        [p0[0], p0[1], p0[2]]
+    };
+    let mut uniform = true;
+    'flat: for ry in 0..h {
+        let start = ((ry0 + ry) * stride + rx0) * bpp;
+        let row = &reg.data[start..start + w * bpp];
+        for px in row.chunks_exact(bpp) {
+            if px[0] != first[0] || px[1] != first[1] || px[2] != first[2] {
+                uniform = false;
+                break 'flat;
+            }
+        }
+    }
+    if uniform {
+        return;
+    }
+    // The directional blur needs sub-pixel bilinear reads; use the exact float path there.
+    if dynamic_blur > 0.0 {
+        let dec = super::quantized::decode_table();
+        let mut buf = Buffer::transparent(Rect { x0: doc_x, y0: doc_y, x1: doc_x + w as i32, y1: doc_y + h as i32 });
+        for ry in 0..h {
+            let start = ((ry0 + ry) * stride + rx0) * bpp;
+            let row = &reg.data[start..start + w * bpp];
+            for rx in 0..w {
+                let p = &row[rx * bpp..rx * bpp + bpp];
+                let a = if bpp == 4 { dec[p[3] as usize] } else { 1.0 };
+                buf.px[ry * w + rx] = [dec[p[0] as usize], dec[p[1] as usize], dec[p[2] as usize], a];
+            }
+        }
+        apply(&mut buf, params);
+        for ry in 0..h {
+            let start = ((ry0 + ry) * stride + rx0) * bpp;
+            let row = &mut reg.data[start..start + w * bpp];
+            for rx in 0..w {
+                let p = &mut row[rx * bpp..rx * bpp + bpp];
+                if bpp == 4 && p[3] == 0 {
+                    continue;
+                }
+                let q = buf.px[ry * w + rx];
+                p[0] = super::quantized::q8(q[0]);
+                p[1] = super::quantized::q8(q[1]);
+                p[2] = super::quantized::q8(q[2]);
+            }
+        }
+        return;
+    }
+    let dec = super::quantized::decode_table();
+    let gw = w + 1;
+    let gh = h + 1;
+    let mut grid = vec![[0.0f32; 3]; gw * gh];
+    let mut luma_grid = vec![0.0f32; gw * gh];
+    let mut prev = vec![[0.0f32; 3]; gw];
+    let mut cur = vec![[0.0f32; 3]; gw];
+    let fill_horiz = |row: &[u8], out: &mut [[f32; 3]], w: usize| {
+        let px = |x: usize| -> [f32; 3] {
+            let p = &row[x * bpp..x * bpp + 3];
+            [dec[p[0] as usize], dec[p[1] as usize], dec[p[2] as usize]]
+        };
+        out[0] = px(0);
+        for x in 1..w {
+            let a = px(x - 1);
+            let b = px(x);
+            out[x] = mix3(a, b, 0.5);
+        }
+        out[w] = px(w - 1);
+    };
+    {
+        let start = (ry0 * stride + rx0) * bpp;
+        fill_horiz(&reg.data[start..start + w * bpp], &mut prev, w);
+        grid[..gw].copy_from_slice(&prev);
+        for gy in 1..h {
+            let start = ((ry0 + gy) * stride + rx0) * bpp;
+            fill_horiz(&reg.data[start..start + w * bpp], &mut cur, w);
+            for gx in 0..gw {
+                grid[gy * gw + gx] = mix3(prev[gx], cur[gx], 0.5);
+            }
+            std::mem::swap(&mut prev, &mut cur);
+        }
+        // `prev` now holds the horizontally mixed last source row.
+        grid[h * gw..h * gw + gw].copy_from_slice(&prev);
+    }
+    for (i, g) in grid.iter().enumerate() {
+        luma_grid[i] = luma(*g);
+    }
+
+    let edge_sharpen = params.edge_sharpen.clamp(0.0, 100.0) / 100.0;
+    let angle = params.angle.to_radians();
+    let corner_boost = params.corner_boost.clamp(0.0, 500.0) / 500.0;
+    let canvas_size = [w.max(1) as f32, h.max(1) as f32];
+    let base_offset = f32::max(0.25, strength / 100.0 * 12.0);
+    let dir = [angle.cos(), angle.sin()];
+    let edge_scale = f32::max(1.0, canvas_size[0].min(canvas_size[1]) * 0.5);
+    let gx_clamp = |dx: i32| dx.clamp(0, gw as i32 - 1) as usize;
+    let gy_clamp = |dy: i32| dy.clamp(0, gh as i32 - 1) as usize;
+    let wf = w as f32;
+    let hf = h as f32;
+
+    for ry in 0..h {
+        let start = ((ry0 + ry) * stride + rx0) * bpp;
+        let row = &mut reg.data[start..start + w * bpp];
+        let py = ry as i32;
+        let boundary_y_down = (py + 1).clamp(0, gh as i32 - 1) as usize;
+        let boundary_y_up = (py - 1).clamp(0, gh as i32 - 1) as usize;
+        for rx in 0..w {
+            let p = &mut row[rx * bpp..rx * bpp + bpp];
+            if bpp == 4 && p[3] == 0 {
+                continue;
+            }
+            let px = rx as i32;
+            let gi = ry * gw + rx;
+            let base = grid[gi];
+            let center_luma = luma_grid[gi];
+            let mut edge_mask = 0.0;
+            if edge_sharpen > 1e-6 {
+                let cx_left = gx_clamp(px - 1);
+                let cx_right = gx_clamp(px + 1);
+                let left_l = luma_grid[ry * gw + cx_left];
+                let right_l = luma_grid[ry * gw + cx_right];
+                let up_l = luma_grid[boundary_y_up * gw + rx];
+                let down_l = luma_grid[boundary_y_down * gw + rx];
+                let grad_x = (right_l - left_l).abs();
+                let grad_y = (down_l - up_l).abs();
+                edge_mask = ((grad_x + grad_y) * 1.75).clamp(0.0, 1.0);
+            }
+            let offset_scale = if corner_boost > 0.0 {
+                let ax = rx as f32;
+                let ay = ry as f32;
+                let edge_distance = ax.min(ay).min(wf - 1.0 - ax).min(hf - 1.0 - ay);
+                let edge_t = 1.0 - (edge_distance / edge_scale).clamp(0.0, 1.0);
+                let edge_norm = smooth01(edge_t);
+                1.0 + edge_mask * edge_sharpen * 1.5 + edge_norm * corner_boost * 5.25
+            } else {
+                1.0 + edge_mask * edge_sharpen * 1.5
+            };
+            let offset = [dir[0] * base_offset * offset_scale, dir[1] * base_offset * offset_scale];
+            let rox = offset[0].round() as i32;
+            let roy = offset[1].round() as i32;
+            let red_i = gy_clamp(py + roy) * gw + gx_clamp(px + rox);
+            let blue_i = gy_clamp(py - roy) * gw + gx_clamp(px - rox);
+            let r = grid[red_i][0];
+            let g = base[1];
+            let b = grid[blue_i][2];
+            p[0] = super::quantized::q8(r);
+            p[1] = super::quantized::q8(g);
+            p[2] = super::quantized::q8(b);
+        }
+    }
 }
 
 /// C3's `smoothstep(0, 1, t)`.

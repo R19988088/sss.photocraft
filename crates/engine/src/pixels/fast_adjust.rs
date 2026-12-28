@@ -39,6 +39,11 @@ pub(super) fn supported(adj: &Adjustment, fmt: &PixelFormat, mode: ColorMode) ->
                         | Adjustment::BlackWhite { .. }
                         | Adjustment::GradientMap { .. }
                         | Adjustment::SelectiveColor { .. }
+                        | Adjustment::Halftone { .. }
+                        | Adjustment::CmykScreenPrint { .. }
+                        | Adjustment::ChromaticAberration { .. }
+                        | Adjustment::Details { .. }
+                        | Adjustment::LineArt { .. }
                 )
                 || matches!(
                     adj,

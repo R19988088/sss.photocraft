@@ -342,6 +342,335 @@ pub fn apply_shared(buf: &mut Buffer, params: &LineArtParams, field: Option<&Fie
     }
 }
 
+/// 8-bit RGB/RGBA destructive fast path: evaluates [`field`] and [`apply_field`] on the tile
+/// bytes. A flat-colour tile needs no history; otherwise pixels whose whole ring is one colour
+/// have a zero field and are skipped, and the remaining interior blocks run one ring per eight
+/// pixels with the exact same tap order and arithmetic as [`tap_value`].
+pub(super) fn apply_u8(reg: &mut super::quantized::U8Region<'_>, params: &LineArtParams) {
+    if (params.intensity.clamp(0.0, 300.0)) <= 1e-4 {
+        return;
+    }
+    let dec = super::quantized::decode_table();
+    let (bpp, stride, w, h) = (reg.bpp, reg.stride, reg.w, reg.h);
+    let (rx0, ry0, _doc_x, _doc_y) = (reg.x0, reg.y0, reg.doc_x, reg.doc_y);
+    if w == 0 || h == 0 {
+        return;
+    }
+    // Every ring tap of a one-colour tile differs by zero, so the whole field is zero and no
+    // pixel is inked. (Luma and neighbour comparisons ignore alpha, so the RGB scan suffices.)
+    let first = {
+        let start = (ry0 * stride + rx0) * bpp;
+        let p0 = &reg.data[start..start + 3];
+        [p0[0], p0[1], p0[2]]
+    };
+    let mut uniform = true;
+    'flat: for ry in 0..h {
+        let start = ((ry0 + ry) * stride + rx0) * bpp;
+        let row = &reg.data[start..start + w * bpp];
+        for px in row.chunks_exact(bpp) {
+            if px[0] != first[0] || px[1] != first[1] || px[2] != first[2] {
+                uniform = false;
+                break 'flat;
+            }
+        }
+    }
+    if uniform {
+        return;
+    }
+
+    let ring = ring(params.thickness);
+    let weight_sum = ring.weight_sum.max(1e-5);
+    let rad = ring.radius.max(0) as usize;
+    let n = w * h;
+    let mut py = vec![0.0f32; n];
+    let mut pr = vec![0.0f32; n];
+    let mut pg = vec![0.0f32; n];
+    let mut pb = vec![0.0f32; n];
+    for ry in 0..h {
+        let start = ((ry0 + ry) * stride + rx0) * bpp;
+        let row = &reg.data[start..start + w * bpp];
+        let lrow = &mut py[ry * w..(ry + 1) * w];
+        let rrow = &mut pr[ry * w..(ry + 1) * w];
+        let grow = &mut pg[ry * w..(ry + 1) * w];
+        let brow = &mut pb[ry * w..(ry + 1) * w];
+        for rx in 0..w {
+            let p = &row[rx * bpp..rx * bpp + 3];
+            let r = dec[p[0] as usize];
+            let g = dec[p[1] as usize];
+            let b = dec[p[2] as usize];
+            rrow[rx] = r;
+            grow[rx] = g;
+            brow[rx] = b;
+            lrow[rx] = luma([r, g, b]);
+        }
+    }
+
+    // A pixel whose whole (clamped) ring box is one RGB colour has zero difference on every tap.
+    // Two summed-edge maps answer "does this box contain a colour change?" in O(1) per pixel.
+    let pw = w + 1;
+    let mut hpref = vec![0i32; (h + 1) * pw];
+    let mut vpref = vec![0i32; (h + 1) * pw];
+    for y in 0..h {
+        let start = ((ry0 + y) * stride + rx0) * bpp;
+        let row = &reg.data[start..start + w * bpp];
+        let mut hsum = 0i32;
+        for x in 0..w {
+            let diff = if x + 1 < w {
+                let a = &row[x * bpp..x * bpp + 3];
+                let b = &row[(x + 1) * bpp..(x + 1) * bpp + 3];
+                (a[0] != b[0] || a[1] != b[1] || a[2] != b[2]) as i32
+            } else {
+                0
+            };
+            hsum += diff;
+            hpref[(y + 1) * pw + x + 1] = hpref[y * pw + x + 1] + hsum;
+        }
+        let mut vsum = 0i32;
+        if y + 1 < h {
+            let start2 = ((ry0 + y + 1) * stride + rx0) * bpp;
+            let row2 = &reg.data[start2..start2 + w * bpp];
+            for x in 0..w {
+                let a = &row[x * bpp..x * bpp + 3];
+                let b = &row2[x * bpp..x * bpp + 3];
+                vsum += (a[0] != b[0] || a[1] != b[1] || a[2] != b[2]) as i32;
+                vpref[(y + 1) * pw + x + 1] = vpref[y * pw + x + 1] + vsum;
+            }
+        } else {
+            for x in 0..w {
+                vpref[(y + 1) * pw + x + 1] = vpref[y * pw + x + 1];
+            }
+        }
+    }
+    let rect_sum = |pref: &[i32], r0: usize, r1: usize, c0: usize, c1: usize| -> i32 {
+        if r1 <= r0 || c1 <= c0 {
+            return 0;
+        }
+        pref[r1 * pw + c1] - pref[r0 * pw + c1] - pref[r1 * pw + c0] + pref[r0 * pw + c0]
+    };
+    let mut needs = vec![false; n];
+    for ry in 0..h {
+        let start = ((ry0 + ry) * stride + rx0) * bpp;
+        let row = &reg.data[start..start + w * bpp];
+        let y0 = ry.saturating_sub(rad);
+        let y1 = (ry + rad).min(h - 1);
+        for rx in 0..w {
+            if bpp == 4 && row[rx * 4 + 3] == 0 {
+                continue;
+            }
+            let x0 = rx.saturating_sub(rad);
+            let x1 = (rx + rad).min(w - 1);
+            let hs = rect_sum(&hpref, y0, y1 + 1, x0, x1);
+            if hs != 0 {
+                needs[ry * w + rx] = true;
+                continue;
+            }
+            let vs = rect_sum(&vpref, y0, y1, x0, x1 + 1);
+            if vs != 0 {
+                needs[ry * w + rx] = true;
+            }
+        }
+    }
+
+    let mut field = vec![0.0f32; n];
+    let level = fearless_simd::Level::new();
+    let simd_w = simd_width_f32(level);
+    {
+        let offsets = &ring.offsets;
+        let pr = &pr;
+        let pg = &pg;
+        let pb = &pb;
+        let py = &py;
+        let needs = &needs;
+        let field = &mut field;
+        fearless_simd::dispatch!(level, simd => field_u8_simd(simd, offsets, weight_sum, rad, w, h, simd_w, py, pr, pg, pb, needs, field));
+    }
+
+    let intensity = (params.intensity.clamp(0.0, 300.0)) / 100.0;
+    if intensity <= 1e-6 {
+        return;
+    }
+    let sharpness = (params.sharpness.clamp(0.0, 100.0)) / 100.0;
+    let zone_opacity = [clamp01(params.shadows / 100.0), clamp01(params.midtones / 100.0), clamp01(params.highlights / 100.0)];
+    let line_color = [clamp01(params.color[0]), clamp01(params.color[1]), clamp01(params.color[2])];
+    let blend = params.blend;
+    let edge_soft = (0.085 - sharpness.powf(1.35) * 0.082).max(1e-5);
+    for ry in 0..h {
+        let start = ((ry0 + ry) * stride + rx0) * bpp;
+        let row = &mut reg.data[start..start + w * bpp];
+        for rx in 0..w {
+            let p = &mut row[rx * bpp..rx * bpp + bpp];
+            if bpp == 4 && p[3] == 0 {
+                continue;
+            }
+            let max_diff = field[ry * w + rx];
+            if max_diff <= 0.06 {
+                continue;
+            }
+            let c = [dec[p[0] as usize], dec[p[1] as usize], dec[p[2] as usize]];
+            let weights = zone_weights(luma(c));
+            let opacity = clamp01(weights[0] * zone_opacity[0] + weights[1] * zone_opacity[1] + weights[2] * zone_opacity[2]);
+            if opacity <= 1e-6 {
+                continue;
+            }
+            let edge_mask = smoothstep(0.06, 0.06 + edge_soft, max_diff);
+            let alpha = clamp01(edge_mask * (max_diff * 1.2).clamp(0.0, 1.0) * intensity * opacity);
+            if alpha <= 0.0 {
+                continue;
+            }
+            let blended = match blend {
+                LineArtBlend::Normal => line_color,
+                LineArtBlend::Multiply => [c[0] * line_color[0], c[1] * line_color[1], c[2] * line_color[2]],
+                LineArtBlend::Screen => [
+                    1.0 - (1.0 - c[0]) * (1.0 - line_color[0]),
+                    1.0 - (1.0 - c[1]) * (1.0 - line_color[1]),
+                    1.0 - (1.0 - c[2]) * (1.0 - line_color[2]),
+                ],
+                LineArtBlend::Overlay => std::array::from_fn(|ch| {
+                    if c[ch] >= 0.5 {
+                        1.0 - 2.0 * (1.0 - c[ch]) * (1.0 - line_color[ch])
+                    } else {
+                        2.0 * c[ch] * line_color[ch]
+                    }
+                }),
+            };
+            for ch in 0..3 {
+                p[ch] = super::quantized::q8(clamp01(c[ch] + (blended[ch] - c[ch]) * alpha));
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn tap_value_planes(center_luma: f32, center: [f32; 3], neighbor_luma: f32, neighbor: [f32; 3], weight: f32) -> f32 {
+    let luma_term = (neighbor_luma - center_luma).abs() * 2.4;
+    if luma_term >= 1.0 {
+        return weight;
+    }
+    let d = [neighbor[0] - center[0], neighbor[1] - center[1], neighbor[2] - center[2]];
+    let chroma_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    if chroma_sq * 2.1025 <= luma_term * luma_term * 0.9999 {
+        return luma_term * weight;
+    }
+    (chroma_sq.sqrt() * 1.45).max(luma_term).min(1.0) * weight
+}
+
+#[inline(always)]
+fn simd_width_f32_generic<S: fearless_simd::Simd>(_: S) -> usize {
+    use fearless_simd::prelude::*;
+    S::f32s::N
+}
+
+fn simd_width_f32(level: fearless_simd::Level) -> usize {
+    fearless_simd::dispatch!(level, simd => simd_width_f32_generic(simd))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn field_block_simd<S: fearless_simd::Simd>(
+    simd: S,
+    offsets: &[(i32, i32, f32)],
+    weight_sum: f32,
+    w: usize,
+    x: usize,
+    y: usize,
+    py: &[f32],
+    pr: &[f32],
+    pg: &[f32],
+    pb: &[f32],
+) -> S::f32s {
+    use fearless_simd::prelude::*;
+    let n = S::f32s::N;
+    let f = |v: f32| S::f32s::splat(simd, v);
+    let load = |plane: &[f32], row: usize, col: usize| -> S::f32s { S::f32s::from_slice(simd, &plane[row * w + col..row * w + col + n]) };
+    let cl = load(py, y, x);
+    let cr = load(pr, y, x);
+    let cg = load(pg, y, x);
+    let cb = load(pb, y, x);
+    let zero = f(0.0);
+    let one = f(1.0);
+    let mut acc = zero;
+    for &(ox, oy, weight) in offsets {
+        let row = (y as i32 + oy) as usize;
+        let col = (x as i32 + ox) as usize;
+        let nl = load(py, row, col);
+        let nr = load(pr, row, col);
+        let ng = load(pg, row, col);
+        let nb = load(pb, row, col);
+        let luma_term = (nl - cl).abs() * f(2.4);
+        let d0 = nr - cr;
+        let d1 = ng - cg;
+        let d2 = nb - cb;
+        let chroma_sq = (d0 * d0 + d1 * d1) + d2 * d2;
+        let wv = f(weight);
+        let cond_luma = luma_term.simd_ge(one);
+        let cond_chroma = (chroma_sq * f(2.1025)).simd_le((luma_term * luma_term) * f(0.9999));
+        let third = ((chroma_sq.sqrt() * f(1.45)).max(luma_term).min(one)) * wv;
+        let value = cond_luma.select(wv, cond_chroma.select(luma_term * wv, third));
+        acc = acc + value;
+    }
+    (acc / f(weight_sum)).max(zero).min(one)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn field_u8_simd<S: fearless_simd::Simd>(
+    simd: S,
+    offsets: &[(i32, i32, f32)],
+    weight_sum: f32,
+    rad: usize,
+    w: usize,
+    h: usize,
+    simd_w: usize,
+    py: &[f32],
+    pr: &[f32],
+    pg: &[f32],
+    pb: &[f32],
+    needs: &[bool],
+    field: &mut [f32],
+) {
+    use fearless_simd::prelude::*;
+    let n = S::f32s::N;
+    debug_assert_eq!(simd_w, n);
+    let scalar_px = |x: usize, y: usize, out: &mut f32| {
+        if !needs[y * w + x] {
+            return;
+        }
+        let center_luma = py[y * w + x];
+        let center = [pr[y * w + x], pg[y * w + x], pb[y * w + x]];
+        let mut acc = 0.0f32;
+        for &(ox, oy, weight) in offsets {
+            let sx = (x as i32 + ox).clamp(0, w as i32 - 1) as usize;
+            let sy = (y as i32 + oy).clamp(0, h as i32 - 1) as usize;
+            let at = sy * w + sx;
+            acc += tap_value_planes(center_luma, center, py[at], [pr[at], pg[at], pb[at]], weight);
+        }
+        *out = clamp01(acc / weight_sum);
+    };
+    for y in 0..h {
+        let interior_y = y >= rad && y + rad < h;
+        let mut x = 0usize;
+        while x < w {
+            if interior_y && x >= rad && x + n <= w - rad {
+                let mut any = false;
+                for i in 0..n {
+                    if needs[y * w + x + i] {
+                        any = true;
+                        break;
+                    }
+                }
+                if any {
+                    let v = field_block_simd(simd, offsets, weight_sum, w, x, y, py, pr, pg, pb);
+                    field[y * w + x..y * w + x + n].copy_from_slice(v.as_slice());
+                }
+                x += n;
+            } else {
+                scalar_px(x, y, &mut field[y * w + x]);
+                x += 1;
+            }
+        }
+    }
+}
+
 pub fn apply(buf: &mut Buffer, params: &LineArtParams) {
     if (params.intensity.clamp(0.0, 300.0)) <= 1e-4 {
         return;

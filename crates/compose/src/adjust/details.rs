@@ -250,6 +250,421 @@ pub fn apply_in_canvas(buf: &mut Buffer, p: &Params, canvas: Rect) {
     apply_from_source(&src, buf, p, canvas);
 }
 
+/// 8-bit RGB/RGBA destructive fast path: same luma blur kernels and color-preserving restore as
+/// [`apply`], without materialising the float RGBA tile. Blur rows away from the clamped border
+/// run eight pixels at a time with the exact same f32 operation order.
+pub(super) fn apply_u8(reg: &mut super::quantized::U8Region<'_>, p: &Params) {
+    if p.is_identity() {
+        return;
+    }
+    let dec = super::quantized::decode_table();
+    let (bpp, stride, w, h) = (reg.bpp, reg.stride, reg.w, reg.h);
+    let (rx0, ry0, doc_x, doc_y) = (reg.x0, reg.y0, reg.doc_x, reg.doc_y);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let canvas = Rect { x0: doc_x, y0: doc_y, x1: doc_x + w as i32, y1: doc_y + h as i32 };
+    let (clarity_r, structure_r) = radii(canvas);
+
+    // A tile of one flat colour has constant luma everywhere; every blur tap then evaluates the
+    // same constant. Without the centre mask that makes the result the same transformed colour for
+    // the whole tile, which we can compute once.
+    let mut uniform = true;
+    let first = {
+        let start = (ry0 * stride + rx0) * bpp;
+        let p0 = &reg.data[start..start + bpp];
+        [p0[0], p0[1], p0[2]]
+    };
+    let mut alpha_mode = 0u8;
+    'scan: for ry in 0..h {
+        let start = ((ry0 + ry) * stride + rx0) * bpp;
+        let row = &reg.data[start..start + w * bpp];
+        if bpp == 4 {
+            for px in row.chunks_exact(4) {
+                if px[3] == 0 {
+                    alpha_mode |= 1;
+                } else {
+                    alpha_mode |= 2;
+                }
+                if alpha_mode == 3 {
+                    uniform = false;
+                    break 'scan;
+                }
+            }
+        }
+        if bpp == 3 {
+            for px in row.chunks_exact(3) {
+                if px[0] != first[0] || px[1] != first[1] || px[2] != first[2] {
+                    uniform = false;
+                    break 'scan;
+                }
+            }
+        } else {
+            for px in row.chunks_exact(4) {
+                if px[0] != first[0] || px[1] != first[1] || px[2] != first[2] {
+                    uniform = false;
+                    break 'scan;
+                }
+            }
+        }
+    }
+    let center_amount = p.center.clamp(-100.0, 100.0) / 100.0;
+    if uniform && center_amount == 0.0 {
+        if bpp == 4 && alpha_mode == 1 {
+            return;
+        }
+        let rgb = [dec[first[0] as usize], dec[first[1] as usize], dec[first[2] as usize]];
+        let y = luma(rgb);
+        let one = Rect { x0: 0, y0: 0, x1: 1, y1: 1 };
+        let py = [y];
+        let blurs = BlurSample {
+            micro: p.needs_micro().then(|| micro_luma_at(&py, one, 0, 0)),
+            clarity: p.needs_clarity().then(|| luma_blur_at(&py, one, 0, 0, clarity_r)),
+            structure: p.needs_structure().then(|| luma_blur_at(&py, one, 0, 0, structure_r)),
+        };
+        let o = combine(rgb, &blurs, p, canvas, doc_x, doc_y);
+        let q = [super::quantized::q8(o[0]), super::quantized::q8(o[1]), super::quantized::q8(o[2])];
+        for ry in 0..h {
+            let start = ((ry0 + ry) * stride + rx0) * bpp;
+            let row = &mut reg.data[start..start + w * bpp];
+            if bpp == 4 {
+                for px in row.chunks_exact_mut(4) {
+                    if px[3] != 0 {
+                        px[0] = q[0];
+                        px[1] = q[1];
+                        px[2] = q[2];
+                    }
+                }
+            } else {
+                for px in row.chunks_exact_mut(3) {
+                    px[0] = q[0];
+                    px[1] = q[1];
+                    px[2] = q[2];
+                }
+            }
+        }
+        return;
+    }
+
+    let n = w * h;
+    let mut py = vec![0.0f32; n];
+    let mut pr = vec![0.0f32; n];
+    let mut pg = vec![0.0f32; n];
+    let mut pb = vec![0.0f32; n];
+    for ry in 0..h {
+        let start = ((ry0 + ry) * stride + rx0) * bpp;
+        let row = &reg.data[start..start + w * bpp];
+        let lrow = &mut py[ry * w..(ry + 1) * w];
+        let rrow = &mut pr[ry * w..(ry + 1) * w];
+        let grow = &mut pg[ry * w..(ry + 1) * w];
+        let brow = &mut pb[ry * w..(ry + 1) * w];
+        if bpp == 4 {
+            for (rx, px) in row.chunks_exact(4).enumerate() {
+                let (r, g, b) = if px[3] == 0 {
+                    (0.0, 0.0, 0.0)
+                } else {
+                    (dec[px[0] as usize], dec[px[1] as usize], dec[px[2] as usize])
+                };
+                rrow[rx] = r;
+                grow[rx] = g;
+                brow[rx] = b;
+                lrow[rx] = if px[3] == 0 { 0.0 } else { luma([dec[px[0] as usize], dec[px[1] as usize], dec[px[2] as usize]]) };
+            }
+        } else {
+            for (rx, px) in row.chunks_exact(3).enumerate() {
+                let (r, g, b) = (dec[px[0] as usize], dec[px[1] as usize], dec[px[2] as usize]);
+                rrow[rx] = r;
+                grow[rx] = g;
+                brow[rx] = b;
+                lrow[rx] = luma([r, g, b]);
+            }
+        }
+    }
+    let micro_plane = p.needs_micro().then(|| plane_micro_u8(&py, w, h));
+    let clarity_plane = p.needs_clarity().then(|| plane_blur_u8(&py, w, h, clarity_r));
+    let structure_plane = p.needs_structure().then(|| plane_blur_u8(&py, w, h, structure_r));
+
+    let sharpness = p.sharpness.clamp(-100.0, 100.0) / 100.0;
+    let clarity = p.clarity.clamp(-100.0, 100.0) / 100.0;
+    let dehaze = p.dehaze.clamp(-100.0, 100.0) / 100.0;
+    let structure = p.structure.clamp(-100.0, 100.0) / 100.0;
+    let clarity_coeff = clarity * 0.7 + dehaze * 0.18;
+    let structure_coeff = structure * 0.95 + dehaze * 0.24;
+    let fast_center = center_amount == 0.0;
+
+    if fast_center && micro_plane.is_none() {
+        if let (Some(cp), Some(sp)) = (clarity_plane.as_ref(), structure_plane.as_ref()) {
+            let level = fearless_simd::Level::new();
+            let py = &py;
+            let pr = &pr;
+            let pg = &pg;
+            let pb = &pb;
+            let cp = cp.as_slice();
+            let sp = sp.as_slice();
+            fearless_simd::dispatch!(level, simd => details_rows_simd(simd, reg, py, pr, pg, pb, cp, sp, clarity_coeff, structure_coeff, dehaze));
+            return;
+        }
+    }
+
+    for ry in 0..h {
+        let start = ((ry0 + ry) * stride + rx0) * bpp;
+        let row = &mut reg.data[start..start + w * bpp];
+        for rx in 0..w {
+            let i = ry * w + rx;
+            let px = if bpp == 4 { &mut row[rx * 4..rx * 4 + 4] } else { &mut row[rx * 3..rx * 3 + 3] };
+            if bpp == 4 && px[3] == 0 {
+                continue;
+            }
+            let base = [dec[px[0] as usize], dec[px[1] as usize], dec[px[2] as usize]];
+            let o = if fast_center {
+                let base_luma = luma(base);
+                let sharp_delta = match &micro_plane {
+                    Some(mb) => (sharpness * SHARP_GAIN * soft_coring(base_luma - mb[i], MICRO_CORE)).clamp(-SHARP_CAP, SHARP_CAP),
+                    None => 0.0,
+                };
+                let clarity_detail = clarity_plane.as_ref().map_or(0.0, |v| base_luma - v[i]);
+                let structure_detail = structure_plane.as_ref().map_or(0.0, |v| base_luma - v[i]);
+                let dehaze_lift = dehaze * (0.6 - base_luma) * 0.22;
+                let luma_delta = clarity_detail * clarity_coeff + structure_detail * structure_coeff;
+                let target_luma = (base_luma + sharp_delta + luma_delta + dehaze_lift).clamp(0.0, 1.0);
+                restore_color(base, base_luma, target_luma)
+            } else {
+                let blurs = BlurSample {
+                    micro: micro_plane.as_ref().map(|v| v[i]),
+                    clarity: clarity_plane.as_ref().map(|v| v[i]),
+                    structure: structure_plane.as_ref().map(|v| v[i]),
+                };
+                combine(base, &blurs, p, canvas, doc_x + rx as i32, doc_y + ry as i32)
+            };
+            px[0] = super::quantized::q8(o[0]);
+            px[1] = super::quantized::q8(o[1]);
+            px[2] = super::quantized::q8(o[2]);
+        }
+    }
+}
+
+fn plane_micro_u8(py: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let rect = Rect { x0: 0, y0: 0, x1: w as i32, y1: h as i32 };
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            out[y as usize * w + x as usize] = micro_luma_at(py, rect, x, y);
+        }
+    }
+    out
+}
+
+#[inline]
+fn blur_at_local(py: &[f32], w: usize, h: usize, x: i32, y: i32, radius: i32) -> f32 {
+    let near = radius.max(1);
+    let far = far_radius(radius);
+    let at = |dx: i32, dy: i32| -> f32 {
+        let cx = (x + dx).clamp(0, w as i32 - 1) as usize;
+        let cy = (y + dy).clamp(0, h as i32 - 1) as usize;
+        py[cy * w + cx]
+    };
+    let mut s = at(0, 0) * 0.2;
+    s = s + (at(near, 0) + at(-near, 0) + at(0, near) + at(0, -near)) * 0.1;
+    s = s + (at(near, near) + at(near, -near) + at(-near, near) + at(-near, -near)) * 0.065;
+    s = s + (at(far, 0) + at(-far, 0) + at(0, far) + at(0, -far)) * 0.055;
+    s = s + (at(far, far) + at(far, -far) + at(-far, far) + at(-far, -far)) * 0.03;
+    s * NORM
+}
+
+#[inline(always)]
+fn blur_plane_simd<S: fearless_simd::Simd>(simd: S, padded: &[f32], pw: usize, w: usize, h: usize, pad: usize, out: &mut [f32], near: i32, far: i32) {
+    use fearless_simd::prelude::*;
+    let n = S::f32s::N;
+    let f = |v: f32| S::f32s::splat(simd, v);
+    let w0 = f(0.2);
+    let w1 = f(0.1);
+    let w2 = f(0.065);
+    let w3 = f(0.055);
+    let w4 = f(0.03);
+    let wn = f(NORM);
+    for y in 0..h {
+        let cy = y + pad;
+        let row_out = &mut out[y * w..(y + 1) * w];
+        // One contiguous window per tap, valid for every x in 0..w: no clamped indexing and no
+        // closure call in the inner vector loop.
+        macro_rules! window {
+            ($dy:expr, $dx:expr) => {{
+                let sy = (cy as i32 + $dy) as usize;
+                let sx = (pad as i32 + $dx) as usize;
+                &padded[sy * pw + sx..sy * pw + sx + w]
+            }};
+        }
+        let c0 = window!(0, 0);
+        let nxp = window!(0, near);
+        let nxn = window!(0, -near);
+        let nyp = window!(near, 0);
+        let nyn = window!(-near, 0);
+        let dpp = window!(near, near);
+        let dpn = window!(near, -near);
+        let dnp = window!(-near, near);
+        let dnn = window!(-near, -near);
+        let fxp = window!(0, far);
+        let fxn = window!(0, -far);
+        let fyp = window!(far, 0);
+        let fyn = window!(-far, 0);
+        let fpp = window!(far, far);
+        let fpn = window!(far, -far);
+        let fnp = window!(-far, far);
+        let fnn = window!(-far, -far);
+        let mut x = 0usize;
+        while x < w {
+            if x + n > w {
+                // Overlapping the previous vector is safe: the tail is recomputed from the same taps.
+                x = w - n;
+            }
+            let mut s = S::f32s::from_slice(simd, &c0[x..x + n]) * w0;
+            s = s + (S::f32s::from_slice(simd, &nxp[x..x + n]) + S::f32s::from_slice(simd, &nxn[x..x + n]) + S::f32s::from_slice(simd, &nyp[x..x + n]) + S::f32s::from_slice(simd, &nyn[x..x + n])) * w1;
+            s = s + (S::f32s::from_slice(simd, &dpp[x..x + n]) + S::f32s::from_slice(simd, &dpn[x..x + n]) + S::f32s::from_slice(simd, &dnp[x..x + n]) + S::f32s::from_slice(simd, &dnn[x..x + n])) * w2;
+            s = s + (S::f32s::from_slice(simd, &fxp[x..x + n]) + S::f32s::from_slice(simd, &fxn[x..x + n]) + S::f32s::from_slice(simd, &fyp[x..x + n]) + S::f32s::from_slice(simd, &fyn[x..x + n])) * w3;
+            s = s + (S::f32s::from_slice(simd, &fpp[x..x + n]) + S::f32s::from_slice(simd, &fpn[x..x + n]) + S::f32s::from_slice(simd, &fnp[x..x + n]) + S::f32s::from_slice(simd, &fnn[x..x + n])) * w4;
+            let v = s * wn;
+            row_out[x..x + n].copy_from_slice(v.as_slice());
+            x += n;
+        }
+    }
+}
+
+fn plane_blur_u8(py: &[f32], w: usize, h: usize, radius: i32) -> Vec<f32> {
+    let near = radius.max(1);
+    let far = far_radius(radius);
+    let mut out = vec![0.0f32; w * h];
+    if w == 0 || h == 0 || w < 8 {
+        for y in 0..h {
+            for x in 0..w {
+                out[y * w + x] = blur_at_local(py, w, h, x as i32, y as i32, radius);
+            }
+        }
+        return out;
+    }
+    // Replicate the tile edges into a padded luma plane so every tap is an in-bounds contiguous
+    // load; the whole plane, including its clamped border, is then evaluated by one SIMD kernel.
+    let pad = far as usize;
+    let pw = w + 2 * pad;
+    let ph = h + 2 * pad;
+    let mut padded = vec![0.0f32; pw * ph];
+    for y in 0..h {
+        let src = &py[y * w..(y + 1) * w];
+        let cy = y + pad;
+        padded[cy * pw + pad..cy * pw + pad + w].copy_from_slice(src);
+        let left = src[0];
+        let right = src[w - 1];
+        for x in 0..pad {
+            padded[cy * pw + x] = left;
+            padded[cy * pw + pad + w + x] = right;
+        }
+    }
+    let top_row = padded[pad * pw..(pad + 1) * pw].to_vec();
+    let bottom_row = padded[(h + pad - 1) * pw..(h + pad) * pw].to_vec();
+    for y in 0..pad {
+        padded[y * pw..(y + 1) * pw].copy_from_slice(&top_row);
+        let by = h + pad + y;
+        padded[by * pw..(by + 1) * pw].copy_from_slice(&bottom_row);
+    }
+    let level = fearless_simd::Level::new();
+    fearless_simd::dispatch!(level, simd => blur_plane_simd(simd, &padded, pw, w, h, pad, &mut out, near, far));
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn details_rows_simd<S: fearless_simd::Simd>(
+    simd: S,
+    reg: &mut super::quantized::U8Region<'_>,
+    py: &[f32],
+    pr: &[f32],
+    pg: &[f32],
+    pb: &[f32],
+    clarity: &[f32],
+    structure: &[f32],
+    clarity_coeff: f32,
+    structure_coeff: f32,
+    dehaze: f32,
+) {
+    use fearless_simd::prelude::*;
+    let n = S::f32s::N;
+    let f = |v: f32| S::f32s::splat(simd, v);
+    let zero = f(0.0);
+    let one = f(1.0);
+    let (bpp, stride, w, h) = (reg.bpp, reg.stride, reg.w, reg.h);
+    let (rx0, ry0, doc_x, doc_y) = (reg.x0, reg.y0, reg.doc_x, reg.doc_y);
+    for ry in 0..h {
+        let start = ((ry0 + ry) * stride + rx0) * bpp;
+        let row = &mut reg.data[start..start + w * bpp];
+        let mut rx = 0usize;
+        while rx + n <= w {
+            let i = ry * w + rx;
+            let base_l = S::f32s::from_slice(simd, &py[i..i + n]);
+            let r = S::f32s::from_slice(simd, &pr[i..i + n]);
+            let g = S::f32s::from_slice(simd, &pg[i..i + n]);
+            let b = S::f32s::from_slice(simd, &pb[i..i + n]);
+            let cv = S::f32s::from_slice(simd, &clarity[i..i + n]);
+            let sv = S::f32s::from_slice(simd, &structure[i..i + n]);
+            let clarity_detail = base_l - cv;
+            let structure_detail = base_l - sv;
+            let dehaze_lift = (f(dehaze) * (f(0.6) - base_l)) * f(0.22);
+            let luma_delta = (clarity_detail * f(clarity_coeff)) + (structure_detail * f(structure_coeff));
+            let target = ((base_l + luma_delta) + dehaze_lift).max(zero).min(one);
+            let low = base_l.simd_le(f(1e-4));
+            let d = target - base_l;
+            let low_r = (r + d).max(zero).min(one);
+            let low_g = (g + d).max(zero).min(one);
+            let low_b = (b + d).max(zero).min(one);
+            let max_c = r.max(g).max(b);
+            let k_max = max_c.simd_gt(f(1e-6)).select(one / max_c, f(1e6));
+            let k = (target / base_l).max(zero).min(k_max);
+            let high_r = r * k;
+            let high_g = g * k;
+            let high_b = b * k;
+            let out_r = low.select(low_r, high_r).max(zero).min(one);
+            let out_g = low.select(low_g, high_g).max(zero).min(one);
+            let out_b = low.select(low_b, high_b).max(zero).min(one);
+            let qr = S::u32s::truncate_from(out_r * f(255.0) + f(0.5));
+            let qg = S::u32s::truncate_from(out_g * f(255.0) + f(0.5));
+            let qb = S::u32s::truncate_from(out_b * f(255.0) + f(0.5));
+            let ar = qr.as_slice();
+            let ag = qg.as_slice();
+            let ab = qb.as_slice();
+            for j in 0..n {
+                let px = &mut row[(rx + j) * bpp..(rx + j) * bpp + bpp];
+                if bpp == 4 && px[3] == 0 {
+                    continue;
+                }
+                px[0] = ar[j] as u8;
+                px[1] = ag[j] as u8;
+                px[2] = ab[j] as u8;
+            }
+            rx += n;
+        }
+        while rx < w {
+            let px = &mut row[rx * bpp..rx * bpp + bpp];
+            if bpp == 4 && px[3] == 0 {
+                rx += 1;
+                continue;
+            }
+            let i = ry * w + rx;
+            let base = [pr[i], pg[i], pb[i]];
+            let base_luma = py[i];
+            let clarity_detail = base_luma - clarity[i];
+            let structure_detail = base_luma - structure[i];
+            let dehaze_lift = dehaze * (0.6 - base_luma) * 0.22;
+            let luma_delta = clarity_detail * clarity_coeff + structure_detail * structure_coeff;
+            let target_luma = (base_luma + luma_delta + dehaze_lift).clamp(0.0, 1.0);
+            let o = restore_color(base, base_luma, target_luma);
+            px[0] = super::quantized::q8(o[0]);
+            px[1] = super::quantized::q8(o[1]);
+            px[2] = super::quantized::q8(o[2]);
+            rx += 1;
+        }
+    }
+    let _ = (doc_x, doc_y);
+}
+
+
 /// Whole-buffer entry: the buffer is the document canvas.
 pub fn apply(buf: &mut Buffer, p: &Params) {
     let canvas = buf.rect;

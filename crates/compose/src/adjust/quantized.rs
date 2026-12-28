@@ -27,14 +27,14 @@ pub struct U8Region<'a> {
 }
 
 #[inline]
-fn decode_table() -> &'static [f32; 256] {
+pub(super) fn decode_table() -> &'static [f32; 256] {
     static T: OnceLock<[f32; 256]> = OnceLock::new();
     T.get_or_init(|| std::array::from_fn(|i| i as f32 / 255.0))
 }
 
 /// Engine byte encoding of a normalised value: same as `write_sample` for U8.
 #[inline]
-fn q8(v: f32) -> u8 {
+pub(super) fn q8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
@@ -922,13 +922,53 @@ pub fn apply_u8(adj: &Adjustment, reg: &mut U8Region<'_>, transfer: Transfer, de
                 }
             }
         }
+        Adjustment::Halftone { size, angle, density, contrast, brightness, jitter, shape, color, preserve_white, white, black } => {
+            let screen = super::halftone::HalftoneScreen::new(*size, *angle, *density, *contrast, *brightness, *jitter, *shape, *color, *preserve_white, *white, *black);
+            super::halftone::apply_u8(reg, &screen);
+        }
+        Adjustment::CmykScreenPrint { dot_size, angle, cyan, magenta, yellow, black } => {
+            super::cmyk_screen::apply_u8(reg, *dot_size, *angle, [*cyan, *magenta, *yellow, *black]);
+        }
+        Adjustment::ChromaticAberration { strength, edge_sharpen, angle, corner_boost, dynamic_blur } => {
+            let params = super::chromatic_aberration::Params {
+                strength: *strength,
+                edge_sharpen: *edge_sharpen,
+                angle: *angle,
+                corner_boost: *corner_boost,
+                dynamic_blur: *dynamic_blur,
+            };
+            super::chromatic_aberration::apply_u8(reg, &params);
+        }
+        Adjustment::Details { sharpness, clarity, dehaze, structure, center } => {
+            let params = super::details::Params {
+                sharpness: *sharpness,
+                clarity: *clarity,
+                dehaze: *dehaze,
+                structure: *structure,
+                center: *center,
+            };
+            super::details::apply_u8(reg, &params);
+        }
+        Adjustment::LineArt { intensity, sharpness, thickness, shadows, midtones, highlights, color, blend } => {
+            let params = super::line_art::LineArtParams {
+                intensity: *intensity,
+                sharpness: *sharpness,
+                thickness: *thickness,
+                shadows: *shadows,
+                midtones: *midtones,
+                highlights: *highlights,
+                color: *color,
+                blend: *blend,
+            };
+            super::line_art::apply_u8(reg, &params);
+        }
         _ => return false,
     }
     true
 
 }
 
-#[inline(always)]
+
 #[inline(always)]
 fn hue_sat_px_fast(c: [f32; 3], hue_deg: f32, s: f32, l: f32) -> [f32; 3] {
     let lc = if l > 0.0 { [c[0] + (1.0 - c[0]) * l, c[1] + (1.0 - c[1]) * l, c[2] + (1.0 - c[2]) * l] } else { [c[0] * (1.0 + l), c[1] * (1.0 + l), c[2] * (1.0 + l)] };

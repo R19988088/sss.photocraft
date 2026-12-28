@@ -105,17 +105,24 @@ impl HalftoneScreen {
     /// light tone leaves the paper. In colour each channel keeps its own screen angle; in mono
     /// all three channels share one screen on the grey tone (black dots on white).
     pub fn eval(&self, c: [f32; 3], x: i32, y: i32) -> [f32; 3] {
+        let merge = merge_at(self.shape);
+        let cell_area = self.period * self.period;
         if self.color {
-            [1.0 - self.dot(c[0], x, y, 0), 1.0 - self.dot(c[1], x, y, 1), 1.0 - self.dot(c[2], x, y, 2)]
+            [
+                1.0 - self.dot_cached(c[0], x, y, 0, merge, cell_area),
+                1.0 - self.dot_cached(c[1], x, y, 1, merge, cell_area),
+                1.0 - self.dot_cached(c[2], x, y, 2, merge, cell_area),
+            ]
         } else {
             // The W3C luminosity, as the Gradient Map's tone and Photoshop's grey screens use.
             let tone = 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
-            [1.0 - self.dot(tone, x, y, 2); 3]
+            [1.0 - self.dot_cached(tone, x, y, 2, merge, cell_area); 3]
         }
     }
 
     /// The dot's coverage at `(x, y)` for one screen's `tone`.
-    fn dot(&self, tone: f32, x: i32, y: i32, axis: usize) -> f32 {
+    #[inline(always)]
+    fn dot_cached(&self, tone: f32, x: i32, y: i32, axis: usize, merge: f32, cell_area: f32) -> f32 {
         let period = self.period;
         let (cos, sin) = self.axes[axis.min(2)];
         // The cell grid, rotated about the canvas origin: exact document coordinates keep dots
@@ -128,9 +135,16 @@ impl HalftoneScreen {
         let fv = v - iv * period;
         let cell = (iu as i32, iv as i32);
         // A hand-drawn screen: the cell's dot sits a little off-centre, hashed per cell. The hash
-        // runs whatever the amount so multiplying by 0 keeps the centre exactly centred.
-        let ox = (cell_noise(cell.0, cell.1) - 0.5) * self.jitter * period;
-        let oy = (cell_noise(cell.0 + 7919, cell.1 + 104_729) - 0.5) * self.jitter * period;
+        // runs whatever the amount so multiplying by 0 keeps the centre exactly centred; with no
+        // jitter the offset is exactly zero, so the per-cell hashes can be skipped.
+        let (ox, oy) = if self.jitter == 0.0 {
+            (0.0, 0.0)
+        } else {
+            (
+                (cell_noise(cell.0, cell.1) - 0.5) * self.jitter * period,
+                (cell_noise(cell.0 + 7919, cell.1 + 104_729) - 0.5) * self.jitter * period,
+            )
+        };
         let dx = fu - 0.5 * period - ox;
         let dy = fv - 0.5 * period - oy;
         // Tone → ink: brightness and contrast act on the tone, density as a gain on the ink.
@@ -144,11 +158,10 @@ impl HalftoneScreen {
             t = 0.0;
         }
         let area = ((1.0 - t) * self.gain).clamp(0.0, 1.0);
-        let cell_area = period * period;
         let (ax, ay) = (dx.abs(), dy.abs());
         // The ink dot grows from the cell's centre until the shape reaches the cell's edges; a
         // further tone is the paper the dots leave between them, as a printed screen works.
-        if area <= merge_at(self.shape) {
+        if area <= merge {
             let sd = self.shape_distance(dx, dy, area.max(MIN_AREA), period);
             // One pixel of antialiasing across the dot's edge, so dots and line screens stay
             // smooth at any angle without supersampling. A dot smaller than a pixel covers no
@@ -203,6 +216,282 @@ impl HalftoneScreen {
             [self.contrast, self.brightness, self.jitter, self.shape.index() as f32],
             [(if self.color { 1.0 } else { 0.0 }) + (if self.preserve_white { 2.0 } else { 0.0 }), self.white, self.black, 0.0],
         ]
+    }
+}
+
+#[inline(always)]
+fn apply_halftone_scalar(screen: &HalftoneScreen, dec: &[f32; 256], merge: f32, cell_area: f32, p: &mut [u8], x: i32, y: i32) {
+    if p.len() == 4 && p[3] == 0 {
+        return;
+    }
+    let c = [dec[p[0] as usize], dec[p[1] as usize], dec[p[2] as usize]];
+    if screen.preserve_white && c[0] >= HALFTONE_WHITE_MIN && c[1] >= HALFTONE_WHITE_MIN && c[2] >= HALFTONE_WHITE_MIN {
+        return;
+    }
+    if screen.color {
+        p[0] = super::quantized::q8(1.0 - screen.dot_cached(c[0], x, y, 0, merge, cell_area));
+        p[1] = super::quantized::q8(1.0 - screen.dot_cached(c[1], x, y, 1, merge, cell_area));
+        p[2] = super::quantized::q8(1.0 - screen.dot_cached(c[2], x, y, 2, merge, cell_area));
+    } else {
+        let tone = 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+        let v = super::quantized::q8(1.0 - screen.dot_cached(tone, x, y, 2, merge, cell_area));
+        p[0] = v;
+        p[1] = v;
+        p[2] = v;
+    }
+}
+
+#[inline(always)]
+fn halftone_round_uniform_vec<S: fearless_simd::Simd>(simd: S, screen: &HalftoneScreen, area_scalar: f32, x: S::f32s, ysin: f32, ycos: f32) -> S::f32s {
+    use fearless_simd::prelude::*;
+    let f = |v: f32| S::f32s::splat(simd, v);
+    let one = f(1.0);
+    let zero = f(0.0);
+    let period = f(screen.period);
+    let (cos, sin) = screen.axes[2];
+    let u = x * f(cos) + f(ysin);
+    let v = f(ycos) - x * f(sin);
+    let iu = (u / period).floor();
+    let iv = (v / period).floor();
+    let fu = u - iu * period;
+    let fv = v - iv * period;
+    let half = f(0.5 * screen.period);
+    let dx = fu - half;
+    let dy = fv - half;
+    let cell_area = screen.period * screen.period;
+    // The tone is constant across the block, so the dot/paper radius is a scalar; only the
+    // screen geometry varies from lane to lane.
+    if area_scalar <= 0.785_398_2 {
+        let radius = f(screen.period * (area_scalar.max(MIN_AREA) / PI).sqrt());
+        let limit = f(area_scalar * cell_area);
+        let sd = (dx * dx + dy * dy).sqrt() - radius;
+        let cov_dot = (f(0.5) - sd).max(zero).min(one).min(limit);
+        (one - cov_dot).max(zero).min(one) * f(255.0) + f(0.5)
+    } else {
+        let paper = 1.0 - area_scalar;
+        let radius = f(screen.period * (paper / PI).sqrt());
+        let limit = f(paper * cell_area);
+        let cx = dx.abs() - half;
+        let cy = dy.abs() - half;
+        let hole = (f(0.5) - ((cx * cx + cy * cy).sqrt() - radius)).max(zero).min(one).min(limit);
+        let cov_merge = one - hole;
+        (one - cov_merge).max(zero).min(one) * f(255.0) + f(0.5)
+    }
+}
+
+#[inline(always)]
+fn halftone_uniform_area(screen: &HalftoneScreen, c: [f32; 3]) -> f32 {
+    let tone = (0.3 * c[0] + 0.59 * c[1]) + 0.11 * c[2];
+    let mut t = (((tone - 0.5) * (1.0 + screen.contrast) + 0.5) + screen.brightness).clamp(0.0, 1.0);
+    if t >= 1.0 - screen.white {
+        t = 1.0;
+    } else if t <= screen.black {
+        t = 0.0;
+    }
+    ((1.0 - t) * screen.gain).clamp(0.0, 1.0)
+}
+
+#[inline(always)]
+fn halftone_round_vec<S: fearless_simd::Simd>(simd: S, screen: &HalftoneScreen, r: S::f32s, g: S::f32s, b: S::f32s, x: S::f32s, y: S::f32s) -> S::f32s {
+    use fearless_simd::prelude::*;
+    let f = |v: f32| S::f32s::splat(simd, v);
+    let one = f(1.0);
+    let zero = f(0.0);
+    let tone = (r * f(0.3) + g * f(0.59)) + b * f(0.11);
+    let mut t = (((tone - f(0.5)) * f(1.0 + screen.contrast) + f(0.5)) + f(screen.brightness)).max(zero).min(one);
+    // Scalar order: white tolerance first, then black tolerance.
+    let blacked = t.simd_le(f(screen.black)).select(zero, t);
+    t = t.simd_ge(f(1.0 - screen.white)).select(one, blacked);
+    let area = ((one - t) * f(screen.gain)).max(zero).min(one);
+    let period = f(screen.period);
+    let (cos, sin) = screen.axes[2];
+    let u = x * f(cos) + y * f(sin);
+    let v = y * f(cos) - x * f(sin);
+    let iu = (u / period).floor();
+    let iv = (v / period).floor();
+    let fu = u - iu * period;
+    let fv = v - iv * period;
+    let half = f(0.5 * screen.period);
+    let dx = fu - half;
+    let dy = fv - half;
+    let (ax, ay) = (dx.abs(), dy.abs());
+    let dot_mask = area.simd_le(f(0.785_398_2));
+    // Flat-colour regions (illustrations, type, most screen blocks) keep every lane of a block
+    // on the same side of the merge threshold. Take only that branch instead of evaluating both
+    // dot and paper distances; mixed lanes still compute both and select exactly as before.
+    if dot_mask.all_true() {
+        let sd = (dx * dx + dy * dy).sqrt() - period * (area.max(f(MIN_AREA)) / f(PI)).sqrt();
+        let cov_dot = (f(0.5) - sd).max(zero).min(one).min(area * f(screen.period * screen.period));
+        return (one - cov_dot).max(zero).min(one) * f(255.0) + f(0.5);
+    }
+    if dot_mask.all_false() {
+        let paper = one - area;
+        let radius = period * (paper / f(PI)).sqrt();
+        let cx = ax - half;
+        let cy = ay - half;
+        let hole = (f(0.5) - ((cx * cx + cy * cy).sqrt() - radius)).max(zero).min(one).min(paper * f(screen.period * screen.period));
+        let cov_merge = one - hole;
+        return (one - cov_merge).max(zero).min(one) * f(255.0) + f(0.5);
+    }
+    // Round dot: signed distance minus the radius for the area.
+    let sd = (dx * dx + dy * dy).sqrt() - period * (area.max(f(MIN_AREA)) / f(PI)).sqrt();
+    let cov_dot = (f(0.5) - sd).max(zero).min(one).min(area * f(screen.period * screen.period));
+    // Paper between four merged round dots.
+    let paper = one - area;
+    let radius = period * (paper / f(PI)).sqrt();
+    let cx = ax - half;
+    let cy = ay - half;
+    let hole = (f(0.5) - ((cx * cx + cy * cy).sqrt() - radius)).max(zero).min(one).min(paper * f(screen.period * screen.period));
+    let cov_merge = one - hole;
+    let cov = dot_mask.select(cov_dot, cov_merge);
+    ((one - cov).max(zero).min(one) * f(255.0)) + f(0.5)
+}
+
+
+#[inline(always)]
+fn halftone_rows_simd<S: fearless_simd::Simd, const BPP: usize, const OPAQUE: bool>(simd: S, reg: &mut super::quantized::U8Region<'_>, screen: &HalftoneScreen) {
+    use fearless_simd::prelude::*;
+    let dec = super::quantized::decode_table();
+    let merge = merge_at(screen.shape);
+    let cell_area = screen.period * screen.period;
+    let (stride, w, h) = (reg.stride, reg.w, reg.h);
+    let (rx0, ry0, doc_x, doc_y) = (reg.x0, reg.y0, reg.doc_x, reg.doc_y);
+    let n = S::f32s::N;
+    let lane = S::f32s::from_fn(simd, |i| i as f32);
+    for ry in 0..h {
+        let start = ((ry0 + ry) * stride + rx0) * BPP;
+        let row = &mut reg.data[start..start + w * BPP];
+        let y_scalar = doc_y + ry as i32;
+        let y = S::f32s::splat(simd, y_scalar as f32);
+        let (sin, cos) = (screen.axes[2].1, screen.axes[2].0);
+        let ysin = y_scalar as f32 * sin;
+        let ycos = y_scalar as f32 * cos;
+        let mut rx = 0;
+        while rx + n <= w {
+            let block_start = rx * BPP;
+            let block_end = block_start + n * BPP;
+            // An opaque RGBA block with Preserve White off needs no per-pixel escape check.
+            if !OPAQUE || screen.preserve_white {
+                let mut has_special = false;
+                for px in row[block_start..block_end].chunks_exact(BPP) {
+                    if (BPP == 4 && !OPAQUE && px[3] == 0)
+                        || (screen.preserve_white && px[0] >= 252 && px[1] >= 252 && px[2] >= 252)
+                    {
+                        has_special = true;
+                        break;
+                    }
+                }
+                if has_special {
+                    for (i, p) in row[block_start..block_end].chunks_exact_mut(BPP).enumerate() {
+                        apply_halftone_scalar(screen, dec, merge, cell_area, p, doc_x + (rx + i) as i32, y_scalar);
+                    }
+                    rx += n;
+                    continue;
+                }
+            }
+            let block = &row[block_start..block_end];
+            // Flat-colour blocks (illustrations, type, most screen content) share one RGB
+            // value across all lanes: decode and tone-map it once instead of 24 table loads.
+            let first = &block[..BPP];
+            let word = |px: &[u8]| -> u32 {
+                if BPP == 4 {
+                    u32::from_ne_bytes([px[0], px[1], px[2], px[3]])
+                } else {
+                    u32::from_ne_bytes([px[0], px[1], px[2], 0])
+                }
+            };
+            let fw = word(first);
+            let pair = (fw as u64) | ((fw as u64) << 32);
+            let uniform = if BPP == 4 {
+                let b = &row[block_start..block_end];
+                u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) == pair
+                    && u64::from_ne_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]) == pair
+                    && u64::from_ne_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]) == pair
+                    && u64::from_ne_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]) == pair
+            } else {
+                block.chunks_exact(BPP).skip(1).all(|px| word(px) == fw)
+            };
+            let x = S::f32s::splat(simd, (doc_x + rx as i32) as f32) + lane;
+            let v = if uniform {
+                let c = [
+                    dec[first[0] as usize],
+                    dec[first[1] as usize],
+                    dec[first[2] as usize],
+                ];
+                let area = halftone_uniform_area(screen, c);
+                halftone_round_uniform_vec(simd, screen, area, x, ysin, ycos)
+            } else {
+                let r = S::f32s::from_fn(simd, |i| dec[block[i * BPP] as usize]);
+                let g = S::f32s::from_fn(simd, |i| dec[block[i * BPP + 1] as usize]);
+                let b = S::f32s::from_fn(simd, |i| dec[block[i * BPP + 2] as usize]);
+                halftone_round_vec(simd, screen, r, g, b, x, y)
+            };
+            let q = S::u32s::truncate_from(v);
+            let qs = q.as_slice();
+            for (i, px) in row[block_start..block_end].chunks_exact_mut(BPP).enumerate() {
+                let val = qs[i] as u8;
+                px[0] = val;
+                px[1] = val;
+                px[2] = val;
+            }
+            rx += n;
+        }
+        while rx < w {
+            let p = &mut row[rx * BPP..rx * BPP + BPP];
+            apply_halftone_scalar(screen, dec, merge, cell_area, p, doc_x + rx as i32, y_scalar);
+            rx += 1;
+        }
+    }
+}
+
+/// 8-bit RGB/RGBA destructive fast path: evaluates [`HalftoneScreen::eval`] directly on the
+/// tile bytes. The screen is one rotated dot per pixel (no neighbourhood), so it matches the
+/// float path pixel for pixel after the same 8-bit encode.
+pub(super) fn apply_u8(reg: &mut super::quantized::U8Region<'_>, screen: &HalftoneScreen) {
+    let dec = super::quantized::decode_table();
+    let merge = merge_at(screen.shape);
+    let cell_area = screen.period * screen.period;
+    let (bpp, stride, w, h) = (reg.bpp, reg.stride, reg.w, reg.h);
+    let (rx0, ry0, doc_x, doc_y) = (reg.x0, reg.y0, reg.doc_x, reg.doc_y);
+    if (bpp == 3 || bpp == 4) && !screen.color && screen.shape == HalftoneShape::Round && screen.jitter == 0.0 {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let level = fearless_simd::Level::new();
+        if bpp == 4 {
+            let (rx0, ry0) = (reg.x0, reg.y0);
+            let mut opaque = true;
+            'scan: for ry in 0..h {
+                let start = ((ry0 + ry) * stride + rx0) * 4;
+                let row = &reg.data[start..start + w * 4];
+                if row.chunks_exact(4).any(|px| px[3] == 0) {
+                    opaque = false;
+                    break 'scan;
+                }
+            }
+            if opaque {
+                fearless_simd::dispatch!(level, simd => halftone_rows_simd::<_, 4, true>(simd, reg, screen));
+            } else {
+                fearless_simd::dispatch!(level, simd => halftone_rows_simd::<_, 4, false>(simd, reg, screen));
+            }
+        } else {
+            fearless_simd::dispatch!(level, simd => halftone_rows_simd::<_, 3, true>(simd, reg, screen));
+        }
+        return;
+    }
+    for ry in 0..h {
+        let start = ((ry0 + ry) * stride + rx0) * bpp;
+        let row = &mut reg.data[start..start + w * bpp];
+        let y = doc_y + ry as i32;
+        if bpp == 4 {
+            for (rx, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                apply_halftone_scalar(screen, dec, merge, cell_area, p, doc_x + rx as i32, y);
+            }
+        } else {
+            for (rx, p) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                apply_halftone_scalar(screen, dec, merge, cell_area, p, doc_x + rx as i32, y);
+            }
+        }
     }
 }
 

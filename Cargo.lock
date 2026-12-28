@@ -5532,6 +5532,7 @@ name = "photocraft-compose"
 version = "0.24.0"
 dependencies = [
  "criterion",
+ "fearless_simd",
  "photocraft-cms",
  "photocraft-color",
  "photocraft-doc",
