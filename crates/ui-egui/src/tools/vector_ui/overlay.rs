@@ -262,15 +262,20 @@ pub fn draw_overlay(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform
                 painter.add(egui::Shape::dashed_line(&[to_scr(last[0]), to_scr(h)], Stroke::new(1.0, accent), 4.0, 3.0));
             }
         }
+        let selected: Vec<usize> = if app.ui.direct_selection.target == Some(crate::direct_select::PathRef::Pen) {
+            app.ui.direct_selection.anchors.iter().filter(|a| a[0] == 0).map(|a| a[1]).collect()
+        } else {
+            Vec::new()
+        };
         for (i, k) in pen.knots.iter().enumerate() {
             let c = to_scr(k[0]);
-            let last = i + 1 == pen.knots.len();
-            if last && k[2] != k[0] && !pen.curvature {
+            let chosen = i + 1 == pen.knots.len() || selected.contains(&i);
+            if chosen && k[2] != k[0] && !pen.curvature {
                 for hnd in [k[1], k[2]] {
                     draw_handle(painter, c, to_scr(hnd), accent);
                 }
             }
-            draw_anchor(painter, c, last, accent);
+            draw_anchor(painter, c, chosen, accent);
         }
         // Hovering the first anchor: Photoshop's close cue, a small ring beside the pointer.
         let tol = 6.0 / f64::from(app.point_zoom().max(0.01));

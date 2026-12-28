@@ -227,6 +227,29 @@ fn dragging_on_the_first_anchor_closes_with_its_handles_in_one_step() {
     assert!(near([k.in_ctrl.x, k.in_ctrl.y], [0.0, 20.0]) && near([k.out_ctrl.x, k.out_ctrl.y], [40.0, 20.0]), "{k:?}");
 }
 
+/// ⌥-dragging an anchor of the path being drawn converts that anchor to a smooth point with
+/// symmetric dual handles, as in figure 3 — never an extra anchor with a single handle.
+#[test]
+fn alt_drag_on_a_pen_anchor_pulls_out_symmetric_handles_without_adding_an_anchor() {
+    let mut h = harness();
+    for p in [[20.0, 20.0], [100.0, 20.0], [160.0, 20.0]] {
+        click(&mut h, p);
+    }
+    drag(&mut h, &[[100.0, 20.0], [100.0, 60.0]], Some(0));
+    let pen = h.state().ui.pen.clone().unwrap();
+    assert_eq!(pen.knots.len(), 3, "no anchor added on the dragged one");
+    let k = pen.knots[1];
+    assert_eq!(k[0], [100.0, 20.0], "anchor stays put");
+    assert!(near(k[1], [100.0, -20.0]) && near(k[2], [100.0, 60.0]), "symmetric dual handles: {k:?}");
+    assert!(!pen.unlinked.contains(&1));
+
+    drag(&mut h, &[[160.0, 20.0], [180.0, 60.0]], Some(0));
+    let pen = h.state().ui.pen.clone().unwrap();
+    assert_eq!(pen.knots.len(), 3, "no anchor added on the last one either");
+    let k = pen.knots[2];
+    assert!(near(k[0], [160.0, 20.0]) && near(k[1], [140.0, -20.0]) && near(k[2], [180.0, 60.0]), "symmetric dual handles: {k:?}");
+}
+
 /// #5702: a finished work path showed again whenever the Pen came back, and ⌫ / Delete reached
 /// Edit › Clear (the pixels under it) instead, so the path looked impossible to delete. With the
 /// Pen the key deletes the path, in one undoable step, and leaves the pixels; other tools keep

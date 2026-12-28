@@ -28,7 +28,7 @@ mod shape_corners;
 mod shapes;
 
 pub(crate) use curvature::curvature_anchor_at;
-pub use curvature::{curvature_down, curvature_move, curvature_toggle, curvature_up};
+pub use curvature::{curvature_down, curvature_down_mods, curvature_move, curvature_toggle, curvature_up};
 #[cfg(test)]
 use options::{corner_radii_patch, solid_paint};
 pub(crate) use options::{draws_path, enabled_stroke_width, paint_gesture, selected_component_subpath, selected_live};

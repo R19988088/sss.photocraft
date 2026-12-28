@@ -245,9 +245,12 @@ fn direct(tool: Tool, mods: Modifiers) -> bool {
 }
 
 /// Is Convert Point what the pointer does now: its own tool, or the Pen or Curvature Pen with ⌥
-/// held while no path is being drawn. ⌘/Ctrl wins over both (Direct Selection).
+/// held. The Pen's ⌥ works while a path is being drawn too (dragging an anchor of the draft pulls
+/// out symmetric handles instead of adding an anchor); the Curvature Pen's only while idle.
+/// ⌘/Ctrl wins over both (Direct Selection).
 fn converting(tool: Tool, mods: Modifiers, pen_idle: bool) -> bool {
-    !cmd_held(mods) && (tool == Tool::ConvertPoint || (matches!(tool, Tool::Pen | Tool::CurvaturePen) && mods.alt && pen_idle))
+    !cmd_held(mods)
+        && (tool == Tool::ConvertPoint || (mods.alt && (tool == Tool::Pen || (tool == Tool::CurvaturePen && pen_idle))))
 }
 
 /// The selected anchor when it is the only one and an endpoint of an open subpath of the active
@@ -424,10 +427,11 @@ pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: Modifiers) -> bool 
             if tool == Tool::PathSelection && cmd_held(mods) && hit_target(app, [x, y], true).is_none() && crate::path_components::component_under(app, [x, y]) {
                 return false;
             }
-            if !pen_idle && !matches!(tool, Tool::DirectSelection | Tool::PathSelection) && !hits_pen(app, [x, y]) {
+            if !convert && !pen_idle && !matches!(tool, Tool::DirectSelection | Tool::PathSelection) && !hits_pen(app, [x, y]) {
                 // ⌘-click off the path being drawn ends it, which becomes editable, as in
                 // Photoshop. A press on it edits it in place and the Pen carries on (#4022). A
-                // refused commit keeps the draft and the press does nothing more.
+                // refused commit keeps the draft and the press does nothing more. ⌥ (Convert
+                // Point) is not a request to finish the path.
                 if !crate::vector_ui::pen_commit(app, false) {
                     app.ui.direct_selection.cancelled_drag = true;
                     return true;
@@ -555,8 +559,9 @@ fn press(app: &mut PhotocraftApp, p: [f64; 2], mods: Modifiers, convert: bool) -
             Edit::Handle(k, h, from, mods.alt || convert)
         }
         Hit::Anchor(k) if convert => {
-            if own_tool || app.ui.tool == Tool::CurvaturePen {
-                // The tool selects the anchor it works on, so the anchor's handles show.
+            // The tool selects the anchor it works on, so the anchor's handles show. A Pen draft's
+            // converted anchor is selected too: its symmetric handles show while dragged.
+            if own_tool || app.ui.tool == Tool::CurvaturePen || target == PathRef::Pen {
                 ds.segment = None;
                 ds.anchors = vec![k];
             }

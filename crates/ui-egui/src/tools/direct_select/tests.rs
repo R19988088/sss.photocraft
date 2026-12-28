@@ -209,9 +209,69 @@ fn pen_with_alt_converts_points() {
     let k = work(&app).subpaths[0].knots[3];
     assert_eq!((k.in_ctrl, k.out_ctrl, k.smooth), (Point::new(40.0, 100.0), Point::new(40.0, 140.0), true), "⌥-drag pulls out smooth handles");
     assert!(app.ui.pen.is_none(), "no pen path was started");
-    // ⌥ off the path is a plain Pen click.
+    // ⌥ off the path adds no anchor and starts no Pen path.
     click(&mut app, [170.0, 170.0], Modifiers::ALT);
-    assert!(app.ui.pen.is_some());
+    assert!(app.ui.pen.is_none(), "⌥ never starts a Pen path");
+    // Without ⌥ the Pen still adds an anchor.
+    click(&mut app, [170.0, 170.0], Modifiers::NONE);
+    assert_eq!(app.ui.pen.as_ref().map(|p| p.knots.len()), Some(1));
+}
+
+#[test]
+fn pen_alt_drag_on_a_draft_anchor_pulls_out_symmetric_handles_without_adding_an_anchor() {
+    let mut app = app(Tool::Pen);
+    for p in [[40.0, 40.0], [100.0, 40.0], [160.0, 40.0]] {
+        click(&mut app, p, Modifiers::NONE);
+    }
+    let n = steps(&app);
+    drag(&mut app, [100.0, 40.0], [100.0, 70.0], Modifiers::ALT);
+    let pen = app.ui.pen.clone().expect("still drawing");
+    assert_eq!(pen.knots.len(), 3, "no anchor was added on top of the dragged one");
+    let k = pen.knots[1];
+    assert_eq!(k[0], [100.0, 40.0], "the anchor stayed put");
+    assert_eq!((k[1], k[2]), ([100.0, 10.0], [100.0, 70.0]), "both handles mirror through the anchor");
+    assert!(!pen.unlinked.contains(&1), "a smooth point, not a cusp");
+    assert_eq!(pen.knots[0], [[40.0, 40.0]; 3]);
+    assert_eq!(pen.knots[2], [[160.0, 40.0]; 3]);
+    assert_eq!(steps(&app), n, "the draft is not committed yet");
+    assert!(app.session.active().unwrap().doc.work_path.is_none());
+
+    // The last anchor too: it converts instead of rewriting just its outgoing handle.
+    drag(&mut app, [160.0, 40.0], [180.0, 70.0], Modifiers::ALT);
+    let pen = app.ui.pen.clone().unwrap();
+    assert_eq!(pen.knots.len(), 3, "no anchor added at the last one either");
+    let k = pen.knots[2];
+    assert_eq!(k[0], [160.0, 40.0]);
+    assert_eq!((k[1], k[2]), ([140.0, 10.0], [180.0, 70.0]), "symmetric handles: {k:?}");
+}
+
+#[test]
+fn pen_alt_off_the_draft_never_adds_an_anchor_or_ends_the_draft() {
+    let mut app = app(Tool::Pen);
+    click(&mut app, [40.0, 40.0], Modifiers::NONE);
+    click(&mut app, [100.0, 40.0], Modifiers::NONE);
+    let draft = app.ui.pen.clone().unwrap();
+    // ⌥ on a segment is Convert Point: it changes nothing and adds no anchor.
+    drag(&mut app, [70.0, 40.0], [70.0, 70.0], Modifiers::ALT);
+    assert_eq!(app.ui.pen.as_ref(), Some(&draft), "⌥ on a segment changes nothing");
+    // ⌥ off the path leaves the draft alone: no anchor, no commit.
+    drag(&mut app, [40.0, 140.0], [60.0, 160.0], Modifiers::ALT);
+    assert_eq!(app.ui.pen.as_ref(), Some(&draft), "⌥ off the draft adds no anchor and keeps the draft");
+    assert!(app.session.active().unwrap().doc.work_path.is_none());
+}
+
+#[test]
+fn curvature_pen_alt_while_drawing_never_adds_an_anchor() {
+    let mut app = app(Tool::CurvaturePen);
+    click(&mut app, [40.0, 40.0], Modifiers::NONE);
+    click(&mut app, [100.0, 40.0], Modifiers::NONE);
+    let draft = app.ui.pen.clone().unwrap();
+    assert_eq!(draft.knots.len(), 2);
+    drag(&mut app, [70.0, 40.0], [70.0, 70.0], Modifiers::ALT);
+    assert_eq!(app.ui.pen.as_ref(), Some(&draft), "⌥ between anchors adds no anchor");
+    drag(&mut app, [40.0, 140.0], [60.0, 160.0], Modifiers::ALT);
+    assert_eq!(app.ui.pen.as_ref(), Some(&draft), "⌥ on empty canvas adds no anchor");
+    assert!(app.session.active().unwrap().doc.work_path.is_none());
 }
 
 #[test]

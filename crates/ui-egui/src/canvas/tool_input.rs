@@ -563,13 +563,19 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
                     crate::path_components::press(app, [x, y], mods.shift);
                 }
                 Tool::Pen => {
+                    // ⌥ on a handle of the last anchor turns that one handle (#3306); anywhere
+                    // else ⌥ is Convert Point (anchors edit through `direct_select`, a miss adds
+                    // nothing). ⌘/Ctrl is Direct Selection. Neither modifier ever adds an anchor.
                     if !(mods.alt && crate::vector_ui::pen_grab_handle(app, x, y)) {
+                        if mods.alt || crate::direct_select::cmd_held(mods) {
+                            return;
+                        }
                         crate::vector_ui::pen_down(app, x, y, mods.shift);
                     }
                     return;
                 }
                 Tool::CurvaturePen => {
-                    crate::vector_ui::curvature_down(app, x, y);
+                    crate::vector_ui::curvature_down_mods(app, x, y, mods);
                     return;
                 }
                 Tool::CloneStamp | Tool::Healing if mods.alt => {

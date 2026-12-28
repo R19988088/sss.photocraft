@@ -1,3 +1,5 @@
+use egui::Modifiers;
+
 use super::pen::{cancel_stale, pen_commit, resume_selected};
 use super::{PenPath, PhotocraftApp};
 
@@ -71,6 +73,22 @@ pub(super) fn curvature_hit(app: &PhotocraftApp, x: f64, y: f64) -> Option<usize
         .filter(|(_, d)| *d < tol)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(i, _)| i)
+}
+
+/// Curvature Pen press with the pointer modifiers: ⌘/Ctrl is Direct Selection and is handled
+/// before the tool, and ⌥ never adds an anchor. ⌥ on an anchor of the path being drawn still
+/// grabs that anchor; anywhere else the press does nothing.
+pub fn curvature_down_mods(app: &mut PhotocraftApp, x: f64, y: f64, mods: Modifiers) {
+    if crate::direct_select::cmd_held(mods) {
+        return;
+    }
+    if !cancel_stale(app) {
+        return;
+    }
+    if mods.alt && curvature_hit(app, x, y).is_none() {
+        return;
+    }
+    curvature_down(app, x, y);
 }
 
 /// Curvature Pen press: clicking the first anchor closes the path, pressing another anchor
