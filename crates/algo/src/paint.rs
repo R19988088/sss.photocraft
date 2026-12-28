@@ -309,6 +309,40 @@ pub fn lasso_fill(
     );
 }
 
+/// Enclose & Fill: paints the computed coverage (0..255 per pixel over `rect`), respecting the
+/// selection and Lock Transparent Pixels. `erase` clears instead of painting `color`; `opacity`
+/// multiplies the coverage.
+#[allow(clippy::too_many_arguments)]
+pub fn enclose_fill(
+    s: &mut Surface,
+    rect: Rect,
+    coverage: &[u8],
+    opacity: f32,
+    selection: Option<&Surface>,
+    lock_transparency: bool,
+    color: [f32; 4],
+    erase: bool,
+) {
+    let w = rect.width() as usize;
+    if rect.is_empty() || coverage.len() != w * rect.height() as usize {
+        return;
+    }
+    let mode = if erase { FillMode::Clear } else { FillMode::Blend(BlendMode::Normal) };
+    composite_area(
+        s,
+        rect,
+        mode,
+        1.0,
+        |x, y| {
+            let i = (y - rect.y0) as usize * w + (x - rect.x0) as usize;
+            (coverage[i] as f32 / 255.0) * opacity * selection.map_or(1.0, |m| m.sample_channel(x, y, 0))
+        },
+        |_, _| color,
+        lock_transparency,
+        None,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

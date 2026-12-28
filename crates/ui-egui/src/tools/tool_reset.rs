@@ -230,6 +230,7 @@ pub fn option_keys(tool: Tool) -> &'static [&'static str] {
         Tool::MagicEraser => reset!(tolerance, anti_alias, contiguous, magic_eraser_opacity),
         Tool::Gradient => reset!(gradient_style, gradient_reverse, gradient_dither, gradient_classic, gradient_blend_mode, fill_opacity),
         Tool::PaintBucket => reset!(bucket_fill_pattern, bucket_blend_mode, bucket_clear, fill_opacity, tolerance, anti_alias, contiguous),
+        Tool::EncloseFill => reset!(enclose_tolerance, enclose_close_gap, enclose_area_scale, enclose_anti_alias, enclose_opacity, enclose_erase, enclose_unfilled_only),
         Tool::LassoFill => reset!(lasso_fill_mode, lasso_fill_opacity, lasso_fill_blend_mode, lasso_fill_clear, lasso_fill_color_jitter),
         Tool::Type | Tool::VerticalType | Tool::HorizontalTypeMask | Tool::VerticalTypeMask => {
             reset!(type_font, type_style, type_size, type_aa, type_align, type_direction, type_style_defaults)
@@ -380,7 +381,7 @@ mod tests {
         assert_eq!(sample_all_key(Tool::Brush), None);
         let keys: Vec<String> = Tool::ALL.iter().filter_map(|t| sample_all_key(*t)).collect();
         let distinct: std::collections::BTreeSet<&String> = keys.iter().collect();
-        assert_eq!((keys.len(), distinct.len()), (12, 12), "one key per tool with the option");
+        assert_eq!((keys.len(), distinct.len()), (13, 13), "one key per tool with the option");
     }
 }
 

@@ -1313,7 +1313,7 @@ fn handle_canvas_tool_stroke(
             // A mouse has no pen packets, but the platform's cursor sampler reads it between
             // Windows' coalesced pointer events: use those positions for the Lasso Fill so a
             // fast outline keeps the same distance-only sampling as a slow one.
-            if tool == Tool::LassoFill && timed.is_empty() {
+            if matches!(tool, Tool::LassoFill | Tool::EncloseFill) && timed.is_empty() {
                 let pointer: Vec<([f32; 2], f64)> = app.stylus.pointer_track();
                 let span = pointer.first().zip(pointer.last()).map_or(0.0, |(a, b)| ((a.0[0] - b.0[0]).powi(2) + (a.0[1] - b.0[1]).powi(2)).sqrt());
                 let anchor = positions.last().copied().or_else(|| ui.input(|i| i.pointer.latest_pos()));
@@ -2264,7 +2264,7 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     // Liquify's full-resolution preview document follows this frame's pointer input, so its
     // canvas refresh runs after the input like a live brush stroke's.
     let paint_after_input = crop_camera
-        || (primary && app.ui.dialogs.is_empty() && (strokes_live(app.ui.tool) || app.ui.tool == Tool::LassoFill || app.ui.tool == Tool::Liquify));
+        || (primary && app.ui.dialogs.is_empty() && (strokes_live(app.ui.tool) || matches!(app.ui.tool, Tool::LassoFill | Tool::EncloseFill) || app.ui.tool == Tool::Liquify));
     let paint_input = CanvasPaintInput {
         ctx: &ctx,
         rect,

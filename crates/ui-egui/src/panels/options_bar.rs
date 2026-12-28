@@ -531,6 +531,25 @@ fn selection_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
             widgets::checkbox(ui, &mut app.ui.tool_options.contiguous, tl!("Contiguous"));
             widgets::checkbox(ui, &mut app.ui.tool_options.sample_all.paint_bucket, tl!("All Layers"));
         }
+        Tool::EncloseFill => {
+            let o = &mut app.ui.tool_options;
+            opt_label(ui, tl!("Tolerance"));
+            widgets::value_field(ui, &mut o.enclose_tolerance, 0.0..=255.0, "", 58.0)
+                .on_hover_text(tl!("How far a pixel must differ from the background to count as line art"));
+            opt_label(ui, tl!("Close Gap"));
+            widgets::value_field(ui, &mut o.enclose_close_gap, 0.0..=40.0, "px", 58.0)
+                .on_hover_text(tl!("Bridges openings up to this wide in the line art"));
+            opt_label(ui, tl!("Area Scale"));
+            widgets::value_field(ui, &mut o.enclose_area_scale, -20.0..=20.0, "px", 50.0)
+                .on_hover_text(tl!("Grows (+) or shrinks (−) the fill past the line art"));
+            opt_label(ui, tl!("Opacity"));
+            widgets::value_field(ui, &mut o.enclose_opacity, 1.0..=100.0, "%", 62.0);
+            widgets::checkbox(ui, &mut o.enclose_anti_alias, tl!("Anti-alias"));
+            widgets::checkbox(ui, &mut o.enclose_unfilled_only, tl!("Unfilled Only"));
+            widgets::checkbox(ui, &mut o.enclose_erase, tl!("Erase"));
+            widgets::checkbox(ui, &mut o.sample_all.enclose_fill, tl!("All Layers"))
+                .on_hover_text(tl!("Reads the boundary from the other visible layers; paint already on this layer is ignored"));
+        }
         Tool::LassoFill => {
             opt_label(ui, tl!("Fill"));
             let mut expand = u8::from(app.ui.tool_options.lasso_fill_mode == "expand");
@@ -710,6 +729,7 @@ fn is_selection_options_tool(tool: Tool) -> bool {
             | Tool::MagneticLasso
             | Tool::MagicWand
             | Tool::PaintBucket
+            | Tool::EncloseFill
             | Tool::LassoFill
             | Tool::Gradient
             | Tool::PerspectiveCrop

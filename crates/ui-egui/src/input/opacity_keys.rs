@@ -38,7 +38,7 @@ fn target(tool: Tool) -> Target {
     match tool {
         Tool::Brush | Tool::Eraser | Tool::CloneStamp | Tool::HistoryBrush => Target::Brush { flow: true },
         Tool::Pencil => Target::Brush { flow: false },
-        Tool::Gradient | Tool::PaintBucket => Target::ToolOpacity,
+        Tool::Gradient | Tool::PaintBucket | Tool::EncloseFill => Target::ToolOpacity,
         Tool::BackgroundEraser => Target::BgTolerance,
         // Their options-bar number is a strength, exposure or tolerance, not this opacity.
         t if t.is_brushlike() || t == Tool::MagicEraser => Target::None,
@@ -126,7 +126,10 @@ fn apply(app: &mut PhotocraftApp, percent: f32, shift: bool) {
         (Target::Brush { flow: true }, true) => {
             let _ = app.run("tools.setBrush", json!({ "brush": { "flow": v.max(0.01) } }));
         }
-        (Target::ToolOpacity, false) => app.ui.tool_options.fill_opacity = percent,
+        (Target::ToolOpacity, false) => match tool {
+            Tool::EncloseFill => app.ui.tool_options.enclose_opacity = percent,
+            _ => app.ui.tool_options.fill_opacity = percent,
+        },
         // The Tolerance field starts at 1%; `00` (0%) keeps today's value rather than guessing.
         (Target::BgTolerance, false) if percent >= 1.0 => app.ui.tool_options.bg_tolerance = percent,
         (Target::Layer, _) => {

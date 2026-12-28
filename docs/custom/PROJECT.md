@@ -879,3 +879,13 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
 - 模糊场参数无关化：CPU `DetailsField` 与 GPU `FieldKind::Details` 只依赖画布与固定 margin；GPU `fs_details_field` 输出 `(micro, clarity, structure)` 亮度模糊场纹理，`case 32` 只做 `details_finish` 亮度合成。拖滑杆 `fields_built == 0`；下方图层改动才重建；`details_field_fits` 放宽至 16M px 支持 4K 画布走缓存。
 - SSSP schema、五参数名称/范围/默认值、C3 刷新栈与 UI 五滑杆完全不变；仅渲染算法与缓存策略改变。
 - 验证：`compose --lib details` 10 passed；`gpu --test details_parity` 1 passed（12 组滑杆变化普通+分页合成器全部零场重建且 CPU/GPU 一致，下方图层改动触发重建并一致）；`engine --test details_adjustment` 2 passed；`io --lib sssp::tests::` 34 passed / 1 ignored；`io --test it adjust_blend_roundtrip` 4 passed。Release 交付 `dist/photocraft-0.24.0-windows-x64-engine0235-details-color.exe`。
+
+## 21. 移植：GrazySAI「包围填充」Enclose & Fill（2026-12-28）
+
+把 GrazySAI 的「包围填充」（Enclose & Fill，油漆桶的一种）移植进 PhotoCraft，作为工具栏油漆桶槽位的第二个工具；算法主体直接复用 GrazySAI 的纯计算代码，仅把并行循环改写为 `photocraft-algo` 的 `crate::par` 封装以适配 `#![forbid(unsafe_code)]`。
+
+- 算法：`crates/algo/src/enclose_fill.rs`（GrazySAI `paint-core/src/enclose_fill.rs` 移植）——只处理套索 bbox+margin 的 work rect；方形 1D 滑窗 + 45° 对角线 run-length 闭运算桥接线稿缺口 `closeGap`；曼哈顿距离变换做面积缩放 `areaScale`（-20..20）；多边形外部 flood 判定 exterior；仅 barrier 邻接 1px 带做抗锯齿；`AllEnclosed` / `UnfilledOnly` 两种目标。`algo::paint::enclose_fill` 按 coverage × opacity × 选区做 Normal 合成或 `FillMode::Clear` 擦除。6 个单测通过。
+- 引擎：新命令 `paint.encloseFill`（参数见 spec，History 名 "Enclose & Fill"），参考像素由引擎读取：`Active` 用目标表面，`sampleAllLayers`（UI 选项栏称 All Layers）用排除目标层后的其他可见图层合成（对应 GrazySAI 默认的参考图层语义）；`erase` 走 Clear；选区乘积裁剪；已注册 `hidden_target`、`targeting::PAINT_IDS` 与 `shell_commands::TOOLS`（`tools.select.encloseFill`，默认键 G）。集成测试 `crates/engine/tests/it/enclose_fill.rs` 2 个通过。
+- UI：`Tool::EncloseFill`（排在 PaintBucket 后，共 72 个工具），工具栏油漆桶槽位 `[PaintBucket, EncloseFill]`，图标 `assets/icons/enclose-fill.svg`；选项栏：容差、闭合间隙、面积缩放、不透明度、抗锯齿、仅填充空缺、擦除、All Layers（附悬停说明）；拖动画闭合实线套索、松手提交；数字键改不透明度、按住擦除键（C）临时擦除、Alt 吸色、Shift+Alt 不改图层混合、栅格化提示与 `tool_reset` 均已接入；`zh-hans` / `zh-hant` 补 8 条翻译；README 工具清单更新为 72。
+- 未移植 GPU compute 路径：PhotoCraft `crates/gpu` 暂无 compute pipeline，油漆桶/柳叶笔同为 CPU 多线程（rayon）填充。
+- 验证：`cargo check -p photocraft-ui-egui` 通过；`cargo test -p photocraft-algo enclose_fill` 6 passed；`cargo test -p photocraft-engine --test it enclose_fill` 2 passed；ui-egui 相关单测（tool_reset、README 工具清单、tool_shortcuts）通过；其余 ui-egui 失败项为分支既有（toolbar 索引、缺 CJK 字体等）与本功能无关。Release 构建成功，交付 `dist/photocraft-0.24.0-windows-x64-engine0235-enclosefill.exe` 与 `-portable.zip`。

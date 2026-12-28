@@ -144,6 +144,8 @@ pub fn tool_icon(t: Tool) -> &'static str {
         Tool::Frame => "frame-placeholder",
         Tool::Gradient => "gradient",
         Tool::PaintBucket => "paint-bucket",
+        // PhotoCraft original: the Enclose & Fill tool glyph.
+        Tool::EncloseFill => "enclose-fill",
         Tool::LassoFill => "lasso-fill",
         Tool::Type | Tool::VerticalType => "type",
         Tool::HorizontalTypeMask => "type-mask",

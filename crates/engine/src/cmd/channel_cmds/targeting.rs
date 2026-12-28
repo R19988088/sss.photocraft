@@ -172,6 +172,7 @@ const PAINT_IDS: &[&str] = &[
     "paint.stroke",
     "paint.pencil",
     "paint.bucket",
+    "paint.encloseFill",
     "paint.gradient",
     "paint.mixerBrush",
     "paint.cloneStamp",

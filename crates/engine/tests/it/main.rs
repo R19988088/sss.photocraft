@@ -52,6 +52,7 @@ mod empty_selection_combine;
 mod eraser_locked;
 mod explicit_layer_target;
 mod export_shape_strokes;
+mod enclose_fill;
 mod fill_lock_transparency;
 mod filter_locked;
 mod finite_command_params;

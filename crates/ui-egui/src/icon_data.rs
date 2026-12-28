@@ -63,6 +63,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     // Original: a dashed horizontal ellipse (Elliptical Marquee), on Lucide's grid and stroke.
     ("ellipse-dashed", include_bytes!("../../../assets/icons/ellipse-dashed.svg")),
     ("ellipsis", include_bytes!("../../../assets/icons/ellipsis.svg")),
+    ("enclose-fill", include_bytes!("../../../assets/icons/enclose-fill.svg")),
     ("eraser", include_bytes!("../../../assets/icons/eraser.svg")),
     // Derived from Lucide's eraser (ISC): with a sparkle (Magic Eraser) / a transparency grid (Background Eraser).
     ("eraser-background", include_bytes!("../../../assets/icons/eraser-background.svg")),

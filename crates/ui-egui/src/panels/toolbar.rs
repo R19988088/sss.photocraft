@@ -31,7 +31,8 @@ pub(crate) const TOOL_SECTIONS: &[&[&[Tool]]] = &[
         // Gradient and Paint Bucket sit right under the 柳叶笔 (the owner's order); each is its
         // own button, so neither hides the other behind a flyout.
         &[Tool::Gradient],
-        &[Tool::PaintBucket],
+        // The Paint Bucket slot is the bucket mode: Paint Bucket first, Enclose & Fill second.
+        &[Tool::PaintBucket, Tool::EncloseFill],
     ],
     &[&[Tool::Move, Tool::Artboard]],
     &[

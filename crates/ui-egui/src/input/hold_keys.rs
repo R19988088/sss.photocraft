@@ -251,7 +251,7 @@ const ERASE: &str = "tools.temporary.erase";
 
 /// Tools whose strokes the erase key turns into erasing strokes with their own brush.
 pub fn erases_while_held(t: Tool) -> bool {
-    matches!(t, Tool::Brush | Tool::Pencil | Tool::LassoFill)
+    matches!(t, Tool::Brush | Tool::Pencil | Tool::LassoFill | Tool::EncloseFill)
 }
 
 /// Is the erase key (`C` by default) held with a tool that [`erases_while_held`]? Never while a

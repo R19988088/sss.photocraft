@@ -46,6 +46,7 @@ pub mod icons;
 pub mod jobs_ui;
 pub(crate) mod last_brush;
 pub mod levels_clipping;
+mod enclose_fill_ui;
 mod lasso_fill_ui;
 pub mod links;
 pub mod memory_warning;

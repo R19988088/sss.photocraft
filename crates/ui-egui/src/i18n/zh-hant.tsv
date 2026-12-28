@@ -3658,3 +3658,11 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Afdian	愛發電
 	photocraft upstream	photocraft 原始專案
 	Show Quick Sizes	顯示快捷尺寸
+	Enclose & Fill Tool	包圍填充工具
+	Close Gap	閉合間隙
+	Area Scale	面積縮放
+	Unfilled Only	僅填補空缺
+	How far a pixel must differ from the background to count as line art	像素與背景的差異達到多少才算線稿
+	Bridges openings up to this wide in the line art	橋接線稿中不超過此寬度的缺口
+	Grows (+) or shrinks (−) the fill past the line art	讓填充越過線稿向外擴張（+）或向內收縮（−）
+	Reads the boundary from the other visible layers; paint already on this layer is ignored	從其他可見圖層讀取邊界；忽略本層已有的顏料

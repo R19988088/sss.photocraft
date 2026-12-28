@@ -46,7 +46,7 @@ fn tool_move(app: &mut PhotocraftApp, x: f64, y: f64, pressure: f32, mods: egui:
         let [x, y] = crate::move_mods::selection_drag_to(d, [x, y], mods.shift && tool != Tool::Move);
         // C3's 柳叶笔 samples the stroke every 4 document pixels (`LassoFillSession`): a fast
         // move emits every step along the segment, so the outline does not grow faceted.
-        if d.tool == Tool::LassoFill {
+        if d.tool == Tool::LassoFill || d.tool == Tool::EncloseFill {
             let [lx, ly] = d.points.last().map_or(d.start, |p| [p[0], p[1]]);
             let (dx, dy) = (x - lx, y - ly);
             let length = (dx * dx + dy * dy).sqrt();
@@ -598,6 +598,13 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
                     app.drag = Some(d);
                     return;
                 }
+                Tool::EncloseFill => {
+                    // 包围填充: the press starts the lasso outline; the release fills its interior.
+                    let mut d = Drag::new(Tool::EncloseFill, [x, y], vec![[x, y, pressure as f64]], mods, false);
+                    d.transparent = app.held_erase;
+                    app.drag = Some(d);
+                    return;
+                }
                 Tool::PaintBucket => {
                     let o = app.ui.tool_options.clone();
                     let contents = if o.bucket_fill_pattern { "pattern" } else { "foreground" };
@@ -783,6 +790,7 @@ fn hidden_target(app: &PhotocraftApp, tool: Tool) -> Option<&'static str> {
         Tool::Gradient if !app.ui.tool_options.gradient_classic => return None,
         // Every painting command follows the same target (layer, mask or channel) as a stroke.
         Tool::LassoFill => "paint.lassoFill",
+        Tool::EncloseFill => "paint.encloseFill",
         t if t.is_brushlike() || matches!(t, Tool::Gradient | Tool::PaintBucket | Tool::MagicEraser) => "paint.stroke",
         _ => return None,
     };

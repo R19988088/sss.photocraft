@@ -284,6 +284,108 @@ fn lasso_fill_impl(s: &mut Session, p: &Value, cached: Option<&Coverage>) -> Res
     Ok(json!({ "filled": filled }))
 }
 
+/// The Enclose & Fill lasso outline: `[[x, y], …]` in document pixels, at least three points.
+fn enclose_points(p: &Value) -> Result<Vec<[f64; 2]>> {
+    let bad = |msg: &str| EngineError::BadParams { cmd: "paint.encloseFill".into(), msg: msg.into() };
+    let a = p.get("points").and_then(Value::as_array).ok_or_else(|| bad("missing points"))?;
+    let mut out = Vec::with_capacity(a.len());
+    for v in a {
+        let pair = v.as_array().filter(|b| b.len() >= 2).ok_or_else(|| bad("points must be [x, y] pairs"))?;
+        let (x, y) = (
+            pair[0].as_f64().ok_or_else(|| bad("points must be [x, y] numbers"))?,
+            pair[1].as_f64().ok_or_else(|| bad("points must be [x, y] numbers"))?,
+        );
+        if x.is_finite() && y.is_finite() {
+            out.push([x, y]);
+        }
+    }
+    if out.len() < 3 {
+        return Err(bad("a lasso needs at least three points"));
+    }
+    Ok(out)
+}
+
+/// Enclose & Fill (包围填充), ported from GrazySAI: a freehand lasso whose interior is filled,
+/// bounded by the line art under the outline (gaps up to `closeGap` are bridged).
+fn enclose_fill(s: &mut Session, p: &Value) -> Result<Value> {
+    use photocraft_algo::enclose_fill::{EncloseFillOptions, EncloseTarget, ReferMode};
+    let cmd = "paint.encloseFill";
+    let fg = s.tools.foreground;
+    let c = color(p.get("color"), fg);
+    let points = enclose_points(p)?;
+    let target = if b(p, "unfilledOnly", false) { EncloseTarget::UnfilledOnly } else { EncloseTarget::AllEnclosed };
+    let all = b(p, "sampleAllLayers", false) && crate::channel_cmds::target_of(p) == crate::channel_cmds::Target::Pixels;
+    let opts = EncloseFillOptions {
+        refer: if all { ReferMode::AllVisible } else { ReferMode::Active },
+        target,
+        tolerance: crate::eraser_cmds::number(p, cmd, "tolerance", 32.0, 0.0..=255.0)?.round() as u8,
+        close_gap: crate::eraser_cmds::number(p, cmd, "closeGap", 10.0, 0.0..=40.0)?.round() as u32,
+        area_scale: crate::eraser_cmds::number(p, cmd, "areaScale", 1.0, -20.0..=20.0)?.round() as i32,
+        anti_alias: b(p, "antiAlias", true),
+        opacity: opacity(p, cmd)?,
+        erase: b(p, "erase", false),
+        clip: b(p, "clip", true),
+    }
+    .normalized();
+    let layer = if p.get("layer").is_some() { Some(crate::commands::layer_param(s, p)?) } else { s.active().and_then(|st| st.active_layer) };
+    let filled = s.edit("Enclose & Fill", |doc, _| {
+        let bounds = doc.bounds();
+        let Some(rect) = photocraft_algo::enclose_fill::enclose_work_rect(&points, &opts, bounds.width().max(0) as u32, bounds.height().max(0) as u32) else {
+            return Ok(false);
+        };
+        let area = photocraft_geom::Rect::new(bounds.x0 + rect.x, bounds.y0 + rect.y, bounds.x0 + rect.x + rect.w as i32, bounds.y0 + rect.y + rect.h as i32);
+        // Reference pixels inside the work rectangle. With Sample All Layers the boundary is read
+        // from the other visible layers' composite, leaving out the target layer itself (so paint
+        // already on the target never becomes a barrier, as in GrazySAI's reference-layer mode).
+        let ref_rgba: Vec<[u8; 4]> = if opts.refer == ReferMode::AllVisible {
+            let pixels = crate::channel_cmds::target_of(p) == crate::channel_cmds::Target::Pixels;
+            let saved = if pixels { layer.and_then(|id| doc.layer_mut(id).map(|l| (id, l.visible))) } else { None };
+            if let Some((id, _)) = saved {
+                if let Some(l) = doc.layer_mut(id) {
+                    l.visible = false;
+                }
+            }
+            let buf = photocraft_compose::render(doc, area);
+            if let Some((id, visible)) = saved {
+                if let Some(l) = doc.layer_mut(id) {
+                    l.visible = visible;
+                }
+            }
+            buf.px.iter().map(|q| q.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)).collect()
+        } else {
+            let target: &photocraft_raster::Surface = crate::channel_cmds::read_target_surface(doc, layer, p)?;
+            let mut px = vec![[0u8; 4]; rect.len()];
+            target.read_rgba8_into(area, &mut px);
+            px
+        };
+        // The target surface's own alpha, for "unfilled only".
+        let active_alpha: Vec<u8> = if opts.target == EncloseTarget::UnfilledOnly {
+            if opts.refer == ReferMode::Active {
+                ref_rgba.iter().map(|q| q[3]).collect()
+            } else {
+                let target: &photocraft_raster::Surface = crate::channel_cmds::read_target_surface(doc, layer, p)?;
+                let mut px = vec![[0u8; 4]; rect.len()];
+                target.read_rgba8_into(area, &mut px);
+                px.iter().map(|q| q[3]).collect()
+            }
+        } else {
+            Vec::new()
+        };
+        let Some(work) = photocraft_algo::enclose_fill::prepare_work_data(rect, ref_rgba, active_alpha, &points, None, &opts) else {
+            return Ok(false);
+        };
+        let Some(cov) = photocraft_algo::enclose_fill::build_coverage_cpu(&work, &opts) else {
+            return Ok(false);
+        };
+        let sel = if opts.clip { doc.selection.clone() } else { None };
+        let (surf, lock) = crate::channel_cmds::target_surface(doc, layer, p)?;
+        photocraft_algo::paint::enclose_fill(surf, area, &cov, opts.opacity, sel.as_ref(), lock, c, opts.erase);
+        surf.prune();
+        Ok(true)
+    })?;
+    Ok(json!({ "filled": filled }))
+}
+
 /// Paint helper command specs.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -305,6 +407,16 @@ pub fn specs() -> Vec<CommandSpec> {
             params: r##"{"points":[[x,y],…] (at least 3, document pixels),"fillMode":"interlace|expand"="interlace" (C3's 交错/扩张),"opacity":1..100=100,"mode":"normal|multiply|…|clear"="normal","strength":0..100=100 (blend strength),"colorJitter":0..100=0,"color":"#rrggbb"=foreground,"seed":int=0,"target":"pixels"|"mask"|"filterMask"|"quickMask"|{"channel":i}=Channels panel target}"##,
             enabled: crate::commands::has_paintable,
             run: lasso_fill,
+            journal: true,
+        },
+        CommandSpec {
+            id: "paint.encloseFill",
+            label: "Enclose & Fill",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"points":[[x,y],…] (at least 3, document pixels),"tolerance":0..255=32,"closeGap":0..40=10,"areaScale":-20..20=1,"antiAlias":bool=true,"opacity":1..100=100,"erase":bool=false,"unfilledOnly":bool=false,"sampleAllLayers":bool=false (boundaries from the other visible layers; the target layer is left out),"clip":bool=true,"color":"#rrggbb"=foreground,"target":"pixels"|"mask"|"filterMask"|"quickMask"|{"channel":i}=Channels panel target}"##,
+            enabled: crate::commands::has_paintable,
+            run: enclose_fill,
             journal: true,
         },
         CommandSpec {

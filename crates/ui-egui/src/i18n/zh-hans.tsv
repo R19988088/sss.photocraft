@@ -3789,3 +3789,11 @@ mixerBrush	Very Wet, Heavy Mix	非常潮湿，深混合
 	Open Folder	打开目录
 	Refresh Textures	刷新纹理素材
 	Texture Pattern	纹理图案
+	Enclose & Fill Tool	包围填充工具
+	Close Gap	闭合间隙
+	Area Scale	面积缩放
+	Unfilled Only	仅填充空缺
+	How far a pixel must differ from the background to count as line art	像素与背景的差异达到多少才算线稿
+	Bridges openings up to this wide in the line art	桥接线稿中不超过此宽度的缺口
+	Grows (+) or shrinks (−) the fill past the line art	让填充越过线稿向外扩张（+）或向内收缩（−）
+	Reads the boundary from the other visible layers; paint already on this layer is ignored	从其他可见图层读取边界；忽略本层已有的颜料

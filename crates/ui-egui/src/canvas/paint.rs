@@ -603,6 +603,7 @@ pub(super) fn draw_drag_preview(app: &mut PhotocraftApp, painter: &egui::Painter
     }
     match d.tool {
         Tool::LassoFill => crate::lasso_fill_ui::draw(app, painter, xf, d),
+        Tool::EncloseFill => crate::enclose_fill_ui::draw(app, painter, xf, d),
         // The canvas shows the live stroke itself (`LiveStroke`); a stroke that couldn't start one
         // (Sample All Layers, say) keeps the trail.
         t if strokes_live(t) && app.live_stroke.is_some() => {

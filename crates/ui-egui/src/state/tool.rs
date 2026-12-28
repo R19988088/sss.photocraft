@@ -31,6 +31,8 @@ pub enum Tool {
     MagicEraser,
     Gradient,
     PaintBucket,
+    /// GrazySAI's 包围填充 (Enclose & Fill): a freehand lasso whose interior fills up to the line art.
+    EncloseFill,
     /// C3's 柳叶笔: a lasso whose outline fills as it is drawn.
     LassoFill,
     Type,
@@ -85,7 +87,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 71] = [
+    pub const ALL: [Tool; 72] = [
         Tool::Move,
         Tool::Artboard,
         Tool::RectMarquee,
@@ -112,6 +114,7 @@ impl Tool {
         Tool::MagicEraser,
         Tool::Gradient,
         Tool::PaintBucket,
+        Tool::EncloseFill,
         Tool::Type,
         Tool::VerticalType,
         Tool::HorizontalTypeMask,
@@ -190,6 +193,7 @@ impl Tool {
             Tool::Frame => "Frame Tool",
             Tool::Gradient => "Gradient Tool",
             Tool::PaintBucket => "Paint Bucket Tool",
+            Tool::EncloseFill => "Enclose & Fill Tool",
             Tool::LassoFill => "Lasso Fill Tool",
             Tool::Type => "Horizontal Type Tool",
             Tool::VerticalType => "Vertical Type Tool",
@@ -286,7 +290,7 @@ impl Tool {
             Tool::MagicWand => 'W',
             Tool::Crop | Tool::PerspectiveCrop | Tool::Slice | Tool::SliceSelect => 'C',
             Tool::Frame => 'K',
-            Tool::Gradient | Tool::PaintBucket => 'G',
+            Tool::Gradient | Tool::PaintBucket | Tool::EncloseFill => 'G',
             Tool::Type | Tool::VerticalType | Tool::HorizontalTypeMask | Tool::VerticalTypeMask => 'T',
             Tool::Hand => 'H',
             Tool::RotateView => 'R',
@@ -324,7 +328,7 @@ impl Tool {
             Tool::Lasso | Tool::PolygonLasso | Tool::MagneticLasso => "L",
             Tool::MagicWand => "W",
             Tool::Crop => "C",
-            Tool::Gradient | Tool::PaintBucket => "G",
+            Tool::Gradient | Tool::PaintBucket | Tool::EncloseFill => "G",
             Tool::Type | Tool::VerticalType | Tool::HorizontalTypeMask | Tool::VerticalTypeMask => "T",
             Tool::Hand => "✋",
             Tool::RotateView => "🧭",
