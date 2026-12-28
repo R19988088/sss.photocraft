@@ -20,6 +20,9 @@ pub enum Kernel {
     Adjust,
     /// Adjustment that reads the neighbours of its source pixel (C3's line art).
     AdjustNear,
+    /// A run of consecutive pointwise adjustment layers fused into one pass (optional pipeline:
+    /// when it can't be built the planner emits the legacy Adjust + AdjMix + Lerp passes).
+    AdjustChain,
     /// Line art's edge field (C3's `c2LineArtFieldKernel`): the ring of `fs_adjust_near`'s `case 28`
     /// rendered once into a texture that `case 29` then reads pointwise. Never planned: the
     /// executor runs it in `fields::build_field`.
@@ -74,6 +77,7 @@ impl Kernel {
             Kernel::Atop => "fs_atop",
             Kernel::Adjust => "fs_adjust",
             Kernel::AdjustNear => "fs_adjust_near",
+            Kernel::AdjustChain => "fs_adjust_chain",
             Kernel::LineField => "fs_line_field",
             Kernel::DetailsField => "fs_details_field",
             Kernel::AdjMix => "fs_adjmix",
@@ -194,6 +198,25 @@ pub struct MapRef {
     pub map: usize,
 }
 
+/// One adjustment layer inside a fused [`Kernel::AdjustChain`] pass. Its math matches one
+/// `fs_adjust` + `fs_adjmix` + optional `fs_lerp(F_QUANT)` sequence exactly.
+#[derive(Clone, Debug)]
+pub struct ChainStage {
+    pub adjust_kind: i32,
+    pub params: [[f32; 4]; 4],
+    pub mode: BlendMode,
+    pub opacity: f32,
+    pub fill: f32,
+    /// Shader flags for the stage record (Lab / HDR document flags, no mask).
+    pub flags: u32,
+    /// LUT rows for this stage.
+    pub lut: Option<Vec<[f32; 4096]>>,
+    /// First row of this stage's LUT in the pass's packed LUT texture.
+    pub lut_base: i32,
+    /// `0.0` when the document depth has no adjustment quantization, else the steps per unit.
+    pub quant: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct Pass<'a> {
     pub kernel: Kernel,
@@ -217,6 +240,8 @@ pub struct Pass<'a> {
     /// Adjustment kind (see `adjust` in compose.wgsl) and parameters; the coverage kind of an
     /// effect paint.
     pub adjust_kind: i32,
+    /// The stages of a fused [`Kernel::AdjustChain`] pass.
+    pub chain: Option<Vec<ChainStage>>,
     pub params: [[f32; 4]; 4],
     pub extra: [f32; 4],
     /// Extra shader flags (`F_KNOCKOUT`, …).
@@ -276,6 +301,7 @@ impl<'a> Pass<'a> {
             color: [0.0; 4],
             mask: None,
             adjust_kind: 0,
+            chain: None,
             params: [[0.0; 4]; 4],
             extra: [0.0; 4],
             flags: 0,
@@ -338,6 +364,9 @@ pub struct DocCtx<'a> {
     pub depth: photocraft_color::SampleType,
     /// The document (effect geometry the CPU computes, e.g. gradient stroke frames).
     pub doc: &'a Document,
+    /// Fuse consecutive pointwise adjustment layers into one `AdjustChain` pass (only when the
+    /// optional chain pipeline is available; legacy passes are always a valid fallback).
+    pub adjust_chain: bool,
 }
 
 impl<'a> DocCtx<'a> {
@@ -351,6 +380,7 @@ impl<'a> DocCtx<'a> {
             mode: doc.mode,
             depth: doc.depth,
             doc,
+            adjust_chain: false,
         }
     }
 }

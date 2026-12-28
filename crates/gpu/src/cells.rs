@@ -1,4 +1,4 @@
-use super::batch::{batch_kernel, batch_op_words, op_words, submit_batch};
+use super::batch::{batch_kernel, batch_op_words, chain_stage_words, op_words, submit_batch};
 use super::consts::{FLUSH_OPS, MAP32, STRIDE};
 use super::convert::{convert_tile, convert_tiles, keep_overlap, put_tiles, words};
 use super::kit::{Bound, FrameRes, clear_slot, texture_group, uniform_group};
@@ -177,6 +177,27 @@ impl Compositor {
             bg1.push(Some(texture_group(device, &self.kit.bgl1, &[slot(p.a), slot(p.b), tv, mv, lv, slot(p.c), map, pat, fld])));
         }
 
+        // Stage records of fused adjustment-chain passes (group 2); buffers/bind groups are cached
+        // on the compositor by stage content so a static stack doesn't allocate per refresh.
+        let chain_gpu = self.kit.chain.gpu();
+        let mut bg2 = Vec::with_capacity(plan.passes.len());
+        for (i, p) in plan.passes.iter().enumerate() {
+            let group = if i >= first_pass && p.kernel == Kernel::AdjustChain {
+                if let (Some(stages), Some(_)) = (&p.chain, chain_gpu.as_ref()) {
+                    let mut bytes = Vec::with_capacity(stages.len() * 272);
+                    for st in stages {
+                        bytes.extend_from_slice(&chain_stage_words(st));
+                    }
+                    self.chain_bind_group(device, queue, &bytes)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            bg2.push(group);
+        }
+
         let n = plan.passes.len();
         for (ci, c) in chunks.iter().enumerate() {
             let mut resume = 0;
@@ -194,7 +215,7 @@ impl Compositor {
             if let Some(s) = su
                 && (s.build || self.suffix.entry(*c).is_some())
             {
-                if !self.draw_range(device, queue, encoder, plan, runs, &bg0, &bg1, op_base, ci, *c, resume..s.at.pass_end, resume, checkpoint, stats, batch) {
+                if !self.draw_range(device, queue, encoder, plan, runs, &bg0, &bg1, &bg2, chain_gpu.as_ref(), op_base, ci, *c, resume..s.at.pass_end, resume, checkpoint, stats, batch) {
                     return;
                 }
                 let size = wgpu::Extent3d { width: c.width(), height: c.height(), depth_or_array_layers: 1 };
@@ -210,7 +231,7 @@ impl Compositor {
                         ready = true;
                         for (k, color) in suffix::BACKDROPS.iter().enumerate() {
                             clear_slot(encoder, &self.pool[s.at.slot as usize].1, *color);
-                            if !self.draw_range(device, queue, encoder, plan, runs, &bg0, &bg1, op_base, ci, *c, s.at.pass_end..n, s.at.pass_end, None, stats, batch) {
+                            if !self.draw_range(device, queue, encoder, plan, runs, &bg0, &bg1, &bg2, chain_gpu.as_ref(), op_base, ci, *c, s.at.pass_end..n, s.at.pass_end, None, stats, batch) {
                                 self.suffix.remove(*c);
                                 return;
                             }
@@ -219,7 +240,7 @@ impl Compositor {
                             }
                         }
                         stats.suffix_builds = stats.suffix_builds.saturating_add(1);
-                    } else if !self.draw_range(device, queue, encoder, plan, runs, &bg0, &bg1, op_base, ci, *c, s.at.pass_end..n, s.at.pass_end, checkpoint, stats, batch) {
+                    } else if !self.draw_range(device, queue, encoder, plan, runs, &bg0, &bg1, &bg2, chain_gpu.as_ref(), op_base, ci, *c, s.at.pass_end..n, s.at.pass_end, checkpoint, stats, batch) {
                         // No room: the backdrop is still in its slot, finish as usual.
                         return;
                     }
@@ -253,7 +274,7 @@ impl Compositor {
                     stats.suffix_hits = stats.suffix_hits.saturating_add(1);
                     stats.suffix_passes_skipped = stats.suffix_passes_skipped.saturating_add(n - s.at.pass_end);
                 }
-            } else if !self.draw_range(device, queue, encoder, plan, runs, &bg0, &bg1, op_base, ci, *c, resume..n, resume, checkpoint, stats, batch) {
+            } else if !self.draw_range(device, queue, encoder, plan, runs, &bg0, &bg1, &bg2, chain_gpu.as_ref(), op_base, ci, *c, resume..n, resume, checkpoint, stats, batch) {
                 return;
             }
             if !applied
@@ -281,6 +302,8 @@ impl Compositor {
         runs: &[usize],
         bg0: &wgpu::BindGroup,
         bg1: &[Option<wgpu::BindGroup>],
+        bg2: &[Option<wgpu::BindGroup>],
+        chain_gpu: Option<&super::chain::ChainGpu>,
         op_base: u64,
         ci: usize,
         c: Rect,
@@ -388,10 +411,20 @@ impl Compositor {
             if clear {
                 continue;
             }
-            pass.set_pipeline(&self.kit.pipelines[&(kernel, self.acc_format)]);
+            if kernel == Kernel::AdjustChain {
+                let Some(chain) = chain_gpu else { continue };
+                pass.set_pipeline(&chain.pipeline);
+            } else {
+                let Some(pipeline) = self.kit.pipelines.get(&(kernel, self.acc_format)) else { continue };
+                pass.set_pipeline(pipeline);
+            }
             pass.set_scissor_rect(scissor.x0 as u32, scissor.y0 as u32, scissor.width(), scissor.height());
             pass.set_bind_group(0, bg0, &[(ci as u64 * STRIDE) as u32, (op_base + i as u64 * STRIDE) as u32]);
             pass.set_bind_group(1, bg1[i].as_ref(), &[]);
+            if kernel == Kernel::AdjustChain {
+                let Some(group) = bg2.get(i).and_then(Option::as_ref) else { continue };
+                pass.set_bind_group(2, group, &[]);
+            }
             pass.draw(0..3, 0..1);
         }
         true

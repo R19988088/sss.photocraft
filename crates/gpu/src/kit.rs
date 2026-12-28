@@ -9,6 +9,8 @@ pub(crate) struct Kit {
     pub(crate) pipelines: HashMap<(Kernel, wgpu::TextureFormat), wgpu::RenderPipeline>,
     pub(crate) bgl0: wgpu::BindGroupLayout,
     pub(crate) bgl1: wgpu::BindGroupLayout,
+    /// Optional shared runtime for `AdjustChain` (background build + self-test state).
+    pub(crate) chain: crate::chain::AdjustChainRuntime,
     pub(crate) dummy: wgpu::TextureView,
 }
 
@@ -116,6 +118,17 @@ pub(crate) fn clear_slot(encoder: &mut wgpu::CommandEncoder, view: &wgpu::Textur
     });
 }
 
+pub(crate) fn chain_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, stages: &wgpu::Buffer) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pc_compose_chain"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: stages, offset: 0, size: None }),
+        }],
+    })
+}
+
 pub(crate) fn texture_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, views: &[&wgpu::TextureView]) -> wgpu::BindGroup {
     let e: Vec<wgpu::BindGroupEntry> =
         views.iter().enumerate().map(|(b, v)| wgpu::BindGroupEntry { binding: b as u32, resource: wgpu::BindingResource::TextureView(v) }).collect();
@@ -146,6 +159,90 @@ pub(crate) fn uniform_entry(binding: u32, size: u64) -> wgpu::BindGroupLayoutEnt
 
 /// The compositor's WGSL source (exposed for validation in tests).
 pub const SHADER: &str = include_str!("compose.wgsl");
+
+/// WGSL source of the optional `AdjustChain` pipeline. It reuses `compose.wgsl`'s adjustment and
+/// blend math verbatim, turning the per-pass `op` uniform into a private variable overwritten by
+/// each stage and offsetting LUT reads into the pass's packed LUT texture. The core module is
+/// untouched, so a chain shader failure can never affect the core compositor pipelines.
+pub(crate) fn chain_shader() -> String {
+    let mut s = SHADER.to_string();
+    let binding = "@group(0) @binding(1) var<uniform> op: Op;";
+    assert!(s.contains(binding), "compose.wgsl op binding anchor moved");
+    s = s.replace(binding, "var<private> op: Op;\nvar<private> lut_row_base: i32;");
+    let replaces = [
+        ("textureLoad(lut_tex, vec2(i, row), 0)", "textureLoad(lut_tex, vec2(i, row + lut_row_base), 0)"),
+        ("textureLoad(lut_tex, vec2(j, row), 0)", "textureLoad(lut_tex, vec2(j, row + lut_row_base), 0)"),
+        ("textureLoad(lut_tex, vec2(i % 4096, i / 4096), 0)", "textureLoad(lut_tex, vec2(i % 4096, i / 4096 + lut_row_base), 0)"),
+        ("textureLoad(lut_tex, vec2(0, row), 0)", "textureLoad(lut_tex, vec2(0, row + lut_row_base), 0)"),
+        ("textureLoad(lut_tex, vec2(16, row), 0)", "textureLoad(lut_tex, vec2(16, row + lut_row_base), 0)"),
+        ("textureLoad(lut_tex, vec2(4079, row), 0)", "textureLoad(lut_tex, vec2(4079, row + lut_row_base), 0)"),
+        ("textureLoad(lut_tex, vec2(4095, row), 0)", "textureLoad(lut_tex, vec2(4095, row + lut_row_base), 0)"),
+        ("textureLoad(lut_tex, vec2(k, 0), 0)", "textureLoad(lut_tex, vec2(k, lut_row_base), 0)"),
+    ];
+    for (from, to) in replaces {
+        assert!(s.contains(from), "compose.wgsl LUT anchor moved: {from}");
+        s = s.replace(from, to);
+    }
+    s.push_str(CHAIN_TAIL);
+    s
+}
+
+const CHAIN_TAIL: &str = r#"
+// ---- optional fused adjustment chain (Kernel::AdjustChain) --------------------------------
+struct ChainStage {
+    op: Op,
+    lut_base: i32,
+    quant: f32,
+    _pad: vec2<u32>,
+};
+@group(2) @binding(0) var<storage, read> chain_stages: array<ChainStage>;
+
+// One fragment runs consecutive pointwise adjustment layers: adjust, AdjMix, then the depth
+// quantization step, exactly as the separate `fs_adjust`, `fs_adjmix` and `fs_lerp(F_QUANT)`
+// passes would. `tex_a` is the backdrop; the packed LUT holds every stage's rows back to back.
+@fragment
+fn fs_adjust_chain(in: VOut) -> @location(0) vec4<f32> {
+    let p = local(in.pos);
+    var c = textureLoad(tex_a, p, 0);
+    let count = arrayLength(&chain_stages);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let st = chain_stages[i];
+        op = st.op;
+        lut_row_base = st.lut_base;
+        let d = doc_px(p);
+        var adjusted = c;
+        if (c.a > 0.0) {
+            adj_px = d;
+            adjusted = vec4<f32>(adjust(c.rgb), c.a);
+        }
+        let k = op.opacity * mask_value(d);
+        if (k > 0.0) {
+            if (op.mode == M_DISSOLVE) {
+                c = select(c, vec4<f32>(adjusted.rgb, c.a), dissolve_noise(d) < k);
+            } else {
+                let f = clamp(op.fill, 0.0, 1.0);
+                let special = f < 1.0 && fill_is_special(op.mode);
+                var cs = adjusted.rgb;
+                if (special) {
+                    var neutral = 0.0;
+                    if (op.mode == 5 || op.mode == 6) { neutral = 1.0; }
+                    if (op.mode == 16 || op.mode == 17) { neutral = 0.5; }
+                    cs = vec3<f32>(neutral) + (adjusted.rgb - vec3<f32>(neutral)) * f;
+                }
+                var bl = blend_rgb(op.mode, c.rgb, cs);
+                if (special && op.mode == 19) {
+                    bl = clamp((c.rgb - f * (vec3<f32>(1.0) - adjusted.rgb)) / (1.0 - f), vec3<f32>(0.0), vec3<f32>(1.0));
+                }
+                c = vec4<f32>(c.rgb * (1.0 - k) + bl * k, c.a);
+            }
+        }
+        if (st.quant > 0.0) {
+            c = floor(c * st.quant + 0.5) / st.quant;
+        }
+    }
+    return c;
+}
+"#;
 
 /// One thread's share of the compositor's pipelines: the vertex entry point (in
 /// [`vertex_shader`]) and the (kernel, target format) pairs it builds.

@@ -26,30 +26,107 @@ fn stops_closer_than_one_lut_step_stay_on_the_cpu() {
 }
 
 #[test]
-fn lab_channel_adjustments_defer_to_the_cpu_in_lab_documents() {
-    let lab_rules = [
+fn lab_and_cmyk_channel_adjustments_stay_on_the_gpu() {
+    let rules = [
         Adjustment::Invert,
         Adjustment::Posterize { levels: 4 },
         Adjustment::Threshold { level: 0.5 },
         Adjustment::BrightnessContrast { brightness: 10.0, contrast: 5.0, legacy: false },
+        Adjustment::BrightnessContrast { brightness: -10.0, contrast: -20.0, legacy: true },
         Adjustment::GradientMap { stops: vec![(0.0, [0.0; 3]), (1.0, [1.0; 3])], reverse: false, dither: false },
     ];
-    for adj in &lab_rules {
-        assert!(!adjustment_on_gpu(adj, ColorMode::Lab), "{adj:?}");
-        for mode in [ColorMode::Rgb, ColorMode::Grayscale] {
+    for adj in &rules {
+        for mode in [ColorMode::Rgb, ColorMode::Grayscale, ColorMode::Lab, ColorMode::Cmyk] {
             assert!(adjustment_on_gpu(adj, mode), "{adj:?} in {mode:?}");
         }
-        // CMYK documents invert, posterize, threshold and brighten their inks, on the CPU.
-        let inks = !matches!(adj, Adjustment::GradientMap { .. });
-        assert_eq!(adjustment_on_gpu(adj, ColorMode::Cmyk), !inks, "{adj:?} in CMYK");
     }
-    // CMYK Hue/Saturation works on the inks (on the CPU); Colorize stays on the screen colour.
     let ranges = photocraft_doc::adjust::HueRange::defaults();
     let hue = |colorize| Adjustment::HueSaturation { hue: 30.0, saturation: 10.0, lightness: 0.0, colorize, ranges: ranges.clone() };
-    assert!(!adjustment_on_gpu(&hue(false), ColorMode::Cmyk) && adjustment_on_gpu(&hue(true), ColorMode::Cmyk));
-    assert!(adjustment_on_gpu(&hue(false), ColorMode::Rgb));
-    // Screen-colour adjustments stay on the GPU in Lab documents.
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        assert!(adjustment_on_gpu(&hue(false), mode));
+        assert!(adjustment_on_gpu(&hue(true), mode));
+    }
     assert!(adjustment_on_gpu(&Adjustment::Exposure { exposure: 1.0, offset: 0.0, gamma: 1.0 }, ColorMode::Lab));
+}
+
+#[test]
+fn lab_and_cmyk_adjustment_programs_select_their_gpu_kernels() {
+    // Lab channel operations and tone curves have dedicated kernels when the document is Lab.
+    for (adj, expected) in [
+        (Adjustment::Invert, 40),
+        (Adjustment::Posterize { levels: 4 }, 41),
+        (Adjustment::Threshold { level: 0.5 }, 42),
+        (Adjustment::BrightnessContrast { brightness: 10.0, contrast: 5.0, legacy: false }, 43),
+        (Adjustment::GradientMap { stops: vec![(0.0, [0.0; 3]), (1.0, [1.0; 3])], reverse: false, dither: false }, 45),
+    ] {
+        let (kind, _, _) = adjustment_program(&adj, Transfer::Srgb, SampleType::U8, ColorMode::Lab);
+        assert_eq!(kind, expected, "{adj:?}");
+    }
+    let pts = vec![photocraft_doc::adjust::CurvePoint { input: 0.0, output: 0.0 }, photocraft_doc::adjust::CurvePoint { input: 1.0, output: 1.0 }];
+    for space in [ToneSpace::Lab, ToneSpace::Cmyk] {
+        let (kind, _, rows) = adjustment_program(
+            &Adjustment::Curves { master: pts.clone(), per_channel: Default::default(), space, black: vec![], pencil: false },
+            Transfer::Srgb,
+            SampleType::U8,
+            ColorMode::Rgb,
+        );
+        assert_eq!(kind, if space == ToneSpace::Lab { 46 } else { 56 });
+        let rows = rows.expect("tone rows");
+        if space == ToneSpace::Cmyk {
+            assert!(rows.len() >= lower::CMYK_TABLE_ROWS + 4, "CMYK device rows plus four ink rows: {}", rows.len());
+        }
+    }
+    // CMYK ink adjustments share the device-link rows and place their own rows after them.
+    for (adj, expected) in [
+        (Adjustment::Invert, 50),
+        (Adjustment::Posterize { levels: 4 }, 51),
+        (Adjustment::Threshold { level: 0.5 }, 52),
+        (Adjustment::BrightnessContrast { brightness: 10.0, contrast: 5.0, legacy: false }, 53),
+        (Adjustment::HueSaturation { hue: 30.0, saturation: 10.0, lightness: 0.0, colorize: false, ranges: photocraft_doc::adjust::HueRange::defaults() }, 54),
+        (Adjustment::ColorBalance { shadows: [10.0, 0.0, 0.0], midtones: [0.0; 3], highlights: [0.0; 3], preserve_luminosity: true }, 55),
+    ] {
+        let (kind, _, rows) = adjustment_program(&adj, Transfer::Srgb, SampleType::U8, ColorMode::Cmyk);
+        if photocraft_color::convert::cmyk_gpu_tables().is_some() {
+            assert_eq!(kind, expected, "{adj:?}");
+            assert!(rows.expect("CMYK rows").len() >= lower::CMYK_TABLE_ROWS, "{adj:?}");
+        } else {
+            assert_eq!(kind, -1, "without link-grid tables the planner must refuse {adj:?}");
+        }
+    }
+}
+
+#[test]
+fn stored_channel_lab_and_cmyk_stacks_stay_on_the_native_cpu_renderer() {
+    for mode in [ColorMode::Lab, ColorMode::Cmyk] {
+        let mut doc = Document::new("native", Size::new(8, 8), mode, SampleType::U8);
+        doc.layers = vec![
+            Layer::raster("base", doc.pixel_format()),
+            Layer::new("invert", LayerContent::Adjustment(Adjustment::Invert)),
+        ];
+        let err = plan(&doc).expect_err("native stored-channel rendering must not be planned on the GPU");
+        assert!(err.0.contains("native CPU compositor"), "{mode:?}: {}", err.0);
+        // A non-Normal blend mode makes the CPU use its display-RGB compositor, which the GPU
+        // adjustment kernels mirror.
+        doc.layers[1].blend = photocraft_color::BlendMode::Multiply;
+        assert!(plan(&doc).is_ok(), "{mode:?}");
+    }
+}
+
+#[test]
+fn coincident_gradient_map_stops_use_the_exact_gpu_kernel() {
+    let close = vec![(0.0, [0.0, 0.0, 0.0]), (0.5, [1.0, 0.0, 0.0]), (0.5, [0.0, 0.0, 1.0]), (1.0, [1.0, 1.0, 1.0])];
+    let adj = Adjustment::GradientMap { stops: close.clone(), reverse: false, dither: false };
+    assert!(adjustment_on_gpu(&adj, ColorMode::Rgb));
+    let (kind, p, rows) = adjustment_program(&adj, Transfer::Srgb, SampleType::U8, ColorMode::Rgb);
+    assert_eq!(kind, 13);
+    assert_eq!(p[0][2], close.len() as f32);
+    let row = rows.expect("exact stop row");
+    assert_eq!(row.len(), 1);
+    assert_eq!(&row[0][0..4], &[0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(&row[0][8..12], &[0.5, 0.0, 0.0, 1.0]);
+    // More stops than the exact evaluator's row can hold still take the CPU path when coincident.
+    let many: Vec<(f32, [f32; 3])> = (0..=lower::GRADIENT_EXACT_STOPS).map(|i| (if i == 8 { 0.5 } else { i as f32 / lower::GRADIENT_EXACT_STOPS as f32 }, [0.0; 3])).collect();
+    assert!(!adjustment_on_gpu(&Adjustment::GradientMap { stops: many, reverse: false, dither: false }, ColorMode::Rgb));
 }
 
 #[test]

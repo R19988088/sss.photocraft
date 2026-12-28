@@ -61,7 +61,7 @@ use photocraft_raster::{Surface, Tile};
 
 pub use camera_raw::{CAMERA_RAW_SHADER, CameraRawDevelop};
 pub use health::{DeviceHealth, Fault};
-pub use plan::{Kernel, Plan, Role, Unsupported, plan, plan_region};
+pub use plan::{Kernel, Plan, Role, Unsupported, plan, plan_region, plan_region_with};
 pub use timing::{GpuTimer, GpuTiming};
 
 /// GPU compositor. Create once per device; call [`Compositor::render`] per refresh.
@@ -132,6 +132,12 @@ pub struct Compositor {
     /// Whether the effect-map pipelines could be built (else documents with layer effects are
     /// [`Unsupported`] and use the CPU compositor).
     effect_maps: bool,
+    /// Whether the optional `AdjustChain` pipeline was built and passed its self-test. When false
+    /// the planner emits the legacy GPU passes; it never causes a CPU fallback.
+    adjust_chain: bool,
+    /// Reusable (stage bytes → storage buffer/bind group) cache for fused adjustment chain
+    /// passes, so static adjustment stacks don't allocate GPU resources every refresh.
+    chain_cache: Vec<(Vec<u8>, wgpu::Buffer, wgpu::BindGroup)>,
     /// `CmykSpace::id` of the document being encoded (0: built-in coated CMYK).
     cmyk: u64,
     /// The device's health (see [`Compositor::set_health`]); `None` = assumed healthy.
@@ -144,6 +150,7 @@ use W::{F, I, U};
 
 mod batch;
 mod cells;
+mod chain;
 mod consts;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod context;

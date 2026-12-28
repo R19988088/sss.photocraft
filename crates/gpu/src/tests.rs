@@ -196,6 +196,196 @@ fn shader_validates() {
     }
 }
 
+#[test]
+fn adjust_chain_shader_validates() {
+    let src = super::kit::chain_shader();
+    let module = wgpu::naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+    wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::empty())
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(module.entry_points.iter().any(|ep| ep.name == "fs_adjust_chain"));
+}
+
+#[test]
+fn chain_stage_record_is_272_bytes() {
+    let st = plan::ChainStage {
+        adjust_kind: 1,
+        params: [[0.0; 4]; 4],
+        mode: photocraft_color::BlendMode::Normal,
+        opacity: 1.0,
+        fill: 1.0,
+        flags: 0,
+        lut: None,
+        lut_base: 0,
+        quant: 255.0,
+    };
+    assert_eq!(super::batch::chain_stage_words(&st).len(), 272);
+}
+
+fn chain_test_doc() -> photocraft_doc::Document {
+    use photocraft_color::{BlendMode, ColorMode, SampleType};
+    use photocraft_doc::adjust::CurvePoint;
+    use photocraft_doc::{Adjustment, Document, Layer, LayerContent};
+    use photocraft_geom::{Rect, Size};
+    let mut d = Document::new("chain", Size::new(16, 16), ColorMode::Rgb, SampleType::U8);
+    let mut l = Layer::raster("pixels", d.pixel_format());
+    let mut px = Vec::with_capacity(16 * 16 * 4);
+    for i in 0..256u32 {
+        let v = |seed: u32| ((i.wrapping_mul(seed).wrapping_add(seed * 7)) & 255) as f32 / 255.0;
+        px.extend_from_slice(&[v(73), v(151), v(199), 0.4 + 0.6 * v(37)]);
+    }
+    l.surface_mut().unwrap().write_region(Rect::new(0, 0, 16, 16), &px);
+    d.layers.push(l);
+    let mut mix = Layer::new("invert mix", LayerContent::Adjustment(Adjustment::Invert));
+    mix.blend = BlendMode::Multiply;
+    mix.opacity = 0.7;
+    d.layers.push(mix);
+    d.layers.push(Layer::new("b/c", LayerContent::Adjustment(Adjustment::BrightnessContrast { brightness: 22.0, contrast: -18.0, legacy: true })));
+    let curve = vec![CurvePoint { input: 0.0, output: 0.05 }, CurvePoint { input: 0.5, output: 0.58 }, CurvePoint { input: 1.0, output: 0.95 }];
+    d.layers.push(Layer::new(
+        "curves",
+        LayerContent::Adjustment(Adjustment::Curves {
+            master: curve.clone(),
+            per_channel: [curve.clone(), curve.clone(), curve],
+            space: Default::default(),
+            black: Vec::new(),
+            pencil: false,
+        }),
+    ));
+    d.layers.push(Layer::new(
+        "gradient map",
+        LayerContent::Adjustment(Adjustment::GradientMap {
+            stops: vec![(0.0, [0.05, 0.02, 0.2]), (0.5, [0.6, 0.2, 0.4]), (1.0, [1.0, 0.85, 0.4])],
+            reverse: false,
+            dither: true,
+        }),
+    ));
+    d.layers.push(Layer::new("posterize", LayerContent::Adjustment(Adjustment::Posterize { levels: 6 })));
+    d
+}
+
+#[test]
+fn adjust_chain_plans_fused_pointwise_layers() {
+    let d = chain_test_doc();
+    let chain = plan_region_with(&d, d.bounds(), true).unwrap();
+    let legacy = plan_region_with(&d, d.bounds(), false).unwrap();
+    let n_chain = chain.passes.iter().filter(|p| p.kernel == Kernel::AdjustChain).count();
+    assert_eq!(n_chain, 1, "pointwise adjustments should fuse into one pass");
+    assert!(legacy.passes.iter().all(|p| p.kernel != Kernel::AdjustChain));
+    let chained = chain.passes.iter().find(|p| p.kernel == Kernel::AdjustChain).unwrap();
+    let stages = chained.chain.as_ref().unwrap();
+    assert_eq!(stages.len(), 5);
+    assert!(stages.iter().filter(|s| s.lut.is_some()).count() >= 2, "expected Curves + GradientMap LUT stages");
+    assert!(stages.iter().any(|s| s.lut_base > 0), "packed LUT offsets must be exercised");
+    assert!(chain.passes.len() + 9 <= legacy.passes.len(), "chain {} vs legacy {}", chain.passes.len(), legacy.passes.len());
+}
+
+#[test]
+#[ignore]
+fn adjust_chain_speedup_bench() {
+    use photocraft_color::{ColorMode, SampleType};
+    use photocraft_doc::adjust::CurvePoint;
+    use photocraft_doc::{Adjustment, Document, Layer, LayerContent};
+    use photocraft_geom::{Rect, Size};
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return };
+    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else { return };
+    let Ok(mut comp) = Compositor::try_new_with_format(&device, wgpu::TextureFormat::Rgba32Float) else { return };
+    while !comp.chain_ready_for_plan(&device, &queue) {
+        assert!(!comp.kit.chain.failed());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let (w, h) = (1024u32, 1024u32);
+    let curve = vec![CurvePoint { input: 0.0, output: 0.05 }, CurvePoint { input: 0.5, output: 0.58 }, CurvePoint { input: 1.0, output: 0.95 }];
+    for n in [1usize, 3, 5] {
+        let mut d = Document::new("bench", Size::new(w, h), ColorMode::Rgb, SampleType::U8);
+        let mut l = Layer::raster("pixels", d.pixel_format());
+        let px = vec![0.42f32; (w * h * 4) as usize];
+        l.surface_mut().unwrap().write_region(Rect::new(0, 0, w as i32, h as i32), &px);
+        d.layers.push(l);
+        let kinds = [
+            Adjustment::Invert,
+            Adjustment::BrightnessContrast { brightness: 22.0, contrast: -18.0, legacy: true },
+            Adjustment::Curves { master: curve.clone(), per_channel: [curve.clone(), curve.clone(), curve.clone()], space: Default::default(), black: Vec::new(), pencil: false },
+            Adjustment::GradientMap { stops: vec![(0.0, [0.05, 0.02, 0.2]), (0.5, [0.6, 0.2, 0.4]), (1.0, [1.0, 0.85, 0.4])], reverse: false, dither: true },
+            Adjustment::Posterize { levels: 6 },
+        ];
+        for kind in kinds.into_iter().take(n) {
+            d.layers.push(Layer::new("adj", LayerContent::Adjustment(kind)));
+        }
+        let time = |comp: &mut Compositor| {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                for _ in 0..10 {
+                    let _ = comp.render(&device, &queue, &d, d.bounds(), |_, _| {}).unwrap();
+                    let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 100.0);
+            }
+            best
+        };
+        comp.adjust_chain = true;
+        let chain_ms = time(&mut comp);
+        comp.adjust_chain = false;
+        let legacy_ms = time(&mut comp);
+        println!("layers={n} chain={chain_ms:.3} ms legacy={legacy_ms:.3} ms speedup={:.2}x", legacy_ms / chain_ms);
+    }
+}
+
+#[test]
+fn adjust_chain_matches_legacy_on_gpu() {
+    let required = std::env::var_os("WGPU_BACKEND").is_some();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        assert!(!required, "WGPU_BACKEND set but no adapter");
+        eprintln!("skipping GPU adjust-chain test: no adapter");
+        return;
+    };
+    if Compositor::preferred_acc_format(&adapter) != wgpu::TextureFormat::Rgba32Float {
+        assert!(!required, "WGPU_BACKEND set but no Rgba32Float target");
+        eprintln!("skipping GPU adjust-chain test: no Rgba32Float target on {:?}", adapter.get_info());
+        return;
+    }
+    eprintln!("GPU adjust-chain test backend: {:?} ({})", adapter.get_info().backend, adapter.get_info().name);
+    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else { return };
+    let Ok(mut comp) = Compositor::try_new_with_format(&device, wgpu::TextureFormat::Rgba32Float) else { return };
+    let start = std::time::Instant::now();
+    let mut ready = false;
+    while start.elapsed() < std::time::Duration::from_secs(120) {
+        if comp.chain_ready_for_plan(&device, &queue) {
+            ready = true;
+            break;
+        }
+        assert!(!comp.kit.chain.failed(), "chain pipeline build or self-test failed");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    eprintln!("AdjustChain ready: {ready} after {:?} (self-test included)", start.elapsed());
+    assert!(ready, "optional AdjustChain pipeline did not build+self-test on {:?}", adapter.get_info());
+    let d = chain_test_doc();
+    let chain = render_to_vec(&mut comp, &device, &queue, &d, d.bounds()).unwrap();
+    comp.adjust_chain = false;
+    let legacy = render_to_vec(&mut comp, &device, &queue, &d, d.bounds()).unwrap();
+    let mut max = 0.0f32;
+    for (a, b) in chain.iter().zip(&legacy) {
+        for c in 0..4 {
+            max = max.max((a[c] - b[c]).abs());
+        }
+    }
+    assert!(max <= 2.0 / 255.0, "chain vs legacy max diff {max}");
+    // U8 results should agree after rounding as well.
+    let mut flips = 0;
+    for (a, b) in chain.iter().zip(&legacy) {
+        for c in 0..4 {
+            let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5).floor();
+            if q(a[c]) != q(b[c]) {
+                flips += 1;
+            }
+        }
+    }
+    assert_eq!(flips, 0, "U8-quantized chain/legacy byte flips (max {max})");
+}
+
 /// The decimal float literals in `src` (comments skipped; hex literals are exact, so skipped),
 /// with their line numbers.
 fn decimal_float_literals(src: &str) -> Vec<(usize, String)> {
@@ -422,6 +612,7 @@ fn colour_managed_tiles_match_the_per_pixel_conversion() {
                             let v = photocraft_raster::to_rgba(&fmt, px);
                             match kind {
                                 TexKind::Rgba16F => v.iter().flat_map(|x| f32_to_f16(*x).to_le_bytes()).collect::<Vec<u8>>(),
+                                TexKind::Rgba32F => v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
                                 _ => v.map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).to_vec(),
                             }
                         })

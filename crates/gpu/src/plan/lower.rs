@@ -68,6 +68,76 @@ fn sample_stops4(stops: &[(f32, [f32; 4])], t: f32) -> [f32; 4] {
     }
 }
 
+/// Maximum gradient stops evaluated exactly in the shader (coincident/too-close stops cannot be
+/// represented by a 4096-entry interpolated LUT without smearing the jump).
+pub(super) const GRADIENT_EXACT_STOPS: usize = 1024;
+
+/// Whether `stops` contain two positions closer than one 4096-step LUT interval.
+pub(super) fn gradient_stops_too_close<T>(stops: &[(f32, T)]) -> bool {
+    let mut positions: Vec<f32> = stops.iter().map(|s| s.0).collect();
+    positions.sort_by(f32::total_cmp);
+    positions.windows(2).any(|w| (w[1] - w[0]).abs() < 1.0 / 4095.0)
+}
+
+/// Pack gradient stops (t, r, g, b) into one LUT row for the shader's exact piecewise evaluator.
+fn gradient_stop_row(stops: &[(f32, [f32; 3])]) -> [f32; 4096] {
+    let mut row = [0.0f32; 4096];
+    for (i, (t, c)) in stops.iter().take(GRADIENT_EXACT_STOPS).enumerate() {
+        row[i * 4] = *t;
+        row[i * 4 + 1] = c[0];
+        row[i * 4 + 2] = c[1];
+        row[i * 4 + 3] = c[2];
+    }
+    row
+}
+
+// The CMYK device-link tables live in the first 104 LUT rows; an adjustment's own rows follow.
+// Layout within those rows (f32 flat offsets, matching compose.wgsl's CMY_* constants):
+//   from sRGB 3D grid 33^3×4 = 143748, from post 4×4096 = 16384,
+//   to sRGB 4D grid 17^4×3 = 250563, to post 3×4096 = 12288 (total 422983 floats = 104 rows).
+pub(super) const CMYK_TABLE_ROWS: usize = 104;
+
+fn cmyk_device_rows() -> Option<Vec<[f32; 4096]>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(Option<(bool, u64)>, Option<Vec<[f32; 4096]>>)>> = std::sync::OnceLock::new();
+    let active = photocraft_color::convert::active_cmyk_space();
+    let key = (active.is_some(), active.as_ref().map_or(0, |s| s.id));
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new((None, None)));
+    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if c.0 == Some(key) {
+        return c.1.clone();
+    }
+    let built = photocraft_color::convert::cmyk_gpu_tables().map(|t| {
+        let mut flat = vec![0.0f32; CMYK_TABLE_ROWS * 4096];
+        let mut put = |off: usize, vals: &[f32]| {
+            flat[off..off + vals.len()].copy_from_slice(vals);
+        };
+        put(0, &t.from_grid);
+        for (i, p) in t.from_post.iter().enumerate() {
+            put(143_748 + i * 4096, p);
+        }
+        put(160_132, &t.to_grid);
+        for (i, p) in t.to_post.iter().enumerate() {
+            put(410_695 + i * 4096, p);
+        }
+        flat.chunks_exact(4096)
+            .map(|chunk| {
+                let mut row = [0.0f32; 4096];
+                row.copy_from_slice(chunk);
+                row
+            })
+            .collect::<Vec<_>>()
+    });
+    c.0 = Some(key);
+    c.1 = built;
+    c.1.clone()
+}
+
+fn cmyk_rows(extra: Vec<[f32; 4096]>) -> Option<Vec<[f32; 4096]>> {
+    let mut rows = cmyk_device_rows()?;
+    rows.extend(extra);
+    Some(rows)
+}
+
 fn lut_rows(f: impl Fn(usize, f32) -> f32, rows: usize) -> Vec<[f32; 4096]> {
     (0..rows)
         .map(|r| {
@@ -153,20 +223,21 @@ fn to_row(t: &[f32]) -> [f32; 4096] {
     row
 }
 
-/// Whether the adjustment kernel can evaluate `adj` in a document of colour `mode`: Levels and
-/// Curves on CMYK ink or Lab channels convert through ICC profiles per pixel, and so do the
-/// adjustments a Lab document evaluates on L, a and b (`photocraft_compose::adjust::lab_channel_adjustment`)
-/// and a CMYK document on its inks (`cmyk_channel_adjustment`), which only the CPU does.
-pub fn adjustment_on_gpu(adj: &Adjustment, mode: photocraft_color::ColorMode) -> bool {
-    use photocraft_compose::adjust::{cmyk_channel_adjustment, lab_channel_adjustment};
-    let tone_in_space =
-        matches!(adj, Adjustment::Levels { space: ToneSpace::Cmyk | ToneSpace::Lab, .. } | Adjustment::Curves { space: ToneSpace::Cmyk | ToneSpace::Lab, .. });
-    let own_channels = match mode {
-        photocraft_color::ColorMode::Lab => lab_channel_adjustment(adj),
-        photocraft_color::ColorMode::Cmyk => cmyk_channel_adjustment(adj),
-        _ => false,
-    };
-    !tone_in_space && !own_channels
+fn uses_cmyk_tables(adj: &Adjustment, mode: photocraft_color::ColorMode) -> bool {
+    matches!(adj, Adjustment::Levels { space: ToneSpace::Cmyk, .. } | Adjustment::Curves { space: ToneSpace::Cmyk, .. })
+        || (mode == photocraft_color::ColorMode::Cmyk && photocraft_compose::adjust::cmyk_channel_adjustment(adj))
+}
+
+/// Whether the adjustment kernel can evaluate `adj` in a document of colour `mode`. Lab channel
+/// operations and Lab-space tone curves use the exact D65/D50 formulas in the shader; CMYK ink
+/// operations and CMYK-space tone curves evaluate the active profile's device-link grids uploaded
+/// in the LUT texture (same tables as `rgb_to_cmyk`/`cmyk_to_rgb`). Gradient maps with coincident
+/// stops use the shader's exact piecewise stop evaluation, so they no longer force the CPU path.
+pub fn adjustment_on_gpu(adj: &Adjustment, _mode: photocraft_color::ColorMode) -> bool {
+    match adj {
+        Adjustment::GradientMap { stops, .. } => stops.len() <= GRADIENT_EXACT_STOPS || !gradient_stops_too_close(stops),
+        _ => true,
+    }
 }
 
 /// A tone transfer as the shader's `t_decode`/`t_encode` exponent (0: the sRGB curve).
@@ -177,11 +248,50 @@ fn transfer_exponent(t: Transfer) -> f32 {
     }
 }
 
+fn cmyk_program(kind: i32, p: [[f32; 4]; 4], extra: Vec<[f32; 4096]>) -> Program {
+    match cmyk_rows(extra) {
+        Some(rows) => (kind, p, Some(rows)),
+        // -1: the active profile's link tables are unavailable; the planner keeps this pass on CPU.
+        None => (-1, p, None),
+    }
+}
+
+fn gradient_program(kind: i32, stops: &[(f32, [f32; 3])], reverse: bool, dither: bool) -> Program {
+    let mut p = [[0.0f32; 4]; 4];
+    p[0][0] = if reverse { 1.0 } else { 0.0 };
+    p[0][1] = if dither { 1.0 } else { 0.0 };
+    if !stops.is_empty() && gradient_stops_too_close(stops) {
+        if stops.len() <= GRADIENT_EXACT_STOPS {
+            p[0][2] = stops.len() as f32;
+            return (kind, p, Some(vec![gradient_stop_row(stops)]));
+        }
+    }
+    let s4: Vec<(f32, [f32; 4])> = stops.iter().map(|(t, c)| (*t, [c[0], c[1], c[2], 1.0])).collect();
+    let rows = lut_rows(|r, t| if s4.is_empty() { t } else { sample_stops4(&s4, t)[r] }, 3);
+    (kind, p, Some(rows))
+}
+
 /// Adjustment → (kernel kind, parameters, LUT rows). Kinds are the `switch` in `adjust()`.
 pub fn adjustment_program(adj: &Adjustment, transfer: Transfer, depth: photocraft_color::SampleType, mode: photocraft_color::ColorMode) -> Program {
     let mut p = [[0.0f32; 4]; 4];
     match adj {
+        Adjustment::Invert if mode == photocraft_color::ColorMode::Lab => {
+            // stored_channels: 8-bit mirrors around 127.5; 16-bit and float keep neutral a/b fixed.
+            p[0][0] = if depth == photocraft_color::SampleType::U8 { 1.0 } else { 256.0 / 255.0 };
+            (40, p, None)
+        }
+        Adjustment::Invert if mode == photocraft_color::ColorMode::Cmyk => cmyk_program(50, p, Vec::new()),
         Adjustment::Invert => (1, p, None),
+        Adjustment::Threshold { level } if mode == photocraft_color::ColorMode::Lab => {
+            // Split on L alone on the 8-bit grid; neutral black or white.
+            p[0][0] = (level * 255.0).round();
+            (42, p, None)
+        }
+        Adjustment::Threshold { level } if mode == photocraft_color::ColorMode::Cmyk => {
+            // Compare ink_luma() rounded to 8 bits against the level: paper (0 ink) or 100% K alone.
+            p[0][0] = (level * 255.0).round();
+            cmyk_program(52, p, Vec::new())
+        }
         Adjustment::Threshold { level } => {
             // The level, the depth's split (compose::adjust::threshold_white) and the level in 16 bits.
             let t = (level * 255.0).round();
@@ -192,11 +302,37 @@ pub fn adjustment_program(adj: &Adjustment, transfer: Transfer, depth: photocraf
             };
             (2, p, None)
         }
+        Adjustment::Posterize { levels } if mode == photocraft_color::ColorMode::Lab => {
+            p[0][0] = (*levels).clamp(2, 255) as f32;
+            p[0][1] = if depth == photocraft_color::SampleType::U16 { 1.0 } else { 0.0 };
+            (41, p, None)
+        }
+        Adjustment::Posterize { levels } if mode == photocraft_color::ColorMode::Cmyk => {
+            p[0][0] = (*levels).clamp(2, 255) as f32;
+            p[0][1] = if depth == photocraft_color::SampleType::U16 { 1.0 } else { 0.0 };
+            cmyk_program(51, p, Vec::new())
+        }
         Adjustment::Posterize { levels } => {
             // The levels, and the 16-bit rule (compose::adjust::posterize_in).
             p[0][0] = (*levels).clamp(2, 255) as f32;
             p[0][1] = if depth == photocraft_color::SampleType::U16 { 1.0 } else { 0.0 };
             (3, p, None)
+        }
+        Adjustment::BrightnessContrast { brightness, contrast, legacy } if mode == photocraft_color::ColorMode::Lab => {
+            if *legacy {
+                let c = contrast.clamp(-100.0, 99.0);
+                let k = if c >= 0.0 { 1.0 / (1.0 - c / 100.0) } else { 1.0 + c / 100.0 };
+                let (pre, post) = if c >= 0.0 { (brightness / 255.0, 0.0) } else { (0.0, brightness / 255.0) };
+                p[0] = [pre, k, photocraft_compose::adjust::LEGACY_PIVOT, post];
+                (43, p, None)
+            } else {
+                p[1][0] = 1.0;
+                (43, p, Some(vec![to_row(&adjust::modern_lut(*brightness, *contrast))]))
+            }
+        }
+        Adjustment::BrightnessContrast { brightness, contrast, legacy } if mode == photocraft_color::ColorMode::Cmyk => {
+            let table = adjust::ink_brightness_contrast_lut(*brightness, *contrast, *legacy);
+            cmyk_program(53, p, vec![to_row(&table)])
         }
         Adjustment::BrightnessContrast { brightness, contrast, legacy: true } => {
             let c = contrast.clamp(-100.0, 99.0);
@@ -228,7 +364,18 @@ pub fn adjustment_program(adj: &Adjustment, transfer: Transfer, depth: photocraf
             }
             (17, p, Some(vec![row]))
         }
-        // RGB space only (see `adjustment_on_gpu`); the rows are the CPU's channel∘master LUTs.
+        // CMYK ink curves include the black channel (4 rows), and the shader converts through the
+        // document profile's device-link grids.
+        Adjustment::Levels { space: ToneSpace::Cmyk, .. } | Adjustment::Curves { space: ToneSpace::Cmyk, .. } => {
+            let luts = adjust::tone_luts_depth(adj, Some(depth));
+            let extra: Vec<[f32; 4096]> = luts.iter().map(|t| to_row(t)).collect();
+            cmyk_program(56, p, extra)
+        }
+        // Lab-space records act on the normalized L, a, b channels exactly like `tone_in_space`.
+        Adjustment::Levels { space: ToneSpace::Lab, .. } | Adjustment::Curves { space: ToneSpace::Lab, .. } => {
+            (46, p, Some(cached_rows(adj, depth, || adjust::tone_luts_depth(adj, Some(depth)).iter().take(3).map(|t| to_row(t)).collect())))
+        }
+        // RGB space: the rows are the CPU's channel∘master LUTs.
         Adjustment::Levels { .. } | Adjustment::Curves { .. } => {
             for (v, identity) in p[0].iter_mut().zip(adjust::float_tone_identity(adj, Some(depth))) {
                 *v = if identity { 1.0 } else { 0.0 };
@@ -236,6 +383,18 @@ pub fn adjustment_program(adj: &Adjustment, transfer: Transfer, depth: photocraf
             // p0.w: continue the curve past 0..1 (32-bit RGB Curves, #7157).
             p[0][3] = if adjust::float_tone_extrapolates(adj, Some(depth), mode) { 1.0 } else { 0.0 };
             (7, p, Some(cached_rows(adj, depth, || adjust::tone_luts_depth(adj, Some(depth)).iter().take(3).map(|t| to_row(t)).collect())))
+        }
+        Adjustment::HueSaturation { hue, saturation, lightness, colorize: false, ranges } if mode == photocraft_color::ColorMode::Cmyk => {
+            // CMYK Hue/Saturation (not Colorize): `apply_cmy` runs it on (1-C, 1-M, 1-Y) with
+            // depth None, then maps back to inks and through the profile.
+            let sat = adjust::colorize_saturation(saturation / 100.0, lightness / 100.0, false, None);
+            p[0] = [*hue, sat, lightness / 100.0, 0.0];
+            let mut extra = Vec::new();
+            if ranges.iter().any(|r| !r.is_neutral()) {
+                p[1][0] = 1.0;
+                extra = adjust::hue_range_tables(ranges).iter().map(|t| to_row(t)).collect();
+            }
+            cmyk_program(54, p, extra)
         }
         Adjustment::HueSaturation { hue, saturation, lightness, colorize, ranges } => {
             let sat = adjust::colorize_saturation(saturation / 100.0, lightness / 100.0, *colorize, Some(depth));
@@ -287,12 +446,16 @@ pub fn adjustment_program(adj: &Adjustment, transfer: Transfer, depth: photocraf
             }
             (12, p, None)
         }
-        Adjustment::GradientMap { stops, reverse, dither } => {
-            p[0][0] = if *reverse { 1.0 } else { 0.0 };
-            p[0][1] = if *dither { 1.0 } else { 0.0 };
-            let s4: Vec<(f32, [f32; 4])> = stops.iter().map(|(t, c)| (*t, [c[0], c[1], c[2], 1.0])).collect();
-            let rows = lut_rows(|r, t| if s4.is_empty() { t } else { sample_stops4(&s4, t)[r] }, 3);
-            (13, p, Some(rows))
+        Adjustment::GradientMap { stops, reverse, dither } if mode == photocraft_color::ColorMode::Lab => {
+            gradient_program(45, stops, *reverse, *dither)
+        }
+        Adjustment::GradientMap { stops, reverse, dither } => gradient_program(13, stops, *reverse, *dither),
+        Adjustment::ColorBalance { shadows, midtones, highlights, preserve_luminosity } if mode == photocraft_color::ColorMode::Cmyk => {
+            let rows = || {
+                let curves = adjust::BalanceCurve::rgb([*shadows, *midtones, *highlights], *preserve_luminosity);
+                lut_rows(|ch, v| curves[ch].eval(v), 3)
+            };
+            cmyk_program(55, p, cached_rows(adj, depth, rows))
         }
         Adjustment::ColorBalance { shadows, midtones, highlights, preserve_luminosity } => {
             // Per-channel curves (compose::adjust::BalanceCurve), through the Levels kernel.

@@ -419,7 +419,14 @@ fn composite_normal_fill(b: vec4<f32>, s: vec4<f32>, opacity: f32, fill: f32) ->
 // photocraft_color::convert::{srgb_to_lab, lab_to_srgb} (D50, Bradford to sRGB).
 const D50: vec3<f32> = vec3(0.96422, 1.0, 0.82521);
 fn lab_f(t: f32) -> f32 {
-    if (t > 0.008856452) { return pow(t, 1.0 / 3.0); }   // (6/29)^3
+    if (t > 0.008856452) {                                 // (6/29)^3
+        // Refine pow(t, 1/3) with Newton steps: GPU pow is a fast approximation, and Lab
+        // adjustments can amplify a small f() error several 8-bit levels near the gamut edge.
+        var y = pow(t, 1.0 / 3.0);
+        y = y - (y * y * y - t) / (3.0 * y * y);
+        y = y - (y * y * y - t) / (3.0 * y * y);
+        return y;
+    }
     return t / 0.12841855 + 0.13793103;                    // 3 (6/29)^2, 4/29
 }
 fn lab_finv(t: f32) -> f32 {
@@ -829,6 +836,205 @@ fn line_art_ink(c: vec3<f32>, maxd: f32, src: vec4<f32>) -> vec4<f32> {
     return vec4(clamp(c + (blended - c) * alpha, vec3(0.0), vec3(1.0)), src.a);
 }
 
+// ---- Lab / CMYK own-channel adjustments and exact gradient stops ----------------------------
+
+fn lab_norm3(c: vec3<f32>) -> vec3<f32> {
+    let l = srgb_to_lab(c);
+    return vec3<f32>(l.x / 100.0, (l.y + 128.0) / 255.0, (l.z + 128.0) / 255.0);
+}
+fn lab_denorm3(n: vec3<f32>) -> vec3<f32> {
+    return lab_to_srgb(vec3<f32>(n.x * 100.0, n.y * 255.0 - 128.0, n.z * 255.0 - 128.0));
+}
+
+// The CMYK device-link tables packed in the first 104 LUT rows (see plan/lower.rs):
+// sRGB→CMYK 33³×4 grid, 4 post tables; CMYK→sRGB 17⁴×3 grid, 3 post tables.
+const CMY_OP_ROW: i32 = 104;
+const CMY_FROM_POST: i32 = 143748;
+const CMY_TO_GRID: i32 = 160132;
+const CMY_TO_POST: i32 = 410695;
+
+fn cm_load4(off: i32) -> vec4<f32> {
+    return vec4<f32>(lut_at(off), lut_at(off + 1), lut_at(off + 2), lut_at(off + 3));
+}
+
+fn cm_tetra4(base: i32, sx: i32, sy: i32, sz: i32, rx: f32, ry: f32, rz: f32) -> vec4<f32> {
+    let c000 = base;
+    let c100 = base + sx;
+    let c010 = base + sy;
+    let c001 = base + sz;
+    let c110 = base + sx + sy;
+    let c101 = base + sx + sz;
+    let c011 = base + sy + sz;
+    let c111 = base + sx + sy + sz;
+    var p1: i32;
+    var p2: i32;
+    var p3: i32;
+    var w1: f32;
+    var w2: f32;
+    var w3: f32;
+    if (rx >= ry) {
+        if (ry >= rz) {
+            p1 = c100; p2 = c110; p3 = c111; w1 = rx; w2 = ry; w3 = rz;
+        } else if (rx >= rz) {
+            p1 = c100; p2 = c101; p3 = c111; w1 = rx; w2 = rz; w3 = ry;
+        } else {
+            p1 = c001; p2 = c101; p3 = c111; w1 = rz; w2 = rx; w3 = ry;
+        }
+    } else if (rx >= rz) {
+        p1 = c010; p2 = c110; p3 = c111; w1 = ry; w2 = rx; w3 = rz;
+    } else if (ry >= rz) {
+        p1 = c010; p2 = c011; p3 = c111; w1 = ry; w2 = rz; w3 = rx;
+    } else {
+        p1 = c001; p2 = c011; p3 = c111; w1 = rz; w2 = ry; w3 = rx;
+    }
+    let v0 = cm_load4(c000);
+    let v1 = cm_load4(p1);
+    let v2 = cm_load4(p2);
+    let v3 = cm_load4(p3);
+    return v0 + (v1 - v0) * w1 + (v2 - v1) * w2 + (v3 - v2) * w3;
+}
+
+fn cm_post(off: i32, ch: i32, x: f32) -> f32 {
+    let r = sqrt(sqrt(clamp(x, 0.0, 1.0))) * 4095.0;
+    let i = min(i32(floor(r)), 4094);
+    let f = r - f32(i);
+    let a = lut_at(off + ch * 4096 + i);
+    let b = lut_at(off + ch * 4096 + i + 1);
+    return a + (b - a) * f;
+}
+
+// photocraft_color::convert::rgb_to_cmyk through the active profile's 3D grid + post curves.
+fn cmyk_from_rgb(c: vec3<f32>) -> vec4<f32> {
+    let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let p = v * 32.0;
+    let i = min(vec3<i32>(floor(p)), vec3<i32>(31));
+    let r = p - vec3<f32>(i);
+    let base = i.x * 4356 + i.y * 132 + i.z * 4;
+    let mid = cm_tetra4(base, 4356, 132, 4, r.x, r.y, r.z);
+    return vec4<f32>(
+        cm_post(CMY_FROM_POST, 0, mid.x),
+        cm_post(CMY_FROM_POST, 1, mid.y),
+        cm_post(CMY_FROM_POST, 2, mid.z),
+        cm_post(CMY_FROM_POST, 3, mid.w),
+    );
+}
+
+// photocraft_color::convert::cmyk_to_rgb through the active profile's 4D grid + post curves.
+fn cmyk_to_rgb(ink: vec4<f32>) -> vec3<f32> {
+    let v = clamp(ink, vec4<f32>(0.0), vec4<f32>(1.0));
+    let p = v * 16.0;
+    let i = min(vec4<i32>(floor(p)), vec4<i32>(15));
+    let r = p - vec4<f32>(i);
+    let base = CMY_TO_GRID + i.x * 14739 + i.y * 867 + i.z * 51 + i.w * 3;
+    var lo = cm_tetra4(base, 867, 51, 3, r.y, r.z, r.w);
+    if (r.x > 0.0) {
+        let hi = cm_tetra4(base + 14739, 867, 51, 3, r.y, r.z, r.w);
+        lo = lo + (hi - lo) * r.x;
+    }
+    return vec3<f32>(cm_post(CMY_TO_POST, 0, lo.x), cm_post(CMY_TO_POST, 1, lo.y), cm_post(CMY_TO_POST, 2, lo.z));
+}
+
+fn cmyk_ink_luma(ink: vec4<f32>) -> f32 {
+    let paper = 1.0 - clamp(ink.w, 0.0, 1.0);
+    let r = (1.0 - clamp(ink.x, 0.0, 1.0)) * paper;
+    let g = (1.0 - clamp(ink.y, 0.0, 1.0)) * paper;
+    let b = (1.0 - clamp(ink.z, 0.0, 1.0)) * paper;
+    return 0.299 * r + 0.587 * g + 0.114 * b;
+}
+
+// Exact piecewise gradient evaluation for coincident stops packed as (t, r, g, b) in LUT rows.
+// `op.p0.z` holds the stop count (0: the regular 4096-entry colour LUT rows).
+fn gm_stop(i: i32) -> f32 {
+    return lut_at(4 * i);
+}
+
+fn gradient_sample(t: f32) -> vec3<f32> {
+    let n = i32(op.p0.z + 0.5);
+    if (n > 0) {
+        if (t <= gm_stop(0)) {
+            return vec3<f32>(lut_at(1), lut_at(2), lut_at(3));
+        }
+        let last = n - 1;
+        if (t > gm_stop(last)) {
+            return vec3<f32>(lut_at(4 * last + 1), lut_at(4 * last + 2), lut_at(4 * last + 3));
+        }
+        // First stop whose time is >= t; the segment is [lo - 1, lo], matching the CPU's
+        // windows scan (a coincident pair snaps to the earlier stop at exactly that time).
+        var lo = 1;
+        var hi = last;
+        loop {
+            if (lo >= hi) { break; }
+            let mid = (lo + hi) >> 1;
+            if (t <= gm_stop(mid)) { hi = mid; } else { lo = mid + 1; }
+        }
+        let a = 4 * (lo - 1);
+        let b = 4 * lo;
+        let ta = lut_at(a);
+        let tb = lut_at(b);
+        let ca = vec3<f32>(lut_at(a + 1), lut_at(a + 2), lut_at(a + 3));
+        let cb = vec3<f32>(lut_at(b + 1), lut_at(b + 2), lut_at(b + 3));
+        let k = select(0.0, (t - ta) / (tb - ta), tb > ta);
+        return ca + (cb - ca) * k;
+    }
+    return vec3<f32>(lut(0, t), lut(1, t), lut(2, t));
+}
+
+// Hue/Saturation core shared by the RGB kernel and the CMYK ink path (which runs it on 1 - ink
+// with depth None). `row_base` is where its range tables start (0 for RGB, 104 after the CMYK
+// device-link rows).
+fn hue_sat_core(c: vec3<f32>, p0: vec4<f32>, p1: vec4<f32>, row_base: i32, hdr: bool) -> vec3<f32> {
+    let hsl = rgb_to_hsl(c);
+    var hh: f32;
+    var ss: f32;
+    var dh = 0.0;
+    var ds = 0.0;
+    var dl = 0.0;
+    if (p1.x > 0.5) {
+        dh = lut(row_base + 0, hsl.x);
+        ds = lut(row_base + 1, hsl.x);
+        dl = lut(row_base + 2, hsl.x);
+    }
+    let sat = clamp(p0.y + ds, -1.0, 1.0);
+    let light = clamp(p0.z, -1.0, 1.0);
+    if (p0.w > 0.5) {
+        var ll = hsl.z * (1.0 + light);
+        if (light > 0.0) { ll = hsl.z + (1.0 - hsl.z) * light; }
+        return hsl_to_rgb(rem_euclid(p0.x, 360.0) / 360.0, min(abs(sat), 1.0), ll);
+    }
+    var lc = c * (1.0 + light);
+    if (light > 0.0) { lc = c + (1.0 - c) * light; }
+    let lh = rgb_to_hsl(lc);
+    hh = rem_euclid(lh.x + (p0.x + dh) / 360.0, 1.0);
+    var rgb: vec3<f32>;
+    if (hdr) {
+        var k: f32;
+        if (sat <= 0.0) {
+            k = 1.0 - floor(-sat * 256.0 + 1e-4) / 256.0;
+        } else {
+            let steps = min(u32(floor(sat * 254.0 + 1e-4)), 254u);
+            k = f32(min(65280u / (255u - steps), 32767u)) / 256.0;
+        }
+        let d = (max(max(lc.r, lc.g), lc.b) - min(min(lc.r, lc.g), lc.b)) * k;
+        let lo = lh.z - d / 2.0;
+        let hi = lh.z + d / 2.0;
+        rgb = vec3<f32>(hue_ch(lo, hi, hh + 1.0 / 3.0), hue_ch(lo, hi, hh), hue_ch(lo, hi, hh - 1.0 / 3.0));
+    } else {
+        if (sat > 0.0) {
+            ss = clamp(lh.y / max(1.0 - sat, 1.0 / 512.0), 0.0, 1.0);
+        } else {
+            ss = clamp(lh.y * (1.0 + sat), 0.0, 1.0);
+        }
+        rgb = hsl_to_rgb(hh, ss, lh.z);
+    }
+    let rl = clamp(dl, -1.0, 1.0);
+    if (rl > 0.0) {
+        rgb = rgb + (vec3<f32>(max(rgb.r, max(rgb.g, rgb.b))) - rgb) * rl;
+    } else if (rl < 0.0) {
+        rgb = rgb + (vec3<f32>(min(rgb.r, min(rgb.g, rgb.b))) - rgb) * -rl;
+    }
+    return rgb;
+}
+
 fn adjust(c: vec3<f32>) -> vec3<f32> {
     let hdr = (op.flags & F_HDR) != 0u;
     let p0 = op.p0;
@@ -861,65 +1067,7 @@ fn adjust(c: vec3<f32>) -> vec3<f32> {
         case 6: { return vec3(exposure(c.r, p0), exposure(c.g, p0), exposure(c.b, p0)); }  // Exposure
         case 7: { return vec3(tone_channel(0, c.r, p0.x, p0.w), tone_channel(1, c.g, p0.y, p0.w), tone_channel(2, c.b, p0.z, p0.w)); } // Levels / Curves / modern Brightness/Contrast (compose::adjust::modern_lut)
         case 17: { return vec3(levels_float(0, levels_float(1, c.r)), levels_float(0, levels_float(2, c.g)), levels_float(0, levels_float(3, c.b))); }
-        case 8: {                                                              // Hue/Saturation
-            let hsl = rgb_to_hsl(c);
-            var hh: f32;
-            var ss: f32;
-            // Range edits (LUT rows indexed by the original hue), in full however dull the colour.
-            var dh = 0.0;
-            var ds = 0.0;
-            var dl = 0.0;
-            if (p1.x > 0.5) {
-                dh = lut(0, hsl.x);
-                ds = lut(1, hsl.x);
-                dl = lut(2, hsl.x);
-            }
-            let sat = clamp(p0.y + ds, -1.0, 1.0);
-            let light = clamp(p0.z, -1.0, 1.0);
-            if (p0.w > 0.5) {
-                // compose::adjust::hue_saturation: Colorize at the lightened / darkened lightness.
-                var ll = hsl.z * (1.0 + light);
-                if (light > 0.0) { ll = hsl.z + (1.0 - hsl.z) * light; }
-                return hsl_to_rgb(rem_euclid(p0.x, 360.0) / 360.0, min(abs(sat), 1.0), ll);
-            }
-            // Lightness first, then hue and saturation of the result.
-            var lc = c * (1.0 + light);
-            if (light > 0.0) { lc = c + (1.0 - c) * light; }
-            let lh = rgb_to_hsl(lc);
-            hh = rem_euclid(lh.x + (p0.x + dh) / 360.0, 1.0);
-            var rgb: vec3<f32>;
-            if (hdr) {
-                // 32-bit: the chroma scaled around the lightness, unclipped, by Photoshop's factor
-                // in whole numbers (compose::adjust::hue_saturation_in, hdr_saturation_factor).
-                var k: f32;
-                if (sat <= 0.0) {
-                    k = 1.0 - floor(-sat * 256.0 + 1e-4) / 256.0;
-                } else {
-                    let steps = min(u32(floor(sat * 254.0 + 1e-4)), 254u);
-                    k = f32(min(65280u / (255u - steps), 32767u)) / 256.0;
-                }
-                let d = (max(max(lc.r, lc.g), lc.b) - min(min(lc.r, lc.g), lc.b)) * k;
-                let lo = lh.z - d / 2.0;
-                let hi = lh.z + d / 2.0;
-                rgb = vec3(hue_ch(lo, hi, hh + 1.0 / 3.0), hue_ch(lo, hi, hh), hue_ch(lo, hi, hh - 1.0 / 3.0));
-            } else {
-                // Raising saturation divides by 1 - s; lowering it multiplies by 1 + s.
-                if (sat > 0.0) {
-                    ss = clamp(lh.y / max(1.0 - sat, 1.0 / 512.0), 0.0, 1.0);
-                } else {
-                    ss = clamp(lh.y * (1.0 + sat), 0.0, 1.0);
-                }
-                rgb = hsl_to_rgb(hh, ss, lh.z);
-            }
-            // compose::adjust::range_lightness: towards the brightest channel when raised, the darkest when lowered.
-            let rl = clamp(dl, -1.0, 1.0);
-            if (rl > 0.0) {
-                rgb = rgb + (vec3(max(rgb.r, max(rgb.g, rgb.b))) - rgb) * rl;
-            } else if (rl < 0.0) {
-                rgb = rgb + (vec3(min(rgb.r, min(rgb.g, rgb.b))) - rgb) * -rl;
-            }
-            return rgb;
-        }
+        case 8: { return hue_sat_core(c, p0, p1, 0, hdr); }                        // Hue/Saturation
         case 9: {                                                              // Vibrance
             // compose::adjust::vibrance_px: linear light (transfer p0.z), Vibrance (p0.x, boost
             // fit p1, p2.xyz) then Saturation (p0.y) towards 0.288 R + 0.712 G; p0.w the ceiling.
@@ -970,9 +1118,117 @@ fn adjust(c: vec3<f32>) -> vec3<f32> {
         case 13: {                                                             // Gradient map (driven by the W3C luminosity)
             var t = lum(c);
             if (p0.x > 0.5) { t = 1.0 - t; }
-            var o = vec3(lut(0, t), lut(1, t), lut(2, t));
+            var o = gradient_sample(t);
             if (p0.y > 0.5) { o = clamp(o + bayer4(adj_px) / 255.0, vec3(0.0), vec3(1.0)); }
             return o;
+        }
+        case 40: {                                                             // Lab Invert (L, a, b stored channels)
+            let n = lab_norm3(c);
+            let o = vec3<f32>(1.0 - clamp(n.x, 0.0, 1.0), p0.x - clamp(n.y, 0.0, 1.0), p0.x - clamp(n.z, 0.0, 1.0));
+            return lab_denorm3(o);
+        }
+        case 41: {                                                             // Lab Posterize
+            let n = lab_norm3(c);
+            if (p0.y > 0.5) {
+                return lab_denorm3(vec3<f32>(posterize16(n.x, p0.x), posterize16(n.y, p0.x), posterize16(n.z, p0.x)));
+            }
+            return lab_denorm3(vec3<f32>(posterize(n.x, p0.x), posterize(n.y, p0.x), posterize(n.z, p0.x)));
+        }
+        case 42: {                                                             // Lab Threshold (split on L, neutral result)
+            let l = clamp(lab_norm3(c).x, 0.0, 1.0);
+            return vec3<f32>(select(0.0, 1.0, round_half_up(l * 255.0) >= p0.x));
+        }
+        case 43: {                                                             // Lab Brightness/Contrast (L only)
+            let n = lab_norm3(c);
+            var l: f32;
+            if (p1.x > 0.5) {
+                l = lut(0, n.x);
+            } else {
+                l = clamp((n.x + p0.x - p0.z) * p0.y + p0.z + p0.w, 0.0, 1.0);
+            }
+            if (l == n.x) { return c; }
+            let before = lab_denorm3(n);
+            let after = lab_denorm3(vec3<f32>(l, n.y, n.z));
+            return clamp(c + after - before, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+        case 45: {                                                             // Lab Gradient map (driven by L)
+            var t = clamp(lab_norm3(c).x, 0.0, 1.0);
+            if (p0.x > 0.5) { t = 1.0 - t; }
+            var o = gradient_sample(t);
+            if (p0.y > 0.5) { o = clamp(o + bayer4(adj_px) / 255.0, vec3<f32>(0.0), vec3<f32>(1.0)); }
+            return o;
+        }
+        case 46: {                                                             // Levels / Curves in Lab space
+            let n = lab_norm3(c);
+            let o = vec3<f32>(lut(0, n.x), lut(1, n.y), lut(2, n.z));
+            if (o.x == n.x && o.y == n.y && o.z == n.z) { return c; }
+            let before = lab_denorm3(n);
+            let after = lab_denorm3(o);
+            return clamp(c + after - before, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+        case 50: {                                                             // CMYK Invert (each ink, black included)
+            let ink = cmyk_from_rgb(c);
+            let out = vec4<f32>(1.0 - clamp(ink.x, 0.0, 1.0), 1.0 - clamp(ink.y, 0.0, 1.0), 1.0 - clamp(ink.z, 0.0, 1.0), 1.0 - clamp(ink.w, 0.0, 1.0));
+            return cmyk_to_rgb(out);
+        }
+        case 51: {                                                             // CMYK Posterize (stored 1 - ink values)
+            let ink = cmyk_from_rgb(c);
+            var out: vec4<f32>;
+            if (p0.y > 0.5) {
+                out = vec4<f32>(
+                    1.0 - posterize16(1.0 - ink.x, p0.x), 1.0 - posterize16(1.0 - ink.y, p0.x),
+                    1.0 - posterize16(1.0 - ink.z, p0.x), 1.0 - posterize16(1.0 - ink.w, p0.x),
+                );
+            } else {
+                out = vec4<f32>(
+                    1.0 - posterize(1.0 - ink.x, p0.x), 1.0 - posterize(1.0 - ink.y, p0.x),
+                    1.0 - posterize(1.0 - ink.z, p0.x), 1.0 - posterize(1.0 - ink.w, p0.x),
+                );
+            }
+            return cmyk_to_rgb(out);
+        }
+        case 52: {                                                             // CMYK Threshold (ink luma)
+            let ink = cmyk_from_rgb(c);
+            let black = round_half_up(cmyk_ink_luma(ink) * 255.0) < p0.x;
+            return cmyk_to_rgb(vec4<f32>(0.0, 0.0, 0.0, select(0.0, 1.0, black)));
+        }
+        case 53: {                                                             // CMYK Brightness/Contrast (ink curve row 104)
+            let ink = cmyk_from_rgb(c);
+            let out = vec4<f32>(
+                1.0 - lut(CMY_OP_ROW, 1.0 - ink.x), 1.0 - lut(CMY_OP_ROW, 1.0 - ink.y),
+                1.0 - lut(CMY_OP_ROW, 1.0 - ink.z), 1.0 - lut(CMY_OP_ROW, 1.0 - ink.w),
+            );
+            return cmyk_to_rgb(out);
+        }
+        case 54: {                                                             // CMYK Hue/Saturation (non-colorize, on 1 - ink)
+            let ink = cmyk_from_rgb(c);
+            let q = vec3<f32>(1.0 - ink.x, 1.0 - ink.y, 1.0 - ink.z);
+            let p = hue_sat_core(q, p0, p1, CMY_OP_ROW, false);
+            let out = vec4<f32>(clamp(1.0 - p.x, 0.0, 1.0), clamp(1.0 - p.y, 0.0, 1.0), clamp(1.0 - p.z, 0.0, 1.0), ink.w);
+            return cmyk_to_rgb(out);
+        }
+        case 55: {                                                             // CMYK Color Balance (on 1 - ink)
+            let ink = cmyk_from_rgb(c);
+            let p = vec3<f32>(
+                tone_channel(CMY_OP_ROW, 1.0 - ink.x, 0.0, 0.0),
+                tone_channel(CMY_OP_ROW + 1, 1.0 - ink.y, 0.0, 0.0),
+                tone_channel(CMY_OP_ROW + 2, 1.0 - ink.z, 0.0, 0.0),
+            );
+            let out = vec4<f32>(clamp(1.0 - p.x, 0.0, 1.0), clamp(1.0 - p.y, 0.0, 1.0), clamp(1.0 - p.z, 0.0, 1.0), ink.w);
+            return cmyk_to_rgb(out);
+        }
+        case 56: {                                                             // Levels / Curves in CMYK space (4 ink rows at 104..107)
+            let ink = cmyk_from_rgb(c);
+            let out = vec4<f32>(
+                1.0 - lut(CMY_OP_ROW, 1.0 - ink.x),
+                1.0 - lut(CMY_OP_ROW + 1, 1.0 - ink.y),
+                1.0 - lut(CMY_OP_ROW + 2, 1.0 - ink.z),
+                1.0 - lut(CMY_OP_ROW + 3, 1.0 - ink.w),
+            );
+            if (out.x == ink.x && out.y == ink.y && out.z == ink.z && out.w == ink.w) { return c; }
+            let before = cmyk_to_rgb(ink);
+            let after = cmyk_to_rgb(out);
+            return clamp(c + after - before, vec3<f32>(0.0), vec3<f32>(1.0));
         }
         case 15: { return selective_color(c, p0.x > 0.5); }                       // Selective color
         case 27: {                                                              // CMYK screen print (compose::adjust::cmyk_screen)

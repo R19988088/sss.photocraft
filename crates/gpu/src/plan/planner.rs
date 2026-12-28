@@ -255,13 +255,26 @@ impl<'a> Planner<'a> {
                 j += 1;
             }
             let clipped = &layers[i + 1..j];
+            let mut chain_end = None;
             if base.visible {
                 let previous = self.current_layer;
                 self.current_layer = root_start.map(|start| start + i);
-                let planned = self.layer(base, clipped, backdrop);
+                let chained = if self.cx.adjust_chain { self.chain_run(layers, i) } else { None };
+                let planned = if let Some((end, stages)) = chained {
+                    let mut p = Pass::new(Kernel::AdjustChain, 0);
+                    p.a = Some(backdrop);
+                    p.chain = Some(stages);
+                    let out = Ok(self.emit(p));
+                    chain_end = Some(end);
+                    out
+                } else {
+                    self.layer(base, clipped, backdrop)
+                };
                 self.current_layer = previous;
                 backdrop = planned?;
-                if let (LayerContent::Adjustment(_), Some(q)) = (&base.content, photocraft_compose::adjustment_quantum(self.cx.depth)) {
+                if chain_end.is_none()
+                    && let (LayerContent::Adjustment(_), Some(q)) = (&base.content, photocraft_compose::adjustment_quantum(self.cx.depth))
+                {
                     // compose: adjustment results are rounded to the document's depth.
                     let mut p = Pass::new(Kernel::Lerp, 0);
                     p.a = Some(backdrop);
@@ -270,7 +283,7 @@ impl<'a> Planner<'a> {
                     backdrop = self.emit(p);
                 }
             }
-            i = j.max(i + 1);
+            i = chain_end.unwrap_or(j).max(i + 1);
             if let Some(start) = root_start
                 && self.refs.iter().enumerate().all(|(slot, &refs)| refs == u32::from(slot == backdrop as usize))
             {
@@ -350,6 +363,78 @@ impl<'a> Planner<'a> {
             return Err(Unsupported(format!("Advanced Blending on `{}` (composited on the CPU)", layer.name)));
         }
         Ok(())
+    }
+
+    /// Consecutive standalone adjustment layers that can fuse into one `AdjustChain` pass.
+    /// Returns `None` unless the first layer (and at least one stage) is eligible; any
+    /// capability limit simply ends the chain, and the remaining layers use the legacy passes.
+    fn chain_run(&self, layers: &'a [Layer], start: usize) -> Option<(usize, Vec<super::types::ChainStage>)> {
+        const MAX_STAGES: usize = 8;
+        const MAX_LUT_ROWS: usize = 1024;
+        // 0: identity (invalid ColorLookup / Unsupported); 40..56: Lab/CMYK own-channel and tone-space kernels.
+        const KIND_ALLOW: &[i32] = &[0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 27, 40, 41, 42, 43, 44, 45, 46, 50, 51, 52, 53, 54, 55, 56];
+        let mut stages = Vec::new();
+        let mut lut_rows = 0usize;
+        let mut k = start;
+        while k < layers.len() && stages.len() < MAX_STAGES {
+            let layer = &layers[k];
+            if layer.clipped || !layer.visible {
+                break;
+            }
+            // A layer with clipped children is composited with them before the depth rounding.
+            if layers.get(k + 1).is_some_and(|n| n.clipped) {
+                break;
+            }
+            if layer.mask.is_some()
+                || layer.vector_mask.is_some()
+                || has_effects(layer)
+                || photocraft_compose::channel_weights(layer, self.cx.mode).is_some()
+                || photocraft_compose::blend_if_active(layer, self.cx.mode)
+                || photocraft_compose::advanced_active(layer, &[])
+            {
+                break;
+            }
+            let LayerContent::Adjustment(adj) = &layer.content else { break };
+            if !adjustment_on_gpu(adj, self.cx.mode) {
+                break;
+            }
+            let (kind, params, lut) = adjustment_program(adj, self.cx.transfer, self.cx.depth, self.cx.mode);
+            if kind < 0 || !KIND_ALLOW.contains(&kind) {
+                break;
+            }
+            let rows = lut.as_ref().map_or(0, Vec::len);
+            if lut_rows + rows > MAX_LUT_ROWS {
+                break;
+            }
+            let mut flags = 0;
+            if self.cx.mode == photocraft_color::ColorMode::Lab {
+                flags |= F_LAB;
+            }
+            if self.cx.depth == photocraft_color::SampleType::F32 {
+                flags |= F_HDR;
+            }
+            let opacity = layer.opacity * layer.fill_opacity;
+            let (opacity, fill) = adjustment_fill(layer, opacity);
+            let quant = photocraft_compose::adjustment_quantum(self.cx.depth).unwrap_or(0.0);
+            stages.push(super::types::ChainStage {
+                adjust_kind: kind,
+                params,
+                mode: layer.blend,
+                opacity,
+                fill,
+                flags,
+                lut,
+                lut_base: lut_rows as i32,
+                quant,
+            });
+            lut_rows += rows;
+            k += 1;
+        }
+        if stages.is_empty() {
+            None
+        } else {
+            Some((k, stages))
+        }
     }
 
     /// composite_layer, honouring the layer's channel restrictions.
@@ -781,10 +866,7 @@ impl<'a> Planner<'a> {
     /// adjust::apply_with on a slot (consumes it).
     fn adjust(&mut self, adj: &Adjustment, src: Slot) -> Result<Slot, Unsupported> {
         if !adjustment_on_gpu(adj, self.cx.mode) {
-            return Err(Unsupported(format!("{} on CMYK/Lab channels (evaluated on the CPU)", adj.label())));
-        }
-        if let Adjustment::GradientMap { stops, .. } = adj {
-            check_gradient_stops(stops)?;
+            return Err(Unsupported(format!("{} has too many coincident gradient stops for the GPU evaluator (evaluated on the CPU)", adj.label())));
         }
         // Line art, 色散 and 细节 read their neighbours, which their own pass (`fs_adjust_near`) samples
         // from A.
@@ -796,6 +878,9 @@ impl<'a> Planner<'a> {
         let mut p = Pass::new(kernel, 0);
         p.a = Some(src);
         let (kind, params, lut) = adjustment_program(adj, self.cx.transfer, self.cx.depth, self.cx.mode);
+        if kind < 0 {
+            return Err(Unsupported(format!("{}: CMYK profile device-link tables are not GPU-evaluable (evaluated on the CPU)", adj.label())));
+        }
         p.adjust_kind = kind;
         let mut params = params;
         // Line art at root level reads C3's cached `maxDiff` field instead of its ring: the field

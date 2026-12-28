@@ -145,6 +145,51 @@ pub fn rgb_to_cmyk(rgb: [f32; 3]) -> [f32; 4] {
     o
 }
 
+/// GPU-evaluable device-link tables of the active CMYK profile (or the built-in coated CMYK):
+/// the sRGB → CMYK 3D grid and CMYK → sRGB 4D grid with their output inverse curves.
+#[derive(Clone, Debug)]
+pub struct CmykGpuTables {
+    pub from_grid: Vec<f32>,
+    pub from_post: Vec<Vec<f32>>,
+    pub to_grid: Vec<f32>,
+    pub to_post: Vec<Vec<f32>>,
+}
+
+/// The tables [`cmyk_to_rgb`] and [`rgb_to_cmyk`] evaluate through, for the GPU adjustment
+/// kernels. `None` when a profile's transform is not grid-accelerated (or unavailable).
+pub fn cmyk_gpu_tables() -> Option<CmykGpuTables> {
+    let active = active_cmyk_space();
+    let (to, from) = if let Some(s) = &active {
+        (s.to_srgb.grid_tables()?, s.from_srgb.grid_tables()?)
+    } else {
+        (cmyk_to_srgb_transform()?.grid_tables()?, srgb_to_cmyk_transform()?.grid_tables()?)
+    };
+    if from.grid != [33, 33, 33] || from.outputs != 4 || from.data.len() != 33 * 33 * 33 * 4 {
+        return None;
+    }
+    if to.grid != [17, 17, 17, 17] || to.outputs != 3 || to.data.len() != 17 * 17 * 17 * 17 * 3 {
+        return None;
+    }
+    // The forward (sRGB → ink) link usually has no trailing inverse curves: its grid already
+    // holds final ink values. The shader always applies a post table, so pack the identity
+    // sampled on the same x^(1/4) output grid (interpolation error < 1e-6).
+    let from_post = match from.post {
+        Some(p) if p.len() == 4 && p.iter().all(|t| t.len() == 4096) => p,
+        None => {
+            let identity: Vec<f32> = (0..4096)
+                .map(|i| {
+                    let u = i as f32 / 4095.0;
+                    u * u * u * u
+                })
+                .collect();
+            vec![identity; 4]
+        }
+        _ => return None,
+    };
+    let to_post = to.post.filter(|p| p.len() == 3 && p.iter().all(|t| t.len() == 4096))?;
+    Some(CmykGpuTables { from_grid: from.data, from_post, to_grid: to.data, to_post })
+}
+
 /// sRGB transfer function: encoded → linear.
 #[inline]
 pub fn srgb_to_linear(v: f32) -> f32 {

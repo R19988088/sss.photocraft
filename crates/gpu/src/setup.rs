@@ -44,6 +44,10 @@ fn classify_build_diagnostic(diagnostic: &str) -> BuildFailureKind {
     if diagnostic.contains("X3507") && !internal { BuildFailureKind::DeterministicShaderCompilation } else { BuildFailureKind::TransientOrUnknown }
 }
 
+/// Serializes pipeline compilation jobs: FXC's D3D12 shader cache is not thread-safe across
+/// jobs sharing a vertex shader, and the background chain build belongs to the same turn-taking.
+pub(crate) static BUILDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl Compositor {
     /// Create a compositor with the default accumulation format ([`ACC_FORMAT`]).
     pub fn new(device: &wgpu::Device) -> Self {
@@ -128,7 +132,6 @@ impl Compositor {
     /// job has its own vertex entry point and fragment shaders ([`build_jobs`]), and builds of
     /// several compositors take turns.
     fn build(device: &wgpu::Device, acc_format: wgpu::TextureFormat, sequential: bool) -> (Self, Option<wgpu::Error>) {
-        static BUILDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _building = BUILDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("pc_compose"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let jobs = build_jobs(acc_format);
@@ -209,8 +212,40 @@ impl Compositor {
         } else {
             pipelines.extend(maps);
         }
+        // Optional fused adjustment chain pipeline: compiled in the background after the core
+        // compositor is usable, in its own error scope. A failure never affects the core build;
+        // the runtime simply stays unusable and the planner keeps the legacy GPU passes.
+        let chain = crate::chain::AdjustChainRuntime::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let rt = chain.clone();
+            let dev = device.clone();
+            let b0 = bgl0.clone();
+            let b1 = bgl1.clone();
+            let spawned = std::thread::Builder::new().name("photocraft-adjust-chain".into()).spawn(move || {
+                let _turn = BUILDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                match crate::chain::build_pipeline(&dev, &b0, &b1, acc_format) {
+                    Some(gpu) => rt.install(gpu),
+                    None => rt.build_failed(),
+                }
+            });
+            if let Err(e) = spawned {
+                log::warn!("GPU compositor: couldn't spawn AdjustChain build thread ({e}); building it synchronously");
+                match crate::chain::build_pipeline(device, &bgl0, &bgl1, acc_format) {
+                    Some(gpu) => chain.install(gpu),
+                    None => chain.build_failed(),
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            match crate::chain::build_pipeline(device, &bgl0, &bgl1, acc_format) {
+                Some(gpu) => chain.install(gpu),
+                None => chain.build_failed(),
+            }
+        }
         let dummy = Tex::new(device, "pc_compose_dummy", 1, 1, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING).view;
-        let kit = Kit { pipelines, bgl0, bgl1, dummy };
+        let kit = Kit { pipelines, bgl0, bgl1, chain, dummy };
         let comp = Self::from_kit(kit, device.limits().max_texture_dimension_2d, acc_format, map_error.is_none());
         (comp, error)
     }
@@ -225,6 +260,8 @@ impl Compositor {
     }
 
     fn from_kit(kit: Kit, device_max: u32, acc_format: wgpu::TextureFormat, effect_maps: bool) -> Self {
+        // Preference switch; actual availability also needs the background pipeline + self-test.
+        let adjust_chain = true;
         Self {
             kit,
             pool: Vec::new(),
@@ -260,6 +297,8 @@ impl Compositor {
             fail_allocs: 0,
             acc_format,
             effect_maps,
+            adjust_chain,
+            chain_cache: Vec::new(),
             cmyk: 0,
             health: None,
             timer: None,

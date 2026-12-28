@@ -83,6 +83,30 @@ impl Post {
 /// Build once (it precomputes lookup tables) and apply to any number of buffers from any
 /// thread. Buffers are interleaved; colour channels come first in each pixel and any further
 /// channels (alpha, spot) are copied or left alone.
+/// Raw device-link tables of a [`Transform`] for a GPU evaluator: the multidimensional grid
+/// (`outputs` values per node in ICC order) and the optional output inverse curves.
+#[derive(Clone, Debug)]
+pub struct GridTables {
+    pub grid: Vec<usize>,
+    pub outputs: usize,
+    pub data: Vec<f32>,
+    pub post: Option<Vec<Vec<f32>>>,
+}
+
+impl Transform {
+    /// Tables of this transform's fast grid path, when its accelerated core is a grid (the
+    /// CMYK links are). `None` for shaper/exact cores, whose evaluation is not a simple grid.
+    pub fn grid_tables(&self) -> Option<GridTables> {
+        let Core::Grid(c) = &self.core else { return None };
+        Some(GridTables {
+            grid: c.grid.clone(),
+            outputs: c.outputs,
+            data: c.data.clone(),
+            post: self.post.as_ref().map(|p| p.tables.clone()),
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct Transform {
     inputs: usize,

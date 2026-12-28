@@ -7,6 +7,34 @@ pub(crate) fn op_words(p: &plan::Pass<'_>, tex: Option<[i32; 4]>, mask: Option<[
     words(&op_values(p, tex, mask, map))
 }
 
+/// The storage record of one [`plan::ChainStage`]: its `Op` (256 bytes) followed by
+    /// `lut_base`, `quant` and 8 padding bytes (WGSL stride 272).
+pub(crate) fn chain_stage_words(stage: &plan::ChainStage) -> Vec<u8> {
+    let mut v: Vec<W> = vec![
+        I(plan::mode_index(stage.mode)),
+        I(stage.adjust_kind),
+        U(stage.flags),
+        U(0),
+        F(stage.opacity),
+        F(0.0), // mask_density (chains exclude masked layers)
+        F(1.0), // mask_default
+        F(stage.fill),
+        I(0), I(0), I(0), I(0), I(0), I(0), I(0), I(0),
+    ];
+    v.extend([0.0f32; 4].iter().map(|f| F(*f)));
+    for row in &stage.params {
+        v.extend(row.iter().map(|f| F(*f)));
+    }
+    v.extend([I(0), I(0), I(0), I(0)]);
+    v.extend([F(0.0); 4]); // extra
+    v.extend([F(0.0); 20]); // q0..q4
+    v.extend([I(stage.lut_base), F(stage.quant), U(0), U(0)]);
+    let mut bytes = words(&v);
+    debug_assert_eq!(bytes.len(), 272);
+    bytes.resize(272, 0);
+    bytes
+}
+
 /// The uniform record of the `fs_layerbatch` pass that draws `p` (whose texture and mask cover
 /// `tex` and `mask`) and then `extras`, each an unmasked plain layer's `LayerBlend` pass with the
 /// area its texture covers. Layout: see `batch_layer` in compose.wgsl.

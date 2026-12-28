@@ -2,7 +2,7 @@
 //! the reference compositor within 2/255 (premultiplied). Skips when no GPU adapter exists.
 
 use photocraft_color::{BlendMode, Color, ColorMode, PixelFormat, SampleType};
-use photocraft_doc::adjust::{CurvePoint, HalftoneShape, HueRange, LevelsChannel};
+use photocraft_doc::adjust::{CurvePoint, HalftoneShape, HueRange, LevelsChannel, ToneSpace};
 use photocraft_doc::{Adjustment, Document, Fill, GradientStyle, Layer, LayerContent, LayerMask};
 use photocraft_geom::{Rect, Size, TILE_SIZE};
 use photocraft_gpu::{Compositor, render_to_vec};
@@ -3754,6 +3754,137 @@ fn c3_printing_adjustments_match_cpu() {
     ] {
         doc.layers = vec![layer.clone(), Layer::new("adjustment", LayerContent::Adjustment(adj.clone()))];
         check(&mut g, &doc, &format!("printing {adj:?}"));
+    }
+}
+
+/// Lab documents evaluate Invert, Posterize, Threshold, Brightness/Contrast and Gradient Map on
+/// their stored L/a/b channels, and Levels/Curves can carry Lab records. All stay in the GPU
+/// adjustment kernels (including inside a fused chain), matching the RGB compositor reference.
+#[test]
+fn lab_adjustments_match_cpu() {
+    let Some(mut g) = gpu() else { return };
+    let pts = vec![
+        CurvePoint { input: 0.0, output: 0.05 },
+        CurvePoint { input: 0.4, output: 0.62 },
+        CurvePoint { input: 1.0, output: 0.95 },
+    ];
+    let lc = LevelsChannel { in_black: 0.08, in_white: 0.92, gamma: 1.3, out_black: 0.03, out_white: 0.96 };
+    let adjustments = vec![
+        Adjustment::Invert,
+        Adjustment::Posterize { levels: 5 },
+        Adjustment::Threshold { level: 0.5 },
+        Adjustment::BrightnessContrast { brightness: 25.0, contrast: 35.0, legacy: false },
+        Adjustment::BrightnessContrast { brightness: -20.0, contrast: -30.0, legacy: true },
+        Adjustment::GradientMap {
+            stops: vec![(0.0, [0.05, 0.02, 0.12]), (0.5, [0.85, 0.25, 0.15]), (0.5, [0.15, 0.45, 0.9]), (1.0, [0.96, 0.94, 0.86])],
+            reverse: false,
+            dither: true,
+        },
+        Adjustment::Levels { master: lc.clone(), per_channel: [lc.clone(), LevelsChannel::default(), lc.clone()], space: ToneSpace::Lab, black: LevelsChannel::default() },
+        Adjustment::Curves { master: pts.clone(), per_channel: [pts.clone(), Vec::new(), pts.clone()], space: ToneSpace::Lab, black: Vec::new(), pencil: false },
+    ];
+    for depth in [SampleType::U8, SampleType::U16] {
+        let mut d = Document::new("lab-adj", Size::new(48, 36), ColorMode::Lab, depth);
+        let fmt = d.pixel_format();
+        d.layers.push(noise_layer("bg", fmt, Rect::from_xywh(0, 0, 48, 36), 91, 0.4));
+        for adj in &adjustments {
+            let mut l = Layer::new("adj", LayerContent::Adjustment(adj.clone()));
+            // Multiply keeps the CPU reference on the RGB compositor (the native Lab path only
+            // handles plain Normal stacks), while the GPU evaluates the same kernel either way.
+            l.blend = BlendMode::Multiply;
+            l.opacity = 0.7;
+            d.layers.push(l);
+            check(&mut g, &d, &format!("Lab {depth:?} {}", adj.label()));
+            d.layers.pop();
+        }
+        // Consecutive Lab adjustments fused into one AdjustChain pass.
+        for adj in &adjustments {
+            let mut l = Layer::new("adj", LayerContent::Adjustment(adj.clone()));
+            l.blend = BlendMode::Multiply;
+            l.opacity = 0.85;
+            d.layers.push(l);
+        }
+        check(&mut g, &d, &format!("Lab {depth:?} chained adjustments"));
+    }
+}
+
+/// CMYK documents evaluate ink adjustments through the active profile's device-link grids on the
+/// GPU (the RGB compositor reference), including fused multi-stage chains with per-stage rows.
+#[test]
+fn cmyk_adjustments_match_cpu() {
+    let Some(mut g) = gpu() else { return };
+    let ranges = hue_ranges();
+    let pts = vec![
+        CurvePoint { input: 0.0, output: 0.08 },
+        CurvePoint { input: 0.35, output: 0.58 },
+        CurvePoint { input: 1.0, output: 0.94 },
+    ];
+    let lc = LevelsChannel { in_black: 0.12, in_white: 0.88, gamma: 1.25, out_black: 0.04, out_white: 0.97 };
+    let adjustments = vec![
+        Adjustment::Invert,
+        Adjustment::Posterize { levels: 6 },
+        Adjustment::Threshold { level: 0.45 },
+        Adjustment::BrightnessContrast { brightness: 22.0, contrast: 28.0, legacy: false },
+        Adjustment::BrightnessContrast { brightness: -18.0, contrast: -25.0, legacy: true },
+        Adjustment::HueSaturation { hue: 35.0, saturation: 25.0, lightness: -8.0, colorize: false, ranges: ranges.clone() },
+        Adjustment::HueSaturation { hue: 200.0, saturation: 40.0, lightness: 15.0, colorize: true, ranges: HueRange::defaults() },
+        Adjustment::ColorBalance { shadows: [18.0, -9.0, 4.0], midtones: [-12.0, 9.0, 24.0], highlights: [0.0, 4.0, -16.0], preserve_luminosity: true },
+        Adjustment::ColorBalance { shadows: [9.0, 0.0, 0.0], midtones: [0.0; 3], highlights: [0.0, 0.0, 8.0], preserve_luminosity: false },
+        Adjustment::Levels { master: lc.clone(), per_channel: [LevelsChannel::default(), lc.clone(), lc.clone()], space: ToneSpace::Cmyk, black: lc.clone() },
+        Adjustment::Curves { master: pts.clone(), per_channel: [pts.clone(), Vec::new(), pts.clone()], space: ToneSpace::Cmyk, black: pts.clone(), pencil: false },
+        Adjustment::GradientMap { stops: vec![(0.0, [0.05, 0.02, 0.12]), (0.6, [0.85, 0.25, 0.15]), (1.0, [0.96, 0.94, 0.86])], reverse: false, dither: false },
+    ];
+    for depth in [SampleType::U8, SampleType::U16] {
+        let mut d = Document::new("cmyk-adj", Size::new(48, 36), ColorMode::Cmyk, depth);
+        let fmt = d.pixel_format();
+        d.layers.push(noise_layer("bg", fmt, Rect::from_xywh(0, 0, 48, 36), 93, 0.4));
+        for adj in &adjustments {
+            let mut l = Layer::new("adj", LayerContent::Adjustment(adj.clone()));
+            // Disable the CPU's native ink-stack path so the reference exercises the same RGB
+            // separation path the GPU kernels implement.
+            l.blend = BlendMode::Multiply;
+            l.opacity = 0.7;
+            d.layers.push(l);
+            check(&mut g, &d, &format!("CMYK {depth:?} {}", adj.label()));
+            d.layers.pop();
+        }
+        // Eight CMYK stages pack ~850 LUT rows, exercising per-stage lut_base offsets.
+        for (i, adj) in [0usize, 1, 3, 5, 7, 9, 10, 4].into_iter().enumerate() {
+            let mut l = Layer::new("adj", LayerContent::Adjustment(adjustments[adj].clone()));
+            l.blend = BlendMode::Multiply;
+            l.opacity = 0.85;
+            d.layers.push(l);
+            let _ = i;
+        }
+        check(&mut g, &d, &format!("CMYK {depth:?} chained adjustments"));
+    }
+}
+
+/// Coincident stops in a Gradient Map adjustment take the shader's exact piecewise path (the
+/// 4096-entry colour LUT would smear the jump) without sending the document to the CPU.
+#[test]
+fn coincident_gradient_map_stops_match_cpu() {
+    let Some(mut g) = gpu() else { return };
+    for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
+        let mut d = Document::new("gm", Size::new(48, 32), ColorMode::Rgb, depth);
+        let fmt = d.pixel_format();
+        d.layers.push(noise_layer("bg", fmt, Rect::from_xywh(0, 0, 48, 32), 95, 0.3));
+        for (reverse, dither) in [(false, false), (true, true)] {
+            let adj = Adjustment::GradientMap {
+                stops: vec![
+                    (0.0, [0.05, 0.1, 0.5]),
+                    (0.5, [1.0, 0.0, 0.0]),
+                    (0.5 + 1e-5, [0.0, 0.0, 1.0]),
+                    (0.75, [0.0, 0.8, 0.2]),
+                    (1.0, [1.0, 1.0, 0.9]),
+                ],
+                reverse,
+                dither,
+            };
+            d.layers.push(Layer::new("adj", LayerContent::Adjustment(adj)));
+            check(&mut g, &d, &format!("coincident gradient map {depth:?} reverse={reverse} dither={dither}"));
+            d.layers.pop();
+        }
     }
 }
 

@@ -4,9 +4,26 @@ use super::convert::lut_texture;
 use super::kit::FrameRes;
 use super::paging::{OVER_BUDGET, cell_rect, first_error, grid_rect_count, grid_rects, lru_victims, scoped_work, uniform_buffer_len};
 use super::textures::{ChunkOut, FxKey, ResKey, Resident, Stats};
-use super::{Compositor, Document, LayerId, Plan, Rect, Surface, Unsupported, plan_region, timing};
+use super::{Compositor, Document, LayerId, Plan, Rect, Surface, Unsupported, timing};
 
 impl Compositor {
+    /// Whether the fused adjustment chain may be planned this refresh. Pipeline compilation runs
+    /// in the background; the first time it is available a tiny 16×16 offscreen pass runs in its
+    /// own error scope. Any failure leaves the legacy GPU passes in use, never an `Unsupported`.
+    pub(crate) fn chain_ready_for_plan(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if !self.adjust_chain || std::env::var_os("PHOTOCRAFT_DISABLE_ADJUST_CHAIN").is_some_and(|v| v == "1") {
+            return false;
+        }
+        if self.kit.chain.usable() {
+            return true;
+        }
+        if let Some(gpu) = self.kit.chain.begin_test() {
+            let ok = crate::chain::self_test(device, queue, &self.kit, &gpu, self.acc_format);
+            self.kit.chain.finish_test(ok);
+        }
+        self.kit.chain.usable()
+    }
+
     /// Composite `region` of `doc`. Each finished chunk is passed to `sink` while its encoder is
     /// still open; the chunk texture is reused afterwards, so the sink must record any copies
     /// or passes that read it into the given encoder. Submits the work before returning; a
@@ -98,6 +115,30 @@ impl Compositor {
         self.patterns.clear();
         self.temps.clear();
         self.pool.clear();
+        self.chain_cache.clear();
+    }
+
+    /// Stage storage buffer + bind group for one chain pass, reused while the stage bytes are
+    /// unchanged (the common case for static adjustment stacks).
+    pub(crate) fn chain_bind_group(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> Option<wgpu::BindGroup> {
+        if let Some((_, _, g)) = self.chain_cache.iter().find(|(k, _, _)| k.as_slice() == bytes) {
+            return Some(g.clone());
+        }
+        let chain = self.kit.chain.gpu()?;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pc_compose_chain_stages"),
+            size: bytes.len().max(272) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&buf, 0, bytes);
+        let g = super::kit::chain_group(device, &chain.layout, &buf);
+        const MAX_CACHED: usize = 16;
+        if self.chain_cache.len() >= MAX_CACHED {
+            self.chain_cache.remove(0);
+        }
+        self.chain_cache.push((bytes.to_vec(), buf, g.clone()));
+        Some(g)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -138,7 +179,8 @@ impl Compositor {
         // the whole canvas here made every stroke below the adjustment rebuild the field for the
         // entire canvas (~0.5 s on the CPU ring, ~20 ms after the GPU move), however small the
         // damage was.
-        let plan = plan_region(doc, region)?;
+        let chain = self.chain_ready_for_plan(device, queue);
+        let plan = super::plan_region_with(doc, region, chain)?;
         self.check_fx(doc, &plan)?;
         self.pattern_mode = doc.pixel_format().mode;
         self.pattern_doc = doc.id;
@@ -452,7 +494,23 @@ impl Compositor {
             .iter()
             .map(|p| (p.tex.as_ref().map_or(Rect::EMPTY, |t| area(t.surface.get())), p.mask.as_ref().map_or(Rect::EMPTY, |m| area(m.surface.get()))))
             .collect();
-        let luts = plan.passes.iter().map(|p| p.lut.as_ref().map(|rows| lut_texture(device, queue, rows))).collect();
+        let luts = plan
+            .passes
+            .iter()
+            .map(|p| {
+                if let Some(stages) = &p.chain {
+                    let mut rows: Vec<[f32; 4096]> = Vec::new();
+                    for st in stages {
+                        if let Some(l) = &st.lut {
+                            rows.extend(l.iter().copied());
+                        }
+                    }
+                    (!rows.is_empty()).then(|| lut_texture(device, queue, &rows))
+                } else {
+                    p.lut.as_ref().map(|rows| lut_texture(device, queue, rows))
+                }
+            })
+            .collect();
         let patterns = plan.passes.iter().map(|p| p.pattern.map(|pat| self.pattern_view(device, queue, pat))).collect();
         FrameRes { areas, luts, patterns }
     }

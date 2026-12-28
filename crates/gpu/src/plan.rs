@@ -37,7 +37,9 @@ pub use planner::{
     F_ADD_DIFF, F_ATOP, F_BLEND_IF, F_CHANNELS, F_FIRST, F_GATE, F_HDR, F_KNOCKOUT, F_LAB, F_LAYER_SHAPE, F_NO_LAYER, F_OUTLINE, F_QUANT, F_REL,
     F_STROKE_OUT, F_TEXT_GAMMA, F_VECTOR, INIT_ALPHA, INIT_COVER, INIT_INSIDE, INIT_OPAQUE, INIT_OUTLINE, INIT_RELATIVE, INIT_SCALE, INIT_VSTROKE, SHAPE_MAP,
 };
-pub use types::{FieldKind, FieldSpec, Checkpoint, DocCtx, FxLayer, Kernel, MapRef, MaskUse, Pass, Role, SurfaceRef, TexUse, Unsupported};
+pub use types::{
+    ChainStage, Checkpoint, DocCtx, FieldKind, FieldSpec, FxLayer, Kernel, MapRef, MaskUse, Pass, Role, SurfaceRef, TexUse, Unsupported,
+};
 
 /// Index of a chunk-sized accumulator texture.
 pub type Slot = u32;
@@ -57,18 +59,41 @@ pub struct Plan<'a> {
 
 /// Build the pass list for `doc`, drawing `region` (its line-art fields are scoped to it).
 pub fn plan_region(doc: &Document, region: Rect) -> Result<Plan<'_>, Unsupported> {
+    plan_region_with(doc, region, false)
+}
+
+/// Like [`plan_region`], optionally fusing consecutive pointwise adjustment layers when the
+/// caller has verified the optional `AdjustChain` pipeline is ready.
+pub fn plan_region_with(doc: &Document, region: Rect, adjust_chain: bool) -> Result<Plan<'_>, Unsupported> {
     if doc.mode == photocraft_color::ColorMode::Multichannel {
         return Err(Unsupported("Multichannel inks (printed on the CPU)".into()));
     }
-    let mut cx = DocCtx::of(doc);
-    cx.region = region.intersect(&cx.canvas);
-    let mut p = Planner::new(cx);
-    let root = p.clear();
-    // Start at the topmost layer that hides everything beneath it (an opaque fill layer): the
-    // layers below can't change the result, so they cost no passes or uploads.
-    let start = doc.layers.iter().rposition(|l| photocraft_compose::occludes_below(l, doc.mode)).unwrap_or(0);
-    let root = p.stack_inner(doc.layers.get(start..).unwrap_or(&doc.layers), root, Some(start))?;
-    Ok(p.finish(root))
+    // A simple Normal stack in a Lab/CMYK document composites stored channel values on the CPU;
+    // the GPU receives converted display RGB, which cannot reconstruct out-of-gamut stored values
+    // after a channel adjustment. Keep that native path authoritative.
+    if doc.mode == photocraft_color::ColorMode::Lab
+        && photocraft_compose::native_lab::LabStack::new(doc).is_some_and(|s| s.adjusts())
+    {
+        return Err(Unsupported("Lab document's stored-channel adjustments (native CPU compositor)".into()));
+    }
+    if doc.mode == photocraft_color::ColorMode::Cmyk
+        && photocraft_compose::native::InkStack::new(doc).is_some_and(|s| s.adjusts())
+    {
+        return Err(Unsupported("CMYK document's ink adjustment layers (native CPU compositor)".into()));
+    }
+    let space = photocraft_compose::cmyk_space(doc);
+    photocraft_color::convert::with_cmyk_space(space.as_ref(), || {
+        let mut cx = DocCtx::of(doc);
+        cx.region = region.intersect(&cx.canvas);
+        cx.adjust_chain = adjust_chain;
+        let mut p = Planner::new(cx);
+        let root = p.clear();
+        // Start at the topmost layer that hides everything beneath it (an opaque fill layer): the
+        // layers below can't change the result, so they cost no passes or uploads.
+        let start = doc.layers.iter().rposition(|l| photocraft_compose::occludes_below(l, doc.mode)).unwrap_or(0);
+        let root = p.stack_inner(doc.layers.get(start..).unwrap_or(&doc.layers), root, Some(start))?;
+        Ok(p.finish(root))
+    })
 }
 
 /// Build the pass list for the whole document.

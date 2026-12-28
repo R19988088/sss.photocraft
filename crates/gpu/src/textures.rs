@@ -70,6 +70,9 @@ pub(crate) enum TexKind {
     Rgba8,
     /// 16/32-bit formats converted to RGBA16F.
     Rgba16F,
+    /// Managed (CMYK/Lab) display-RGB tiles kept at full f32 precision so discontinuous
+    /// adjustments match the CPU reference at range boundaries.
+    Rgba32F,
     /// GRAY8 masks copied verbatim.
     R8Direct,
     /// 16-bit masks as R16F (the precision 16-bit pixels get as RGBA16F).
@@ -81,6 +84,10 @@ pub(crate) enum TexKind {
 impl TexKind {
     pub(crate) fn for_surface(role: Role, f: PixelFormat) -> Self {
         match role {
+            // CMYK and Lab tiles arrive as converted display RGB. Keeping those converted
+            // values in half floats (not RGBA8) preserves the fractions the CPU compositor
+            // sees; ink and Lab round-trips can amplify an 8-bit source rounding by levels.
+            Role::Content | Role::Stroke if matches!(f.mode, photocraft_color::ColorMode::Cmyk | photocraft_color::ColorMode::Lab) => TexKind::Rgba32F,
             Role::Content | Role::Stroke if f == PixelFormat::RGBA8 => TexKind::Rgba8Direct,
             Role::Content | Role::Stroke if f.sample == SampleType::U8 => TexKind::Rgba8,
             Role::Content | Role::Stroke => TexKind::Rgba16F,
@@ -93,6 +100,7 @@ impl TexKind {
         match self {
             TexKind::Rgba8Direct | TexKind::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
             TexKind::Rgba16F => wgpu::TextureFormat::Rgba16Float,
+            TexKind::Rgba32F => wgpu::TextureFormat::Rgba32Float,
             TexKind::R8Direct => wgpu::TextureFormat::R8Unorm,
             TexKind::R16F => wgpu::TextureFormat::R16Float,
             TexKind::R32F => wgpu::TextureFormat::R32Float,
@@ -102,6 +110,7 @@ impl TexKind {
         match self {
             TexKind::Rgba8Direct | TexKind::Rgba8 => 4,
             TexKind::Rgba16F => 8,
+            TexKind::Rgba32F => 16,
             TexKind::R8Direct => 1,
             TexKind::R16F => 2,
             TexKind::R32F => 4,
