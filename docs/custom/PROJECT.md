@@ -938,3 +938,13 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
 - 纹理维持第 24 节行为（跟随画笔直径缩放 + 双线性）。
 - 测试：`halftone_screen_stays_fixed_in_pixels_while_texture_scales_with_brush_size` 验证 `HalftoneMask::new` 周期恒为 `size`（8/12px），且 6/20/64px 画笔下 `stroke_mask` 沿 x 严格 8px 周期；`photocraft-paint --lib halftone` 7 passed；`cargo check -p photocraft-ui-egui` 通过。
 - 交付：release（`-j 6`，静态 CRT）25m05s 构建成功，输出 `dist/photocraft-0.24.0-windows-x64-engine0235-halftone-fixed-px.exe` 与 `-portable.zip`，并同步 `dist/photocraft.exe`；旧包未覆盖。
+
+## 27. 修复切换笔尖（Tip）复位网点等画笔参数（2026-12-29）
+
+用户反馈：切换 Tip 后网点参数会被复位，要求修复并排查其他参数。
+
+- 根因：第 23 节把主 lane 的 Tip 缩略图网格改成“命中预设就整预设 `tools.setBrush {preset}` 切换”，导致用户只换笔尖时 Texture / Halftone / 形状动态 / 颜色动态 / 湿边 / 混合等所有 section 都被目标预设覆盖，网点返回默认值（未启用）。
+- 修复：`brush_sections.rs::tip_shape` 不再按 `entry.preset` 整预设替换，主/副 lane 点击 Tip 网格都只修改笔尖美术（`tip` / `triangle` / `square` / `c3_tip_math`），其余 section 原样保留；预设整切换仍只通过 Brushes 面板、预设菜单、画笔拾取器等 `tools.setBrush {preset}` 入口（仍走 `picked_over`，不会继承上一支画笔的纹理/网点）。
+- 排查：源码中只有 `brush_panel.rs::clear_brush_controls`（清空画笔控件）和 `BrushSettings::picked_over`（整预设切换）会写回 `halftone`；Tip 网格、副 lane、参数 section 修改均不再触碰 halftone 或其他非 tip 字段。新增 UI 测试断言点击 Tip 后 journal 补丁不含 `preset`，且 size/hardness/angle/roundness/spacing/texture/halftone(enabled,size,angle)/color_attributes/color_dynamics/shape_dynamics/scattering/wet_edges/mix_settings/motion/build_up 全部保留。
+- 测试：`cargo test -p photocraft-ui-egui --lib tip_grid --offline` 4 passed（含更新后的 `tip_grid_changes_only_the_tip_and_preserves_halftone_and_other_sections` 与 `tip_grid_clears_triangle_and_square_when_applying_artwork`）。
+- 交付：release 构建成功（32m48s），输出 `dist/photocraft-0.24.0-windows-x64-engine0235-tip-preserve.exe` 与 `-portable.zip`，并同步 `dist/photocraft.exe`；旧包未覆盖。

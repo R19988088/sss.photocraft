@@ -1586,10 +1586,10 @@ fn tip_patterns_dedupe_by_content_not_by_name() {
     assert_eq!(crate::brush_sections::pattern_key(&TipShape::Sampled(g1)), key1);
 }
 
-/// Clicking a preset-backed tip pattern in the primary lane switches the whole preset: no other
-/// section (Texture, Halftone, Color Mode, dynamics, …) is inherited from the previous brush.
+/// Clicking a preset-backed tip pattern in the primary lane changes only the tip artwork:
+/// Texture, Halftone (and every other section) must keep the current brush's values.
 #[test]
-fn tip_grid_switches_the_whole_preset_and_resets_every_section() {
+fn tip_grid_changes_only_the_tip_and_preserves_halftone_and_other_sections() {
     use egui_kittest::kittest::Queryable;
     let target_tile = pattern_tile(2);
     let target = TipShape::Sampled(target_tile.clone());
@@ -1631,27 +1631,27 @@ fn tip_grid_switches_the_whole_preset_and_resets_every_section() {
     let journal = &h.state().session.journal;
     assert_eq!(journal.len(), n + 1, "{:?}", &journal[n..]);
     assert_eq!(journal[n].0, "tools.setBrush");
-    assert_eq!(journal[n].1["preset"], json!("Star"), "whole-preset switch: {:?}", journal[n].1);
+    assert!(journal[n].1.get("preset").is_none(), "tip switch must patch only the tip, not replace the preset: {:?}", journal[n].1);
     assert!(!journal[n..].iter().any(|(id, _)| id == "brush.presets.setCurrent"));
     let tools = &h.state().session.tools;
-    assert_eq!(tools.current_preset.as_deref(), Some("Star"));
     assert_eq!(tools.brush.tip, target);
-    assert_eq!(tools.brush.size, 298.0, "size comes from the picked preset");
-    assert_eq!(tools.brush.hardness, 1.0);
-    assert_eq!(tools.brush.angle, 0.0);
-    assert_eq!(tools.brush.roundness, 1.0);
-    assert_eq!(tools.brush.spacing, 0.1);
-    assert!(!tools.brush.texture.enabled, "Texture must not be inherited");
-    assert!(!tools.brush.halftone.enabled, "Halftone must not be inherited");
-    assert_eq!(tools.brush.halftone, paint::Halftone::default());
-    assert!(!tools.brush.color_attributes.enabled, "Color attributes must not be inherited");
-    assert!(!tools.brush.color_dynamics.enabled);
-    assert!(!tools.brush.shape_dynamics.enabled);
-    assert!(!tools.brush.scattering.enabled);
-    assert!(!tools.brush.wet_edges);
-    assert!(!tools.brush.mix_settings.enabled);
-    assert!(!tools.brush.motion.enabled);
-    assert!(!tools.brush.build_up);
+    assert_eq!(tools.brush.size, 50.0, "tip switch keeps the current size");
+    assert_eq!(tools.brush.hardness, 0.33);
+    assert_eq!(tools.brush.angle, 17.0);
+    assert_eq!(tools.brush.roundness, 0.6);
+    assert_eq!(tools.brush.spacing, 0.42);
+    assert!(tools.brush.texture.enabled, "Texture must not be reset");
+    assert!(tools.brush.halftone.enabled, "Halftone must not be reset");
+    assert_eq!(tools.brush.halftone.size, 24.0, "halftone size must survive a tip switch");
+    assert_eq!(tools.brush.halftone.angle, 15.0, "halftone angle must survive a tip switch");
+    assert!(tools.brush.color_attributes.enabled, "Color attributes must not be reset");
+    assert!(tools.brush.color_dynamics.enabled);
+    assert!(tools.brush.shape_dynamics.enabled);
+    assert!(tools.brush.scattering.enabled);
+    assert!(tools.brush.wet_edges);
+    assert!(tools.brush.mix_settings.enabled);
+    assert!(tools.brush.motion.enabled);
+    assert!(tools.brush.build_up);
 }
 
 /// A colored, differently-sized duplicate of the same artwork contributes no extra cell and never
@@ -1692,8 +1692,8 @@ fn tip_grid_dedupes_colored_duplicates_and_skips_the_current_pattern() {
     assert_eq!(tools.brush.size, before.size);
 }
 
-/// Clicking a preset-backed artwork switches to that whole preset, which also clears the
-/// triangle/square overrides left on the previous brush.
+/// Clicking a preset-backed artwork changes only the artwork (clearing the triangle/square
+/// overrides) and keeps the current brush size and other sections.
 #[test]
 fn tip_grid_clears_triangle_and_square_when_applying_artwork() {
     use egui_kittest::kittest::Queryable;
@@ -1711,11 +1711,11 @@ fn tip_grid_clears_triangle_and_square_when_applying_artwork() {
     let journal = &h.state().session.journal;
     assert_eq!(journal.len(), n + 1, "{:?}", &journal[n..]);
     assert_eq!(journal[n].0, "tools.setBrush");
-    assert_eq!(journal[n].1["preset"], json!("Leaf"), "whole-preset switch: {:?}", journal[n].1);
+    assert!(journal[n].1.get("preset").is_none(), "tip switch patches only the tip: {:?}", journal[n].1);
     let tools = &h.state().session.tools;
     assert_eq!(tools.brush.tip, target);
     assert!(!tools.brush.triangle && !tools.brush.square);
-    assert_eq!(tools.brush.size, 80.0, "size comes from the picked preset");
+    assert_eq!(tools.brush.size, 44.0, "size keeps the current brush value");
 }
 
 /// The secondary lane's tip grid changes only the secondary artwork: its own size/hardness stay

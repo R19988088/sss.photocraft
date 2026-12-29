@@ -621,8 +621,8 @@ pub(crate) struct TipPatternEntry {
     pub count: usize,
     /// The built-in triangle mode (the shape override, not a TipShape bitmap).
     pub triangle: bool,
-    /// First preset that contributed this artwork; the primary lane switches to it as a whole
-    /// preset (so every section, including Texture/Halftone/etc., comes from that preset).
+    /// First preset that contributed this artwork (display/hover only; switching tips never
+    /// replaces the whole preset, so other sections such as Halftone keep their values).
     pub preset: Option<String>,
 }
 
@@ -762,21 +762,15 @@ fn tip_grid(ui: &mut egui::Ui, id: &str, entries: &[TipPatternEntry], highlight:
     clicked
 }
 
-/// The Brush Tip Shape section: the tip grid and the tip's own controls. In the primary lane,
-/// picking a grid cell that names a preset switches the entire preset (so no other section,
-/// including Texture / Halftone / dynamics, is inherited from the previous brush); the secondary
-/// lane and the synthetic entries without a preset only write the tip artwork into `b.tip`.
-/// Returns the preset name to switch to when the caller must issue `tools.setBrush {preset}`.
-fn tip_shape(ui: &mut egui::Ui, b: &mut BrushSettings, presets: &[BrushPreset], secondary: bool) -> Option<String> {
+/// The Brush Tip Shape section: the tip grid and the tip's own controls. Picking a grid cell
+/// changes only the tip artwork; every other section (Texture / Halftone / dynamics, …) keeps
+/// the current brush's values. The primary lane still returns `None`; only the full preset
+/// pickers (Brushes panel, preset menus, …) issue `tools.setBrush {preset}`.
+fn tip_shape(ui: &mut egui::Ui, b: &mut BrushSettings, presets: &[BrushPreset], _secondary: bool) -> Option<String> {
     let entries = cached_tip_patterns(ui.ctx(), presets);
     let current_key = if b.triangle { "Triangle".to_string() } else { pattern_key(&b.tip) };
     if let Some(entry) = tip_grid(ui, "brush-tip-grid", &entries, Some(&current_key)).and_then(|i| entries.get(i)) {
         if entry.key != current_key {
-            if !secondary
-                && let Some(preset) = entry.preset.clone()
-            {
-                return Some(preset);
-            }
             if entry.triangle {
                 b.triangle = true;
                 b.square = false;
@@ -1463,8 +1457,9 @@ fn wet_settings(ui: &mut egui::Ui, settings: &mut Option<WetEdgeSettings>) {
     }
 }
 
-/// Controls for section `i` (see [`crate::brush_panel::SECTIONS`]). `presets` feed the Tip grid;
-/// the primary lane returns the preset name picked there so the panel can switch the whole preset.
+/// Controls for section `i` (see [`crate::brush_panel::SECTIONS`]). `presets` feed the Tip grid.
+/// Always returns `None` now (the Tip grid patches only the tip artwork, never the whole preset),
+/// kept for callers that may request a preset switch.
 pub fn section_body(ui: &mut egui::Ui, b: &mut BrushSettings, i: usize, presets: &[BrushPreset]) {
     let services = crate::Services::default();
     let _ = section_body_with_canvas(ui, b, i, presets, &[], &services, false);
