@@ -32,12 +32,19 @@ pub struct ToolOptions {
     pub fill_opacity: f32,
     /// Paint Bucket fill source: false = Foreground colour, true = Pattern (Patterns panel selection).
     pub bucket_fill_pattern: bool,
+    /// Fill ink type of Paint Bucket: "solid" (纯色) or "halftone" (网点, with `bucket_halftone` naming
+    /// the brush whose halftone parameters are used).
+    pub bucket_fill_ink: String,
+    pub bucket_halftone: String,
     /// Paint Bucket › Mode (any layer mode; Clear is `bucket_clear`).
     pub bucket_blend_mode: photocraft_color::BlendMode,
     /// Paint Bucket › Mode: Clear, which erases the filled area (see `brush_clear`).
     pub bucket_clear: bool,
     /// Lasso Fill (柳叶笔) › Fill: C3's rule, `"interlace"` (even-odd) or `"expand"` (non-zero).
     pub lasso_fill_mode: String,
+    /// Lasso Fill ink type: "solid" or "halftone" (with `lasso_halftone` brush name).
+    pub lasso_fill_ink: String,
+    pub lasso_halftone: String,
     pub lasso_fill_opacity: f32,
     /// Lasso Fill › Mode (any layer mode; Clear is `lasso_fill_clear`).
     pub lasso_fill_blend_mode: photocraft_color::BlendMode,
@@ -54,6 +61,9 @@ pub struct ToolOptions {
     pub enclose_opacity: f32,
     pub enclose_erase: bool,
     pub enclose_unfilled_only: bool,
+    /// Enclose & Fill ink type: "solid" or "halftone" (with `enclose_halftone` brush name).
+    pub enclose_fill_ink: String,
+    pub enclose_halftone: String,
     /// Type tool: family, style name, size (pt), anti-aliasing and paragraph alignment.
     pub type_font: String,
     pub type_style: String,
@@ -501,9 +511,13 @@ impl Default for ToolOptions {
             gradient_blend_mode: photocraft_color::BlendMode::Normal,
             fill_opacity: 100.0,
             bucket_fill_pattern: false,
+            bucket_fill_ink: "solid".into(),
+            bucket_halftone: String::new(),
             bucket_blend_mode: photocraft_color::BlendMode::Normal,
             bucket_clear: false,
             lasso_fill_mode: "interlace".into(),
+            lasso_fill_ink: "solid".into(),
+            lasso_halftone: String::new(),
             lasso_fill_opacity: 100.0,
             lasso_fill_blend_mode: photocraft_color::BlendMode::Normal,
             lasso_fill_clear: false,
@@ -515,6 +529,8 @@ impl Default for ToolOptions {
             enclose_opacity: 100.0,
             enclose_erase: false,
             enclose_unfilled_only: false,
+            enclose_fill_ink: "solid".into(),
+            enclose_halftone: String::new(),
             type_font: default_type_font(),
             type_style: "Regular".into(),
             type_size: 50.0,

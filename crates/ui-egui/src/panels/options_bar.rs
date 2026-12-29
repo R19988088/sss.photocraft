@@ -507,6 +507,8 @@ fn selection_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
             select_and_mask_button(app, ui);
         }
         Tool::PaintBucket => {
+            crate::fill_halftone_ui::button(app, ui, tool);
+            widgets::vline(ui, 22.0);
             opt_label(ui, tl!("Fill"));
             let mut src = u8::from(app.ui.tool_options.bucket_fill_pattern);
             if widgets::dropdown(ui, "bucket-src", tl!("Source"), &mut src, &[(0u8, tl!("Foreground")), (1, tl!("Pattern"))], 100.0) {
@@ -532,6 +534,8 @@ fn selection_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
             widgets::checkbox(ui, &mut app.ui.tool_options.sample_all.paint_bucket, tl!("All Layers"));
         }
         Tool::EncloseFill => {
+            crate::fill_halftone_ui::button(app, ui, tool);
+            widgets::vline(ui, 22.0);
             let o = &mut app.ui.tool_options;
             opt_label(ui, tl!("Tolerance"));
             widgets::value_field(ui, &mut o.enclose_tolerance, 0.0..=255.0, "", 58.0)
@@ -551,6 +555,8 @@ fn selection_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
                 .on_hover_text(tl!("Reads the boundary from the other visible layers; paint already on this layer is ignored"));
         }
         Tool::LassoFill => {
+            crate::fill_halftone_ui::button(app, ui, tool);
+            widgets::vline(ui, 22.0);
             opt_label(ui, tl!("Fill"));
             let mut expand = u8::from(app.ui.tool_options.lasso_fill_mode == "expand");
             if widgets::dropdown(ui, "lasso-fill-shape", tl!("Shape"), &mut expand, &[(0u8, tl!("Interlace")), (1, tl!("Expand"))], 92.0) {

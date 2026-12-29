@@ -3527,6 +3527,10 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Filter for linked smart objects that are missing	筛选缺失的链接智能对象
 	Filter for smart objects linked locally	筛选本地链接的智能对象
 	Halftone	网点
+	Halftone Brushes	网点笔刷
+	No brushes have Halftone enabled	没有启用网点的笔刷
+	Current Brush	当前笔刷
+	Fill Type	填充类型
 	High Memory Photoshop Document	高内存 Photoshop 文档
 	How far to let the erasing spread	擦除可以扩散多远
 	Image Compression	图像压缩

@@ -488,6 +488,10 @@ pub(crate) fn commit(app: &mut PhotocraftApp, d: &Drag) {
         "color": color,
         "target": paint_target(app),
     });
+    let mut params = params;
+    if let Some(h) = crate::fill_halftone_ui::halftone_param(app, crate::state::Tool::LassoFill) {
+        params["halftone"] = h;
+    }
     // Hand the preview cache's exact mask to the engine: C3's release merges the same tiles it
     // was showing, so the fill never changes shape and a long lasso is not rasterized twice.
     let points_f32: Vec<(f32, f32)> = d.points.iter().map(|p| (p[0] as f32, p[1] as f32)).collect();

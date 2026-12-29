@@ -1,7 +1,10 @@
 //! Paint helpers: Paint Bucket and Gradient tool.
 
 use photocraft_algo::lasso_fill::{Coverage, LassoFillMode, coverage};
-use photocraft_algo::paint::{FillMode, GradientShape, bucket_fill_inks, bucket_fill_region_inks, lasso_fill as paint_lasso_fill, paint_gradient};
+use photocraft_algo::paint::{
+    FillMode, FillScreen, GradientShape, bucket_fill_inks_screened, bucket_fill_region_inks_screened, enclose_fill_screened, lasso_fill_screened, paint_gradient,
+};
+use photocraft_paint::halftone::{Halftone, HalftoneMask};
 use photocraft_paint::rng::{rand_signed, stream};
 use serde_json::{Value, json};
 
@@ -43,6 +46,27 @@ fn opacity(p: &Value, cmd: &str) -> Result<f32> {
     Ok(crate::eraser_cmds::number(p, cmd, "opacity", 100.0, 1.0..=100.0)? as f32 / 100.0)
 }
 
+/// A fill's optional halftone screen (the options bar's 网点 mode): a brush's halftone settings,
+/// read on their own (no other brush parameter applies). The screen strength is not used — a fill
+/// prints the full screen; its Opacity is the screen's tone (dot size), like a halftone brush's.
+fn fill_halftone(p: &Value, cmd: &str) -> Result<Option<HalftoneMask>> {
+    let Some(v) = p.get("halftone").filter(|v| !v.is_null()) else { return Ok(None) };
+    let h: Halftone = serde_json::from_value(v.clone())
+        .map_err(|e| EngineError::BadParams { cmd: cmd.into(), msg: format!("bad `halftone`: {e}") })?;
+    if !h.enabled {
+        return Ok(None);
+    }
+    Ok(HalftoneMask::new(&Halftone { strength: 100.0, ..h }))
+}
+
+/// Applies an optional screen to a fill's ink coverage; with no screen the coverage is unchanged.
+fn screen_fill(mask: Option<HalftoneMask>) -> impl Fn(f32, i32, i32) -> f32 + Sync {
+    move |coverage: f32, x: i32, y: i32| match &mask {
+        Some(m) => m.apply(coverage, x, y),
+        None => coverage,
+    }
+}
+
 /// The Paint Bucket's `mode`: a blend mode (not Pass Through, a group's) or `clear`.
 fn fill_mode(p: &Value, cmd: &str) -> Result<FillMode> {
     let bad = |msg: String| EngineError::BadParams { cmd: cmd.into(), msg };
@@ -64,6 +88,8 @@ fn bucket(s: &mut Session, p: &Value) -> Result<Value> {
     let (tol, contiguous, aa) = (f(p, "tolerance", 32.0), b(p, "contiguous", true), b(p, "antiAlias", true));
     let opacity = opacity(p, "paint.bucket")?;
     let mode = fill_mode(p, "paint.bucket")?;
+    let screen = screen_fill(fill_halftone(p, "paint.bucket")?);
+    let screen_ref: FillScreen<'_> = &screen;
     let all = b(p, "sampleAllLayers", false) && crate::channel_cmds::target_of(p) == crate::channel_cmds::Target::Pixels;
     // Other visible layers can define the region, but the fill still writes only to the target.
     let region = if all {
@@ -101,16 +127,16 @@ fn bucket(s: &mut Session, p: &Value) -> Result<Value> {
             let w = area.width() as usize;
             let src = |px: i32, py: i32| rendered[(py - area.y0) as usize * w + (px - area.x0) as usize];
             if let Some(region) = &region {
-                bucket_fill_region_inks(surf, region, opacity, sel.as_ref(), lock, src, None, mode);
+                bucket_fill_region_inks_screened(surf, region, opacity, sel.as_ref(), lock, src, None, mode, Some(screen_ref));
                 true
             } else {
-                bucket_fill_inks(surf, area, (x, y), tol, contiguous, aa, opacity, sel.as_ref(), lock, src, None, mode)
+                bucket_fill_inks_screened(surf, area, (x, y), tol, contiguous, aa, opacity, sel.as_ref(), lock, src, None, mode, Some(screen_ref))
             }
         } else if let Some(region) = &region {
-            bucket_fill_region_inks(surf, region, opacity, sel.as_ref(), lock, |_, _| c, inks, mode);
+            bucket_fill_region_inks_screened(surf, region, opacity, sel.as_ref(), lock, |_, _| c, inks, mode, Some(screen_ref));
             true
         } else {
-            bucket_fill_inks(surf, area, (x, y), tol, contiguous, aa, opacity, sel.as_ref(), lock, |_, _| c, inks, mode)
+            bucket_fill_inks_screened(surf, area, (x, y), tol, contiguous, aa, opacity, sel.as_ref(), lock, |_, _| c, inks, mode, Some(screen_ref))
         };
         surf.prune();
         Ok(ok)
@@ -258,6 +284,8 @@ fn lasso_fill_impl(s: &mut Session, p: &Value, cached: Option<&Coverage>) -> Res
     };
     let opacity = opacity(p, "paint.lassoFill")?;
     let fill_mode = fill_mode(p, "paint.lassoFill")?;
+    let screen = screen_fill(fill_halftone(p, "paint.lassoFill")?);
+    let screen_ref: FillScreen<'_> = &screen;
     let strength = (crate::eraser_cmds::number(p, "paint.lassoFill", "strength", 100.0, 0.0..=100.0)? as f32 / 100.0).clamp(0.0, 1.0);
     let jitter = (crate::eraser_cmds::number(p, "paint.lassoFill", "colorJitter", 0.0, 0.0..=100.0)? as f32 / 100.0).clamp(0.0, 1.0);
     let seed = p.get("seed").and_then(Value::as_u64).unwrap_or(0);
@@ -277,7 +305,7 @@ fn lasso_fill_impl(s: &mut Session, p: &Value, cached: Option<&Coverage>) -> Res
             }
         };
         let (surf, lock) = crate::channel_cmds::target_surface(doc, layer, p)?;
-        paint_lasso_fill(surf, cov, opacity, sel.as_ref(), lock, c, fill_mode, strength);
+        lasso_fill_screened(surf, cov, opacity, sel.as_ref(), lock, c, fill_mode, strength, Some(screen_ref));
         surf.prune();
         Ok(true)
     })?;
@@ -329,6 +357,8 @@ fn enclose_fill(s: &mut Session, p: &Value) -> Result<Value> {
     .normalized();
     let layer = if p.get("layer").is_some() { Some(crate::commands::layer_param(s, p)?) } else { s.active().and_then(|st| st.active_layer) };
     let filled = s.edit("Enclose & Fill", |doc, _| {
+        let screen = screen_fill(fill_halftone(p, cmd)?);
+        let screen_ref: FillScreen<'_> = &screen;
         let bounds = doc.bounds();
         let Some(rect) = photocraft_algo::enclose_fill::enclose_work_rect(&points, &opts, bounds.width().max(0) as u32, bounds.height().max(0) as u32) else {
             return Ok(false);
@@ -379,7 +409,7 @@ fn enclose_fill(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let sel = if opts.clip { doc.selection.clone() } else { None };
         let (surf, lock) = crate::channel_cmds::target_surface(doc, layer, p)?;
-        photocraft_algo::paint::enclose_fill(surf, area, &cov, opts.opacity, sel.as_ref(), lock, c, opts.erase);
+        enclose_fill_screened(surf, area, &cov, opts.opacity, sel.as_ref(), lock, c, opts.erase, Some(screen_ref));
         surf.prune();
         Ok(true)
     })?;
@@ -394,7 +424,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Paint Bucket",
             menu: &[],
             shortcut: None,
-            params: r##"{"x":px,"y":px,"tolerance":0..255=32,"contiguous":bool=true,"antiAlias":bool=true,"sampleAllLayers":bool=false,"contents":"foreground|pattern"="foreground","color":"#rrggbb"=foreground,"pattern":id|name (contents=pattern),"scale":%=100,"angle":deg,"opacity":1..100=100,"mode":"normal|multiply|…|clear (erases the filled area)"="normal","target":"pixels"|"mask"|"filterMask"|"quickMask"|{"channel":i}=Channels panel target}"##,
+            params: r##"{"x":px,"y":px,"tolerance":0..255=32,"contiguous":bool=true,"antiAlias":bool=true,"sampleAllLayers":bool=false,"contents":"foreground|pattern"="foreground","color":"#rrggbb"=foreground,"pattern":id|name (contents=pattern),"scale":%=100,"angle":deg,"opacity":1..100=100 (in halftone mode it is the screen's tone: dot size),"mode":"normal|multiply|…|clear (erases the filled area)"="normal","halftone":{…brush Halftone settings…}? (网点 fill: only the halftone parameters apply, strength is not used; omitted=solid),"target":"pixels"|"mask"|"filterMask"|"quickMask"|{"channel":i}=Channels panel target}"##,
             enabled: crate::commands::has_paintable,
             run: bucket,
             journal: true,
@@ -404,7 +434,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Lasso Fill",
             menu: &[],
             shortcut: None,
-            params: r##"{"points":[[x,y],…] (at least 3, document pixels),"fillMode":"interlace|expand"="interlace" (C3's 交错/扩张),"opacity":1..100=100,"mode":"normal|multiply|…|clear"="normal","strength":0..100=100 (blend strength),"colorJitter":0..100=0,"color":"#rrggbb"=foreground,"seed":int=0,"target":"pixels"|"mask"|"filterMask"|"quickMask"|{"channel":i}=Channels panel target}"##,
+            params: r##"{"points":[[x,y],…] (at least 3, document pixels),"fillMode":"interlace|expand"="interlace" (C3's 交错/扩张),"opacity":1..100=100 (in halftone mode it is the screen's tone: dot size),"mode":"normal|multiply|…|clear"="normal","strength":0..100=100 (blend strength),"colorJitter":0..100=0,"color":"#rrggbb"=foreground,"seed":int=0,"halftone":{…brush Halftone settings…}? (网点 fill: only the halftone parameters apply, strength is not used; omitted=solid),"target":"pixels"|"mask"|"filterMask"|"quickMask"|{"channel":i}=Channels panel target}"##,
             enabled: crate::commands::has_paintable,
             run: lasso_fill,
             journal: true,
@@ -414,7 +444,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Enclose & Fill",
             menu: &[],
             shortcut: None,
-            params: r##"{"points":[[x,y],…] (at least 3, document pixels),"tolerance":0..255=32,"closeGap":0..40=10,"areaScale":-20..20=1,"antiAlias":bool=true,"opacity":1..100=100,"erase":bool=false,"unfilledOnly":bool=false,"sampleAllLayers":bool=false (boundaries from the other visible layers; the target layer is left out),"clip":bool=true,"color":"#rrggbb"=foreground,"target":"pixels"|"mask"|"filterMask"|"quickMask"|{"channel":i}=Channels panel target}"##,
+            params: r##"{"points":[[x,y],…] (at least 3, document pixels),"tolerance":0..255=32,"closeGap":0..40=10,"areaScale":-20..20=1,"antiAlias":bool=true,"opacity":1..100=100 (in halftone mode it is the screen's tone: dot size),"erase":bool=false,"unfilledOnly":bool=false,"sampleAllLayers":bool=false (boundaries from the other visible layers; the target layer is left out),"clip":bool=true,"color":"#rrggbb"=foreground,"halftone":{…brush Halftone settings…}? (网点 fill: only the halftone parameters apply, strength is not used; omitted=solid),"target":"pixels"|"mask"|"filterMask"|"quickMask"|{"channel":i}=Channels panel target}"##,
             enabled: crate::commands::has_paintable,
             run: enclose_fill,
             journal: true,

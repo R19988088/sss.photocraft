@@ -37,6 +37,10 @@ pub(crate) fn commit(app: &mut PhotocraftApp, d: &Drag) {
         "sampleAllLayers": o.sample_all.enclose_fill,
         "target": paint_target(app),
     });
+    let mut params = params;
+    if let Some(h) = crate::fill_halftone_ui::halftone_param(app, crate::state::Tool::EncloseFill) {
+        params["halftone"] = h;
+    }
     if let Err(e) = app.run("paint.encloseFill", params) {
         app.ui.status = e;
         app.ui.status_error = true;

@@ -278,9 +278,71 @@ pub fn bucket_fill_region_inks(
     inks: Option<[f32; 4]>,
     mode: FillMode,
 ) {
+    bucket_fill_region_inks_screened(s, region, opacity, selection, lock_transparency, src, inks, mode, None);
+}
+
+/// A per-pixel screen for halftone fills: receives the fill's ink coverage before selection
+/// (`shape coverage × opacity`, the screen's tone, as a halftone brush's opacity is) and the
+/// document pixel, and returns the coverage that is actually painted.
+pub type FillScreen<'a> = &'a (dyn Fn(f32, i32, i32) -> f32 + Sync);
+
+/// [`bucket_fill_region_inks`] with a halftone screen applied to the fill's coverage. The
+/// screened coverage is final ink coverage, so opacity is not multiplied a second time.
+#[allow(clippy::too_many_arguments)]
+pub fn bucket_fill_region_inks_screened(
+    s: &mut Surface,
+    region: &crate::selection::Region,
+    opacity: f32,
+    selection: Option<&Surface>,
+    lock_transparency: bool,
+    src: impl Fn(i32, i32) -> [f32; 4] + Sync,
+    inks: Option<[f32; 4]>,
+    mode: FillMode,
+    screen: Option<FillScreen<'_>>,
+) {
     // Composite only over the filled region's box.
     let b = region.bbox;
-    composite_area(s, b, mode, 1.0, |x, y| region.at(x, y) * opacity * selection.map_or(1.0, |m| m.sample_channel(x, y, 0)), src, lock_transparency, inks);
+    composite_area(
+        s,
+        b,
+        mode,
+        1.0,
+        |x, y| {
+            let base = region.at(x, y) * opacity;
+            let ink = screen.map_or(base, |f| f(base, x, y));
+            ink * selection.map_or(1.0, |m| m.sample_channel(x, y, 0))
+        },
+        src,
+        lock_transparency,
+        inks,
+    );
+}
+
+/// [`bucket_fill_inks`] with a halftone screen applied to the filled region's coverage.
+#[allow(clippy::too_many_arguments)]
+pub fn bucket_fill_inks_screened(
+    s: &mut Surface,
+    area: Rect,
+    seed: (i32, i32),
+    tolerance: f32,
+    contiguous: bool,
+    anti_alias: bool,
+    opacity: f32,
+    selection: Option<&Surface>,
+    lock_transparency: bool,
+    src: impl Fn(i32, i32) -> [f32; 4] + Sync,
+    inks: Option<[f32; 4]>,
+    mode: FillMode,
+    screen: Option<FillScreen<'_>>,
+) -> bool {
+    if !area.contains(seed.0, seed.1) {
+        return false;
+    }
+    let img = crate::selection::rgba8_image(s, area);
+    let Some(region) = crate::selection::wand_region(&img, area, seed, tolerance, contiguous, anti_alias) else { return false };
+    drop(img);
+    bucket_fill_region_inks_screened(s, &region, opacity, selection, lock_transparency, src, inks, mode, screen);
+    true
 }
 
 /// C3's 柳叶笔 (lasso fill): paints the outline's rasterized coverage, respecting the selection
@@ -297,12 +359,33 @@ pub fn lasso_fill(
     mode: FillMode,
     strength: f32,
 ) {
+    lasso_fill_screened(s, coverage, opacity, selection, lock_transparency, color, mode, strength, None);
+}
+
+/// [`lasso_fill`] with a halftone screen applied to the fill's coverage; the screened value is
+/// the final ink coverage, not multiplied by opacity again.
+#[allow(clippy::too_many_arguments)]
+pub fn lasso_fill_screened(
+    s: &mut Surface,
+    coverage: &crate::lasso_fill::Coverage,
+    opacity: f32,
+    selection: Option<&Surface>,
+    lock_transparency: bool,
+    color: [f32; 4],
+    mode: FillMode,
+    strength: f32,
+    screen: Option<FillScreen<'_>>,
+) {
     composite_area(
         s,
         coverage.area(),
         mode,
         strength.clamp(0.0, 1.0),
-        |x, y| coverage.at(x, y) * opacity * selection.map_or(1.0, |m| m.sample_channel(x, y, 0)),
+        |x, y| {
+            let base = coverage.at(x, y) * opacity;
+            let ink = screen.map_or(base, |f| f(base, x, y));
+            ink * selection.map_or(1.0, |m| m.sample_channel(x, y, 0))
+        },
         |_, _| color,
         lock_transparency,
         None,
@@ -323,6 +406,23 @@ pub fn enclose_fill(
     color: [f32; 4],
     erase: bool,
 ) {
+    enclose_fill_screened(s, rect, coverage, opacity, selection, lock_transparency, color, erase, None);
+}
+
+/// [`enclose_fill`] with a halftone screen applied to the fill's coverage; the screened value is
+/// the final ink coverage, not multiplied by opacity again.
+#[allow(clippy::too_many_arguments)]
+pub fn enclose_fill_screened(
+    s: &mut Surface,
+    rect: Rect,
+    coverage: &[u8],
+    opacity: f32,
+    selection: Option<&Surface>,
+    lock_transparency: bool,
+    color: [f32; 4],
+    erase: bool,
+    screen: Option<FillScreen<'_>>,
+) {
     let w = rect.width() as usize;
     if rect.is_empty() || coverage.len() != w * rect.height() as usize {
         return;
@@ -335,7 +435,9 @@ pub fn enclose_fill(
         1.0,
         |x, y| {
             let i = (y - rect.y0) as usize * w + (x - rect.x0) as usize;
-            (coverage[i] as f32 / 255.0) * opacity * selection.map_or(1.0, |m| m.sample_channel(x, y, 0))
+            let base = (coverage[i] as f32 / 255.0) * opacity;
+            let ink = screen.map_or(base, |f| f(base, x, y));
+            ink * selection.map_or(1.0, |m| m.sample_channel(x, y, 0))
         },
         |_, _| color,
         lock_transparency,
