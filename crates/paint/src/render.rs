@@ -249,7 +249,7 @@ impl BrushContext {
             tip: mips(&brush.tip),
             dual_tip: if brush.dual_brush.enabled { mips(&brush.dual_brush.tip) } else { None },
             texture: prepare_pattern(&brush),
-            halftone: crate::halftone::HalftoneMask::for_brush(&brush.halftone, brush.size),
+            halftone: crate::halftone::HalftoneMask::new(&brush.halftone),
             secondary: brush.dual_brush.enabled.then(|| brush.dual_brush.resolved_brush(&brush)).flatten().as_ref().map(|b| Box::new(Self::new(b))),
             brush,
         }

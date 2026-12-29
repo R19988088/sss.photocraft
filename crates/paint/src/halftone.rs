@@ -23,8 +23,6 @@ const PI: f32 = 3.141_592_7;
 const FRAC_1_SQRT_2: f32 = 0.707_106_78;
 /// The smallest dot area evaluated, so an empty cell never divides by zero.
 const MIN_AREA: f32 = 1e-4;
-/// Brush size at which the Halftone screen `size` parameter equals its document-pixel period.
-pub const REFERENCE_BRUSH_SIZE: f32 = 20.0;
 
 /// The dot of a halftone screen: Photoshop's Bitmap › Halftone Screen set, matching the
 /// adjustment layer's [`HalftoneShape`](photocraft_doc::adjust::HalftoneShape) vocabulary.
@@ -272,19 +270,8 @@ impl HalftoneMask {
         })
     }
 
-    /// Screen whose period scales with the brush size: the `size` parameter is in document
-    /// pixels at the default 20 px brush, so halving or doubling the brush halves or doubles the
-    /// dot spacing instead of leaving a fixed grid that a small brush paints as single blocks.
-    pub fn for_brush(h: &Halftone, brush_size: f32) -> Option<Self> {
-        let mut m = Self::new(h)?;
-        let size = if brush_size.is_finite() && brush_size > 0.0 { brush_size } else { REFERENCE_BRUSH_SIZE };
-        let factor = (size / REFERENCE_BRUSH_SIZE).max(0.01);
-        m.period = (m.period * factor).max(0.01);
-        m.cell_area = m.period * m.period;
-        Some(m)
-    }
-
-    /// Current screen period in document pixels (after size scaling).
+    /// Current screen period in document pixels. The screen size is always a fixed document
+    /// pixel value and never scales with the brush size.
     pub fn period(&self) -> f32 {
         self.period
     }

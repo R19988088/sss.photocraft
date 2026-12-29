@@ -928,3 +928,13 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
 - 双重画笔：`render.rs::stroke_mask_wet` 的 dual 分支在 `dual_blend` 前对次笔刷 coverage 应用次笔刷自己的纹理和 `ctx.halftone`（带强度），再与主笔刷按 dual 模式混合、叠加主笔刷纹理，最后对混合结果应用主笔刷网点（带强度）；次笔刷大小 / 硬度 / 间距 / 模式 / 强度 / 自设网点均可影响网点输出。主笔刷强度可在原双重笔刷结果与完整网点间过渡。
 - 测试：`photocraft-paint --lib halftone` 7 passed（新增 `halftone_strength_blends_like_an_adjustment_layer`：0% 等于普通笔刷、50% 为混合、100% 为完整点且均值落在中点；新增 `halftone_works_with_dual_brush_and_its_parameters`：次笔刷大小与次笔刷网点改变最终网点输出）；`photocraft-ui-egui` 网点面板测试通过并断言 Strength 控件与强度变化刷新预览（brush_panel 全量 51 passed / 3 条分支既有失败）。
 - 交付：release（`-j 6`，静态 CRT）19m50s 构建成功，输出 `dist/photocraft-0.24.0-windows-x64-engine0235-halftone-dual-strength.exe` 与 `-portable.zip`，并同步 `dist/photocraft.exe`；旧包未覆盖。
+
+## 26. 网点参数改为固定文档像素（不再随画笔尺寸缩放）（2026-12-29）
+
+用户明确要求：网点参数必须按实际像素固定，不能和尺寸绑定。
+
+- 修复：移除 `HalftoneMask::for_brush` 的 `brush.size / 20` 周期缩放（`halftone.rs` 删除 `REFERENCE_BRUSH_SIZE`），`BrushContext::new` 直接使用 `HalftoneMask::new(&brush.halftone)`；网屏周期就是 `halftone.size` 的文档像素值，与画笔直径无关。网格跟着画布实际像素走，缩放画布时按画布缩放显示。
+- 预览：`halftone_preview(ui,h)` 不再接收 `brush_size`，缓存签名不再含画笔尺寸，预览按固定像素网屏绘制，避免改笔刷大小导致预览密度变化。
+- 纹理维持第 24 节行为（跟随画笔直径缩放 + 双线性）。
+- 测试：`halftone_screen_stays_fixed_in_pixels_while_texture_scales_with_brush_size` 验证 `HalftoneMask::new` 周期恒为 `size`（8/12px），且 6/20/64px 画笔下 `stroke_mask` 沿 x 严格 8px 周期；`photocraft-paint --lib halftone` 7 passed；`cargo check -p photocraft-ui-egui` 通过。
+- 交付：release（`-j 6`，静态 CRT）25m05s 构建成功，输出 `dist/photocraft-0.24.0-windows-x64-engine0235-halftone-fixed-px.exe` 与 `-portable.zip`，并同步 `dist/photocraft.exe`；旧包未覆盖。

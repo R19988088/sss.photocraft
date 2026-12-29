@@ -2805,15 +2805,26 @@ fn halftone_brush_prints_the_full_dot_size_range_without_delay() {
 }
 
 #[test]
-fn halftone_and_texture_spacing_scale_with_brush_size() {
-    // Halftone screen period is defined at the 20 px reference brush and scales linearly.
+fn halftone_screen_stays_fixed_in_pixels_while_texture_scales_with_brush_size() {
+    // Halftone screen size is a fixed document pixel value: changing the brush size must never
+    // change the screen period or the printed spacing.
     let mut h = crate::halftone::Halftone { enabled: true, size: 8.0, angle: 0.0, density: 50.0, ..Default::default() };
-    let period = |h: &crate::halftone::Halftone, size: f32| crate::halftone::HalftoneMask::for_brush(h, size).unwrap().period();
-    assert!((period(&h, 20.0) - 8.0).abs() < 1e-4);
-    assert!((period(&h, 10.0) - 4.0).abs() < 1e-4);
-    assert!((period(&h, 40.0) - 16.0).abs() < 1e-4);
+    assert!((crate::halftone::HalftoneMask::new(&h).unwrap().period() - 8.0).abs() < 1e-4);
     h.size = 12.0;
-    assert!((period(&h, 10.0) - 6.0).abs() < 1e-4);
+    assert!((crate::halftone::HalftoneMask::new(&h).unwrap().period() - 12.0).abs() < 1e-4);
+    h.size = 8.0;
+    for size in [6.0, 20.0, 64.0] {
+        let mut b = brush();
+        b.size = size;
+        b.opacity = 0.5;
+        b.halftone = h.clone();
+        let ctx = BrushContext::new(&b);
+        for x in 0..48 {
+            let a = ctx.stroke_mask(0.5, None, x, 60);
+            let c = ctx.stroke_mask(0.5, None, x + 8, 60);
+            assert!((a - c).abs() < 1e-4, "brush {size}px keeps the fixed 8px screen period at x={x}: {a} vs {c}");
+        }
+    }
 
     // Texture: one pattern tile spans brush diameter × scale, so its repeat spacing grows with
     // the brush instead of staying a fixed document-pixel grid.
