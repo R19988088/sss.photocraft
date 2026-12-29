@@ -919,3 +919,12 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
 - 纹理采样：`tile.rs` 新增 `PatternImage::sample_bilinear_wrap`（环形边界双线性），`texture_at_point` 用它替换最近邻，370% 等非整数缩放不再显示一格格纹素方块；网点预览把当前画笔尺寸纳入缓存签名与 mask，缩画笔时顶部预览同步变密/变疏。
 - 测试：`photocraft-paint --lib halftone` 5 passed（含新增 `halftone_and_texture_spacing_scale_with_brush_size`：网点 10/20/40px 周期 4/8/16、纹理 10/20/40px 间距严格等比、370% 下采样值连续）；`tile::tests::pattern_bilinear_wrap_blends_and_wraps` 通过；既有 `texture_modulates_coverage` 按新相对间距更新坐标后通过；`chunked_rendering_matches_one_shot` 通过。
 - 交付：release（`-j 6`，静态 CRT）16m34s 构建成功，输出 `dist/photocraft-0.24.0-windows-x64-engine0235-halftone-scale.exe`、`-portable.zip`，并同步 `dist/photocraft.exe`；tag `画笔网点-0.8` 保留修复前备份。
+
+## 25. 双重画笔兼容网点 + 网点强度（2026-12-29）
+
+用户反馈：开启网点后双重画笔其他参数无效；网点需要「强度」，参考 C3 调整图层的强度模式。
+
+- 强度：`Halftone` 新增 `strength: f32`（0..100%，默认 100，随 serde 保存，`bounded_for_render` 夹取）；`HalftoneMask::apply` 先取原始 coverage，`strength=0` 直接返回原笔刷覆盖，`strength=100` 返回完整网点，中间按 `original + (screen - original) * strength` 线性混合（调整层式强度）。非 dual 路径仍以 `m * opacity` 作为网点 tone；强度 0 时与普通笔刷 `m * opacity` 完全一致。Brush Settings 的 Halftone 顶部预览（含尺寸签名）随强度和画笔尺寸刷新，面板在 Screen 下新增 `Strength` 百分比控件。
+- 双重画笔：`render.rs::stroke_mask_wet` 的 dual 分支在 `dual_blend` 前对次笔刷 coverage 应用次笔刷自己的纹理和 `ctx.halftone`（带强度），再与主笔刷按 dual 模式混合、叠加主笔刷纹理，最后对混合结果应用主笔刷网点（带强度）；次笔刷大小 / 硬度 / 间距 / 模式 / 强度 / 自设网点均可影响网点输出。主笔刷强度可在原双重笔刷结果与完整网点间过渡。
+- 测试：`photocraft-paint --lib halftone` 7 passed（新增 `halftone_strength_blends_like_an_adjustment_layer`：0% 等于普通笔刷、50% 为混合、100% 为完整点且均值落在中点；新增 `halftone_works_with_dual_brush_and_its_parameters`：次笔刷大小与次笔刷网点改变最终网点输出）；`photocraft-ui-egui` 网点面板测试通过并断言 Strength 控件与强度变化刷新预览（brush_panel 全量 51 passed / 3 条分支既有失败）。
+- 交付：release（`-j 6`，静态 CRT）19m50s 构建成功，输出 `dist/photocraft-0.24.0-windows-x64-engine0235-halftone-dual-strength.exe` 与 `-portable.zip`，并同步 `dist/photocraft.exe`；旧包未覆盖。

@@ -89,6 +89,9 @@ pub struct Halftone {
     pub angle: f32,
     /// Dot gain in percent (0..=100): 50 prints the tone as it is.
     pub density: f32,
+    /// Strength in percent (0..=100), blended like an adjustment layer's strength: 0 keeps the
+    /// ordinary brush stroke, 100 prints the full screen. Default 100 keeps the full screen.
+    pub strength: f32,
     /// Tone contrast in percent (-100..=100).
     pub contrast: f32,
     /// Tone brightness in percent (-100..=100).
@@ -112,6 +115,7 @@ impl Default for Halftone {
             size: 8.0,
             angle: 45.0,
             density: 50.0,
+            strength: 100.0,
             contrast: 0.0,
             brightness: 0.0,
             jitter: 0.0,
@@ -134,6 +138,7 @@ impl Halftone {
             size: finite(self.size, 8.0).clamp(1.0, 200.0),
             angle: finite(self.angle, 45.0).clamp(-180.0, 180.0),
             density: finite(self.density, 50.0).clamp(0.0, 100.0),
+            strength: finite(self.strength, 100.0).clamp(0.0, 100.0),
             contrast: finite(self.contrast, 0.0).clamp(-100.0, 100.0),
             brightness: finite(self.brightness, 0.0).clamp(-100.0, 100.0),
             jitter: finite(self.jitter, 0.0).clamp(0.0, 100.0),
@@ -230,6 +235,7 @@ pub struct HalftoneMask {
     cos: f32,
     sin: f32,
     gain: f32,
+    strength: f32,
     contrast: f32,
     brightness: f32,
     jitter: f32,
@@ -255,6 +261,7 @@ impl HalftoneMask {
             cos,
             sin,
             gain: b.density / 50.0,
+            strength: b.strength / 100.0,
             contrast: b.contrast / 100.0,
             brightness: b.brightness / 200.0,
             jitter: b.jitter / 100.0,
@@ -282,9 +289,28 @@ impl HalftoneMask {
         self.period
     }
 
-    /// Apply the pre-baked screen to a stroke's coverage at document pixel `(x, y)`.
+    /// Apply the pre-baked screen to a stroke's coverage at document pixel `(x, y)`. Strength
+    /// mixes the screened result with the original coverage like an adjustment layer's strength:
+    /// 0 leaves the stroke untouched, 100 prints the full screen.
     #[inline(always)]
     pub fn apply(&self, coverage: f32, x: i32, y: i32) -> f32 {
+        let original = if coverage.is_finite() { coverage.clamp(0.0, 1.0) } else { 0.0 };
+        if original <= 0.0 {
+            return 0.0;
+        }
+        if self.strength <= 0.0 {
+            return original;
+        }
+        let screened = self.screen(original, x, y);
+        if self.strength >= 1.0 {
+            screened
+        } else {
+            original + (screened - original) * self.strength
+        }
+    }
+
+    #[inline(always)]
+    fn screen(&self, coverage: f32, x: i32, y: i32) -> f32 {
         let coverage = if coverage.is_finite() { coverage.clamp(0.0, 1.0) } else { 0.0 };
         if coverage <= 0.0 {
             return 0.0;

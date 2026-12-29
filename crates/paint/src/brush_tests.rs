@@ -2847,3 +2847,87 @@ fn halftone_and_texture_spacing_scale_with_brush_size() {
     let distinct = vals.iter().map(|v| (v * 1000.0).round() as i32).collect::<std::collections::BTreeSet<_>>().len();
     assert!(distinct > 12, "scaled texture must blend texels, not show a handful of square blocks: {vals:?}");
 }
+
+#[test]
+fn halftone_strength_blends_like_an_adjustment_layer() {
+    let mut b = brush();
+    b.size = 40.0;
+    b.spacing = 0.1;
+    b.opacity = 0.5;
+    let pts = line(30.0, 150.0, 70.0);
+    let plain = paint(&b, &pts, 180, 140);
+    b.halftone = crate::halftone::Halftone { enabled: true, size: 8.0, angle: 0.0, density: 50.0, ..Default::default() };
+    b.halftone.strength = 0.0;
+    let none = paint(&b, &pts, 180, 140);
+    b.halftone.strength = 100.0;
+    let full = paint(&b, &pts, 180, 140);
+    b.halftone.strength = 50.0;
+    let half = paint(&b, &pts, 180, 140);
+    let (mut lo_dot, mut hi_dot) = (f32::MAX, f32::MIN);
+    let mut diff_from_plain = 0.0_f32;
+    for y in 55..85 {
+        for x in 45..135 {
+            assert!((none.rgba(x, y)[3] - plain.rgba(x, y)[3]).abs() < 1e-4, "strength 0 is the ordinary stroke");
+            diff_from_plain += (half.rgba(x, y)[3] - plain.rgba(x, y)[3]).abs();
+            let a = full.rgba(x, y)[3];
+            if a < lo_dot {
+                lo_dot = a;
+            }
+            if a > hi_dot {
+                hi_dot = a;
+            }
+        }
+    }
+    assert!(lo_dot < 0.05 && hi_dot > 0.95, "strength 100 prints full dots");
+    assert!(diff_from_plain > 1.0, "strength 50 visibly mixes the screen with the original stroke");
+    let full_sum = alpha_sum(&full, Rect { x0: 45, y0: 55, x1: 135, y1: 85 });
+    let half_sum = alpha_sum(&half, Rect { x0: 45, y0: 55, x1: 135, y1: 85 });
+    let plain_sum = alpha_sum(&plain, Rect { x0: 45, y0: 55, x1: 135, y1: 85 });
+    assert!((half_sum - (full_sum + plain_sum) * 0.5).abs() < 8.0, "{half_sum} vs midpoint of {full_sum} and {plain_sum}");
+}
+
+#[test]
+fn halftone_works_with_dual_brush_and_its_parameters() {
+    let config = |secondary_size: f32, secondary_halftone: bool| {
+        let mut sec = brush();
+        sec.size = secondary_size;
+        sec.spacing = 0.2;
+        sec.opacity = 1.0;
+        sec.flow = 1.0;
+        sec.halftone = crate::halftone::Halftone { enabled: secondary_halftone, size: 4.0, angle: 0.0, density: 50.0, ..Default::default() };
+        let mut b = brush();
+        b.size = 48.0;
+        b.spacing = 0.1;
+        b.opacity = 0.5;
+        b.halftone = crate::halftone::Halftone {
+            enabled: true,
+            size: 8.0,
+            angle: 0.0,
+            density: 50.0,
+            strength: 100.0,
+            ..Default::default()
+        };
+        b.dual_brush.enabled = true;
+        b.dual_brush.mode = MaskMode::Normal;
+        b.dual_brush.primary_strength = 1.0;
+        b.dual_brush.secondary_strength = 0.6;
+        b.dual_brush.full_parameters = Some(Box::new(sec));
+        b
+    };
+    let pts = line(30.0, 150.0, 70.0);
+    let small = paint(&config(12.0, false), &pts, 180, 140);
+    let large = paint(&config(36.0, false), &pts, 180, 140);
+    let secondary_dots = paint(&config(36.0, true), &pts, 180, 140);
+    let rect = Rect { x0: 30, y0: 40, x1: 150, y1: 100 };
+    let diff = |a: &Surface, b: &Surface| -> f32 {
+        let mut d = 0.0;
+        for y in rect.y0..rect.y1 {
+            for x in rect.x0..rect.x1 {
+                d += (a.rgba(x, y)[3] - b.rgba(x, y)[3]).abs();
+            }
+        }
+        d
+    };
+    assert!(diff(&small, &large) > 5.0, "secondary brush size must still change the screened dual-brush stroke");
+    assert!(diff(&large, &secondary_dots) > 5.0, "secondary brush halftone must affect the dual-brush stroke");
+}

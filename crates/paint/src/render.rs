@@ -785,6 +785,9 @@ impl BrushContext {
             if ctx.texture.is_some() && !ctx.brush.texture.each_tip {
                 secondary = ctx.brush.texture.combine(secondary, ctx.texture_at(x, y), ctx.brush.texture.depth.clamp(0.0, 1.0));
             }
+            if let Some(h) = &ctx.halftone {
+                secondary = h.apply(secondary, x, y);
+            }
             let mut result = dual_blend(b.dual_brush.mode, p, secondary);
             if self.texture.is_some() && !b.texture.each_tip {
                 result = b.texture.combine(result, self.texture_at(x, y), b.texture.depth.clamp(0.0, 1.0));

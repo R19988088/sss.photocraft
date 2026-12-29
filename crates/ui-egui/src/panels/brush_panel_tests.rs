@@ -905,6 +905,7 @@ fn brush_sections_paint_simplified_chinese_labels() {
 
 #[test]
 fn halftone_section_has_a_top_preview_and_adjustment_layer_controls() {
+    use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
     let mut h = harness(0, 8);
     h.state_mut().session.tools.brush.halftone.enabled = true;
@@ -912,6 +913,7 @@ fn halftone_section_has_a_top_preview_and_adjustment_layer_controls() {
     assert!(h.query_by_label("Screen Size").is_some());
     assert!(h.query_by_label("Dot Gain").is_some());
     assert!(h.query_by_label("Roughness").is_some());
+    assert!(h.query_all(egui_kittest::kittest::by().role(Role::SpinButton).label("Strength")).next().is_some(), "halftone has an adjustment-layer style strength");
     let id = egui::Id::new("brush-halftone-preview-tex");
     let first = h
         .ctx
@@ -923,6 +925,10 @@ fn halftone_section_has_a_top_preview_and_adjustment_layer_controls() {
     h.run_steps(3);
     let second = h.ctx.data(|d| d.get_temp::<(u64, egui::TextureHandle)>(id)).map(|(sig, _)| sig).expect("preview stays cached");
     assert_ne!(first, second, "changing a halftone parameter refreshes the preview strip");
+    h.state_mut().session.tools.brush.halftone.strength = 30.0;
+    h.run_steps(3);
+    let third = h.ctx.data(|d| d.get_temp::<(u64, egui::TextureHandle)>(id)).map(|(sig, _)| sig).expect("preview stays cached");
+    assert_ne!(second, third, "changing the halftone strength refreshes the preview strip");
 }
 
 /// #3477: the options pane has no title of its own. The selected row in the section list is the
