@@ -848,14 +848,14 @@ fn tip_shape(ui: &mut egui::Ui, b: &mut BrushSettings, presets: &[BrushPreset], 
 /// Live preview strip at the top of the Halftone pane: a coverage ramp from bare paper to solid
 /// ink, printed through the same pre-baked screen as the brush so the whole dot-size range is
 /// visible. Cached per parameter signature; dragging a slider only re-renders this small strip.
-fn halftone_preview(ui: &mut egui::Ui, h: &paint::Halftone) {
+fn halftone_preview(ui: &mut egui::Ui, h: &paint::Halftone, brush_size: f32) {
     use std::hash::{Hash, Hasher};
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width().floor().clamp(120.0, 320.0) as u32;
     let height = 60u32;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     serde_json::to_vec(h).unwrap_or_default().hash(&mut hasher);
-    (w, height, t.field.to_array(), t.text.to_array()).hash(&mut hasher);
+    (w, height, brush_size.to_bits(), t.field.to_array(), t.text.to_array()).hash(&mut hasher);
     let sig = hasher.finish();
     let id = egui::Id::new("brush-halftone-preview-tex");
     let ctx = ui.ctx().clone();
@@ -864,7 +864,7 @@ fn halftone_preview(ui: &mut egui::Ui, h: &paint::Halftone) {
         Some((s, tex)) if s == sig => tex,
         _ => {
             let enabled = paint::Halftone { enabled: true, ..h.clone() };
-            let mask = paint::HalftoneMask::new(&enabled);
+            let mask = paint::HalftoneMask::for_brush(&enabled, brush_size);
             let text = t.text.to_array();
             let mut rgba = Vec::with_capacity((w * height * 4) as usize);
             for y in 0..height {
@@ -888,8 +888,9 @@ fn halftone_preview(ui: &mut egui::Ui, h: &paint::Halftone) {
 }
 
 fn halftone_settings(ui: &mut egui::Ui, b: &mut BrushSettings) {
+    let brush_size = b.size;
     let h = &mut b.halftone;
-    halftone_preview(ui, h);
+    halftone_preview(ui, h, brush_size);
     let shape_opts = [
         (paint::HalftoneShape::Round, tl!("Dot")),
         (paint::HalftoneShape::Diamond, tl!("Diamond")),

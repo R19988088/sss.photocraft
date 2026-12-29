@@ -249,7 +249,7 @@ impl BrushContext {
             tip: mips(&brush.tip),
             dual_tip: if brush.dual_brush.enabled { mips(&brush.dual_brush.tip) } else { None },
             texture: prepare_pattern(&brush),
-            halftone: crate::halftone::HalftoneMask::new(&brush.halftone),
+            halftone: crate::halftone::HalftoneMask::for_brush(&brush.halftone, brush.size),
             secondary: brush.dual_brush.enabled.then(|| brush.dual_brush.resolved_brush(&brush)).flatten().as_ref().map(|b| Box::new(Self::new(b))),
             brush,
         }
@@ -264,13 +264,15 @@ impl BrushContext {
     fn texture_at_point(&self, mut x: f32, mut y: f32, dab: Option<&Dab>) -> f32 {
         use crate::brush::TextureCoordinateMode;
         let Some(p) = &self.texture else { return 1.0 };
+        let diameter;
         match self.brush.texture.coordinate_mode {
-            TextureCoordinateMode::CanvasLocked => {}
+            TextureCoordinateMode::CanvasLocked => diameter = self.brush.size,
             TextureCoordinateMode::StrokeLocked => {
                 if let Some(origin) = self.texture_origin {
                     x -= origin.x as f32;
                     y -= origin.y as f32;
                 }
+                diameter = self.brush.size;
             }
             TextureCoordinateMode::TipLocal => {
                 if let Some(d) = dab {
@@ -281,11 +283,24 @@ impl BrushContext {
                     let v = (-dx * sn + dy * cs) * if d.flip_y { -1.0 } else { 1.0 };
                     x = u + d.radius;
                     y = (if self.brush.c3_tip_math { -v } else { v }) / d.roundness.max(0.001) + d.radius;
+                    diameter = (d.radius * 2.0).max(0.01);
+                } else {
+                    diameter = self.brush.size;
                 }
             }
         }
+        // One pattern tile spans `brush diameter × scale` document pixels, so shrinking or
+        // growing the brush scales the texture spacing with it instead of leaving a fixed
+        // document-space grid that turns a small brush into single blocks of one cell.
         let scale = self.brush.texture.scale.max(0.01);
-        p.sample_wrap(x / scale - 0.5, y / scale - 0.5)
+        let period = diameter.max(0.01) * scale;
+        if !(period.is_finite() && period > 0.0) {
+            return 1.0;
+        }
+        // Bilinear wrap: nearest-texel sampling made fractional scales look like square blocks.
+        let fx = x / period * p.width.max(1) as f32 - 0.5;
+        let fy = y / period * p.width.max(1) as f32 - 0.5;
+        p.sample_bilinear_wrap(fx, fy)
     }
 
     /// Bounding rectangle of a dab (rotated sampled tips need the corner reach).

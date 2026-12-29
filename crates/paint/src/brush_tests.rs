@@ -575,11 +575,13 @@ fn texture_modulates_coverage() {
         ..brush()
     };
     for each_tip in [false, true] {
+        // The 8 px tile spans the 40 px brush width: its left half [0,20) is light, right [20,40) dark.
+        let (dark_x, light_x) = (30, 10);
         let s = paint(&tex(MaskMode::Multiply, 1.0, each_tip), &line(20.0, 80.0, 30.0), 100, 60);
-        assert!(s.rgba(46, 30)[3] < 0.1, "dark texel blocks paint");
-        assert!(s.rgba(41, 30)[3] > 0.9, "light texel passes");
+        assert!(s.rgba(dark_x, 30)[3] < 0.1, "dark texel blocks paint");
+        assert!(s.rgba(light_x, 30)[3] > 0.9, "light texel passes");
         let half = paint(&tex(MaskMode::Multiply, 0.5, each_tip), &line(20.0, 80.0, 30.0), 100, 60);
-        let v = half.rgba(46, 30)[3];
+        let v = half.rgba(dark_x, 30)[3];
         if each_tip {
             // Per-tip texturing builds up across overlapping dabs.
             assert!(v > 0.5 && v < 1.0, "{v}");
@@ -591,12 +593,12 @@ fn texture_modulates_coverage() {
     let mut b = tex(MaskMode::Multiply, 1.0, false);
     b.texture.invert = true;
     let s = paint(&b, &line(20.0, 80.0, 30.0), 100, 60);
-    assert!(s.rgba(46, 30)[3] > 0.9 && s.rgba(41, 30)[3] < 0.1);
+    assert!(s.rgba(30, 30)[3] > 0.9 && s.rgba(10, 30)[3] < 0.1);
     b.texture.invert = false;
     b.texture.brightness = 1.0;
     let s = paint(&b, &line(20.0, 80.0, 30.0), 100, 60);
     // +150 lifts a black texel by 150 levels of 255, not to white (#3340).
-    let lifted = s.rgba(46, 30)[3];
+    let lifted = s.rgba(30, 30)[3];
     assert!((lifted - 150.0 / 255.0).abs() < 0.02, "{lifted}");
     // All modes keep zero coverage at zero and stay in range.
     for m in [
@@ -2765,15 +2767,15 @@ fn low_flow_spacing_tracks_live_pressure_without_changing_dab_geometry() {
 
 #[test]
 fn halftone_brush_prints_the_full_dot_size_range_without_delay() {
-    let rect = Rect { x0: 45, y0: 42, x1: 135, y1: 98 };
+    let rect = Rect { x0: 45, y0: 55, x1: 135, y1: 85 };
     let mut stats = Vec::new();
     for opacity in [0.2_f32, 0.5, 1.0] {
         let mut b = brush();
-        b.size = 90.0;
+        b.size = 40.0;
         b.spacing = 0.1;
         b.opacity = opacity;
         b.halftone.enabled = true;
-        b.halftone.size = 16.0;
+        b.halftone.size = 8.0;
         b.halftone.angle = 0.0;
         b.halftone.density = 50.0;
         let s = paint(&b, &line(30.0, 150.0, 70.0), 180, 140);
@@ -2800,4 +2802,48 @@ fn halftone_brush_prints_the_full_dot_size_range_without_delay() {
         }
     }
     assert!(stats[0].1 < stats[1].1 && stats[1].1 < stats[2].1, "dot area must grow monotonically: {stats:?}");
+}
+
+#[test]
+fn halftone_and_texture_spacing_scale_with_brush_size() {
+    // Halftone screen period is defined at the 20 px reference brush and scales linearly.
+    let mut h = crate::halftone::Halftone { enabled: true, size: 8.0, angle: 0.0, density: 50.0, ..Default::default() };
+    let period = |h: &crate::halftone::Halftone, size: f32| crate::halftone::HalftoneMask::for_brush(h, size).unwrap().period();
+    assert!((period(&h, 20.0) - 8.0).abs() < 1e-4);
+    assert!((period(&h, 10.0) - 4.0).abs() < 1e-4);
+    assert!((period(&h, 40.0) - 16.0).abs() < 1e-4);
+    h.size = 12.0;
+    assert!((period(&h, 10.0) - 6.0).abs() < 1e-4);
+
+    // Texture: one pattern tile spans brush diameter × scale, so its repeat spacing grows with
+    // the brush instead of staying a fixed document-pixel grid.
+    let ramp = GrayTile::from_fn(16, 16, |x, _| x as f32 / 16.0);
+    let mut b = brush();
+    b.size = 20.0;
+    b.texture.enabled = true;
+    b.texture.scale = 1.0;
+    b.texture.pattern = Pattern::Tile(ramp.clone());
+    let ctx = BrushContext::new(&b);
+    for x in 0..48 {
+        assert!((ctx.texture_at(x, 3) - ctx.texture_at(x + 20, 3)).abs() < 1e-4, "20 px brush tile repeats every 20 px at x={x}");
+    }
+    assert!((ctx.texture_at(0, 3) - ctx.texture_at(10, 3)).abs() > 0.05, "the tile really varies inside its period");
+    b.size = 40.0;
+    let ctx = BrushContext::new(&b);
+    for x in 0..48 {
+        assert!((ctx.texture_at(x, 3) - ctx.texture_at(x + 40, 3)).abs() < 1e-4, "40 px brush tile repeats every 40 px at x={x}");
+    }
+    assert!((ctx.texture_at(0, 3) - ctx.texture_at(20, 3)).abs() > 0.05, "doubling the brush doubles the spacing");
+    b.size = 10.0;
+    let ctx = BrushContext::new(&b);
+    for x in 0..48 {
+        assert!((ctx.texture_at(x, 3) - ctx.texture_at(x + 10, 3)).abs() < 1e-4, "10 px brush tile repeats every 10 px at x={x}");
+    }
+    // Bilinear sampling avoids the square texel blocks of nearest-neighbour lookup at 370 %.
+    b.size = 20.0;
+    b.texture.scale = 3.7;
+    let ctx = BrushContext::new(&b);
+    let vals: Vec<f32> = (0..37).map(|x| ctx.texture_at(x, 0)).collect();
+    let distinct = vals.iter().map(|v| (v * 1000.0).round() as i32).collect::<std::collections::BTreeSet<_>>().len();
+    assert!(distinct > 12, "scaled texture must blend texels, not show a handful of square blocks: {vals:?}");
 }

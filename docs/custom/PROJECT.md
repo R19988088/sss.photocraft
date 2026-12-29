@@ -909,3 +909,13 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
 - UI：`SECTIONS` 增至 9 项，末尾 `("Halftone", true)`；`section_flag`/`clear_brush_controls` 接入 `halftone.enabled`。段体顶部 `halftone_preview` 用真实 `HalftoneMask` 渲染 0→100% 墨量条（高 60、宽随可用宽 120..320，按参数/主题签名缓存纹理）；下方 Shape / Screen / Screen Size / Screen Angle / Dot Gain / Brightness / Contrast / Roughness / White Strength / Black Strength / Preserve White，标签复用 `zh-hans.tsv` 既有翻译（Halftone=网点、Dot=圆点等）。
 - 测试：`photocraft-paint --lib halftone` 4 passed（3 条 LUT/公式/全点径单测 + 新增 `halftone_brush_prints_the_full_dot_size_range_without_delay` 验证 20/50/100% opacity 下网点面积、周期点与实心端，耗时 0.07s）；`brush_panel_tests` 更新整预设切换用例并通过（新增 `halftone_section_has_a_top_preview_and_adjustment_layer_controls`），仅余 3 条分支既有失败（Mode ComboBox、Hue jitter 断言、airbrush build-up label）。
 - 交付：release（thin LTO，`-j 6`，静态 CRT）17m45s 构建成功，输出 `dist/photocraft-0.24.0-windows-x64-engine0235-halftone.exe`、`dist/photocraft-0.24.0-windows-x64-engine0235-halftone-portable.zip`，并同步 `dist/photocraft.exe`；旧包未覆盖。
+
+## 24. 网点与纹理随画笔大小缩放 + 纹理双线性采样（2026-12-29）
+
+用户反馈：缩小画笔时网点和纹理出现固定格子块，怀疑瓦片间距；GitHub 已先把第 23 节状态提交并打标签 `画笔网点-0.8`（commit `5be6c4c532`）。
+
+- 根因：纹理坐标 `x / texture.scale` 与网点周期 `size` 都固定在文档像素，画笔缩小后图案间距不跟着缩，小笔刷只覆盖不到一个图案周期/格子，看起来是一块块固定方格；同时纹理用最近邻 `sample_wrap`，非 1.0 缩放时每个纹素直接变成方块。
+- 修复：`paint/src/render.rs::texture_at_point` 改为「一个图案瓦片铺满 `画笔直径 × texture.scale` 文档像素」，CanvasLocked / StrokeLocked 用 `brush.size`，TipLocal 用当前 dab 直径，随画笔（含压力笔尖局部）等比缩放间距；`paint/src/halftone.rs::HalftoneMask::for_brush` 让网屏周期按 `brush.size / 20` 线性缩放（默认 20px 画笔下 `size` 即文档像素，保持调整层参数直觉），`BrushContext` 使用缩放后的 mask。
+- 纹理采样：`tile.rs` 新增 `PatternImage::sample_bilinear_wrap`（环形边界双线性），`texture_at_point` 用它替换最近邻，370% 等非整数缩放不再显示一格格纹素方块；网点预览把当前画笔尺寸纳入缓存签名与 mask，缩画笔时顶部预览同步变密/变疏。
+- 测试：`photocraft-paint --lib halftone` 5 passed（含新增 `halftone_and_texture_spacing_scale_with_brush_size`：网点 10/20/40px 周期 4/8/16、纹理 10/20/40px 间距严格等比、370% 下采样值连续）；`tile::tests::pattern_bilinear_wrap_blends_and_wraps` 通过；既有 `texture_modulates_coverage` 按新相对间距更新坐标后通过；`chunked_rendering_matches_one_shot` 通过。
+- 交付：release（`-j 6`，静态 CRT）16m34s 构建成功，输出 `dist/photocraft-0.24.0-windows-x64-engine0235-halftone-scale.exe`、`-portable.zip`，并同步 `dist/photocraft.exe`；tag `画笔网点-0.8` 保留修复前备份。

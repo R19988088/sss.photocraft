@@ -298,6 +298,32 @@ impl PatternImage {
         let yi = (y.floor() as i64).rem_euclid(self.height as i64) as usize;
         self.data[yi * self.width + xi]
     }
+
+    /// Bilinear lookup with wrap-around; `x`/`y` are texel coordinates whose integer positions
+    /// are texel centres (same convention as [`sample_wrap`](Self::sample_wrap)).
+    #[inline]
+    pub fn sample_bilinear_wrap(&self, x: f32, y: f32) -> f32 {
+        if self.width == 0 || self.height == 0 {
+            return 1.0;
+        }
+        let x0f = if x.is_finite() { x.floor() } else { 0.0 };
+        let y0f = if y.is_finite() { y.floor() } else { 0.0 };
+        let tx = (x - x0f).clamp(0.0, 1.0);
+        let ty = (y - y0f).clamp(0.0, 1.0);
+        let w = self.width as i64;
+        let h = self.height as i64;
+        let xa = (x0f as i64).rem_euclid(w) as usize;
+        let xb = (x0f as i64 + 1).rem_euclid(w) as usize;
+        let ya = (y0f as i64).rem_euclid(h) as usize;
+        let yb = (y0f as i64 + 1).rem_euclid(h) as usize;
+        let a = self.data[ya * self.width + xa];
+        let b = self.data[ya * self.width + xb];
+        let c = self.data[yb * self.width + xa];
+        let d = self.data[yb * self.width + xb];
+        let top = a + (b - a) * tx;
+        let bot = c + (d - c) * tx;
+        top + (bot - top) * ty
+    }
 }
 
 #[cfg(test)]
@@ -335,6 +361,15 @@ mod tests {
         let f: GrayTile = serde_json::from_str(r#"{"width":2,"height":1,"data":[0.0,1.0]}"#).unwrap();
         assert_eq!(f.data, vec![0, 65535].into());
         assert!(serde_json::from_str::<GrayTile>(r#"{"width":2,"height":2,"data":[0.0,1.0]}"#).is_err());
+    }
+
+    #[test]
+    fn pattern_bilinear_wrap_blends_and_wraps() {
+        let p = PatternImage { width: 2, height: 2, data: vec![0.0, 1.0, 1.0, 0.0] };
+        assert!((p.sample_bilinear_wrap(0.5, 0.0) - 0.5).abs() < 1e-6);
+        assert!((p.sample_bilinear_wrap(1.5, 0.0) - 0.5).abs() < 1e-6);
+        assert!((p.sample_bilinear_wrap(-0.5, 0.0) - 0.5).abs() < 1e-6);
+        assert!((p.sample_bilinear_wrap(0.0, 0.0)).abs() < 1e-6);
     }
 
     #[test]
