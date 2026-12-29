@@ -948,3 +948,14 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
 - 排查：源码中只有 `brush_panel.rs::clear_brush_controls`（清空画笔控件）和 `BrushSettings::picked_over`（整预设切换）会写回 `halftone`；Tip 网格、副 lane、参数 section 修改均不再触碰 halftone 或其他非 tip 字段。新增 UI 测试断言点击 Tip 后 journal 补丁不含 `preset`，且 size/hardness/angle/roundness/spacing/texture/halftone(enabled,size,angle)/color_attributes/color_dynamics/shape_dynamics/scattering/wet_edges/mix_settings/motion/build_up 全部保留。
 - 测试：`cargo test -p photocraft-ui-egui --lib tip_grid --offline` 4 passed（含更新后的 `tip_grid_changes_only_the_tip_and_preserves_halftone_and_other_sections` 与 `tip_grid_clears_triangle_and_square_when_applying_artwork`）。
 - 交付：release 构建成功（32m48s），输出 `dist/photocraft-0.24.0-windows-x64-engine0235-tip-preserve.exe` 与 `-portable.zip`，并同步 `dist/photocraft.exe`；旧包未覆盖。
+
+## 28. 网点边缘硬度 Edge Hardness（2026-12-29）
+
+用户要求：网点增加「边缘硬度」参数，默认 100%，调到 1% 时是朦胧的圆；要求性能优化与预设读写。
+
+- 参数：`Halftone` 新增 `edge_hardness: f32`（camelCase `edgeHardness`，默认 100，范围 1..=100，`bounded()` 对非有限值回退 100 并夹取）；旧预设/旧工程 JSON 缺字段时由 `#[serde(default)]` 读成 100，新预设写出 `edgeHardness`（`Halftone` 的 serde 序列化/反序列化已单测）。
+- 公式：`HalftoneMask::new` 预计算 `inv_edge = 1 / edge_width`，`edge_width = 1 + (size - 1) * (1 - edge_hardness/100)`（固定文档像素，随网点周期）。`screen` 中圆点/其他形状的 `sd` 与合并后的纸洞 `sd` 均改为 `clamp(0.5 - sd * inv_edge, 0, 1)`；硬度 100 时 `inv_edge = 1` 与原公式逐像素一致（1px 抗锯齿硬边），硬度 1 时边缘过渡展宽到整个网屏周期，半调圆点变为中心保留、外缘渐变到 0 的朦胧圆。
+- 性能：不重新生成 LUT、无新增每像素三角函数或分支；只是把过渡宽度倒数在 `HalftoneMask::new` 里折叠好，每像素多一次乘法；形状几何仍来自 6 份静态预烘焙 512×512 LUT。UI 预览缓存签名来自 serde（含 edgeHardness），修改硬度只重绘一次预览纹理。
+- UI：Brush Settings → Halftone 在 Strength 下新增 `Edge Hardness` 数值行（1..=100 %），加入 `ROW_LABEL_KEYS` 保证标签列宽足够；`zh-hans.tsv` 增加 `Edge Hardness / 边缘硬度`。
+- 测试：`cargo test -p photocraft-paint --lib halftone --offline` 9 passed（新增 `edge_hardness_softens_round_dots_from_crisp_to_misty` 验证 100% 硬边/1% 朦胧圆/单调渐变，及 `edge_hardness_roundtrips_through_presets_and_defaults_for_old_files` 验证预设读写与旧文件默认值）；`halftone_section_has_a_top_preview_and_adjustment_layer_controls` UI 测试通过（Edge Hardness 控件存在且改动刷新预览）。
+- 交付：release 构建成功（16m39s），输出 `dist/photocraft-0.24.0-windows-x64-engine0235-halftone-edge-hardness.exe` 与 `-portable.zip`，并同步 `dist/photocraft.exe`；旧包未覆盖。

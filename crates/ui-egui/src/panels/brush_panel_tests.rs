@@ -914,6 +914,7 @@ fn halftone_section_has_a_top_preview_and_adjustment_layer_controls() {
     assert!(h.query_by_label("Dot Gain").is_some());
     assert!(h.query_by_label("Roughness").is_some());
     assert!(h.query_all(egui_kittest::kittest::by().role(Role::SpinButton).label("Strength")).next().is_some(), "halftone has an adjustment-layer style strength");
+    assert!(h.query_all(egui_kittest::kittest::by().role(Role::SpinButton).label_contains("Edge Hardness")).next().is_some(), "halftone exposes edge hardness");
     let id = egui::Id::new("brush-halftone-preview-tex");
     let first = h
         .ctx
@@ -929,6 +930,10 @@ fn halftone_section_has_a_top_preview_and_adjustment_layer_controls() {
     h.run_steps(3);
     let third = h.ctx.data(|d| d.get_temp::<(u64, egui::TextureHandle)>(id)).map(|(sig, _)| sig).expect("preview stays cached");
     assert_ne!(second, third, "changing the halftone strength refreshes the preview strip");
+    h.state_mut().session.tools.brush.halftone.edge_hardness = 10.0;
+    h.run_steps(3);
+    let fourth = h.ctx.data(|d| d.get_temp::<(u64, egui::TextureHandle)>(id)).map(|(sig, _)| sig).expect("preview stays cached");
+    assert_ne!(third, fourth, "changing the halftone edge hardness refreshes the preview strip");
 }
 
 /// #3477: the options pane has no title of its own. The selected row in the section list is the

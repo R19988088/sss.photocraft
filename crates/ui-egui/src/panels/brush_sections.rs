@@ -110,6 +110,7 @@ const ROW_LABEL_KEYS: &[&str] = &[
     "Depth",
     "Wet Edge Mode",
     "Strength",
+    "Edge Hardness",
     "Edge Control",
     "Outline",
     "Color Mode",
@@ -895,6 +896,7 @@ fn halftone_settings(ui: &mut egui::Ui, b: &mut BrushSettings) {
     labeled_dropdown(ui, tl!("Shape:"), "brush-halftone-shape", &mut h.shape, &shape_opts);
     labeled_dropdown(ui, tl!("Screen:"), "brush-halftone-screen", &mut h.color, &[(false, tl!("Grayscale")), (true, tl!("Color"))]);
     num(ui, tl!("Strength"), &mut h.strength, 0.0..=100.0, "%");
+    num(ui, tl!("Edge Hardness"), &mut h.edge_hardness, 1.0..=100.0, "%");
     num(ui, tl!("Screen Size"), &mut h.size, 1.0..=200.0, " px");
     num(ui, tl!("Screen Angle"), &mut h.angle, -180.0..=180.0, "°");
     num(ui, tl!("Dot Gain"), &mut h.density, 0.0..=100.0, "%");

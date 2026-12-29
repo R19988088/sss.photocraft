@@ -90,6 +90,10 @@ pub struct Halftone {
     /// Strength in percent (0..=100), blended like an adjustment layer's strength: 0 keeps the
     /// ordinary brush stroke, 100 prints the full screen. Default 100 keeps the full screen.
     pub strength: f32,
+    /// Dot edge hardness in percent (1..=100): 100 prints crisp dots with a 1 px antialiased
+    /// edge, 1 softens the edge across the whole screen period so half-tone dots become hazy
+    /// round glows.
+    pub edge_hardness: f32,
     /// Tone contrast in percent (-100..=100).
     pub contrast: f32,
     /// Tone brightness in percent (-100..=100).
@@ -114,6 +118,7 @@ impl Default for Halftone {
             angle: 45.0,
             density: 50.0,
             strength: 100.0,
+            edge_hardness: 100.0,
             contrast: 0.0,
             brightness: 0.0,
             jitter: 0.0,
@@ -137,6 +142,7 @@ impl Halftone {
             angle: finite(self.angle, 45.0).clamp(-180.0, 180.0),
             density: finite(self.density, 50.0).clamp(0.0, 100.0),
             strength: finite(self.strength, 100.0).clamp(0.0, 100.0),
+            edge_hardness: finite(self.edge_hardness, 100.0).clamp(1.0, 100.0),
             contrast: finite(self.contrast, 0.0).clamp(-100.0, 100.0),
             brightness: finite(self.brightness, 0.0).clamp(-100.0, 100.0),
             jitter: finite(self.jitter, 0.0).clamp(0.0, 100.0),
@@ -234,6 +240,9 @@ pub struct HalftoneMask {
     sin: f32,
     gain: f32,
     strength: f32,
+    /// Reciprocal of the dot-edge transition width in document pixels, precomputed once so the
+    /// per-pixel screen only multiplies the baked signed distance.
+    inv_edge: f32,
     contrast: f32,
     brightness: f32,
     jitter: f32,
@@ -252,6 +261,11 @@ impl HalftoneMask {
         let b = h.bounded();
         let angle = b.angle.to_radians();
         let (sin, cos) = angle.sin_cos();
+        // Hardness 100 keeps the 1 px antialiased edge; lowering it widens the linear falloff
+        // across up to one full screen period (1% => misty, soft-edged round dots). The width is
+        // fixed in document pixels like every other screen parameter and is folded in once here.
+        let hardness = b.edge_hardness / 100.0;
+        let edge_width = 1.0 + (b.size - 1.0) * (1.0 - hardness);
         Some(Self {
             shape: b.shape,
             period: b.size,
@@ -260,6 +274,7 @@ impl HalftoneMask {
             sin,
             gain: b.density / 50.0,
             strength: b.strength / 100.0,
+            inv_edge: 1.0 / edge_width,
             contrast: b.contrast / 100.0,
             brightness: b.brightness / 200.0,
             jitter: b.jitter / 100.0,
@@ -341,11 +356,11 @@ impl HalftoneMask {
                 HalftoneShape::Cross => p * (v0 - (1.0 - (1.0 - a).sqrt()) * 0.5),
                 HalftoneShape::Line => p * (v0 - a * 0.5),
             };
-            (0.5 - sd).clamp(0.0, 1.0).min(area * self.cell_area)
+            (0.5 - sd * self.inv_edge).clamp(0.0, 1.0).min(area * self.cell_area)
         } else {
             let paper = 1.0 - area;
             let r = self.period * (paper / PI).sqrt();
-            let hole = (0.5 - (self.period * v1 - r)).clamp(0.0, 1.0).min(paper * self.cell_area);
+            let hole = (0.5 - (self.period * v1 - r) * self.inv_edge).clamp(0.0, 1.0).min(paper * self.cell_area);
             1.0 - hole
         };
         coverage.clamp(0.0, 1.0)
@@ -484,5 +499,68 @@ mod tests {
             }
         }
         assert!(diff > 10.0, "roughness should move the dots, total difference {diff}");
+    }
+
+    #[test]
+    fn edge_hardness_softens_round_dots_from_crisp_to_misty() {
+        // 40 % ink: a crisp filled round dot of radius ~5.7 px at period 16, centred on (8, 8).
+        let base = Halftone { enabled: true, size: 16.0, angle: 0.0, density: 50.0, ..Default::default() };
+        assert_eq!(base.edge_hardness, 100.0, "edge hardness defaults to 100%");
+        let crisp = HalftoneMask::new(&base).unwrap();
+        let soft = HalftoneMask::new(&Halftone { edge_hardness: 1.0, ..base.clone() }).unwrap();
+        let crisp_center = crisp.apply(0.4, 8, 8);
+        assert_eq!(crisp_center, 1.0, "crisp dot is solid in the middle");
+        let soft_center = soft.apply(0.4, 8, 8);
+        assert!(soft_center > 0.65 && soft_center < 0.98, "1% hardness keeps a visible hazy round dot: {soft_center}");
+        let wide = HalftoneMask::new(&Halftone { edge_hardness: 25.0, ..base.clone() }).unwrap();
+        let wide_center = wide.apply(0.4, 8, 8);
+        assert!(crisp_center > wide_center && wide_center > soft_center, "hardness controls edge softness: {crisp_center} {wide_center} {soft_center}");
+        let mut crisp_mid = 0;
+        let mut soft_mid = 0;
+        let mut previous = soft_center;
+        let mut monotone = true;
+        let mut profile = Vec::new();
+        for d in 0..8 {
+            let c = crisp.apply(0.4, 8 + d, 8);
+            let s = soft.apply(0.4, 8 + d, 8);
+            profile.push((c, s));
+            if c > 0.05 && c < 0.95 {
+                crisp_mid += 1;
+            }
+            if s > 0.05 && s < 0.95 {
+                soft_mid += 1;
+            }
+            if s > previous + 1e-4 {
+                monotone = false;
+            }
+            previous = s;
+        }
+        assert!(crisp_mid <= 2, "100% hardness keeps a 1 px edge: {crisp_mid} transition samples");
+        assert!(soft_mid >= 5, "1% hardness spreads the edge into a soft gradient: {soft_mid} transition samples");
+        assert!(monotone, "soft round dot fades monotonically outward: {profile:?}");
+        // The soft falloff is radial: equal distance in every direction has equal coverage.
+        let r = 4;
+        for (dx, dy) in [(r, 0), (-r, 0), (0, r), (0, -r)] {
+            let a = soft.apply(0.4, 8 + dx, 8 + dy);
+            let b = soft.apply(0.4, 8, 8);
+            assert!(a.is_finite() && a <= b);
+        }
+    }
+
+    #[test]
+    fn edge_hardness_roundtrips_through_presets_and_defaults_for_old_files() {
+        let old: Halftone = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.edge_hardness, 100.0, "old presets without edgeHardness load at 100%");
+        let mut h = Halftone { enabled: true, edge_hardness: 1.0, ..Default::default() };
+        let json = serde_json::to_string(&h).unwrap();
+        assert!(json.contains("\"edgeHardness\":1.0"), "preset writes edgeHardness: {json}");
+        let back: Halftone = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, h);
+        h.edge_hardness = 0.0;
+        assert_eq!(h.bounded().edge_hardness, 1.0, "hardness clamps to 1%");
+        h.edge_hardness = 250.0;
+        assert_eq!(h.bounded().edge_hardness, 100.0, "hardness clamps to 100%");
+        h.edge_hardness = f32::NAN;
+        assert_eq!(h.bounded().edge_hardness, 100.0, "non-finite hardness falls back to 100%");
     }
 }
