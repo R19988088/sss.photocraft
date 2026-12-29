@@ -24,12 +24,13 @@ struct Key {
     hardness: f32,
     flip_x: bool,
     flip_y: bool,
+    c3_tip_math: bool,
     full: bool,
 }
 
 impl Key {
     fn of(b: &BrushSettings, full: bool) -> Self {
-        Self { tip: b.tip.clone(), angle: b.angle, roundness: b.roundness, hardness: b.hardness, flip_x: b.flip_x, flip_y: b.flip_y, full }
+        Self { tip: b.tip.clone(), angle: b.angle, roundness: b.roundness, hardness: b.hardness, flip_x: b.flip_x, flip_y: b.flip_y, c3_tip_math: b.c3_tip_math, full }
     }
     fn matches(&self, b: &BrushSettings, full: bool) -> bool {
         self.tip == b.tip
@@ -38,6 +39,7 @@ impl Key {
             && self.hardness == b.hardness
             && self.flip_x == b.flip_x
             && self.flip_y == b.flip_y
+            && self.c3_tip_math == b.c3_tip_math
             && self.full == full
     }
 }
@@ -54,7 +56,7 @@ pub(crate) fn tip_axes(xf: &crate::canvas::ViewXform, size: f32) -> [Vec2; 2] {
 /// Keeping this outside `rings` avoids retracing a sampled tip on every tablet sample.
 pub(crate) fn pen_axes(xf: &crate::canvas::ViewXform, brush: &BrushSettings, pen: Option<crate::stylus::PenSample>, size: f32) -> [Vec2; 2] {
     use photocraft_paint::brush::Control;
-    use photocraft_paint::dynamics::{StepInput, apply_pose, control_angle};
+    use photocraft_paint::dynamics::{StepInput, apply_pose, control_angle, dynamic_value};
     let axes = tip_axes(xf, size);
     if !brush.shape_dynamics.enabled {
         return axes;
@@ -67,13 +69,33 @@ pub(crate) fn pen_axes(xf: &crate::canvas::ViewXform, brush: &BrushSettings, pen
     );
     let sd = &brush.shape_dynamics;
     let step = StepInput { point, direction: 0.0, initial_direction: 0.0, step: 0, speed: 0.0, pressure_released: false, distance: 0.0 };
-    let mut angle = match sd.angle.control {
-        Control::PenTilt | Control::Rotation => control_angle(sd.angle.control, sd.angle.fade_steps, &step),
-        _ => 0.0,
-    };
-    if sd.brush_projection {
-        angle += point.rotation;
+    // Rebuild the dab angle exactly as `DabBuilder` does for these pen inputs, including the
+    // C3 conventions (direction sign, the Pen Tilt angle offset), so the outline turns with the
+    // stroke instead of its mirror image or a 180° turn away.
+    let angle_input = if brush.c3_tip_math { StepInput { direction: -step.direction, initial_direction: -step.initial_direction, ..step } } else { step };
+    // `rings()` already carries the static `brush.angle`; `axes` adds only what the shape dynamics
+    // and pose turn on top of it. Including `brush.angle` here too doubled it whenever a pen
+    // sample was present (a hovered pen made the outline flash between θ and 2θ).
+    let mut dab_angle = 0.0;
+    match sd.angle.control {
+        Control::Off => {}
+        Control::PenTilt if brush.c3_tip_math => {
+            if point.tilt_x.hypot(point.tilt_y) > 1e-6 {
+                dab_angle += point.tilt_y.atan2(point.tilt_x).to_degrees().rem_euclid(360.0) - 180.0;
+            }
+        }
+        Control::PenTilt | Control::Fade => dab_angle += control_angle(sd.angle.control, sd.angle.fade_steps, &angle_input),
+        _ => {
+            let minimum = sd.angle.minimum.clamp(0.0, 1.0);
+            dab_angle += 360.0 * (minimum + (1.0 - minimum) * dynamic_value(&sd.angle, &angle_input));
+        }
     }
+    if sd.brush_projection {
+        dab_angle += point.rotation;
+    }
+    // `render` negates the dab angle for C3 tips (clockwise on screen); the outline turns in
+    // CCW-positive document coordinates, so apply the same sign here.
+    let angle = if brush.c3_tip_math { -dab_angle } else { dab_angle };
     let (sn, cs) = angle.to_radians().sin_cos();
     let project = |v: Vec2| {
         if !sd.brush_projection {

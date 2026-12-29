@@ -501,3 +501,27 @@ PhotoCraft 默认 `ACC_FORMAT = Rgba32Float`，每像素 16 B；24 MP（6000×40
   - `coincident_gradient_map_stops_match_cpu`（U8/U16/F32，reverse/dither 组合，含分页）通过。
   - `c3_printing_adjustments_match_cpu`（含 CmykScreenPrint/LineArt 等）通过。
 - 说明：`crates/gpu/tests/it/main.rs` 因分支 `engine-0235` 历史提交移除 GPU paint 模块，5 个旧集成测试模块本来无法编译；本轮测试时临时注释、验证后已恢复原文件结构与未提交状态无关的既有改动。
+
+---
+
+## 12. 邻域调整层局部刷新竖条修复（2026-12-28）
+
+### 12.1 根因
+
+- GPU 合成的 chunk 纹理固定为 1024²（`CHUNK=1024`），池化复用。局部刷新（damage rect）只渲染 chunk 中被请求的小矩形（`chunk.size`），但 `fs_adjust_near` 的 `texel_at()` / `details_luma_at()` 原本按 `textureDimensions(tex_a)` 与画布 `near_hi` 限制邻域读取，能读到 `chunk.size` 之外、上一个 chunk/上一帧留在复用纹理里的陈旧像素。
+- 色散（kind 30）、线条强化内联环（kind 28）、细节内联/字段回退（kind 31/32）都走这两套邻域采样，局部刷新时会出现竖条/彩条类脏像素；开关下方图层触发全量重绘后 `near_hi` 被画布限制，旧像素不再被读到，条纹消失。
+- 其余调整（点状 kind、AdjustChain 单 Pass 链）只读当前像素 `p`，不存在越界邻域采样。
+
+### 12.2 修复
+
+- **纹理边界限制**：`compose.wgsl` 新增 `near_texture_edge()`，邻域读取的逻辑边取 `min(textureDimensions(tex_a), chunk.size)-1`；`texel_at()` / `details_luma_at()` 改用它，杜绝读取当前 chunk 渲染范围之外的复用纹理残留。
+- **渲染邻域 apron**：仅夹到 chunk 边界仍会在 damage rect 边缘丢真实邻域像素，因此按文档中可见邻域调整的最大 reach 扩大规划与渲染区域：`encode_inner` 用 `plan_region = region.inflate(document_adjust_apron(doc)).intersect(canvas)` 做规划和切 cell，但只保留与原始 `region` 相交的 chunk，并通过 `ChunkOut.write = chunk.rect ∩ region` 只把原始 damage rect 写回。
+  - `adjustment_apron`：色散用 `chromatic_aberration::reach()`（覆盖 edge sharpen、corner boost、directional blur 及双线性 +1 像素）；线条强化用 `line_art_radius(thickness)+1`（+1 为双线性采样 footprint）；细节非 identity 用 `details_field_margin(canvas)`；其余为 0。
+  - 所有消费 `ChunkOut` 的 sink 都改为按 `out.write` 取子矩形：`gpu_canvas.rs`（画布 tile 写回）、`readback.rs`（`render_to_vec_stats` / `render_bands`）、`fields.rs`（Details field 的 GPU backdrop helper）。
+- 保留 `crates/gpu/src/cells.rs` 的 `run_cell(write)` 参数与 `textures.rs::ChunkOut.write` 字段，说明局部刷新只消费原 damage 区域。
+
+### 12.3 验证
+
+- 新增 GPU 回归测试 `parity::near_adjustments_ignore_stale_chunk_texels_on_partial_refresh`：700×300 强对比彩色条纹底图，先全量渲染预热池纹理，再对 `Rect(300,40,200,150)` 局部刷新；覆盖根级色散（strength 100 / edge sharpen 90 / corner boost 200 / dynamic blur 35）、嵌套组内 Details inline、嵌套组内 LineArt inline；普通与 paged 两种 chunk 尺寸下，局部输出必须与同一 compositor 全量渲染对应窗口逐像素一致（≤2/255）。修复前已确认该测试失败（max diff 222/255），修复后通过。
+- 相关回归：`cargo test -p photocraft-gpu --features dx12 --lib` 60 passed / 0 failed；`line_art_field_covers_only_the_refreshed_region`、`chunks_keep_their_own_checkpoint_after_a_partial_refresh`、`adjustment_layers`（2 项）通过。
+- 注意：GPU 局部刷新与 CPU `render(doc, strip)` 的色散半像素采样中心/canvas 语义存在既有差异，测试 oracle 采用同一 GPU compositor 的全量渲染子窗口，不混用 CPU strip 对比。

@@ -802,6 +802,7 @@ fn is_below(e: &Effect) -> bool {
     match e {
         Effect::DropShadow(_) | Effect::OuterGlow(_) => true,
         Effect::Stroke(st) => st.position == photocraft_doc::StrokePosition::Outside,
+        Effect::BrushStroke(b) => b.position == photocraft_doc::StrokePosition::Outside,
         Effect::BevelEmboss(b) => {
             matches!(b.style, photocraft_doc::BevelStyle::OuterBevel | photocraft_doc::BevelStyle::Emboss | photocraft_doc::BevelStyle::PillowEmboss)
         }
@@ -814,6 +815,7 @@ fn effect_common_mut(e: &mut Effect) -> Option<&mut photocraft_doc::FxCommon> {
         Effect::DropShadow(s) | Effect::InnerShadow(s) => Some(&mut s.common),
         Effect::OuterGlow(g) | Effect::InnerGlow(g) => Some(&mut g.common),
         Effect::Stroke(s) => Some(&mut s.common),
+        Effect::BrushStroke(b) => Some(&mut b.common),
         Effect::ColorOverlay { common, .. } | Effect::GradientOverlay { common, .. } | Effect::PatternOverlay { common, .. } => Some(common),
         Effect::Satin(s) => Some(&mut s.common),
         Effect::BevelEmboss(_) => None,

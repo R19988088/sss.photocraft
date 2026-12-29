@@ -29,8 +29,17 @@ pub use crate::brush_sections::section_body;
 pub use photocraft_engine::brush_cmds::brush_patch;
 
 /// The eight brush-setting categories mirrored by the reference panel.
-pub const SECTIONS: [(&str, bool); 8] =
-    [("Tip", false), ("Basic", false), ("Motion", true), ("Texture", true), ("Color Mode", true), ("Wet Edge", true), ("Mix", true), ("Pigment", true)];
+pub const SECTIONS: [(&str, bool); 9] = [
+    ("Tip", false),
+    ("Basic", false),
+    ("Motion", true),
+    ("Texture", true),
+    ("Color Mode", true),
+    ("Wet Edge", true),
+    ("Mix", true),
+    ("Pigment", true),
+    ("Halftone", true),
+];
 
 pub(crate) fn section_label(name: &str) -> &str {
     crate::i18n::tr_ctx(crate::i18n::current(), "brushSection", name)
@@ -171,6 +180,7 @@ pub fn section_flag(b: &mut BrushSettings, i: usize) -> Option<&mut bool> {
         5 => &mut b.wet_edges,
         6 => &mut b.mix_settings.enabled,
         7 => &mut b.pigment.as_mut()?.enabled,
+        8 => &mut b.halftone.enabled,
         _ => return None,
     })
 }
@@ -184,6 +194,7 @@ fn section_enabled(b: &BrushSettings, section: usize) -> bool {
         5 => b.wet_edges,
         6 => b.mix_settings.enabled,
         7 => b.pigment.as_ref().is_some_and(|p| p.enabled),
+        8 => b.halftone.enabled,
         _ => false,
     }
 }
@@ -427,6 +438,7 @@ fn settings_lane(app: &mut PhotocraftApp, ui: &mut egui::Ui, width: f32) {
     // that isn't the lane, so the lane (and with it the panel) really does get shorter when the
     // bottom edge is pulled up.
     let lane_height = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new("brush-settings-lane"))).unwrap_or(480.0);
+    let mut picked_preset: Option<String> = None;
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
             ui.set_width(LIST_WIDTH);
@@ -457,13 +469,14 @@ fn settings_lane(app: &mut PhotocraftApp, ui: &mut egui::Ui, width: f32) {
                     if secondary && section == 0 {
                         widgets::checkbox(ui, &mut secondary_flip, tl!("Flip"));
                     }
-                    crate::brush_sections::section_body_with_canvas(
+                    picked_preset = crate::brush_sections::section_body_with_canvas(
                         ui,
                         &mut b,
                         section,
                         &app.session.tools.presets,
                         &app.session.tools.canvas_presets,
                         &app.services,
+                        secondary,
                     );
                 });
             });
@@ -555,6 +568,10 @@ fn settings_lane(app: &mut PhotocraftApp, ui: &mut egui::Ui, width: f32) {
             parent.dual_brush.flip = secondary_flip;
             commit_gesture(app, ui.ctx(), &before, &parent);
         }
+    } else if let Some(preset) = picked_preset {
+        // The primary lane's Tip grid switched to a whole preset: replace every section with the
+        // preset's own settings instead of patching only the tip onto the previous brush.
+        run_or_status(app, "tools.setBrush", json!({ "preset": preset }));
     } else {
         let mut after = b;
         // The lane's copy carries the sections' edits; the percentage came from the parent, so it
@@ -612,6 +629,7 @@ pub fn clear_brush_controls(current: &BrushSettings) -> BrushSettings {
     }
     b.pigment = d.pigment;
     b.mix_settings = d.mix_settings;
+    b.halftone = d.halftone;
     b.color_attributes = d.color_attributes;
     b.hardness_dynamic = d.hardness_dynamic;
     b.build_up = false;

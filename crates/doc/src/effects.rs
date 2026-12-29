@@ -185,6 +185,46 @@ pub struct StrokeFx {
     pub overprint: bool,
 }
 
+/// Brush Stroke (`画笔描边`): a stroke painted with a brush tip instead of a hard band. The tip's
+/// profile (hardness, grain and spacing) is captured with the effect so the composite does not
+/// need the brush library.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrushStrokeFx {
+    pub common: FxCommon,
+    pub size: f32,
+    pub position: StrokePosition,
+    pub color: Color,
+    /// Overprint (PSD `overprint`).
+    #[serde(default)]
+    pub overprint: bool,
+    /// Preset id and display name of the brush the stroke is painted with.
+    #[serde(default)]
+    pub brush: String,
+    #[serde(default)]
+    pub brush_name: String,
+    /// Tip hardness 0..=1 (1 = hard edge, 0 = fully feathered).
+    #[serde(default = "one")]
+    pub hardness: f32,
+    /// Dry-media grain 0..=1: textured tips break the stroke up.
+    #[serde(default)]
+    pub grain: f32,
+    /// Dab spacing as a fraction of the diameter 0.01..=1.
+    #[serde(default = "brush_spacing")]
+    pub spacing: f32,
+    /// Full brush preset snapshot (photocraft_paint::BrushSettings JSON) so the stroke paints
+    /// with the real tip bitmap, spacing, roundness, texture and scatter of the chosen preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brush_data: Option<serde_json::Value>,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+fn brush_spacing() -> f32 {
+    0.25
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Satin {
     pub common: FxCommon,
@@ -284,6 +324,7 @@ pub enum Effect {
     OuterGlow(Glow),
     InnerGlow(Glow),
     Stroke(StrokeFx),
+    BrushStroke(BrushStrokeFx),
     ColorOverlay {
         common: FxCommon,
         color: Color,
@@ -328,6 +369,7 @@ impl Effect {
             Effect::DropShadow(s) | Effect::InnerShadow(s) => cc(&mut s.color),
             Effect::OuterGlow(g) | Effect::InnerGlow(g) => paint(&mut g.paint),
             Effect::Stroke(s) => paint(&mut s.paint),
+            Effect::BrushStroke(b) => cc(&mut b.color),
             Effect::ColorOverlay { color, .. } => cc(color),
             Effect::GradientOverlay { gradient, interpolation, .. } => {
                 gradient.stops.iter_mut().for_each(|s| cc(&mut s.1));
@@ -351,6 +393,7 @@ impl Effect {
             Effect::DropShadow(s) | Effect::InnerShadow(s) => s.common.enabled,
             Effect::OuterGlow(g) | Effect::InnerGlow(g) => g.common.enabled,
             Effect::Stroke(s) => s.common.enabled,
+            Effect::BrushStroke(b) => b.common.enabled,
             Effect::ColorOverlay { common, .. } | Effect::GradientOverlay { common, .. } | Effect::PatternOverlay { common, .. } => common.enabled,
             Effect::Satin(s) => s.common.enabled,
             Effect::BevelEmboss(b) => b.enabled,
@@ -363,6 +406,7 @@ impl Effect {
             Effect::DropShadow(s) | Effect::InnerShadow(s) => s.common.enabled = on,
             Effect::OuterGlow(g) | Effect::InnerGlow(g) => g.common.enabled = on,
             Effect::Stroke(s) => s.common.enabled = on,
+            Effect::BrushStroke(b) => b.common.enabled = on,
             Effect::ColorOverlay { common, .. } | Effect::GradientOverlay { common, .. } | Effect::PatternOverlay { common, .. } => common.enabled = on,
             Effect::Satin(s) => s.common.enabled = on,
             Effect::BevelEmboss(b) => b.enabled = on,
@@ -377,6 +421,7 @@ impl Effect {
             Effect::OuterGlow(_) => "Outer Glow",
             Effect::InnerGlow(_) => "Inner Glow",
             Effect::Stroke(_) => "Stroke",
+            Effect::BrushStroke(_) => "Brush Stroke",
             Effect::ColorOverlay { .. } => "Color Overlay",
             Effect::GradientOverlay { .. } => "Gradient Overlay",
             Effect::PatternOverlay { .. } => "Pattern Overlay",
@@ -420,3 +465,4 @@ impl Default for GlobalLight {
         GlobalLight { angle: 120.0, altitude: 30.0 }
     }
 }
+

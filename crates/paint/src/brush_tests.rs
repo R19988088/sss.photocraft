@@ -2762,3 +2762,42 @@ fn low_flow_spacing_tracks_live_pressure_without_changing_dab_geometry() {
     renderer.finish();
     assert_eq!(renderer.dabs(), low.as_slice(), "input chunking must not change spacing");
 }
+
+#[test]
+fn halftone_brush_prints_the_full_dot_size_range_without_delay() {
+    let rect = Rect { x0: 45, y0: 42, x1: 135, y1: 98 };
+    let mut stats = Vec::new();
+    for opacity in [0.2_f32, 0.5, 1.0] {
+        let mut b = brush();
+        b.size = 90.0;
+        b.spacing = 0.1;
+        b.opacity = opacity;
+        b.halftone.enabled = true;
+        b.halftone.size = 16.0;
+        b.halftone.angle = 0.0;
+        b.halftone.density = 50.0;
+        let s = paint(&b, &line(30.0, 150.0, 70.0), 180, 140);
+        let mut sum = 0.0;
+        let mut lo = 1.0_f32;
+        let mut hi = 0.0_f32;
+        for y in rect.y0..rect.y1 {
+            for x in rect.x0..rect.x1 {
+                let a = s.rgba(x, y)[3];
+                sum += a;
+                lo = lo.min(a);
+                hi = hi.max(a);
+            }
+        }
+        let mean = sum / (rect.width() * rect.height()) as f32;
+        stats.push((opacity, mean, lo, hi));
+    }
+    for (opacity, mean, lo, hi) in &stats {
+        assert!((*mean - opacity).abs() < 0.05, "opacity {opacity} should print roughly {opacity} ink area, got {mean} (lo {lo}, hi {hi})");
+        if *opacity < 1.0 {
+            assert!(*lo < 0.05 && *hi > 0.9, "opacity {opacity} must be dots, not a flat wash: {lo}..{hi}");
+        } else {
+            assert!(*lo > 0.99, "full opacity must be solid ink, got {lo}");
+        }
+    }
+    assert!(stats[0].1 < stats[1].1 && stats[1].1 < stats[2].1, "dot area must grow monotonically: {stats:?}");
+}

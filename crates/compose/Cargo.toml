@@ -14,6 +14,8 @@ photocraft-raster = { workspace = true }
 photocraft-doc = { workspace = true }
 photocraft-vector = { workspace = true }
 photocraft-cms = { workspace = true }
+photocraft-paint = { workspace = true }
+serde_json = { workspace = true }
 fearless_simd = "0.4.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -22,8 +24,8 @@ rayon = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 criterion = { workspace = true }
-photocraft-paint = { workspace = true }
 
 [[bench]]
 name = "compose"
 harness = false
+

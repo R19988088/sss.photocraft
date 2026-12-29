@@ -1,9 +1,13 @@
 use super::{Arc, DocId, FieldKind, HashMap, LayerId, PixelFormat, Rect, Role, SampleType, Tile, TileCoord, fx, timing};
 
 /// A finished chunk: straight-alpha RGBA32F pixels of `rect` (document coordinates) at the
-/// texture's origin.
+/// texture's origin. `write` is the part of `rect` the caller may consume: a neighbourhood
+/// adjustment renders an apron around a partial refresh's damage rect, but only the damage rect
+/// itself is written back.
 pub struct ChunkOut<'a> {
     pub rect: Rect,
+    /// Sub-rect of `rect` to consume (document coordinates); always equals `rect` for full renders.
+    pub write: Rect,
     pub texture: &'a wgpu::Texture,
     pub view: &'a wgpu::TextureView,
 }
@@ -232,6 +236,24 @@ impl Tex {
             },
             &bytes,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(r.width() * 4), rows_per_image: Some(r.height()) },
+            wgpu::Extent3d { width: r.width(), height: r.height(), depth_or_array_layers: 1 },
+        );
+    }
+    /// Upload f32 values converted to half floats into an R16Float region-space texture.
+    pub(crate) fn write_f16(&self, queue: &wgpu::Queue, region: Rect, r: Rect, v: &[f32]) {
+        if r.is_empty() {
+            return;
+        }
+        let bytes: Vec<u8> = v.iter().flat_map(|x| half::f16::from_f32(*x).to_le_bytes()).collect();
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: (r.x0 - region.x0) as u32, y: (r.y0 - region.y0) as u32, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(r.width() * 2), rows_per_image: Some(r.height()) },
             wgpu::Extent3d { width: r.width(), height: r.height(), depth_or_array_layers: 1 },
         );
     }

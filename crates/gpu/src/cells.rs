@@ -78,6 +78,7 @@ impl Compositor {
         cell: Cell,
         fr: &FrameRes,
         chunks: &[Rect],
+        write: Rect,
         checkpoint: Option<plan::Checkpoint>,
         suffix: Option<suffix::Use>,
         stats: &mut Stats,
@@ -285,7 +286,7 @@ impl Compositor {
                 self.prefix.capture(device, encoder, *c, src, cp, self.suffix.bytes());
             }
             let (t, v) = &self.pool[plan.root as usize];
-            sink(encoder, ChunkOut { rect: *c, texture: t, view: v });
+            sink(encoder, ChunkOut { rect: *c, write: c.intersect(&write), texture: t, view: v });
         }
     }
 

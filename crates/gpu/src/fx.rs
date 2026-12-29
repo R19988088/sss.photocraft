@@ -76,6 +76,8 @@ pub(crate) struct MapProgram {
     pub stages: Vec<Stage>,
     /// Distance fields read, with the distance up to which each must be exact.
     pub fields: Vec<(FieldKind, i32)>,
+    /// A Brush Stroke whose two coverage maps the CPU renders with the real brush (sync_fx).
+    pub brush: Option<photocraft_doc::BrushStrokeFx>,
 }
 
 /// How far a field value depends on the shape, for a field exact up to `reach`.
@@ -94,7 +96,7 @@ pub(crate) fn field_radius(kind: FieldKind, reach: i32) -> i32 {
 
 impl MapProgram {
     fn empty() -> Self {
-        MapProgram { key: 0, maps: 0, stages: Vec::new(), fields: Vec::new() }
+        MapProgram { key: 0, maps: 0, stages: Vec::new(), fields: Vec::new(), brush: None }
     }
 
     /// Per-stage output window for a shape damage rect `d` (all inside `region`): what each stage
@@ -189,6 +191,7 @@ impl MapProgram {
 struct B {
     stages: Vec<Stage>,
     fields: Vec<(FieldKind, i32)>,
+    brush: Option<photocraft_doc::BrushStrokeFx>,
 }
 
 fn stage(kernel: Kernel, a: Option<In>, b: Option<In>, p0: [f32; 4], radius: i32) -> Stage {
@@ -305,16 +308,17 @@ pub(crate) fn program(e: &Effect, light: &GlobalLight, vector_shape: bool) -> Ma
 /// The map program of one enabled effect (`build_maps`); bevel textures tile `patterns` from
 /// `anchor` (`effects::TextureCtx`).
 pub(crate) fn program_with(e: &Effect, light: &GlobalLight, vector_shape: bool, patterns: &[Pattern], anchor: (f64, f64)) -> MapProgram {
-    let mut b = B { stages: Vec::new(), fields: Vec::new() };
+    let mut b = B { stages: Vec::new(), fields: Vec::new(), brush: None };
     let maps = match e {
         Effect::DropShadow(s) | Effect::InnerShadow(s) => b.shadow(s, light, matches!(e, Effect::InnerShadow(_))),
         Effect::OuterGlow(g) | Effect::InnerGlow(g) => b.glow(g, matches!(e, Effect::InnerGlow(_))),
         Effect::Satin(s) => b.satin(s),
         Effect::BevelEmboss(bv) => b.bevel(bv, light, patterns, anchor),
         Effect::Stroke(st) => b.stroke(st, vector_shape),
+        Effect::BrushStroke(bs) => b.brush_stroke(bs),
         Effect::ColorOverlay { .. } | Effect::GradientOverlay { .. } | Effect::PatternOverlay { .. } => return MapProgram::empty(),
     };
-    MapProgram { key: b.key(maps), maps, stages: b.stages, fields: b.fields }
+    MapProgram { key: b.key(maps), maps, stages: b.stages, fields: b.fields, brush: b.brush }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -602,3 +606,4 @@ pub(crate) fn group_key(layer: &Layer, light: &GlobalLight, pin: &mut dyn FnMut(
 #[cfg(test)]
 #[allow(clippy::unreachable)] // clippy.toml exempts unwrap/expect/panic in tests, not unreachable!
 mod tests;
+

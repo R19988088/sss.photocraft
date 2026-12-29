@@ -23,7 +23,11 @@ pub fn tip_outline(b: &BrushSettings, full: bool) -> Option<Vec<Vec<[f32; 2]>>> 
         return None;
     }
     let ro = b.roundness.clamp(0.0, 1.0).max(0.5 / (b.size / 2.0)).min(1.0);
-    let (sn, cs) = b.angle.to_radians().sin_cos();
+    // Same effective screen turn as `render`: C3 tip angles turn clockwise (the renderer
+    // negates the dab angle), legacy angles turn counter-clockwise. The outline works in
+    // CCW-positive y-up coordinates, so negate the C3 angle back.
+    let angle = if b.c3_tip_math { -b.angle } else { b.angle };
+    let (sn, cs) = angle.to_radians().sin_cos();
     let (fx, fy) = (if b.flip_x { -1.0 } else { 1.0 }, if b.flip_y { -1.0 } else { 1.0 });
     match &b.tip {
         TipShape::Round => {

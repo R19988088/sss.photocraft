@@ -3797,3 +3797,4 @@ mixerBrush	Very Wet, Heavy Mix	非常潮湿，深混合
 	Bridges openings up to this wide in the line art	桥接线稿中不超过此宽度的缺口
 	Grows (+) or shrinks (−) the fill past the line art	让填充越过线稿向外扩张（+）或向内收缩（−）
 	Reads the boundary from the other visible layers; paint already on this layer is ignored	从其他可见图层读取边界；忽略本层已有的颜料
+	Brush Preset	画笔预设

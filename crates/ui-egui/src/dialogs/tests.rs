@@ -368,7 +368,8 @@ fn layer_style_is_laid_out_like_photoshops() {
     let h = layer_style_on_bevel(egui::vec2(1400.0, 900.0));
     let at = |label: &str| h.get_by_label(label).rect();
     let frame = frame(&h);
-    assert!(frame.width() > frame.height() * 1.3, "wide and short: {:?}", frame.size());
+    // 20 % narrower than the old 800 px dialog: wide and short still (640 × 550 content).
+    assert!(frame.width() > frame.height() * 1.15, "wide and short: {:?}", frame.size());
     // The list's rows are painted; its bar's fx button marks the column.
     let (list, page) = (at("Add a layer style"), at("Depth"));
     let [ok, cancel, new_style, preview] = ["OK", "Cancel", "New Style…", "Preview"].map(at);

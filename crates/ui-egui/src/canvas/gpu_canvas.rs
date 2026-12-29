@@ -796,7 +796,8 @@ impl GpuCanvas {
             comp.render(device, queue, doc, region, |enc, out| {
                 for t in &d.tiles {
                     let [tx, ty, tw, th] = t.rect.map(|v| v as i32);
-                    let r = out.rect.intersect(&photocraft_geom::Rect::from_xywh(tx, ty, tw as u32, th as u32));
+                    let tile_rect = photocraft_geom::Rect::from_xywh(tx, ty, tw as u32, th as u32);
+                    let r = out.write.intersect(&tile_rect);
                     if r.is_empty() {
                         continue;
                     }

@@ -24,8 +24,8 @@
 use photocraft_color::blend::BlendMode;
 use photocraft_doc::Pattern;
 use photocraft_doc::{
-    Bevel, BevelStyle, BevelTechnique, Contour, Effect, FxPaint, GlobalLight, Glow, GlowSource, GlowTechnique, Gradient, GradientStyle, Layer, Shadow,
-    StrokePosition,
+    Bevel, BevelStyle, BevelTechnique, Contour, Effect, FxPaint, GlobalLight, Glow, GlowSource, GlowTechnique, Gradient, GradientStyle, Layer,
+    Shadow, StrokePosition,
 };
 use photocraft_geom::Rect;
 
@@ -45,7 +45,7 @@ pub use blur::tent_kernel;
 #[cfg(test)]
 use blur::{blur, box_line, dilate, tent, tent_direct};
 pub(crate) use composite::{VectorStroke, build_maps_prepared, composite_with_effects_prepared, map_count};
-pub use composite::{build_maps, composite_with_effects, outline_share, premerges_layer, shadow_see_through, stroke_widths};
+pub use composite::{brush_stroke_widths, build_maps, composite_with_effects, outline_share, premerges_layer, shadow_see_through, stroke_widths};
 pub use distance::{FieldKind, STROKE_CHAMFER_MAX, bevel_distance_fields, distance_field, stroke_outside_exact};
 #[cfg(test)]
 use distance::{
@@ -91,6 +91,7 @@ pub fn margin(layer: &Layer) -> i32 {
             Effect::DropShadow(s) | Effect::InnerShadow(s) => s.distance + s.size,
             Effect::OuterGlow(g) | Effect::InnerGlow(g) => g.size,
             Effect::Stroke(s) => s.size,
+            Effect::BrushStroke(b) => b.size,
             Effect::Satin(s) => satin_distance(s) + s.size,
             Effect::BevelEmboss(b) => b.size + b.soften,
             _ => 0.0,
@@ -198,6 +199,9 @@ pub struct FxMaps {
     outline: bool,
     /// Frames of gradient strokes by outside width (bits): see [`stroke_frame`].
     frames: Vec<(u32, Rect)>,
+    /// Per enabled effect (in `items` order): a Brush Stroke's `[outside, inside]` real-brush
+    /// coverage maps over `rect` (None for other effects or empty maps).
+    brush_maps: Vec<Option<[Map; 2]>>,
 }
 
 impl FxMaps {
@@ -211,7 +215,7 @@ impl FxMaps {
     /// Approximate heap size (for cache budgeting).
     pub fn bytes(&self) -> usize {
         let n = self.shape.v.len();
-        let maps: usize = self.per.iter().map(Vec::len).sum();
+        let maps: usize = self.per.iter().map(Vec::len).sum::<usize>() + self.brush_maps.iter().flatten().map(|b| b.iter().filter(|m| !m.v.is_empty()).count()).sum::<usize>();
         (1 + maps
             + usize::from(self.din.is_some())
             + usize::from(self.dout.is_some())

@@ -621,6 +621,9 @@ pub(crate) struct TipPatternEntry {
     pub count: usize,
     /// The built-in triangle mode (the shape override, not a TipShape bitmap).
     pub triangle: bool,
+    /// First preset that contributed this artwork; the primary lane switches to it as a whole
+    /// preset (so every section, including Texture/Halftone/etc., comes from that preset).
+    pub preset: Option<String>,
 }
 
 /// Content key for a tip artwork, shared with the preset store's on-disk tile names.
@@ -643,7 +646,14 @@ pub(crate) fn dedupe_tip_patterns(presets: &[BrushPreset]) -> Vec<TipPatternEntr
             continue;
         }
         index.insert(key.clone(), out.len());
-        out.push(TipPatternEntry { key, pattern: preset.brush.tip.clone(), label: preset.name.clone(), count: 1, triangle: false });
+        out.push(TipPatternEntry {
+            key,
+            pattern: preset.brush.tip.clone(),
+            label: preset.name.clone(),
+            count: 1,
+            triangle: false,
+            preset: Some(preset.name.clone()),
+        });
     }
     out
 }
@@ -662,13 +672,27 @@ fn cached_tip_patterns(ctx: &egui::Context, presets: &[BrushPreset]) -> Vec<TipP
     if !entries.iter().any(|e| e.triangle) {
         entries.insert(
             0,
-            TipPatternEntry { key: "Triangle".into(), pattern: TipShape::Round, label: tl!("Triangle").to_string(), count: 0, triangle: true },
+            TipPatternEntry {
+                key: "Triangle".into(),
+                pattern: TipShape::Round,
+                label: tl!("Triangle").to_string(),
+                count: 0,
+                triangle: true,
+                preset: None,
+            },
         );
     }
     if !entries.iter().any(|e| e.key == "Round") {
         entries.insert(
             0,
-            TipPatternEntry { key: "Round".into(), pattern: TipShape::Round, label: tl!("Round Tip").to_string(), count: 0, triangle: false },
+            TipPatternEntry {
+                key: "Round".into(),
+                pattern: TipShape::Round,
+                label: tl!("Round Tip").to_string(),
+                count: 0,
+                triangle: false,
+                preset: None,
+            },
         );
     }
     ctx.data_mut(|d| d.insert_temp(id, (presets.len(), entries.clone())));
@@ -738,14 +762,21 @@ fn tip_grid(ui: &mut egui::Ui, id: &str, entries: &[TipPatternEntry], highlight:
     clicked
 }
 
-/// The Brush Tip Shape section: the tip grid and the tip's own controls. Picking a tip in either
-/// lane writes only the artwork into that lane's `tip` (clearing the mutually exclusive triangle /
-/// square overrides); every other brush parameter and the current preset stay untouched.
-fn tip_shape(ui: &mut egui::Ui, b: &mut BrushSettings, presets: &[BrushPreset]) {
+/// The Brush Tip Shape section: the tip grid and the tip's own controls. In the primary lane,
+/// picking a grid cell that names a preset switches the entire preset (so no other section,
+/// including Texture / Halftone / dynamics, is inherited from the previous brush); the secondary
+/// lane and the synthetic entries without a preset only write the tip artwork into `b.tip`.
+/// Returns the preset name to switch to when the caller must issue `tools.setBrush {preset}`.
+fn tip_shape(ui: &mut egui::Ui, b: &mut BrushSettings, presets: &[BrushPreset], secondary: bool) -> Option<String> {
     let entries = cached_tip_patterns(ui.ctx(), presets);
     let current_key = if b.triangle { "Triangle".to_string() } else { pattern_key(&b.tip) };
     if let Some(entry) = tip_grid(ui, "brush-tip-grid", &entries, Some(&current_key)).and_then(|i| entries.get(i)) {
         if entry.key != current_key {
+            if !secondary
+                && let Some(preset) = entry.preset.clone()
+            {
+                return Some(preset);
+            }
             if entry.triangle {
                 b.triangle = true;
                 b.square = false;
@@ -811,6 +842,73 @@ fn tip_shape(ui: &mut egui::Ui, b: &mut BrushSettings, presets: &[BrushPreset]) 
     if b.scattering.spacing_jitter != old_jitter {
         b.scattering.enabled = true;
     }
+    None
+}
+
+/// Live preview strip at the top of the Halftone pane: a coverage ramp from bare paper to solid
+/// ink, printed through the same pre-baked screen as the brush so the whole dot-size range is
+/// visible. Cached per parameter signature; dragging a slider only re-renders this small strip.
+fn halftone_preview(ui: &mut egui::Ui, h: &paint::Halftone) {
+    use std::hash::{Hash, Hasher};
+    let t = Tokens::get(ui.ctx());
+    let w = ui.available_width().floor().clamp(120.0, 320.0) as u32;
+    let height = 60u32;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_vec(h).unwrap_or_default().hash(&mut hasher);
+    (w, height, t.field.to_array(), t.text.to_array()).hash(&mut hasher);
+    let sig = hasher.finish();
+    let id = egui::Id::new("brush-halftone-preview-tex");
+    let ctx = ui.ctx().clone();
+    let cached = ctx.data(|d| d.get_temp::<(u64, egui::TextureHandle)>(id));
+    let tex = match cached {
+        Some((s, tex)) if s == sig => tex,
+        _ => {
+            let enabled = paint::Halftone { enabled: true, ..h.clone() };
+            let mask = paint::HalftoneMask::new(&enabled);
+            let text = t.text.to_array();
+            let mut rgba = Vec::with_capacity((w * height * 4) as usize);
+            for y in 0..height {
+                for x in 0..w {
+                    let coverage = x as f32 / (w.saturating_sub(1).max(1)) as f32;
+                    let c = mask.as_ref().map_or(0.0, |m| m.apply(coverage, x as i32, y as i32));
+                    rgba.extend_from_slice(&[text[0], text[1], text[2], (c * 255.0).round().clamp(0.0, 255.0) as u8]);
+                }
+            }
+            let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, height as usize], &rgba);
+            let tex = ctx.load_texture("brush-halftone-preview", image, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, (sig, tex.clone())));
+            tex
+        }
+    };
+    let (rect, _) = ui.allocate_exact_size(vec2(w as f32, height as f32), Sense::hover());
+    ui.painter().rect_filled(rect, t.radius_sm, t.field);
+    ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+    ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
+    ui.add_space(2.0);
+}
+
+fn halftone_settings(ui: &mut egui::Ui, b: &mut BrushSettings) {
+    let h = &mut b.halftone;
+    halftone_preview(ui, h);
+    let shape_opts = [
+        (paint::HalftoneShape::Round, tl!("Dot")),
+        (paint::HalftoneShape::Diamond, tl!("Diamond")),
+        (paint::HalftoneShape::Ellipse, tl!("Ellipse")),
+        (paint::HalftoneShape::Square, tl!("Square")),
+        (paint::HalftoneShape::Cross, tl!("Cross")),
+        (paint::HalftoneShape::Line, tl!("Line")),
+    ];
+    labeled_dropdown(ui, tl!("Shape:"), "brush-halftone-shape", &mut h.shape, &shape_opts);
+    labeled_dropdown(ui, tl!("Screen:"), "brush-halftone-screen", &mut h.color, &[(false, tl!("Grayscale")), (true, tl!("Color"))]);
+    num(ui, tl!("Screen Size"), &mut h.size, 1.0..=200.0, " px");
+    num(ui, tl!("Screen Angle"), &mut h.angle, -180.0..=180.0, "°");
+    num(ui, tl!("Dot Gain"), &mut h.density, 0.0..=100.0, "%");
+    num(ui, tl!("Brightness"), &mut h.brightness, -100.0..=100.0, "%");
+    num(ui, tl!("Contrast"), &mut h.contrast, -100.0..=100.0, "%");
+    num(ui, tl!("Roughness"), &mut h.jitter, 0.0..=100.0, "%");
+    num(ui, tl!("White Strength"), &mut h.white, 0.0..=100.0, "%");
+    num(ui, tl!("Black Strength"), &mut h.black, 0.0..=100.0, "%");
+    widgets::checkbox(ui, &mut h.preserve_white, tl!("Preserve White"));
 }
 
 fn shape_dynamics(ui: &mut egui::Ui, b: &mut BrushSettings) {
@@ -1365,10 +1463,10 @@ fn wet_settings(ui: &mut egui::Ui, settings: &mut Option<WetEdgeSettings>) {
 }
 
 /// Controls for section `i` (see [`crate::brush_panel::SECTIONS`]). `presets` feed the Tip grid;
-/// clicking a pattern edits `b` in place (only the artwork, never other preset values).
+/// the primary lane returns the preset name picked there so the panel can switch the whole preset.
 pub fn section_body(ui: &mut egui::Ui, b: &mut BrushSettings, i: usize, presets: &[BrushPreset]) {
     let services = crate::Services::default();
-    section_body_with_canvas(ui, b, i, presets, &[], &services);
+    let _ = section_body_with_canvas(ui, b, i, presets, &[], &services, false);
 }
 
 /// Keep the hidden legacy `pressure_*` shortcuts in step with the visible Control dropdowns:
@@ -1394,15 +1492,15 @@ pub(crate) fn section_body_with_canvas(
     presets: &[BrushPreset],
     _canvases: &[paint::canvas_material::CanvasPreset],
     services: &crate::Services,
-) {
+    secondary: bool,
+) -> Option<String> {
     let t = Tokens::get(ui.ctx());
     let note = |ui: &mut egui::Ui, s: &str| {
         ui.label(RichText::new(s).color(t.text_faint).font(theme::medium(11.5)));
     };
     match i {
         0 => {
-            tip_shape(ui, b, presets);
-            return;
+            return tip_shape(ui, b, presets, secondary);
         }
         1 => {
             let old = b.clone();
@@ -1450,8 +1548,10 @@ pub(crate) fn section_body_with_canvas(
             ui.add_enabled_ui(b.mix_settings.enabled, |ui| mix_settings(ui, &mut b.mix_settings));
         }
         7 => pigment_settings(ui, &mut b.pigment, true),
+        8 => halftone_settings(ui, b),
         _ => note(ui, ""),
     }
+    None
 }
 
 fn signed_curve(ui: &mut egui::Ui, id: &str, curve: &mut Option<paint::pigment_material::SignedCurve>, maximum: f32, minimum: f32, control: Control) {

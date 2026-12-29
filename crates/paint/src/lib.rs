@@ -24,6 +24,7 @@ pub mod brush;
 pub mod canvas_material;
 pub mod curve;
 pub mod dynamics;
+pub mod halftone;
 pub mod material;
 mod mix_simd;
 pub mod mixer;
@@ -50,6 +51,7 @@ pub use brush::{
 };
 pub use brush::{ColorAttributes, ColorPattern};
 pub use curve::ResponseCurve;
+pub use halftone::{Halftone, HalftoneMask, HalftoneShape};
 pub use mixer::MixerSettings;
 pub use render::{BrushContext, StrokeRenderer, UnionLive, grid_center, grid_square, render_stroke};
 pub use tablet_pressure::{TabletPressureFilter, TabletPressureSettings};

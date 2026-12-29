@@ -203,6 +203,7 @@ pub struct BrushContext {
     tip: Option<Arc<Mips>>,
     dual_tip: Option<Arc<Mips>>,
     texture: Option<Arc<PatternImage>>,
+    halftone: Option<crate::halftone::HalftoneMask>,
     secondary: Option<Box<BrushContext>>,
     texture_origin: Option<Point>,
     texture_tip: Option<Dab>,
@@ -248,6 +249,7 @@ impl BrushContext {
             tip: mips(&brush.tip),
             dual_tip: if brush.dual_brush.enabled { mips(&brush.dual_brush.tip) } else { None },
             texture: prepare_pattern(&brush),
+            halftone: crate::halftone::HalftoneMask::new(&brush.halftone),
             secondary: brush.dual_brush.enabled.then(|| brush.dual_brush.resolved_brush(&brush)).flatten().as_ref().map(|b| Box::new(Self::new(b))),
             brush,
         }
@@ -772,6 +774,9 @@ impl BrushContext {
             if self.texture.is_some() && !b.texture.each_tip {
                 result = b.texture.combine(result, self.texture_at(x, y), b.texture.depth.clamp(0.0, 1.0));
             }
+            if let Some(h) = &self.halftone {
+                result = h.apply(result, x, y);
+            }
             return result;
         }
         let c = c * b.dual_brush.primary_strength.clamp(0.0, 1.0);
@@ -781,6 +786,12 @@ impl BrushContext {
         }
         if self.texture.is_some() && !b.texture.each_tip {
             m = b.texture.combine(m, self.texture_at(x, y), b.texture.depth.clamp(0.0, 1.0));
+        }
+        if let Some(h) = &self.halftone {
+            // Brush opacity is the halftone's tone (as the adjustment layer's pixel tone): mid
+            // opacity prints partial dots, full opacity prints solid ink. The outer composite must
+            // not multiply opacity a second time when the screen is active.
+            m = h.apply(m * b.opacity.clamp(0.0, 1.0), x, y);
         }
         m
     }
@@ -3516,6 +3527,7 @@ impl StrokeRenderer {
             && !brush.color_attributes.enabled
             && brush.wet_edge.is_none()
             && !brush.texture.enabled
+            && !brush.halftone.enabled
             && self.ctx.texture.is_none()
             && brush.canvas_material.is_none()
             && brush.dual_brush.primary_strength >= 1.0
@@ -3598,7 +3610,8 @@ impl StrokeRenderer {
             let base = self.cov.get(x, y);
             let masked = self.coverage_at(x, y);
             let factor = if base > 0.0 { (masked / base).clamp(0.0, 1.0) } else { 0.0 };
-            std::array::from_fn(|i| destination[i] + (primary[i] - destination[i]) * factor * brush.opacity)
+            let opacity = if brush.halftone.enabled { 1.0 } else { brush.opacity };
+            std::array::from_fn(|i| destination[i] + (primary[i] - destination[i]) * factor * opacity)
         };
         let mut result = std::array::from_fn(|i| destination[i] + (output[i] - destination[i]) * selection);
         if brush.erase {
@@ -3648,7 +3661,7 @@ impl StrokeRenderer {
                     s.read_pixel(xx, yy, &mut selected);
                     selected[0]
                 });
-                let opacity = if self.ctx.secondary.is_some() { 1.0 } else { self.ctx.brush.opacity };
+                let opacity = if self.ctx.secondary.is_some() || self.ctx.brush.halftone.enabled { 1.0 } else { self.ctx.brush.opacity };
                 let coverage = (self.coverage_at(xx, yy) * opacity * selection).clamp(0.0, 1.0);
                 if raw[3] > 0.0 { raw.map(|v| v * coverage / raw[3]) } else { [0.0, 0.0, 0.0, coverage] }
             };
@@ -3766,7 +3779,7 @@ impl StrokeRenderer {
         let a_idx = alpha_index(&fmt);
         let nc = fmt.mode.color_channels();
         let b = &self.ctx.brush;
-        let opacity = if self.ctx.secondary.is_some() { 1.0 } else { b.opacity.clamp(0.0, 1.0) };
+        let opacity = if self.ctx.secondary.is_some() || b.halftone.enabled { 1.0 } else { b.opacity.clamp(0.0, 1.0) };
         let mut src = [0.0f32; 8];
         from_rgba_into(&fmt, b.color, &mut src);
         // A colour picked as CMYK paints its inks as they are in a CMYK target (#4344).
@@ -3792,6 +3805,7 @@ impl StrokeRenderer {
             && !b.color_attributes.enabled
             && b.wet_edge.is_none()
             && !b.texture.enabled
+            && !b.halftone.enabled
             && self.ctx.texture.is_none()
             && b.canvas_material.is_none()
             && b.dual_brush.primary_strength >= 1.0

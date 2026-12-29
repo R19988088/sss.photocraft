@@ -169,6 +169,35 @@ impl Compositor {
             if prog.maps == 0 {
                 continue;
             }
+            if let Some(b) = &prog.brush {
+                // Brush Stroke coverage maps: real brush dabs rendered on the CPU only when the
+                // brush/settings or the layer's shape change; compositing itself stays on the GPU.
+                let Some(e) = self.fx.get_mut(&key) else { return Ok(()) };
+                let same = e.progs[i].key == prog.key && e.progs[i].maps.len() == prog.maps;
+                let d = if same { damage } else { region };
+                if d.is_empty() {
+                    continue;
+                }
+                let region = e.region;
+                if !same {
+                    e.progs[i] = ProgState { key: prog.key, maps: (0..prog.maps).map(|_| Some(Tex::map(device, "pc_fx_map", region, MAP16))).collect() };
+                }
+                let maps = photocraft_compose::brush_stroke::brush_stroke_maps(b, &e.shape_cpu, region, d);
+                for (k, m) in maps.iter().enumerate() {
+                    if m.is_empty() {
+                        continue;
+                    }
+                    if let Some(t) = e.progs[i].maps.get(k).and_then(|m| m.as_ref()) {
+                        t.write_f16(queue, region, d, m);
+                        staged += m.len() as u64 * 4;
+                    }
+                }
+                self.staged += staged;
+                staged = 0;
+                stats.fx_programs += 1;
+                stats.fx_pixels += d.width() as u64 * d.height() as u64 * maps.iter().filter(|m| !m.is_empty()).count() as u64;
+                continue;
+            }
             let Some(e) = self.fx.get_mut(&key) else { return Ok(()) };
             let same = e.progs[i].key == prog.key && e.progs[i].maps.len() == prog.maps;
             let d = if same { damage } else { region };
@@ -268,3 +297,4 @@ fn web_time_now() -> Option<std::time::Instant> {
     #[cfg(target_arch = "wasm32")]
     None
 }
+

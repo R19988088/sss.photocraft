@@ -235,6 +235,7 @@ pub(super) fn dissolves(e: &Effect) -> bool {
         Effect::DropShadow(s) | Effect::InnerShadow(s) => d(s.common.blend),
         Effect::OuterGlow(g) | Effect::InnerGlow(g) => d(g.common.blend),
         Effect::Stroke(s) => d(s.common.blend),
+        Effect::BrushStroke(b) => d(b.common.blend),
         Effect::ColorOverlay { common, .. } | Effect::GradientOverlay { common, .. } | Effect::PatternOverlay { common, .. } => d(common.blend),
         Effect::Satin(s) => d(s.common.blend),
         Effect::BevelEmboss(b) => d(b.highlight.blend) || d(b.shadow.blend),

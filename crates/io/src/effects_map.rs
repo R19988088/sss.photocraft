@@ -496,6 +496,22 @@ fn write_one(e: &Effect) -> (&'static str, Descriptor) {
                 *phase,
             ),
         ),
+        Effect::BrushStroke(b) => {
+            // PSD has no brush-tip stroke: exported as its plain Stroke equivalent (size, position
+            // and colour) so other readers show an outline; save as .pcraft for the brush tip.
+            let styl = match b.position {
+                StrokePosition::Outside => "OutF",
+                StrokePosition::Inside => "InsF",
+                StrokePosition::Center => "CtrF",
+            };
+            let d = with_common(Descriptor::new("FrFX"), &b.common)
+                .with("Styl", Value::Enumerated { type_id: Id::new("FStl"), value: Id::new(styl) })
+                .with("Sz  ", unit(b"#Pxl", b.size))
+                .with("overprint", Value::Boolean(b.overprint))
+                .with("PntT", Value::Enumerated { type_id: Id::new("FrFl"), value: Id::new("SClr") })
+                .with("Clr ", Value::Descriptor(color_to_desc(&b.color)));
+            ("FrFX", d)
+        }
         Effect::Satin(s) => (
             "ChFX",
             with_common(Descriptor::new("ChFX"), &s.common)

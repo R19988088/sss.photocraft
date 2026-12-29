@@ -25,9 +25,8 @@ pub(crate) fn map_count(layer: &Layer) -> usize {
             _ => 0,
         })
         .sum();
-    let out_widths: Vec<f32> =
-        items.iter().filter_map(|e| if let Effect::Stroke(st) = e { Some(stroke_widths(st).1) } else { None }).filter(|w| *w > 0.0).collect();
-    let has_stroke = items.iter().any(|e| matches!(e, Effect::Stroke(_)));
+    let out_widths: Vec<f32> = items.iter().filter_map(stroke_or_brush_out_width).filter(|w| *w > 0.0).collect();
+    let has_stroke = items.iter().any(|e| matches!(e, Effect::Stroke(_) | Effect::BrushStroke(_)));
     let outside = usize::from(out_widths.iter().any(|&w| !stroke_outside_exact(w))) + usize::from(out_widths.iter().any(|&w| stroke_outside_exact(w)));
     let stroke = if has_stroke { 1 + outside } else { 0 };
     let vector_outline =
@@ -95,7 +94,7 @@ pub(crate) fn build_maps_prepared(
             _ => Vec::new(),
         })
         .collect();
-    let has_stroke = items.iter().any(|e| matches!(e, Effect::Stroke(_)));
+    let has_stroke = items.iter().any(|e| matches!(e, Effect::Stroke(_) | Effect::BrushStroke(_)));
     let vector_shape = matches!(layer.content, photocraft_doc::LayerContent::Shape(_));
     // A stroke's outer edge keeps the 5 × 5 chamfer while its outside width is under
     // `STROKE_CHAMFER_MAX` — Photoshop matches the chamfer's sub-pixel edge seeding at small
@@ -103,8 +102,7 @@ pub(crate) fn build_maps_prepared(
     // facets a wide stroke (#3646). Inside stroke distances always keep the chamfer. Each outer
     // field is built only when a stroke of that width is present; the compositor picks per stroke,
     // so one layer may hold both a narrow and a wide stroke.
-    let out_widths: Vec<f32> =
-        items.iter().filter_map(|e| if let Effect::Stroke(st) = e { Some(stroke_widths(st).1) } else { None }).filter(|w| *w > 0.0).collect();
+    let out_widths: Vec<f32> = items.iter().filter_map(stroke_or_brush_out_width).filter(|w| *w > 0.0).collect();
     let chamfer_out = out_widths.iter().any(|&w| !stroke_outside_exact(w));
     let exact_out = out_widths.iter().any(|&w| stroke_outside_exact(w));
     let (din, dout, dout_exact) = if has_stroke {
@@ -136,7 +134,18 @@ pub(crate) fn build_maps_prepared(
             }
         }
     }
-    FxMaps { rect, shape, per, bevel_paint, din, dout, dout_exact, vdout, vdout_exact, outline, frames }
+    let brush_maps: Vec<Option<[Map; 2]>> = items
+        .iter()
+        .map(|e| match e {
+            Effect::BrushStroke(b) => {
+                let maps = crate::brush_stroke::brush_stroke_maps(b, &shape.v, rect, rect);
+                let mk = |v: Vec<f32>| if v.is_empty() { Map::new(0, 0, 0.0) } else { Map { w, h, v } };
+                Some([mk(maps[0].clone()), mk(maps[1].clone())])
+            }
+            _ => None,
+        })
+        .collect();
+    FxMaps { rect, shape, per, bevel_paint, din, dout, dout_exact, vdout, vdout_exact, outline, frames, brush_maps }
 }
 
 /// Far outside any shape (distance fill for cropped distance fields).
@@ -220,6 +229,7 @@ pub(super) fn blends_inside(layer: &Layer) -> bool {
         Effect::InnerGlow(g) => blends(g.common.blend),
         Effect::InnerShadow(s) => blends(s.common.blend),
         Effect::Stroke(s) => stroke_widths(s).0 > 0.0 && blends(s.common.blend),
+        Effect::BrushStroke(b) => brush_stroke_widths(b).0 > 0.0 && blends(b.common.blend),
         Effect::BevelEmboss(b) if b.style == BevelStyle::StrokeEmboss => stroke_inside && (blends(b.highlight.blend) || blends(b.shadow.blend)),
         Effect::BevelEmboss(b) => bevel_geom(b).paint == BevelPaint::Inner && (blends(b.highlight.blend) || blends(b.shadow.blend)),
         Effect::DropShadow(_) | Effect::OuterGlow(_) => false,
@@ -269,16 +279,19 @@ pub(crate) fn composite_with_effects_prepared(
         }
     }
     let strokes: Vec<&photocraft_doc::StrokeFx> = pass.items.iter().filter_map(|e| if let Effect::Stroke(s) = e { Some(s) } else { None }).collect();
-    let fields = pass.stroke_fields(!strokes.is_empty());
+    let brushes: Vec<(usize, &photocraft_doc::BrushStrokeFx)> = pass.items.iter().enumerate().filter_map(|(i, e)| if let Effect::BrushStroke(b) = e { Some((i, b)) } else { None }).collect();
+    let fields = pass.stroke_fields(!strokes.is_empty() || !brushes.is_empty());
     pass.paint_interior(&mut lay, &shape);
     pass.paint_vector_stroke(&mut lay, &shape);
     pass.paint_inside_strokes(&mut lay, &shape, &strokes, &fields);
+    pass.paint_inside_brush_strokes(&mut lay, &shape, &brushes, &fields);
     pass.paint_bevel(&mut lay, BevelPaint::Inner, Some(&shape));
     // The shape's own alpha.
     for (p, a) in lay.px.iter_mut().zip(&shape.v) {
         p[3] *= a.min(1.0);
     }
     pass.paint_outside_strokes(&mut work, &lay, &shape, &strokes, &fields);
+    pass.paint_outside_brush_strokes(&mut work, &lay, &shape, &brushes, &fields);
     pass.paint_bevel(&mut work, BevelPaint::Outer, None);
 
     // Layer (with interior effects) onto the exterior result, in the layer's mode.
@@ -549,6 +562,103 @@ impl<'a> EffectPass<'a> {
         }
     }
 
+    /// Brush Strokes inside the shape: the part of each dab that falls inside the layer, painted
+    /// over its pixels like an inside Stroke but with the brush tip's profile.
+    fn paint_inside_brush_strokes(&self, lay: &mut Buffer, shape: &Map, brushes: &[(usize, &photocraft_doc::BrushStrokeFx)], _fields: &StrokeFields) {
+        for &(i, b) in brushes.iter().rev() {
+            let (in_w, _) = brush_stroke_widths(b);
+            if in_w <= 0.0 {
+                continue;
+            }
+            let Some(maps) = self.maps.brush_maps.get(i).and_then(|m| m.as_ref()) else { continue };
+            if maps[1].v.is_empty() {
+                continue;
+            }
+            let cov = self.maps.crop(&maps[1], self.big, 0.0);
+            let mut m = Map::new(self.w, self.h, 0.0);
+            for (i, (mv, a)) in m.v.iter_mut().zip(&shape.v).enumerate() {
+                if inside(*a) {
+                    *mv = cov.v[i];
+                }
+            }
+            paint_color(lay, &m, rgb(&b.color), b.common.blend, b.common.opacity);
+        }
+    }
+
+    /// The outside parts of the Brush Strokes, slid beneath the layer and blended onto the
+    /// backdrop with their own modes (the same share stacking as [`Self::paint_outside_strokes`]).
+    fn paint_outside_brush_strokes(&self, work: &mut Buffer, lay: &Buffer, shape: &Map, brushes: &[(usize, &photocraft_doc::BrushStrokeFx)], fields: &StrokeFields) {
+        if !brushes.iter().any(|(_, b)| brush_stroke_widths(b).1 > 0.0) {
+            return;
+        }
+        let (w, h) = (self.w, self.h);
+        let base = work.clone();
+        let mut acc = vec![[0.0f32; 4]; w * h];
+        let mut cover = vec![0.0f32; w * h];
+        for &(i, b) in brushes.iter() {
+            let (_, out_w) = brush_stroke_widths(b);
+            if out_w <= 0.0 {
+                continue;
+            }
+            let share = self.outside_brush_share(i, b, out_w, shape, lay, fields, &mut cover);
+            let mut blended = base.clone();
+            let ones = Map { w, h, v: share.iter().map(|&s| if s > 0.0 { 1.0 } else { 0.0 }).collect() };
+            let paint_blend = if b.common.blend == BlendMode::Dissolve { BlendMode::Normal } else { b.common.blend };
+            paint_color(&mut blended, &ones, rgb(&b.color), paint_blend, 1.0);
+            for ((a, px), s) in acc.iter_mut().zip(&blended.px).zip(&share) {
+                if *s > 0.0 {
+                    for c in 0..3 {
+                        a[c] += s * px[c] * px[3];
+                    }
+                    a[3] += s * px[3];
+                }
+            }
+        }
+        for ((p, a), c) in work.px.iter_mut().zip(&acc).zip(&cover) {
+            if *c <= 0.0 {
+                continue;
+            }
+            let k = 1.0 - c.min(1.0);
+            let alpha = p[3] * k + a[3];
+            if alpha > 0.0 {
+                *p = [(p[0] * p[3] * k + a[0]) / alpha, (p[1] * p[3] * k + a[1]) / alpha, (p[2] * p[3] * k + a[2]) / alpha, alpha.min(1.0)];
+            }
+        }
+    }
+
+    /// The share of each pixel an outside Brush Stroke `b` (outside width `out_w`) takes.
+    fn outside_brush_share(
+        &self,
+        item: usize,
+        b: &photocraft_doc::BrushStrokeFx,
+        out_w: f32,
+        shape: &Map,
+        lay: &Buffer,
+        _fields: &StrokeFields,
+        cover: &mut [f32],
+    ) -> Vec<f32> {
+        let (w, big) = (self.w, self.big);
+        let _ = out_w;
+        let Some(maps) = self.maps.brush_maps.get(item).and_then(|m| m.as_ref()) else { return vec![0.0f32; w * self.h] };
+        if maps[0].v.is_empty() {
+            return vec![0.0f32; w * self.h];
+        }
+        let band = self.maps.crop(&maps[0], big, 0.0);
+        let mut share = vec![0.0f32; w * self.h];
+        for (i, sh) in share.iter_mut().enumerate() {
+            let (x, y) = (i64::from(big.x0) + (i % w) as i64, i64::from(big.y0) + (i / w) as i64);
+            let band = band.v.get(i).copied().unwrap_or(0.0);
+            let k = if inside(shape.v[i]) { band * outline_share(shape.v[i], lay.px[i][3]) } else { band };
+            let mut k = k * b.common.opacity;
+            if b.common.blend == BlendMode::Dissolve {
+                k = if k > 0.0 && dissolves_in(x, y, k) { 1.0 } else { 0.0 };
+            }
+            *sh = k * (1.0 - cover[i]);
+            cover[i] += *sh;
+        }
+        share
+    }
+
     /// Bevel and emboss effects whose paint is `kind`. Inner ones paint into the layer relative
     /// to its `shape`; the others paint the maps as they are.
     fn paint_bevel(&self, target: &mut Buffer, kind: BevelPaint, shape: Option<&Map>) {
@@ -685,12 +795,33 @@ pub fn outline_share(cov: f32, l: f32) -> f32 {
 
 /// (inside width, outside width) of a stroke.
 pub fn stroke_widths(st: &photocraft_doc::StrokeFx) -> (f32, f32) {
-    match st.position {
-        StrokePosition::Outside => (0.0, st.size),
-        StrokePosition::Inside => (st.size, 0.0),
-        StrokePosition::Center => (st.size / 2.0, st.size / 2.0),
+    stroke_widths_of(st.size, st.position)
+}
+
+/// (inside width, outside width) of a Brush Stroke. Its size is capped at [`MAX_REACH`] like
+/// every other effect's reach; a non-finite size paints nothing.
+pub fn brush_stroke_widths(b: &photocraft_doc::BrushStrokeFx) -> (f32, f32) {
+    let size = if b.size.is_finite() { b.size.clamp(0.0, MAX_REACH) } else { 0.0 };
+    stroke_widths_of(size, b.position)
+}
+
+fn stroke_widths_of(size: f32, position: StrokePosition) -> (f32, f32) {
+    let size = if size.is_finite() { size.max(0.0) } else { 0.0 };
+    match position {
+        StrokePosition::Outside => (0.0, size),
+        StrokePosition::Inside => (size, 0.0),
+        StrokePosition::Center => (size / 2.0, size / 2.0),
     }
 }
+
+fn stroke_or_brush_out_width(e: &&Effect) -> Option<f32> {
+    match e {
+        Effect::Stroke(st) => Some(stroke_widths(st).1),
+        Effect::BrushStroke(b) => Some(brush_stroke_widths(b).1),
+        _ => None,
+    }
+}
+
 
 /// The frame a gradient stroke aligned with the layer is laid out in: the pixel bounds of the
 /// effect shape (over `rect`) grown by the stroke's outside width less one pixel. Photoshop

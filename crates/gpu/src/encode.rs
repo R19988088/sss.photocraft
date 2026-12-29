@@ -4,7 +4,27 @@ use super::convert::lut_texture;
 use super::kit::FrameRes;
 use super::paging::{OVER_BUDGET, cell_rect, first_error, grid_rect_count, grid_rects, lru_victims, scoped_work, uniform_buffer_len};
 use super::textures::{ChunkOut, FxKey, ResKey, Resident, Stats};
-use super::{Compositor, Document, LayerId, Plan, Rect, Surface, Unsupported, timing};
+use super::{Compositor, Document, LayerContent, LayerId, Plan, Rect, Surface, Unsupported, timing};
+use photocraft_doc::Layer;
+
+/// Neighbour samples a GPU adjustment pass needs outside the refreshed rect: the render region is
+/// grown by this before planning, then only the original rect is written back to the canvas.
+fn document_adjust_apron(doc: &Document) -> i32 {
+    fn walk(layers: &[Layer], canvas: Rect, out: &mut i32) {
+        for layer in layers.iter().filter(|l| l.visible) {
+            match &layer.content {
+                LayerContent::Adjustment(adj) => {
+                    *out = (*out).max(photocraft_compose::adjust::adjustment_apron(&adj, canvas));
+                }
+                LayerContent::Group(g) => walk(&g.children, canvas, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = 0;
+    walk(&doc.layers, doc.bounds(), &mut out);
+    out
+}
 
 impl Compositor {
     /// Whether the fused adjustment chain may be planned this refresh. Pipeline compilation runs
@@ -174,13 +194,14 @@ impl Compositor {
     ) -> Result<Stats, Unsupported> {
         let canvas = doc.bounds();
         let region = region.intersect(&canvas);
+        let plan_region = if region.is_empty() { region } else { region.inflate(document_adjust_apron(doc)).intersect(&canvas) };
         // Plan the drawn region, not the whole document: line art's field (and the CPU composite
         // behind it) is C3's `ensureLineArtField`, scoped to the region a refresh draws. Planning
         // the whole canvas here made every stroke below the adjustment rebuild the field for the
         // entire canvas (~0.5 s on the CPU ring, ~20 ms after the GPU move), however small the
         // damage was.
         let chain = self.chain_ready_for_plan(device, queue);
-        let plan = super::plan_region_with(doc, region, chain)?;
+        let plan = super::plan_region_with(doc, plan_region, chain)?;
         self.check_fx(doc, &plan)?;
         self.pattern_mode = doc.pixel_format().mode;
         self.pattern_doc = doc.id;
@@ -189,7 +210,7 @@ impl Compositor {
             return Ok(stats);
         }
         let page = self.page;
-        let mut cells = grid_rects(region, page);
+        let mut cells = grid_rects(plan_region, page);
         // Check every actual page cell before uploads, submissions or sink output. A later
         // cell can need more chunk records than the first; a failure must leave the device healthy.
         let buffer_limit = device.limits().max_buffer_size;
@@ -280,11 +301,15 @@ impl Compositor {
                 let window = pf.inflate(aprons.get(i).copied().unwrap_or(0)).intersect(&f.region);
                 self.sync_fx(device, queue, encoder, doc, f, (f.layer.id, Some(cell)), window, &mut stats)?;
             }
-            let chunks = grid_rects(part, self.chunk);
+            let mut chunks = grid_rects(part, self.chunk);
+            chunks.retain(|c| !c.intersect(&region).is_empty());
+            if chunks.is_empty() {
+                continue;
+            }
             stats.chunks += chunks.len();
             work += part.width() as u64 * part.height() as u64 * plan.passes.len() as u64;
             let mut batch = flush.then_some(&mut last_submit);
-            self.run_cell(device, queue, encoder, doc.id, &plan, &runs, &paged, cell, &fr, &chunks, checkpoint, suffix, &mut stats, sink, &mut batch);
+            self.run_cell(device, queue, encoder, doc.id, &plan, &runs, &paged, cell, &fr, &chunks, region, checkpoint, suffix, &mut stats, sink, &mut batch);
             // The device was lost in a submit inside the cell: issue no more work.
             if let Some(f) = self.fault() {
                 return Err(Unsupported(f.to_string()));
@@ -318,7 +343,7 @@ impl Compositor {
                     return Err(Unsupported(f.to_string()));
                 }
                 let mut batch = Some(&mut last_submit);
-                self.run_cell(device, queue, encoder, doc.id, &plan, &runs, &paged, cell, &fr, &chunks, checkpoint, suffix, &mut stats, sink, &mut batch);
+                self.run_cell(device, queue, encoder, doc.id, &plan, &runs, &paged, cell, &fr, &chunks, region, checkpoint, suffix, &mut stats, sink, &mut batch);
                 if let Some(f) = self.fault() {
                     return Err(Unsupported(f.to_string()));
                 }

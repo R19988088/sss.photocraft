@@ -323,3 +323,44 @@ fn outside_stroke_on_partial_fill_raster_layer_keeps_interior_free_of_stroke() {
     let stroke_pixel = px(&d, 13, 20);
     assert!(close4(stroke_pixel, [0.0, 0.0, 1.0, 1.0]), "outside stroke must be blue: {stroke_pixel:?}");
 }
+
+#[test]
+fn brush_stroke_paints_with_the_tip_profile() {
+    use photocraft_doc::BrushStrokeFx;
+    let brush = |hardness: f32, grain: f32| Effect::BrushStroke(BrushStrokeFx {
+        common: FxCommon::new(BlendMode::Normal, 1.0),
+        size: 8.0,
+        position: StrokePosition::Inside,
+        color: Color::rgb(0.0, 0.0, 1.0),
+        overprint: false,
+        brush: "test".into(),
+        brush_name: "Test".into(),
+        hardness,
+        grain,
+        brush_data: None,
+            spacing: 0.25,
+    });
+    let paint = |fx: Effect| {
+        let mut d = doc(40, 40);
+        let mut l = shape(10.0, 30.0, Fill::Solid(Color::rgb(1.0, 0.0, 0.0)), None);
+        l.effects.items = vec![fx];
+        d.layers.push(l);
+        d
+    };
+    // Hard tip: solid blue band inside the edge, centre stays red.
+    let hard = paint(brush(1.0, 0.0));
+    let edge = px(&hard, 13, 20);
+    assert!(edge[2] > 0.9 && edge[0] < 0.1, "hard tip paints the band: {edge:?}");
+    let centre = px(&hard, 20, 20);
+    assert!(centre[2] < 0.03 && centre[0] > 0.97, "centre is untouched: {centre:?}");
+    // Soft tip: the same band fades out toward the shape edge.
+    let soft = paint(brush(0.0, 0.0));
+    let near_edge = px(&soft, 11, 20);
+    let mid = px(&soft, 14, 20);
+    assert!(near_edge[2] < mid[2] && near_edge[2] > 0.0, "soft tip fades at the edge: near={near_edge:?} mid={mid:?}");
+    assert!(mid[2] > 0.9, "soft tip is opaque on its centreline: {mid:?}");
+    // Dry-media grain breaks the coverage up.
+    let grainy = paint(brush(1.0, 0.8));
+    let grain_band: Vec<f32> = (11..19).map(|x| px(&grainy, x, 20)[2]).collect();
+    assert!(grain_band.iter().any(|&b| b > 0.0) && grain_band.iter().any(|&b| b < 0.5), "grain modulates coverage: {grain_band:?}");
+}

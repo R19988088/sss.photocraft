@@ -304,7 +304,7 @@ fn patterns_pixels_equal(a: &Document, b: &Document) -> bool {
             Effect::Stroke(s) => paint(&s.paint),
             Effect::PatternOverlay { id, name, .. } => hits(id, name),
             Effect::BevelEmboss(b) => b.texture.as_ref().is_some_and(|t| hits(&t.id, &t.name)),
-            Effect::DropShadow(_) | Effect::InnerShadow(_) | Effect::ColorOverlay { .. } | Effect::GradientOverlay { .. } | Effect::Satin(_) => false,
+            Effect::DropShadow(_) | Effect::InnerShadow(_) | Effect::BrushStroke(_) | Effect::ColorOverlay { .. } | Effect::GradientOverlay { .. } | Effect::Satin(_) => false,
         });
         effect
             || match &l.content {

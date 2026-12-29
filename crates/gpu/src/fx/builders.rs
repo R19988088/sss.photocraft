@@ -154,6 +154,12 @@ impl B {
     }
 
     /// Stroke stages, the outside band into map 0 and the inside band into map 1. Returns 2.
+    /// Brush Stroke: maps 0 (outside) and 1 (inside) are rendered by the CPU with the real
+    /// brush preset (sync_fx), then composited on the GPU like a regular stroke band.
+    pub(super) fn brush_stroke(&mut self, b: &photocraft_doc::BrushStrokeFx) -> usize {
+        self.brush = Some(b.clone());
+        2
+    }
     pub(super) fn stroke(&mut self, st: &StrokeFx, vector_shape: bool) -> usize {
         // Stroke bands: map 0 outside, map 1 inside.
         let (in_w, out_w) = stroke_widths(st);
@@ -203,6 +209,17 @@ impl B {
             }
         }
         (maps, &self.fields).hash(&mut h);
+        if let Some(b) = &self.brush {
+            b.size.to_bits().hash(&mut h);
+            match b.position { photocraft_doc::StrokePosition::Outside => 0u8, photocraft_doc::StrokePosition::Inside => 1, photocraft_doc::StrokePosition::Center => 2 }.hash(&mut h);
+            b.brush.hash(&mut h);
+            b.brush_name.hash(&mut h);
+            b.hardness.to_bits().hash(&mut h);
+            b.grain.to_bits().hash(&mut h);
+            b.spacing.to_bits().hash(&mut h);
+            b.brush_data.as_ref().map(|v| v.to_string()).hash(&mut h);
+        }
         h.finish() | 1
     }
 }
+

@@ -22,7 +22,7 @@ fn sections_with_boxes_have_flags() {
         }
         // Motion, Texture, Wet Edge, Mix and Pigment hold one flag each; Colour Mode's box
         // toggles its attributes and their dynamics together and so has none of its own.
-        assert_eq!(section_flag(&mut b, i).is_some(), matches!(i, 2 | 3 | 5 | 6 | 7), "{i}");
+        assert_eq!(section_flag(&mut b, i).is_some(), matches!(i, 2 | 3 | 5 | 6 | 7 | 8), "{i}");
     }
     set_section_enabled(&mut b, 4, false);
     assert!(!b.color_attributes.enabled && !b.color_dynamics.enabled);
@@ -34,7 +34,17 @@ fn sections_with_boxes_have_flags() {
 fn brush_categories_match_the_reference_list() {
     assert_eq!(
         SECTIONS,
-        [("Tip", false), ("Basic", false), ("Motion", true), ("Texture", true), ("Color Mode", true), ("Wet Edge", true), ("Mix", true), ("Pigment", true)]
+        [
+            ("Tip", false),
+            ("Basic", false),
+            ("Motion", true),
+            ("Texture", true),
+            ("Color Mode", true),
+            ("Wet Edge", true),
+            ("Mix", true),
+            ("Pigment", true),
+            ("Halftone", true),
+        ]
     );
 }
 
@@ -86,6 +96,13 @@ fn edit_section(i: usize, b: &mut BrushSettings) {
         }
         // Pigment.
         7 => b.pigment = Some(paint::pigment_material::PigmentSettings { enabled: true, thickness: 65.0, visual_thickness: 35.0, ..Default::default() }),
+        // Halftone.
+        8 => {
+            b.halftone.enabled = true;
+            b.halftone.size = 12.0;
+            b.halftone.angle = 30.0;
+            b.halftone.density = 60.0;
+        }
         _ => unreachable!(),
     }
 }
@@ -610,7 +627,7 @@ fn visible_enable_boxes_toggle_without_changing_selected_controls() {
 
 #[test]
 fn obsolete_section_indices_recover_to_tip() {
-    for section in [8, 17] {
+    for section in [9, 17] {
         let h = harness(0, section);
         assert_eq!(h.state().ui.brush_section, 0, "section {section} has no pane");
     }
@@ -884,6 +901,28 @@ fn brush_sections_paint_simplified_chinese_labels() {
         // paint in a pane's own captions — "Tip", say — so only the translation is required.)
         assert!(painted.iter().any(|s| s == translated), "{name} must paint as {translated}");
     }
+}
+
+#[test]
+fn halftone_section_has_a_top_preview_and_adjustment_layer_controls() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(0, 8);
+    h.state_mut().session.tools.brush.halftone.enabled = true;
+    h.run_steps(3);
+    assert!(h.query_by_label("Screen Size").is_some());
+    assert!(h.query_by_label("Dot Gain").is_some());
+    assert!(h.query_by_label("Roughness").is_some());
+    let id = egui::Id::new("brush-halftone-preview-tex");
+    let first = h
+        .ctx
+        .data(|d| d.get_temp::<(u64, egui::TextureHandle)>(id))
+        .map(|(sig, _)| sig)
+        .expect("top preview texture is built from the pre-baked screen");
+    h.state_mut().session.tools.brush.halftone.size = 24.0;
+    h.state_mut().session.tools.brush.halftone.density = 75.0;
+    h.run_steps(3);
+    let second = h.ctx.data(|d| d.get_temp::<(u64, egui::TextureHandle)>(id)).map(|(sig, _)| sig).expect("preview stays cached");
+    assert_ne!(first, second, "changing a halftone parameter refreshes the preview strip");
 }
 
 /// #3477: the options pane has no title of its own. The selected row in the section list is the
@@ -1446,11 +1485,17 @@ fn saving_secondary_panel_keeps_primary_and_full_secondary_settings() {
 fn the_list_boxes_toggle_their_sections_without_changing_the_pane() {
     use egui_kittest::kittest::Queryable;
     let mut h = harness(0, 0);
-    // Six of the eight sections carry a box (Tip and Basic do not): each turns its own flag on
+    // Seven of the nine sections carry a box (Tip and Basic do not): each turns its own flag on
     // and off and leaves the selected pane alone.
-    for (section, box_label) in
-        [(2, "Enable Motion"), (3, "Enable Texture"), (4, "Enable Color Mode"), (5, "Enable Wet Edge"), (6, "Enable Mix"), (7, "Enable Pigment")]
-    {
+    for (section, box_label) in [
+        (2, "Enable Motion"),
+        (3, "Enable Texture"),
+        (4, "Enable Color Mode"),
+        (5, "Enable Wet Edge"),
+        (6, "Enable Mix"),
+        (7, "Enable Pigment"),
+        (8, "Enable Halftone"),
+    ] {
         assert!(section_visible(section), "{box_label} is drawn");
         assert!(SECTIONS[section].1, "{box_label} is a boxed row");
         let before = section_enabled(&h.state().session.tools.brush, section);
@@ -1535,10 +1580,10 @@ fn tip_patterns_dedupe_by_content_not_by_name() {
     assert_eq!(crate::brush_sections::pattern_key(&TipShape::Sampled(g1)), key1);
 }
 
-/// Clicking a tip pattern changes only the working brush's `tip`; it never switches presets or
-/// imports size / hardness / color attributes / dynamics from the preset that contributed it.
+/// Clicking a preset-backed tip pattern in the primary lane switches the whole preset: no other
+/// section (Texture, Halftone, Color Mode, dynamics, …) is inherited from the previous brush.
 #[test]
-fn tip_grid_only_applies_the_pattern_and_keeps_every_other_setting() {
+fn tip_grid_switches_the_whole_preset_and_resets_every_section() {
     use egui_kittest::kittest::Queryable;
     let target_tile = pattern_tile(2);
     let target = TipShape::Sampled(target_tile.clone());
@@ -1562,8 +1607,15 @@ fn tip_grid_only_applies_the_pattern_and_keeps_every_other_setting() {
     before.roundness = 0.6;
     before.spacing = 0.42;
     before.texture.enabled = true;
+    before.halftone.enabled = true;
+    before.halftone.size = 24.0;
+    before.halftone.angle = 15.0;
     before.shape_dynamics.enabled = true;
     before.scattering.enabled = true;
+    before.wet_edges = true;
+    before.mix_settings.enabled = true;
+    before.motion.enabled = true;
+    before.build_up = true;
     h.state_mut().session.tools.brush = before.clone();
     h.state_mut().session.tools.current_preset = Some("Round A".into());
     h.run_steps(2);
@@ -1573,26 +1625,27 @@ fn tip_grid_only_applies_the_pattern_and_keeps_every_other_setting() {
     let journal = &h.state().session.journal;
     assert_eq!(journal.len(), n + 1, "{:?}", &journal[n..]);
     assert_eq!(journal[n].0, "tools.setBrush");
-    assert!(journal[n].1.get("preset").is_none(), "no whole-preset switch: {:?}", journal[n].1);
+    assert_eq!(journal[n].1["preset"], json!("Star"), "whole-preset switch: {:?}", journal[n].1);
     assert!(!journal[n..].iter().any(|(id, _)| id == "brush.presets.setCurrent"));
-    let patch = journal[n].1["brush"].as_object().expect("brush patch object");
-    assert!(patch.contains_key("tip"), "{patch:?}");
-    for unchanged in ["size", "hardness", "angle", "roundness", "spacing", "colorAttributes", "colorDynamics", "texture", "shapeDynamics", "scattering"] {
-        assert!(!patch.contains_key(unchanged), "{unchanged} must not be part of the tip click patch: {patch:?}");
-    }
     let tools = &h.state().session.tools;
-    assert_eq!(tools.current_preset.as_deref(), Some("Round A"), "clicking a pattern does not switch presets");
+    assert_eq!(tools.current_preset.as_deref(), Some("Star"));
     assert_eq!(tools.brush.tip, target);
-    assert_eq!(tools.brush.size, 50.0);
-    assert_eq!(tools.brush.hardness, 0.33);
-    assert_eq!(tools.brush.angle, 17.0);
-    assert_eq!(tools.brush.roundness, 0.6);
-    assert_eq!(tools.brush.spacing, 0.42);
-    assert_eq!(tools.brush.color_attributes, before.color_attributes);
-    assert_eq!(tools.brush.color_dynamics, before.color_dynamics);
-    assert_eq!(tools.brush.texture, before.texture);
-    assert_eq!(tools.brush.shape_dynamics, before.shape_dynamics);
-    assert_eq!(tools.brush.scattering, before.scattering);
+    assert_eq!(tools.brush.size, 298.0, "size comes from the picked preset");
+    assert_eq!(tools.brush.hardness, 1.0);
+    assert_eq!(tools.brush.angle, 0.0);
+    assert_eq!(tools.brush.roundness, 1.0);
+    assert_eq!(tools.brush.spacing, 0.1);
+    assert!(!tools.brush.texture.enabled, "Texture must not be inherited");
+    assert!(!tools.brush.halftone.enabled, "Halftone must not be inherited");
+    assert_eq!(tools.brush.halftone, paint::Halftone::default());
+    assert!(!tools.brush.color_attributes.enabled, "Color attributes must not be inherited");
+    assert!(!tools.brush.color_dynamics.enabled);
+    assert!(!tools.brush.shape_dynamics.enabled);
+    assert!(!tools.brush.scattering.enabled);
+    assert!(!tools.brush.wet_edges);
+    assert!(!tools.brush.mix_settings.enabled);
+    assert!(!tools.brush.motion.enabled);
+    assert!(!tools.brush.build_up);
 }
 
 /// A colored, differently-sized duplicate of the same artwork contributes no extra cell and never
@@ -1633,8 +1686,8 @@ fn tip_grid_dedupes_colored_duplicates_and_skips_the_current_pattern() {
     assert_eq!(tools.brush.size, before.size);
 }
 
-/// Clicking an artwork clears the triangle/square overrides that would otherwise take precedence
-/// over the selected `TipShape` when rendering.
+/// Clicking a preset-backed artwork switches to that whole preset, which also clears the
+/// triangle/square overrides left on the previous brush.
 #[test]
 fn tip_grid_clears_triangle_and_square_when_applying_artwork() {
     use egui_kittest::kittest::Queryable;
@@ -1652,15 +1705,11 @@ fn tip_grid_clears_triangle_and_square_when_applying_artwork() {
     let journal = &h.state().session.journal;
     assert_eq!(journal.len(), n + 1, "{:?}", &journal[n..]);
     assert_eq!(journal[n].0, "tools.setBrush");
-    let patch = &journal[n].1["brush"];
-    assert_eq!(patch["triangle"], json!(false), "{patch:?}");
-    assert_eq!(patch["square"], json!(false), "{patch:?}");
-    assert!(patch.get("tip").is_some(), "{patch:?}");
-    assert!(patch.get("size").is_none(), "size stays untouched: {patch:?}");
+    assert_eq!(journal[n].1["preset"], json!("Leaf"), "whole-preset switch: {:?}", journal[n].1);
     let tools = &h.state().session.tools;
     assert_eq!(tools.brush.tip, target);
     assert!(!tools.brush.triangle && !tools.brush.square);
-    assert_eq!(tools.brush.size, 44.0);
+    assert_eq!(tools.brush.size, 80.0, "size comes from the picked preset");
 }
 
 /// The secondary lane's tip grid changes only the secondary artwork: its own size/hardness stay

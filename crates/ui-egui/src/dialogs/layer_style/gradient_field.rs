@@ -172,23 +172,30 @@ pub(super) fn row(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String
     let t = Tokens::get(ui.ctx());
     let sel_key = egui::Id::unique(("fx-gradient-selection", effect.to_string()));
     let drag_key = egui::Id::unique(("fx-gradient-drag", effect.to_string()));
-    // Presets to start from.
+    // Presets to start from, in the page's label column like every other row.
     ui.horizontal(|ui| {
-        ui.label(RichText::new(tl!(label)).color(t.text_dim));
+        crate::widgets::row_label(ui, label, super::LABEL_W);
         let names: Vec<(String, String)> =
             app.session.presets.gradients.iter().flat_map(|g| g.items.iter()).map(|p| (p.name.clone(), p.name.clone())).collect();
         let mut cur = String::new();
         let mut opts: Vec<(String, &str)> = vec![(String::new(), "Custom")];
         opts.extend(names.iter().map(|(id, n)| (id.clone(), n.as_str())));
-        if widgets::dropdown(ui, &format!("fx-gradient-preset-{effect}"), "Gradient preset", &mut cur, &opts, 180.0) && !cur.is_empty() {
+        if widgets::dropdown(ui, &format!("fx-gradient-preset-{effect}"), "Gradient preset", &mut cur, &opts, 150.0) && !cur.is_empty() {
             apply_preset(app, f, effect, disp, &cur);
             ui.data_mut(|d| d.insert_temp(sel_key, 0usize));
         }
     });
     let fill = fill_of(disp);
     let Fill::Gradient { stops, .. } = &fill else { return };
-    let w = ui.available_width().max(120.0);
-    let (outer, resp) = ui.allocate_exact_size(vec2(w, 46.0), Sense::click_and_drag());
+    // The ramp starts at the controls' left edge (after the label column).
+    let indent = super::LABEL_W + ui.spacing().item_spacing.x;
+    let w = (ui.available_width() - indent).max(120.0);
+    let (outer, resp) = ui
+        .horizontal(|ui| {
+            ui.add_space(indent);
+            ui.allocate_exact_size(vec2(w, 46.0), Sense::click_and_drag())
+        })
+        .inner;
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tl!("Gradient stops")));
     let bar = Rect::from_min_max(pos2(outer.left() + 8.0, outer.top() + 2.0), pos2(outer.right() - 8.0, outer.top() + 24.0));
     ui.data_mut(|d| d.insert_temp(bar_id(), (effect.to_string(), bar)));
@@ -306,21 +313,21 @@ pub(super) fn row(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String
     let selected = selected.min(stops.len().saturating_sub(1));
     let Some((loc, color)) = stops.get(selected).copied() else { return };
     ui.horizontal(|ui| {
-        ui.label(RichText::new(tl!("Color")).color(t.text_dim));
+        crate::widgets::row_label(ui, "Color", super::LABEL_W);
         let [r, g, b] = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
         let swatch = widgets::color_swatch(ui, Color32::from_rgb(r, g, b)).on_hover_text(tl!("Color Picker (Layer Style Color)"));
         if swatch.clicked() {
             f.insert(color_picker::REQUEST.into(), json!({"effect": effect, "field": KEY, "stop": selected}));
         }
         ui.add_space(8.0);
-        ui.label(RichText::new(tl!("Location")).color(t.text_dim));
+        crate::widgets::row_label(ui, "Location", 52.0);
         let mut pct = loc * 100.0;
-        if widgets::value_field(ui, &mut pct, 0.0..=100.0, "%", 58.0).changed()
+        if widgets::value_field(ui, &mut pct, 0.0..=100.0, "%", 52.0).changed()
             && let Some(at) = edit(app, f, effect, disp, json!({"action": "move", "index": selected, "location": pct / 100.0}))
         {
             ui.data_mut(|d| d.insert_temp(sel_key, at));
         }
-        ui.add_space(8.0);
+        ui.add_space(4.0);
         if ui.add_enabled(stops.len() > 2, egui::Button::new(tl!("Delete"))).clicked() {
             edit(app, f, effect, disp, json!({"action": "delete", "index": selected}));
             ui.data_mut(|d| d.insert_temp(sel_key, 0usize));

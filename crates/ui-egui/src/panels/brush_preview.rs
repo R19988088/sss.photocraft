@@ -134,6 +134,7 @@ pub fn preview_sig(b: &BrushSettings) -> u64 {
     let t = &b.texture;
     js(&mut h, &(t.c3_math, t.enabled, t.coordinate_mode, t.invert, t.scale, t.brightness, t.contrast, t.each_tip, t.mode, t.depth, t.depth_jitter));
     pattern_sig(&mut h, &t.pattern);
+    js(&mut h, &b.halftone);
     h.finish()
 }
 

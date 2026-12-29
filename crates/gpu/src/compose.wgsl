@@ -1520,13 +1520,19 @@ fn line_weight(d: f32, thickness: f32) -> f32 {
 }
 
 // The artwork's own rect (doc space, `op.p3`), as chunk-local indices: reads outside the art clamp
-// to its edge, as compose::adjust::line_art::sample does on the CPU.
+// to its edge, as compose::adjust::line_art::sample does on the CPU. `chunk.size` is the part of
+// the pool texture this pass actually renders: a partial refresh (damage rect) leaves the rest of
+// a recycled chunk texture holding pixels from another chunk, so never read past `chunk.size`.
 var<private> near_lo: vec2<i32>;
 var<private> near_hi: vec2<i32>;
 
+fn near_texture_edge() -> vec2<i32> {
+    let dims = max(min(vec2<i32>(textureDimensions(tex_a)), chunk.size), vec2<i32>(0, 0));
+    return max(dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
+}
+
 fn texel_at(p: vec2<i32>) -> vec3<f32> {
-    let dims = vec2<i32>(textureDimensions(tex_a));
-    let edge = dims - vec2<i32>(1, 1);
+    let edge = near_texture_edge();
     let lo = max(near_lo, vec2<i32>(0, 0));
     let hi = min(near_hi, edge);
     let q = clamp(p, lo, max(lo, hi));
@@ -1550,8 +1556,7 @@ fn sample_near(p: vec2<f32>) -> vec3<f32> {
 // 细节 (compose::adjust::details): luma reads clamped to the canvas rect (`near_lo`/`near_hi` are in
 // local `tex_a` coordinates); transparent texels count as black (`a <= 1e-6`).
 fn details_luma_at(p: vec2<i32>) -> f32 {
-    let dims = vec2<i32>(textureDimensions(tex_a));
-    let edge = dims - vec2<i32>(1, 1);
+    let edge = near_texture_edge();
     let lo = max(near_lo, vec2<i32>(0, 0));
     let hi = min(near_hi, edge);
     let q = clamp(p, lo, max(lo, hi));

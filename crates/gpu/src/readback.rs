@@ -57,24 +57,33 @@ pub fn render_to_vec_stats(
     let mut staging: Vec<(Rect, wgpu::Buffer, u32)> = Vec::new();
     let mut bpp = 16u32;
     let stats = comp.render(device, queue, doc, rect, |enc, out| {
+        if out.write.is_empty() {
+            return;
+        }
         // Bytes per pixel of the accumulation format (Rgba32Float = 16, Rgba16Float = 8).
         bpp = if out.texture.format() == wgpu::TextureFormat::Rgba32Float { 16 } else { 8 };
-        let row = (out.rect.width() * bpp).div_ceil(256) * 256;
+        let w = out.write;
+        let row = (w.width() * bpp).div_ceil(256) * 256;
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pc_readback"),
-            size: (row * out.rect.height()) as u64,
+            size: (row * w.height()) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo { texture: out.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyTextureInfo {
+                texture: out.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: (w.x0 - out.rect.x0) as u32, y: (w.y0 - out.rect.y0) as u32, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
             wgpu::TexelCopyBufferInfo {
                 buffer: &buf,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(out.rect.height()) },
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(w.height()) },
             },
-            wgpu::Extent3d { width: out.rect.width(), height: out.rect.height(), depth_or_array_layers: 1 },
+            wgpu::Extent3d { width: w.width(), height: w.height(), depth_or_array_layers: 1 },
         );
-        staging.push((out.rect, buf, row));
+        staging.push((w, buf, row));
     })?;
     for (_, b, _) in &staging {
         b.slice(..).map_async(wgpu::MapMode::Read, |_| {});
@@ -223,12 +232,13 @@ where
         let mut alloc_err: Option<ReadbackError<E>> = None;
 
         comp.render(device, queue, doc, band_rect, |_enc, out| {
-            if alloc_err.is_some() {
+            if alloc_err.is_some() || out.write.is_empty() {
                 return;
             }
+            let w = out.write;
             let chunk_bpp = if out.texture.format() == wgpu::TextureFormat::Rgba32Float { 16u64 } else { 8u64 };
-            let chunk_w = out.rect.width() as u64;
-            let chunk_h = out.rect.height() as u64;
+            let chunk_w = w.width() as u64;
+            let chunk_h = w.height() as u64;
             let chunk_row = match (chunk_w.checked_mul(chunk_bpp)).and_then(|v| v.checked_add(255)) {
                 Some(v) => (v / 256 * 256) as u32,
                 None => {
@@ -261,14 +271,19 @@ where
                 mapped_at_creation: false,
             });
             _enc.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo { texture: out.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyTextureInfo {
+                    texture: out.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: (w.x0 - out.rect.x0) as u32, y: (w.y0 - out.rect.y0) as u32, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
                 wgpu::TexelCopyBufferInfo {
                     buffer: &buf,
-                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(chunk_row), rows_per_image: Some(out.rect.height()) },
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(chunk_row), rows_per_image: Some(w.height()) },
                 },
-                wgpu::Extent3d { width: out.rect.width(), height: out.rect.height(), depth_or_array_layers: 1 },
+                wgpu::Extent3d { width: w.width(), height: w.height(), depth_or_array_layers: 1 },
             );
-            staging.push((out.rect, buf, chunk_row));
+            staging.push((w, buf, chunk_row));
         })?;
 
         if let Some(err) = alloc_err {

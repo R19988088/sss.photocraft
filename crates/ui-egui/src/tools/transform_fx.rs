@@ -80,12 +80,13 @@ pub fn pixel_cost_ns(layer: &Layer) -> f64 {
     let maps: f64 = enabled()
         .map(|e| match e {
             Effect::Stroke(_) | Effect::ColorOverlay { .. } | Effect::GradientOverlay { .. } | Effect::PatternOverlay { .. } => 1.0,
+            Effect::BrushStroke(_) => 8.0,
             Effect::Satin(_) | Effect::BevelEmboss(_) => 12.0,
             Effect::DropShadow(_) | Effect::InnerShadow(_) | Effect::OuterGlow(_) | Effect::InnerGlow(_) => 6.0,
         })
         .sum();
     // Every Stroke reads the same two distance fields.
-    let fields = if enabled().any(|e| matches!(e, Effect::Stroke(_))) { 46.0 } else { 0.0 };
+    let fields = if enabled().any(|e| matches!(e, Effect::Stroke(_) | Effect::BrushStroke(_))) { 46.0 } else { 0.0 };
     12.0 + maps + fields
 }
 

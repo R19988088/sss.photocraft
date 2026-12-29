@@ -311,6 +311,92 @@ fn line_art_field_has_no_seam_across_chunks() {
     }
 }
 
+/// A partial refresh (damage rect) renders a clipped chunk into a fixed 1024² pool texture.
+/// Neighbourhood adjustments must not read the stale pixels beyond `chunk.size` left by a
+/// previous full render: 色散, 细节 (inline path in a group) and 线条强化 (inline ring in a group)
+/// all go through `texel_at` / `details_luma_at`.
+#[test]
+fn near_adjustments_ignore_stale_chunk_texels_on_partial_refresh() {
+    let Some(mut g) = gpu() else { return };
+    use photocraft_doc::adjust::LineArtBlend;
+    let (w, h) = (700u32, 300u32);
+    let mut doc = Document::new("stale near", Size::new(w, h), ColorMode::Rgb, SampleType::U8);
+    let mut base = Layer::raster("art", PixelFormat::RGBA8);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+    for y in 0..h {
+        for x in 0..w {
+            // Strong colour stripes with hard edges, so a read from the wrong column stands out.
+            let band = (x / 17 + y / 23) % 4;
+            let rgb = match band {
+                0 => [0.92, 0.12, 0.18],
+                1 => [0.08, 0.72, 0.95],
+                2 => [0.95, 0.88, 0.12],
+                _ => [0.12, 0.18, 0.86],
+            };
+            px.extend_from_slice(&[q(rgb[0]), q(rgb[1]), q(rgb[2]), 1.0]);
+        }
+    }
+    base.surface_mut().unwrap().write_region(Rect::new(0, 0, w as i32, h as i32), &px);
+    let cases = [
+        (
+            "chromatic aberration",
+            Adjustment::ChromaticAberration { strength: 100.0, edge_sharpen: 90.0, angle: 0.0, corner_boost: 200.0, dynamic_blur: 35.0 },
+            false,
+        ),
+        (
+            "details inline",
+            Adjustment::Details { sharpness: 80.0, clarity: 60.0, dehaze: 25.0, structure: 55.0, center: 20.0 },
+            true,
+        ),
+        (
+            "line art inline",
+            Adjustment::LineArt {
+                intensity: 100.0,
+                sharpness: 80.0,
+                thickness: 3.0,
+                shadows: 80.0,
+                midtones: 50.0,
+                highlights: 40.0,
+                color: [0.05, 0.04, 0.03],
+                blend: LineArtBlend::Multiply,
+            },
+            true,
+        ),
+    ];
+    let strip = Rect::from_xywh(300, 40, 200, 150);
+    let max_diff_sub = |full: &[[f32; 4]], part: &[[f32; 4]]| -> f32 {
+        let fw = w as usize;
+        let pw = strip.width() as usize;
+        let mut worst = 0.0f32;
+        for (i, o) in part.iter().enumerate() {
+            let x = strip.x0 as usize + i % pw;
+            let y = strip.y0 as usize + i / pw;
+            let c = full[y * fw + x];
+            for k in 0..4 {
+                let d = (c[k] * c[3] - o[k] * o[3]).abs();
+                if !d.is_finite() || d > worst {
+                    worst = if d.is_finite() { d } else { 9.0 };
+                }
+            }
+        }
+        worst
+    };
+    for (what, adj, nested) in cases {
+        let adj_layer = Layer::new("adjustment", LayerContent::Adjustment(adj));
+        doc.layers = if nested { vec![Layer::group("g", vec![base.clone(), adj_layer])] } else { vec![base.clone(), adj_layer] };
+        // Prime the fixed pool textures with a full render, then refresh a sub-rect. The partial
+        // output must equal the corresponding window of that full render (no stale texels, and
+        // neighbour taps outside the damage rect come from the rendered apron).
+        for (label, comp) in [("", &mut g.comp), (" (paged)", &mut g.paged)] {
+            let (full, _) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, &doc, doc.bounds()).unwrap();
+            let (part, _) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, &doc, strip).unwrap();
+            let worst = max_diff_sub(&full, &part);
+            assert!(worst <= TOL, "{what} partial refresh{label}: max diff {:.2}/255", worst * 255.0);
+        }
+    }
+}
+
 /// C3 keys its `maxDiff` field on origin, size and thickness, and its appearance sliders only
 /// read the cached field. Ours takes the topmost edited root layer as the invalidation, so an
 /// edit at the adjustment layer's own index — every intensity, sharpness, zone, ink or blend
@@ -1936,6 +2022,38 @@ fn effect_cases() -> Vec<(&'static str, Vec<Effect>)> {
         ("stroke outside colour", vec![Effect::Stroke(stroke(4.0, StrokePosition::Outside, FxPaint::Color(Color::rgb(0.95, 0.85, 0.1))))]),
         ("stroke inside gradient", vec![Effect::Stroke(stroke(3.0, StrokePosition::Inside, FxPaint::Gradient(gradient())))]),
         ("stroke centre pattern", vec![Effect::Stroke(stroke(5.0, StrokePosition::Center, pat_paint.clone()))]),
+        (
+            "brush stroke inside",
+            vec![Effect::BrushStroke(photocraft_doc::BrushStrokeFx {
+                common: FxCommon::new(BlendMode::Normal, 1.0),
+                size: 7.0,
+                position: StrokePosition::Inside,
+                color: Color::rgb(0.15, 0.35, 0.85),
+                overprint: false,
+                brush: "hard-round".into(),
+                brush_name: "Hard Round".into(),
+                hardness: 1.0,
+                grain: 0.0,
+                spacing: 0.25,
+                brush_data: None,
+            })],
+        ),
+        (
+            "brush stroke outside",
+            vec![Effect::BrushStroke(photocraft_doc::BrushStrokeFx {
+                common: FxCommon::new(BlendMode::Multiply, 0.8),
+                size: 6.0,
+                position: StrokePosition::Outside,
+                color: Color::rgb(0.9, 0.2, 0.1),
+                overprint: false,
+                brush: "hard-round".into(),
+                brush_name: "Hard Round".into(),
+                hardness: 1.0,
+                grain: 0.0,
+                spacing: 0.25,
+                brush_data: None,
+            })],
+        ),
         ("colour overlay", vec![Effect::ColorOverlay { common: FxCommon::new(BlendMode::Multiply, 0.7), color: Color::rgb(0.2, 0.7, 0.9) }]),
         (
             "gradient overlay",

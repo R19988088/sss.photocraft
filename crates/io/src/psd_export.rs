@@ -360,6 +360,7 @@ impl Ex<'_> {
                 Effect::DropShadow(s) | Effect::InnerShadow(s) => [Some(s.common.blend), None],
                 Effect::OuterGlow(g) | Effect::InnerGlow(g) => [Some(g.common.blend), None],
                 Effect::Stroke(s) => [Some(s.common.blend), None],
+                Effect::BrushStroke(b) => [Some(b.common.blend), None],
                 Effect::ColorOverlay { common, .. } | Effect::GradientOverlay { common, .. } | Effect::PatternOverlay { common, .. } => {
                     [Some(common.blend), None]
                 }

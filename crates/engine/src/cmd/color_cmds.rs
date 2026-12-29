@@ -722,6 +722,7 @@ fn convert_layer_colors(l: &mut Layer, cc: &mut dyn FnMut(&mut Color)) {
             Effect::DropShadow(s) | Effect::InnerShadow(s) => cc(&mut s.color),
             Effect::OuterGlow(g) | Effect::InnerGlow(g) => paint_colors(&mut g.paint, cc),
             Effect::Stroke(s) => paint_colors(&mut s.paint, cc),
+            Effect::BrushStroke(b) => cc(&mut b.color),
             Effect::ColorOverlay { color, .. } => cc(color),
             Effect::GradientOverlay { gradient, interpolation, .. } => {
                 gradient.stops.iter_mut().for_each(|s| cc(&mut s.1));

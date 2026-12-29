@@ -162,17 +162,26 @@ impl super::Compositor {
                     let region = spec.rect;
                     let below_for_sink = &mut src;
                     let rendered = helper.render(device, queue, &below, region, |enc, out| {
-                        let dx = (out.rect.x0 - region.x0) as u32;
-                        let dy = (out.rect.y0 - region.y0) as u32;
+                        if out.write.is_empty() {
+                            return;
+                        }
+                        let w = out.write;
+                        let dx = (w.x0 - region.x0) as u32;
+                        let dy = (w.y0 - region.y0) as u32;
                         enc.copy_texture_to_texture(
-                            wgpu::TexelCopyTextureInfo { texture: &out.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &out.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d { x: (w.x0 - out.rect.x0) as u32, y: (w.y0 - out.rect.y0) as u32, z: 0 },
+                                aspect: wgpu::TextureAspect::All,
+                            },
                             wgpu::TexelCopyTextureInfo {
                                 texture: &below_for_sink.texture,
                                 mip_level: 0,
                                 origin: wgpu::Origin3d { x: dx, y: dy, z: 0 },
                                 aspect: wgpu::TextureAspect::All,
                             },
-                            wgpu::Extent3d { width: out.rect.width() as u32, height: out.rect.height() as u32, depth_or_array_layers: 1 },
+                            wgpu::Extent3d { width: w.width(), height: w.height(), depth_or_array_layers: 1 },
                         );
                     });
                     if rendered.is_ok() {

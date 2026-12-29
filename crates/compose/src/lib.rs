@@ -19,6 +19,7 @@
 pub mod adjust;
 pub mod advanced;
 pub mod bounds;
+pub mod brush_stroke;
 pub mod cmyk;
 pub mod effects;
 pub mod fill_layout;
@@ -195,3 +196,4 @@ mod tests;
 
 #[cfg(test)]
 mod advanced_tests;
+

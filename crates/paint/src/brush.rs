@@ -716,6 +716,9 @@ pub struct BrushSettings {
     pub shape_dynamics: ShapeDynamics,
     pub scattering: Scattering,
     pub texture: Texture,
+    /// Halftone (网点) screen printed over the stroke's coverage, using the adjustment layer's
+    /// parameters; off by default so presets stay unscreened unless enabled.
+    pub halftone: crate::halftone::Halftone,
     pub dual_brush: DualBrush,
     pub color_dynamics: ColorDynamics,
     pub transfer: Transfer,
@@ -788,6 +791,7 @@ impl Default for BrushSettings {
             shape_dynamics: ShapeDynamics::default(),
             scattering: Scattering::default(),
             texture: Texture::default(),
+            halftone: crate::halftone::Halftone::default(),
             dual_brush: DualBrush::default(),
             color_dynamics: ColorDynamics::default(),
             transfer: Transfer::default(),
@@ -891,6 +895,7 @@ impl BrushSettings {
         let scatter_limit = if self.c3_tip_math { MAX_C3_SCATTER } else { MAX_SCATTER };
         let safe_scatter = |amount: f32| if amount.is_nan() { 0.0 } else { amount.clamp(0.0, scatter_limit) };
         let mut brush = self.clone();
+        brush.halftone = brush.halftone.bounded();
         // Hidden legacy options must not affect strokes loaded from older presets.
         brush.pose.enabled = false;
         brush.canvas_material = None;

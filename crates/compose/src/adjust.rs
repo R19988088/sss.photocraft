@@ -20,7 +20,7 @@ mod line_art;
 mod quantized;
 mod tone;
 
-pub use chromatic_aberration::Params as ChromaticAberrationParams;
+pub use chromatic_aberration::{Params as ChromaticAberrationParams, reach as chromatic_aberration_reach};
 pub use cmyk_screen::apply as cmyk_screen_print;
 pub use halftone::{HALFTONE_WHITE_MIN, HalftoneScreen, cell_noise};
 pub use details::{
@@ -73,6 +73,16 @@ pub fn chromatic_aberration_params(adj: &Adjustment) -> ChromaticAberrationParam
             dynamic_blur: *dynamic_blur,
         },
         _ => ChromaticAberrationParams::defaults(),
+    }
+}
+
+/// Pixels outside a refresh rect that a GPU adjustment pass may sample from its neighbours.
+pub fn adjustment_apron(adj: &Adjustment, canvas: photocraft_geom::Rect) -> i32 {
+    match adj {
+        Adjustment::ChromaticAberration { .. } => chromatic_aberration_reach(&chromatic_aberration_params(adj)),
+        Adjustment::LineArt { thickness, .. } => line_art_radius(*thickness) as i32 + 1,
+        Adjustment::Details { .. } => details_params(adj).filter(|p| !p.is_identity()).map_or(0, |_| details_field_margin(canvas)),
+        _ => 0,
     }
 }
 

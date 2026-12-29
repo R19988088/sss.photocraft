@@ -691,8 +691,9 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
             (open, min, max)
         });
         let mut given = None;
-        let fixed = (d.kind == DialogKind::LayerStyle)
-            .then(|| egui::vec2(800.0, 550.0).min((ctx.content_rect().size() - egui::vec2(40.0, 40.0)).max(egui::vec2(640.0, 360.0))));
+        let fixed = (d.kind == DialogKind::LayerStyle).then(|| {
+            egui::vec2(crate::layer_style::DIALOG_W, 550.0).min((ctx.content_rect().size() - egui::vec2(40.0, 40.0)).max(egui::vec2(480.0, 360.0)))
+        });
         let modal = show_modal(modal, ctx, id, resize, fixed, interactive, |ui| {
             sizing = ui.is_sizing_pass();
             let available = ui.available_size();

@@ -4,8 +4,8 @@ use photocraft_color::{BlendMode, Color};
 use photocraft_doc::adjust::CurvePoint;
 use photocraft_doc::effects::PATTERN_SCALE_RANGE;
 use photocraft_doc::{
-    Bevel, BevelStyle, BevelTechnique, Contour, Effect, FxCommon, FxPaint, Glow, GlowSource, GlowTechnique, Gradient, GradientStyle, Satin, Shadow, StrokeFx,
-    StrokePosition,
+    Bevel, BevelStyle, BevelTechnique, BrushStrokeFx, Contour, Effect, FxCommon, FxPaint, Glow, GlowSource, GlowTechnique, Gradient, GradientStyle, Satin,
+    Shadow, StrokeFx, StrokePosition,
 };
 use serde_json::{Value, json};
 
@@ -160,6 +160,7 @@ pub fn effect_defaults(kind: &str) -> Value {
             json!({"blend": "Screen", "opacity": 75, "color": "#ffffbe", "technique": "softer", "source": "edge", "choke": 0, "size": 5, "range": 50, "contour": "Linear", "antiAlias": false, "noise": 0})
         }
         "stroke" => json!({"size": 1, "position": "inside", "blend": "Normal", "opacity": 100, "overprint": false, "color": "#000000"}),
+        "brushStroke" => json!({"brush": "", "brushName": "", "size": 1, "position": "inside", "blend": "Normal", "opacity": 100, "overprint": false, "color": "#000000", "hardness": 100, "grain": 0, "spacing": 25}),
         "colorOverlay" => json!({"blend": "Normal", "color": "#ff0000", "opacity": 100}),
         "gradientOverlay" => {
             json!({"blend": "Normal", "opacity": 100, "from": "#000000", "to": "#ffffff", "reverse": false, "style": "linear", "angle": 90, "scale": 100, "method": "custom"})
@@ -591,6 +592,19 @@ fn fresh_effect(kind: &str) -> Option<Effect> {
             paint: FxPaint::Color(Color::BLACK),
             overprint: false,
         }),
+        "brushStroke" => Effect::BrushStroke(BrushStrokeFx {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            size: 1.0,
+            position: StrokePosition::Inside,
+            color: Color::BLACK,
+            overprint: false,
+            brush: String::new(),
+            brush_name: String::new(),
+            hardness: 1.0,
+            grain: 0.0,
+            spacing: 0.25,
+            brush_data: None,
+        }),
         "colorOverlay" => Effect::ColorOverlay { common: FxCommon::new(BlendMode::Normal, 1.0), color: Color::rgb(1.0, 0.0, 0.0) },
         "gradientOverlay" => {
             Effect::GradientOverlay { common: FxCommon::new(BlendMode::Normal, 1.0), gradient: Gradient::default(), dither: false, interpolation: None }
@@ -797,6 +811,42 @@ fn overlay_stroke(s: &mut StrokeFx, p: &Value) {
     }
 }
 
+fn overlay_brush_stroke(b: &mut BrushStrokeFx, p: &Value) {
+    overlay_common(&mut b.common, p);
+    if let Some(x) = f_of(p, "size") {
+        b.size = x.clamp(0.0, 500.0);
+    }
+    if let Some(pos) = p.get("position").and_then(Value::as_str) {
+        b.position = match pos {
+            "inside" => StrokePosition::Inside,
+            "center" => StrokePosition::Center,
+            _ => StrokePosition::Outside,
+        };
+    }
+    overlay_bool(p, "overprint", &mut b.overprint);
+    if let Some(x) = p.get("brush").and_then(Value::as_str) {
+        b.brush = x.to_string();
+    }
+    if let Some(x) = p.get("brushName").and_then(Value::as_str) {
+        b.brush_name = x.to_string();
+    }
+    if let Some(x) = f_of(p, "hardness") {
+        b.hardness = (x / 100.0).clamp(0.0, 1.0);
+    }
+    if let Some(x) = f_of(p, "grain") {
+        b.grain = (x / 100.0).clamp(0.0, 1.0);
+    }
+    if let Some(x) = f_of(p, "spacing") {
+        b.spacing = (x / 100.0).clamp(0.01, 1.0);
+    }
+    if let Some(v) = p.get("brushData").filter(|v| !v.is_null()) {
+        b.brush_data = Some(v.clone());
+    }
+    if let Some(c) = color_of(p, "color") {
+        b.color = c;
+    }
+}
+
 fn overlay_pattern(fx: &mut Effect, p: &Value) {
     let Effect::PatternOverlay { common, name, id, scale, angle, link, phase } = fx else { return };
     overlay_common(common, p);
@@ -932,6 +982,7 @@ pub fn overlay_effect(fx: &mut Effect, p: &Value) {
         Effect::OuterGlow(g) => overlay_glow(g, p, false),
         Effect::InnerGlow(g) => overlay_glow(g, p, true),
         Effect::Stroke(s) => overlay_stroke(s, p),
+        Effect::BrushStroke(b) => overlay_brush_stroke(b, p),
         Effect::ColorOverlay { common, color } => {
             overlay_common(common, p);
             overlay_color(p, "color", color);
@@ -966,6 +1017,7 @@ pub fn kind_of(e: &Effect) -> &'static str {
         Effect::OuterGlow(_) => "outerGlow",
         Effect::InnerGlow(_) => "innerGlow",
         Effect::Stroke(_) => "stroke",
+        Effect::BrushStroke(_) => "brushStroke",
         Effect::ColorOverlay { .. } => "colorOverlay",
         Effect::GradientOverlay { .. } => "gradientOverlay",
         Effect::PatternOverlay { .. } => "patternOverlay",
@@ -1164,6 +1216,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke…",
             r##"{"size":px=1,"position":"inside|outside|center","color":"#rrggbb","from":"#rrggbb","to":"#rrggbb","method":"classic|perceptual|linear|smooth"?,"smoothness":0..100=100,"style":str,"angle":deg,"opacity":0..100,"blend":str,"overprint":bool,"add":bool}"##
         ),
+        style_cmd!(
+            "brushStroke",
+            "Brush Stroke…",
+            r##"{"brush":str="","brushName":str="","size":0..500=1,"position":"inside|outside|center","color":"#rrggbb","hardness":0..100=100,"grain":0..100=0,"spacing":1..100=25,"opacity":0..100,"blend":str,"overprint":bool,"add":bool}"##
+        ),
         style_cmd!("colorOverlay", "Color Overlay…", r##"{"color":"#rrggbb","opacity":0..100=100,"blend":str,"add":bool}"##),
         style_cmd!(
             "gradientOverlay",
@@ -1190,7 +1247,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Edit Layer Style",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id,"effects":[{"kind":"dropShadow|innerShadow|outerGlow|innerGlow|stroke|colorOverlay|gradientOverlay|patternOverlay|satin|bevelEmboss","params":{…layer.layerStyle.<kind> params…},"fx":<effect snapshot carried through the Layer Style dialog, optional>}]} (replaces the layer's whole effect list; an entry with `fx` edits that effect with the params present, one without builds from params)"##,
+            params: r##"{"layer":id,"effects":[{"kind":"dropShadow|innerShadow|outerGlow|innerGlow|stroke|brushStroke|colorOverlay|gradientOverlay|patternOverlay|satin|bevelEmboss","params":{…layer.layerStyle.<kind> params…},"fx":<effect snapshot carried through the Layer Style dialog, optional>}]} (replaces the layer's whole effect list; an entry with `fx` edits that effect with the params present, one without builds from params)"##,
             enabled: has_layer,
             run: replace_effects,
             journal: true,
@@ -1200,7 +1257,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Make Layer Style Default",
             menu: &[],
             shortcut: None,
-            params: r##"{"kind":"stroke|dropShadow|innerShadow|outerGlow|innerGlow|colorOverlay|gradientOverlay|patternOverlay|satin|bevelEmboss","params":{…param set…}} (stores the user default the Layer Style dialog's Reset to Default restores)"##,
+            params: r##"{"kind":"stroke|brushStroke|dropShadow|innerShadow|outerGlow|innerGlow|colorOverlay|gradientOverlay|patternOverlay|satin|bevelEmboss","params":{…param set…}} (stores the user default the Layer Style dialog's Reset to Default restores)"##,
             enabled: always,
             run: make_default,
             journal: false,

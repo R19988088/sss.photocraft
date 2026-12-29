@@ -41,6 +41,8 @@ enum P {
     Angle,
     /// A pattern from the dialog's `patternList` field (`[[id, name], …]`).
     Pattern,
+    /// A brush preset from the session's brush library (Brush Stroke).
+    Brush,
     /// A contour (thumbnail, preset picker, Contour Editor), with the key of its Anti-aliased
     /// checkbox when the effect has one.
     Contour(Option<&'static str>),
@@ -54,6 +56,7 @@ pub const BLENDING: &str = "blendingOptions";
 
 pub const KINDS: &[(&str, &str)] = &[
     ("bevelEmboss", "Bevel & Emboss"),
+    ("brushStroke", "Brush Stroke"),
     ("stroke", "Stroke"),
     ("innerShadow", "Inner Shadow"),
     ("innerGlow", "Inner Glow"),
@@ -66,7 +69,7 @@ pub const KINDS: &[(&str, &str)] = &[
 ];
 
 /// Effect kinds Photoshop offers several instances of (stored as `…Multi` lists in the PSD).
-const MULTI: &[&str] = &["stroke", "dropShadow", "innerShadow", "colorOverlay", "gradientOverlay"];
+const MULTI: &[&str] = &["brushStroke", "stroke", "dropShadow", "innerShadow", "colorOverlay", "gradientOverlay"];
 
 /// Field holding the user defaults (Make Default) that new instances start from.
 const USER_DEFAULTS: &str = "userDefaults";
@@ -160,6 +163,15 @@ fn spec(kind: &str) -> &'static [(&'static str, &'static str, P)] {
             ("contour", "Contour", CONTOUR),
             ("range", "Range", P::Slider(1.0, 100.0, "%")),
             ("noise", "Noise", P::Slider(0.0, 100.0, "%")),
+        ],
+        "brushStroke" => &[
+            ("brush", "Brush Preset", P::Brush),
+            ("size", "Size", P::Slider(0.0, 500.0, "px")),
+            ("position", "Position", P::Choice(POS)),
+            ("blend", "Blend Mode", P::Blend),
+            ("opacity", "Opacity", P::Slider(0.0, 100.0, "%")),
+            ("overprint", "Overprint", P::Check),
+            ("color", "Color", P::Color),
         ],
         "stroke" => &[
             ("size", "Size", P::Slider(1.0, 250.0, "px")),
@@ -306,6 +318,30 @@ fn values_of(e: &Effect, light: f32) -> Value {
                 // A gradient/pattern stroke: the dialog's colour field doesn't model
                 // the paint, so the key is left out and the snapshot carries it.
                 drop_keys(&mut v, &["color"]);
+            }
+        }
+        Effect::BrushStroke(b) => {
+            set(&mut v, "blend", json!(b.common.blend.label()));
+            set(&mut v, "opacity", json!((b.common.opacity * 100.0).round()));
+            set(&mut v, "size", json!(b.size));
+            set(
+                &mut v,
+                "position",
+                json!(match b.position {
+                    StrokePosition::Inside => "inside",
+                    StrokePosition::Center => "center",
+                    _ => "outside",
+                }),
+            );
+            set(&mut v, "overprint", json!(b.overprint));
+            set(&mut v, "color", json!(hex(&b.color)));
+            set(&mut v, "brush", json!(b.brush));
+            set(&mut v, "brushName", json!(b.brush_name));
+            set(&mut v, "hardness", json!((b.hardness * 100.0).round()));
+            set(&mut v, "grain", json!((b.grain * 100.0).round()));
+            set(&mut v, "spacing", json!((b.spacing * 100.0).round()));
+            if let Some(data) = &b.brush_data {
+                set(&mut v, "brushData", data.clone());
             }
         }
         Effect::ColorOverlay { common, color } => {
@@ -941,13 +977,21 @@ pub fn body_with_response(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut Ma
             egui::ScrollArea::vertical().id_salt("layer-style-effects").max_height(h - BAR_H).auto_shrink(false).show(ui, |ui| effect_list(ui, f, &selected));
             list_bar(ui, f, &selected);
         });
-        let page_w = ui.available_width() - SIDE_W - ui.spacing().item_spacing.x;
-        boxed(ui, page_w, height, |ui, h| {
-            egui::ScrollArea::vertical()
-                .id_salt("layer-style-page")
-                .max_height(h)
-                .auto_shrink(false)
-                .show(ui, |ui| page(app, ui, f, &selected, invalid.as_deref(), &mut style_click));
+        // Both side columns are called out by the dialog's width (DIALOG_W): the page takes what
+        // the list and the buttons leave, without a frame of its own.
+        let gap = ui.spacing().item_spacing.x;
+        let page_w = (ui.available_width() - SIDE_W - gap).max(120.0);
+        ui.allocate_ui_with_layout(vec2(page_w, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_width(page_w);
+            ui.set_height(height);
+            egui::ScrollArea::vertical().id_salt("layer-style-page").max_height(height).max_width(page_w).auto_shrink(false).show(ui, |ui| {
+                // Fit the viewport when a scroll bar takes width, so the page never scrolls sideways
+                // and a wide row can never grow the dialog past its fixed width.
+                let w = ui.available_width().min(page_w);
+                ui.set_width(w);
+                ui.set_max_width(w);
+                page(app, ui, f, &selected, invalid.as_deref(), &mut style_click);
+            });
         });
         ui.vertical(|ui| {
             ui.set_width(SIDE_W);
@@ -1358,19 +1402,29 @@ impl MaxAlpha for Color32 {
 #[cfg(test)]
 mod tests;
 
-/// Photoshop's column widths: the effect list, the right-hand column (OK, Cancel, New Style…,
-/// Preview, the preview swatch) and a page row's label column.
-const LIST_W: f32 = 200.0;
+/// Column widths of the Layer Style dialog: the bordered effect list, the page's controls and the
+/// right-hand button column (OK, Cancel, New Style…, Preview and the preview swatch), with the
+/// label column of a page row inside the page. The dialog's width is derived from these parts and
+/// the column gap, 20 % narrower than the old 800 px dialog.
+const LIST_W: f32 = 160.0;
 
-const SIDE_W: f32 = 112.0;
+/// The page's content width (from its left edge to its right edge).
+const PAGE_W: f32 = 374.0;
 
-const LABEL_W: f32 = 104.0;
+const SIDE_W: f32 = 90.0;
+
+/// Gap between the dialog's three columns (egui's `item_spacing.x`).
+const COL_GAP: f32 = 8.0;
+
+const LABEL_W: f32 = 84.0;
+
+/// The dialog's width, the three columns and the two gaps between them.
+pub const DIALOG_W: f32 = LIST_W + PAGE_W + SIDE_W + 2.0 * COL_GAP;
 
 /// The bar under the effect list (fx, move up, move down, delete).
 const BAR_H: f32 = 30.0;
 
-/// A bordered column `w` × `h`, as Photoshop frames the effect list and the page; `add` gets the
-/// height inside the border.
+/// A bordered column `w` × `h` (the effect list); `add` gets the height inside the border.
 fn boxed(ui: &mut egui::Ui, w: f32, h: f32, add: impl FnOnce(&mut egui::Ui, f32)) {
     const PAD: f32 = 4.0;
     let t = Tokens::get(ui.ctx());
@@ -1569,14 +1623,33 @@ fn checkbox_line(ui: &mut egui::Ui, on: &mut bool, label: &str) -> bool {
     .inner
 }
 
+/// The value a Brush Stroke stores for a brush preset: its id, or its name when it has none.
+fn brush_preset_key(p: &photocraft_paint::BrushPreset) -> String {
+    if p.id.is_empty() { p.name.clone() } else { p.id.clone() }
+}
+
+/// The brush tip snapshot stored with a Brush Stroke: hardness %, dry-media grain %, spacing %.
+fn brush_profile(p: &photocraft_paint::BrushPreset) -> (f32, f32, f32) {
+    let b = &p.brush;
+    let hardness = (b.hardness.clamp(0.0, 1.0) * 100.0).round();
+    let grain = match &b.tip {
+        photocraft_paint::TipShape::Round => {
+            if b.texture.enabled { (b.texture.depth.clamp(0.0, 1.0) * 60.0).round() } else { 0.0 }
+        }
+        _ => 75.0,
+    };
+    let spacing = (b.spacing.clamp(0.01, 1.0) * 100.0).round();
+    (hardness, grain, spacing)
+}
+
 /// The selected page: the Styles gallery, Blending Options, or an effect's parameters.
 fn page(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Value>, selected: &str, invalid: Option<&str>, style_click: &mut Option<String>) {
     let t = Tokens::get(ui.ctx());
     // Photoshop's rows sit close together: every page fits the dialog without scrolling.
     ui.spacing_mut().item_spacing.y = 3.0;
     if selected == STYLES_PAGE {
-        ui.label(RichText::new(tl!("Styles")).font(crate::theme::semibold(14.0)).color(t.text));
-        ui.add_space(8.0);
+        // The selected row in the list already names the page: no repeated title on the right.
+        ui.add_space(2.0);
         let ctx = ui.ctx().clone();
         // The page scrolls, so the gallery takes the room the dialog has.
         ui.vertical(|ui| {
@@ -1610,9 +1683,8 @@ fn page(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Value>, 
     } else {
         entry(f, selected).and_then(|e| e.get("kind").and_then(Value::as_str)).unwrap_or("").to_string()
     };
-    let label = KINDS.iter().find(|k| k.0 == sel_kind).map(|k| k.1).unwrap_or(if selected == BLENDING { "Blending Options" } else { "" });
-    ui.label(RichText::new(tl!(&label)).font(crate::theme::semibold(14.0)).color(t.text));
-    ui.add_space(6.0);
+    // The list row already shows the page's title: the page starts straight with its controls.
+    ui.add_space(3.0);
     // Only reachable through `ui.dialog.set`: say what is wrong once, keep the bad value.
     if let Some(error) = invalid {
         ui.colored_label(t.danger, error);
@@ -1753,6 +1825,46 @@ fn page(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Value>, 
                         let value = json!(cur);
                         disp[key] = value.clone();
                         set_param(f, selected, key, value);
+                    }
+                });
+            }
+            P::Brush => {
+                ui.horizontal(|ui| {
+                    widgets::row_label(ui, label, LABEL_W);
+                    let presets = &app.session.tools.presets;
+                    let stored = disp.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+                    let chosen = presets
+                        .iter()
+                        .find(|p| brush_preset_key(p) == stored || p.name == stored)
+                        .or_else(|| presets.iter().find(|p| p.name.eq_ignore_ascii_case("Hard Round")))
+                        .or_else(|| presets.first());
+                    let mut cur = chosen.map(brush_preset_key).unwrap_or_default();
+                    let opts: Vec<(String, &str)> = presets.iter().map(|p| (brush_preset_key(p), p.name.as_str())).collect();
+                    let changed = if opts.is_empty() {
+                        ui.label(RichText::new("—").color(t.text_dim));
+                        false
+                    } else {
+                        widgets::dropdown_literal(ui, &format!("fx-{sel_kind}-{key}"), tl!(&label), &mut cur, &opts, 150.0)
+                    };
+                    // Keep the stored tip snapshot in step with the chosen preset (also fills a
+                    // fresh effect's default; a preset deleted since falls back to the first one).
+                    let lacks_data = !matches!(disp.get("brushData"), Some(v) if !v.is_null());
+                    let needs = chosen.is_some_and(|p| stored != cur || disp.get("brushName").and_then(Value::as_str) != Some(p.name.as_str()) || lacks_data);
+                    if changed || needs {
+                        if let Some(p) = presets.iter().find(|p| brush_preset_key(p) == cur) {
+                            let (hardness, grain, spacing) = brush_profile(p);
+                            for (k, v) in [
+                                ("brush", json!(brush_preset_key(p))),
+                                ("brushName", json!(p.name)),
+                                ("hardness", json!(hardness)),
+                                ("grain", json!(grain)),
+                                ("spacing", json!(spacing)),
+                                ("brushData", json!(p.brush)),
+                            ] {
+                                disp[k] = v.clone();
+                                set_param(f, selected, k, v);
+                            }
+                        }
                     }
                 });
             }

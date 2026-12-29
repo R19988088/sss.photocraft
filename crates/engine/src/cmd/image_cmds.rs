@@ -157,6 +157,7 @@ fn scale_effects_with(fx: &mut Effects, k: f32, clamp: bool) {
             }
             Effect::OuterGlow(g) | Effect::InnerGlow(g) => g.size *= k,
             Effect::Stroke(s) => s.size *= k,
+            Effect::BrushStroke(b) => b.size *= k,
             Effect::Satin(s) => {
                 s.distance *= k;
                 s.size *= k;

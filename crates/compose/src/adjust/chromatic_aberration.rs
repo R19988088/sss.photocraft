@@ -38,6 +38,24 @@ impl Default for Params {
     }
 }
 
+/// Largest document-pixel displacement any sample of this adjustment can reach, for the GPU
+/// compositor's refresh apron: offset taps plus the directional blur's two extra steps, rounded up
+/// and with one pixel for the bilinear tap footprint. A zero-strength adjustment reads nothing
+/// outside its own pixel.
+pub fn reach(params: &Params) -> i32 {
+    let strength = params.strength.clamp(0.0, 100.0);
+    if strength <= 1e-6 {
+        return 0;
+    }
+    let edge_sharpen = params.edge_sharpen.clamp(0.0, 100.0) / 100.0;
+    let corner_boost = params.corner_boost.clamp(0.0, 500.0) / 500.0;
+    let dynamic_blur = params.dynamic_blur.clamp(0.0, 100.0) / 100.0;
+    let base_offset = f32::max(0.25, strength / 100.0 * 12.0);
+    let offset = (base_offset * (1.0 + edge_sharpen * 1.5 + corner_boost * 5.25)).ceil() as i32;
+    let blur = (base_offset * dynamic_blur * (0.35 + 1.85)).ceil() as i32;
+    offset + 2 * blur + 1
+}
+
 const LUMA: [f32; 3] = [0.299, 0.587, 0.114];
 
 fn luma(c: [f32; 3]) -> f32 {

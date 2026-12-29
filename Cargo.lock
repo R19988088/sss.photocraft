@@ -5542,6 +5542,7 @@ dependencies = [
  "photocraft-vector",
  "proptest",
  "rayon",
+ "serde_json",
 ]
 
 [[package]]

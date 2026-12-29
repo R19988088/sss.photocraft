@@ -55,6 +55,7 @@ pub const UNMAPPED: &[Unmapped] = &[
     Unmapped { param: "pattern_enabled", kind: Kind::Pink },
     Unmapped { param: "sampled_pattern", kind: Kind::Pink },
     Unmapped { param: "texture", kind: Kind::Pink },
+        Unmapped { param: "halftone", kind: Kind::Pink },
     Unmapped { param: "protect_texture", kind: Kind::Pink },
     Unmapped { param: "noise", kind: Kind::Pink },
     Unmapped { param: "grain", kind: Kind::Pink },

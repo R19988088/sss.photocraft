@@ -1234,22 +1234,32 @@ impl<'a> Planner<'a> {
         let map = |item: usize, map: usize| MapRef { fx, item, map };
         // Inside stroke parts are painted over the layer (bottom instance first).
         for &(i, e) in &rev {
-            if let Effect::Stroke(st) = e {
-                let (in_w, _) = stroke_widths(st);
-                if in_w > 0.0 {
-                    let paint = self.fx_paint(&st.paint, anchor);
-                    l = self.paint(
-                        l,
-                        content,
-                        Cov::Map(map(i, 1), (in_w + 0.5).clamp(0.0, 1.0)),
-                        &paint,
-                        st.common.blend,
-                        st.common.opacity,
-                        F_GATE,
-                        clip,
-                        photocraft_compose::stroke_frame(self.cx.doc, layer, st).unwrap_or(sb),
-                    );
+            match e {
+                Effect::Stroke(st) => {
+                    let (in_w, _) = stroke_widths(st);
+                    if in_w > 0.0 {
+                        let paint = self.fx_paint(&st.paint, anchor);
+                        l = self.paint(
+                            l,
+                            content,
+                            Cov::Map(map(i, 1), (in_w + 0.5).clamp(0.0, 1.0)),
+                            &paint,
+                            st.common.blend,
+                            st.common.opacity,
+                            F_GATE,
+                            clip,
+                            photocraft_compose::stroke_frame(self.cx.doc, layer, st).unwrap_or(sb),
+                        );
+                    }
                 }
+                Effect::BrushStroke(b) => {
+                    let (in_w, _) = photocraft_compose::effects::brush_stroke_widths(b);
+                    if in_w > 0.0 {
+                        let paint = Paint::Color(b.color.to_rgb());
+                        l = self.paint(l, content, Cov::Map(map(i, 1), 0.0), &paint, b.common.blend, b.common.opacity, F_GATE, clip, sb);
+                    }
+                }
+                _ => {}
             }
         }
         work.l = l;
@@ -1311,12 +1321,19 @@ impl<'a> Planner<'a> {
         // Outside stroke parts lie beneath the layer and blend onto the exterior result with their
         // own mode; a higher stroke covers the ones below it (each takes its coverage × opacity
         // not yet taken above it, blended over the result as it was before the strokes).
-        let outs: Vec<(usize, &photocraft_doc::StrokeFx)> = items
+        enum OutFx<'a> {
+            Stroke(usize, &'a photocraft_doc::StrokeFx),
+            Brush(usize, &'a photocraft_doc::BrushStrokeFx),
+        }
+        let outs: Vec<OutFx> = items
             .iter()
             .copied()
             .enumerate()
-            .filter_map(|(i, e)| if let Effect::Stroke(st) = e { Some((i, st)) } else { None })
-            .filter(|(_, st)| stroke_widths(st).1 > 0.0)
+            .filter_map(|(i, e)| match e {
+                Effect::Stroke(st) if stroke_widths(st).1 > 0.0 => Some(OutFx::Stroke(i, st)),
+                Effect::BrushStroke(b) if photocraft_compose::effects::brush_stroke_widths(b).1 > 0.0 => Some(OutFx::Brush(i, b)),
+                _ => None,
+            })
             .collect();
         if !outs.is_empty() {
             let (mut acc, mut cover): (Option<Slot>, Option<Slot>) = (None, None);
@@ -1326,21 +1343,20 @@ impl<'a> Planner<'a> {
                 let ll = self.retain(l);
                 cover = Some(self.fx_init(clip, ll, None, INIT_COVER, 1.0));
             }
-            for (n, &(i, st)) in outs.iter().enumerate() {
-                let paint = self.fx_paint(&st.paint, anchor);
+            for (n, out) in outs.iter().enumerate() {
+                let (i, paint, blend, opacity, frame) = match out {
+                    OutFx::Stroke(i, st) => (
+                        *i,
+                        self.fx_paint(&st.paint, anchor),
+                        st.common.blend,
+                        st.common.opacity,
+                        photocraft_compose::stroke_frame(self.cx.doc, layer, st).unwrap_or(sb),
+                    ),
+                    OutFx::Brush(i, b) => (*i, Paint::Color(b.color.to_rgb()), b.common.blend, b.common.opacity, sb),
+                };
                 let flags = F_STROKE_OUT | if vector_shape { F_VECTOR } else { 0 } | if outline { F_OUTLINE } else { 0 } | if n == 0 { F_FIRST } else { 0 };
                 // Share × blended colour, then coverage (both read the coverage so far).
-                let mut p = self.fx_pass_kernel(
-                    Kernel::FxStroke,
-                    w,
-                    content,
-                    &paint,
-                    st.common.blend,
-                    st.common.opacity,
-                    flags,
-                    clip,
-                    photocraft_compose::stroke_frame(self.cx.doc, layer, st).unwrap_or(sb),
-                );
+                let mut p = self.fx_pass_kernel(Kernel::FxStroke, w, content, &paint, blend, opacity, flags, clip, frame);
                 if matches!(paint, Paint::None) {
                     // A missing pattern paints nothing: the stroke's share keeps the result as is.
                     p.params[2][2] = 3.0;
@@ -1352,7 +1368,7 @@ impl<'a> Planner<'a> {
                 let a = self.emit(p);
                 // The stroke's mode rides along only for Dissolve, whose coverage is all or
                 // nothing in this pass as in the colour pass (#6995).
-                let mut p = self.fx_pass_kernel(Kernel::FxStroke, w, content, &Paint::Color([0.0; 3]), st.common.blend, st.common.opacity, flags, clip, sb);
+                let mut p = self.fx_pass_kernel(Kernel::FxStroke, w, content, &Paint::Color([0.0; 3]), blend, opacity, flags, clip, sb);
                 p.adjust_kind = 1;
                 p.map = Some(map(i, 0));
                 p.c = cover;
