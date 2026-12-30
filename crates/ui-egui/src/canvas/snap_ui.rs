@@ -113,7 +113,7 @@ fn selection_rect(app: &PhotocraftApp) -> Option<[f64; 4]> {
     let st = app.session.active()?;
     let sel = st.doc.selection.as_ref()?;
     let r = match photocraft_engine::float_cmds::floating(st) {
-        Some(f) => f.parts.outline().unwrap_or(sel).content_bounds().translate(f.offset.0, f.offset.1),
+        Some(f) => f.outline().unwrap_or(sel).content_bounds().translate(f.offset.0, f.offset.1),
         None => sel.content_bounds(),
     };
     (!r.is_empty()).then(|| [r.x0, r.y0, r.x1, r.y1].map(f64::from))

@@ -16,20 +16,21 @@ use serde_json::json;
 use crate::PhotocraftApp;
 use crate::state::Tool;
 
-/// Does the Move tool drag (and do the arrow keys nudge) the selected pixels of the active layer
-/// rather than the whole layer, with `tool` in effect? With a selection, as in Photoshop; a layer
-/// whose pixels can't float (type, shape, Smart Object, group, position-locked), a hidden layer or
-/// several selected layers still move whole, as without one. The canvas cursor asks before the
-/// press, and a pointer event passes `canvas::event_tool`, which also sees a ⌘ sent with the event
-/// (#2768).
+/// Does the Move tool drag (and do the arrow keys nudge) selected pixels rather than whole layers,
+/// with `tool` in effect? With a selection and at least one pixel layer among the move targets
+/// (one selected layer as before, or several selected layers: their pixel layers float together
+/// and any shape/type/etc. layers move whole with them), as in Photoshop; a selection over only
+/// non-pixel layers, a hidden layer or a position-locked one still moves whole, as without one.
+/// The canvas cursor asks before the press, and a pointer event passes `canvas::event_tool`, which
+/// also sees a ⌘ sent with the event (#2768).
 pub(crate) fn moves_selected_pixels_with(app: &PhotocraftApp, tool: Tool) -> bool {
     let Some(st) = app.session.active() else { return false };
-    tool == Tool::Move
-        && app.ui.transform.is_none()
-        && st.doc.selection.is_some()
-        && st.selected_layers().len() <= 1
-        && st.active_layer.and_then(|id| st.doc.layer(id)).is_some_and(|l| l.visible)
-        && app.session.is_enabled("select.float")
+    if tool != Tool::Move || app.ui.transform.is_some() || st.doc.selection.is_none() {
+        return false;
+    }
+    let selected = st.selected_layers();
+    let (parts, _) = photocraft_engine::float_cmds::float_layout(&st.doc, &selected, st.active_layer, false);
+    parts.iter().any(|id| st.doc.layer(*id).is_some_and(|l| l.visible)) && app.session.is_enabled("select.float")
 }
 
 /// Floats the selected pixels and moves them by (dx, dy) (`select.float`): cuts them the first
@@ -304,13 +305,32 @@ fn floating_doc(app: &mut PhotocraftApp, idx: usize) -> Option<(Arc<Document>, u
     let (doc_id, revision) = (st.doc.id, st.revision);
     let fresh = app.move_preview.as_ref().is_some_and(|p| p.doc == doc_id && p.revision == revision && p.floating);
     if !fresh {
-        let bounds = st.doc.selection.as_ref().map(|s| s.content_bounds());
+        let mut bounds = st.doc.selection.as_ref().map(|s| s.content_bounds());
         let canvas = st.doc.bounds();
+        if !f.whole.is_empty() && !f.copy {
+            // Whole (non-pixel) layers move with the selected pixels: include where they are.
+            let all = Rect::new(i32::MIN / 2, i32::MIN / 2, i32::MAX / 2, i32::MAX / 2);
+            let mut b = bounds.unwrap_or(Rect::EMPTY);
+            for id in &f.whole {
+                if let Some(l) = st.doc.layer(*id) {
+                    if let Some(r) = photocraft_compose::change_bounds(l, all) {
+                        b = b.union(&r);
+                    }
+                    if let Some(r) = shape_reach(l, canvas) {
+                        b = b.union(&r);
+                    }
+                }
+            }
+            bounds = Some(b);
+        }
+        let mut ids = f.layers.clone();
+        ids.extend_from_slice(&f.whole);
+        let moving = with_descendants(&st.doc, &ids);
         app.move_preview = Some(MovePreview {
             doc: doc_id,
             revision,
-            ids: vec![f.layer],
-            moving: Vec::new(),
+            ids,
+            moving,
             bounds,
             canvas,
             offsets: Vec::new(),
@@ -365,11 +385,15 @@ pub(crate) fn is_preview_key(key: u64) -> bool {
     key > BASE && key < BASE << 1
 }
 
-/// Does a Move drag of whole layers take the selection along? With several layers selected, as
-/// in Photoshop (#7538): their selected pixels can't float, so the layers move and the marching
-/// ants follow them.
+/// Does a Move drag of whole layers take the selection along? With several layers selected whose
+/// pixels can't float (all non-pixel layers, or a selection that isn't cut), as in Photoshop
+/// (#7538): the layers move and the marching ants follow them. When the selected pixels float
+/// (`moves_selected_pixels_with`), the drag is a floating selection and its outline follows the
+/// pieces instead.
 pub(crate) fn carries_selection(app: &PhotocraftApp) -> bool {
-    app.session.active().is_some_and(|st| st.doc.selection.is_some() && st.selected_layers().len() > 1)
+    app.session.active().is_some_and(|st| {
+        st.doc.selection.is_some() && st.selected_layers().len() > 1 && !moves_selected_pixels_with(app, Tool::Move)
+    })
 }
 
 /// Release: one `layer.translate` by the drag's offset. The canvas already shows the result, so

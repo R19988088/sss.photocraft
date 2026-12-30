@@ -299,7 +299,7 @@ fn float_shares_interior_tiles_on_cut_and_place() {
     s.execute("select.float", json!({})).unwrap();
     let st = s.active().unwrap();
     let orig = st.doc.layer(id).unwrap().surface().unwrap();
-    let parts = &floating(st).unwrap().parts;
+    let parts = &floating(st).unwrap().parts[0];
     let tc1 = photocraft_geom::TileCoord { tx: 1, ty: 1 };
     let tc2 = photocraft_geom::TileCoord { tx: 2, ty: 2 };
     // Interior tiles of `piece` share the original layer's Arc<Tile>.
@@ -356,7 +356,7 @@ fn moving_shrinks_the_selection_to_the_moved_pixels_at_every_depth() {
             s.execute("select.rect", json!({"x": 4, "y": 6, "width": 34, "height": 30})).unwrap();
             s.execute("select.float", json!({"dx": 20, "dy": 5, "copy": copy})).unwrap();
             let st = s.active().unwrap();
-            let outline = floating(st).unwrap().parts.outline().unwrap();
+            let outline = floating(st).unwrap().outline().unwrap();
             assert_eq!(outline.content_bounds(), Rect::new(10, 10, 30, 30), "{depth}-bit, copy {copy}: the outline while floating");
             assert_eq!(st.doc.selection.as_ref().unwrap().content_bounds(), Rect::new(4, 6, 38, 36), "the document's is untouched");
             s.execute("select.drop", json!({})).unwrap();
@@ -411,7 +411,7 @@ fn the_selection_just_moves_without_transparency_to_shrink_to() {
     let (mut s, _) = session();
     s.execute("select.rect", json!({"x": 40, "y": 5, "width": 10, "height": 10})).unwrap();
     s.execute("select.float", json!({"dx": 5, "dy": 0})).unwrap();
-    assert!(floating(s.active().unwrap()).unwrap().parts.outline().is_none());
+    assert!(floating(s.active().unwrap()).unwrap().outline().is_none());
     s.execute("select.drop", json!({})).unwrap();
     assert_eq!(s.active().unwrap().doc.selection.as_ref().unwrap().content_bounds(), Rect::new(45, 5, 55, 15), "an empty piece");
     // The mask: it has no transparency of its own.

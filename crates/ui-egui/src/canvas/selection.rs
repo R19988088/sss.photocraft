@@ -83,7 +83,7 @@ pub(crate) fn floating_outline(app: &PhotocraftApp, idx: usize) -> Option<photoc
     if app.session.active_index() != Some(idx) {
         return None;
     }
-    photocraft_engine::float_cmds::floating(app.session.active()?)?.parts.outline().cloned()
+    photocraft_engine::float_cmds::floating(app.session.active()?)?.outline().cloned()
 }
 
 /// Where the selection is drawn relative to where it is: a floating piece's offset plus a drag

@@ -283,10 +283,14 @@ fn handle_move_pointer(app: &mut PhotocraftApp, ev: ToolEvent, tool: Tool, mods:
             // existing shape selects that shape and drags it, and on empty canvas the active
             // layer's content moves (no layer marquee).
             let temp_move = crate::hold_keys::temporary_move_picks(app);
+            // Several layers selected: ⌘/Ctrl-dragging moves all of them together (with a
+            // selection, the selected pixels of their pixel layers); it never drops the
+            // multi-selection to edit one shape's components below.
+            let several = app.session.active().is_some_and(|st| st.selected_layers().len() > 1);
             // Shape tool + ⌘/Ctrl on a shape component: selects just that component (not the
             // whole layer) and drags the selected components through Direct Selection's anchor
             // edit; the release commits one `path.moveAnchors`.
-            if temp_move && crate::vector_ui::is_shape_tool(app.ui.tool) {
+            if temp_move && crate::vector_ui::is_shape_tool(app.ui.tool) && !several {
                 let active_before = app.session.active().and_then(|st| st.active_layer);
                 if crate::path_components::shape_command_press(app, [x, y], mods) {
                     note_move_pick(app, active_before);
@@ -303,7 +307,13 @@ fn handle_move_pointer(app: &mut PhotocraftApp, ev: ToolEvent, tool: Tool, mods:
             }
             // Select Across Layers off with a Shape tool: the press never picks another layer.
             let cross_layer = !crate::vector_ui::is_shape_tool(app.ui.tool) || app.ui.tool_options.cross_layer_select;
-            if !crate::move_ui::moves_selected_pixels_with(app, tool) && (temp_move || app.ui.tool_options.move_auto_select != mods.command) {
+            // With several layers selected, a ⌘/Ctrl-drag (or a Shape/Type tool's temporary Move
+            // tool) keeps that selection and moves all of it instead of picking one layer.
+            let keep_several = several && (temp_move || mods.command);
+            if !crate::move_ui::moves_selected_pixels_with(app, tool)
+                && !keep_several
+                && (temp_move || app.ui.tool_options.move_auto_select != mods.command)
+            {
                 let target = if temp_move { "layer".to_string() } else { app.ui.tool_options.move_target.clone() };
                 let mode = if mods.shift { "add" } else { "replace" };
                 let before = app.session.active().map(|st| st.selected_layers());
@@ -868,7 +878,7 @@ pub fn selection_drag_kind(app: &PhotocraftApp, tool: Tool, p: [f64; 2], mods: e
         // outline, dropping the piece where it is first (`filter_event_before_tool`, #11368); one
         // in the margin the cut left of the selection starts a new selection (#7538).
         let at = [p[0] - f64::from(f.offset.0), p[1] - f64::from(f.offset.1)];
-        let on = f.parts.outline().map_or_else(|| inside_selection(app, at), |o| covers(o, at));
+        let on = f.outline().map_or_else(|| inside_selection(app, at), |o| covers(o, at));
         if !on {
             return None;
         }
@@ -878,6 +888,14 @@ pub fn selection_drag_kind(app: &PhotocraftApp, tool: Tool, p: [f64; 2], mods: e
         return (!clicky && !mods.command && selection_mode(app, mods) == "replace").then_some(false);
     }
     if !inside_selection(app, p) {
+        // With several layers selected and a selection, ⌘-drag moves the selected pixels of all
+        // of them from anywhere, like the Move tool.
+        let several_pixels = cut
+            && app.session.active().is_some_and(|st| st.selected_layers().len() > 1 && st.doc.selection.is_some())
+            && crate::move_ui::moves_selected_pixels_with(app, Tool::Move);
+        if several_pixels {
+            return Some(true);
+        }
         return None;
     }
     if cut {
@@ -910,7 +928,15 @@ pub(crate) fn event_tool(app: &PhotocraftApp, mods: egui::Modifiers) -> Tool {
 pub(crate) fn command_moves_layer(app: &PhotocraftApp, tool: Tool, p: [f64; 2], mods: egui::Modifiers) -> bool {
     let selection_tool = crate::tool_feedback::is_selection_tool(tool);
     let floating = app.session.active().is_some_and(|st| photocraft_engine::float_cmds::floating(st).is_some());
-    selection_tool && mods.command && !floating && app.ui.polygon.is_empty() && !crate::lasso_ui::active(app) && !inside_selection(app, p)
+    let several_pixels = app.session.active().is_some_and(|st| st.selected_layers().len() > 1 && st.doc.selection.is_some())
+        && crate::move_ui::moves_selected_pixels_with(app, Tool::Move);
+    selection_tool
+        && mods.command
+        && !floating
+        && !several_pixels
+        && app.ui.polygon.is_empty()
+        && !crate::lasso_ui::active(app)
+        && !inside_selection(app, p)
 }
 
 /// The guide a ⌘ press with `tool` at `p` drags (vertical?, index), as the Move tool's press

@@ -654,3 +654,104 @@ fn move_tool_drag_onto_another_artboard_nests_the_layer_there() {
     assert_eq!(board(&app, copy), Some(a), "the copy joined board A");
     assert_eq!(board(&app, red), Some(b), "the original stayed on board B");
 }
+
+fn bounds_of(app: &PhotocraftApp, id: photocraft_doc::LayerId) -> Option<Rect> {
+    app.session.active().unwrap().doc.layer(id).and_then(|l| l.surface()).map(|s| s.content_bounds())
+}
+
+/// A 200×200 transparent document with a red pixel layer (20..40)² and a blue shape layer
+/// (100..130)², both selected, the Move tool with Auto-Select off.
+fn raster_and_shape() -> (PhotocraftApp, photocraft_doc::LayerId, photocraft_doc::LayerId) {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.session.execute("file.new", json!({"width": 200, "height": 200, "background": "transparent"})).unwrap();
+    app.sync_views();
+    let raster = app.session.active().unwrap().active_layer.unwrap();
+    app.session.execute("select.rect", json!({"x": 20, "y": 20, "width": 20, "height": 20})).unwrap();
+    app.session.execute("edit.fill", json!({"color": "#ff0000"})).unwrap();
+    app.session.execute("select.deselect", json!({})).unwrap();
+    app.session.execute("shape.create", json!({"kind": "rect", "rect": [100, 100, 30, 30], "fill": "#0000ff"})).unwrap();
+    let shape = app.session.active().unwrap().active_layer.unwrap();
+    app.session.execute("layer.select", json!({"layer": raster.0, "mode": "add"})).unwrap();
+    app.ui.tool = Tool::Move;
+    app.ui.tool_options.move_auto_select = false;
+    app.ui.extras.snap = false;
+    app.ui.view.show.smart_guides = false;
+    (app, raster, shape)
+}
+
+/// 多选普通像素层和形状层，无选区：移动工具拖动把两层一起移动（形状层整体平移）。
+#[test]
+fn move_tool_moves_several_selected_raster_and_shape_layers_together() {
+    let (mut app, raster, shape) = raster_and_shape();
+    let steps = app.session.active().unwrap().history.past_len();
+    drag(&mut app, [30.0, 30.0], [40.0, 36.0], egui::Modifiers::NONE);
+    assert_eq!(bounds_of(&app, raster), Some(Rect::new(30, 26, 50, 46)));
+    assert_eq!(bounds_of(&app, shape), Some(Rect::new(110, 106, 140, 136)), "the shape layer moved whole");
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps + 1);
+}
+
+/// 多选后按住 Ctrl/⌘ 用形状工具拖动：直接移动全部选中图层，而不是把多选缩成一个形状的组件编辑。
+#[test]
+fn command_drag_with_a_shape_tool_moves_all_selected_layers() {
+    let (mut app, raster, shape) = raster_and_shape();
+    app.ui.tool = Tool::Rectangle;
+    let cmd = egui::Modifiers { mac_cmd: true, command: true, ..Default::default() };
+    // Press on the shape (where the old path-component edit intercepted) and drag.
+    drag(&mut app, [110.0, 110.0], [120.0, 118.0], cmd);
+    let st = app.session.active().unwrap();
+    assert!(st.is_layer_selected(raster) && st.is_layer_selected(shape), "both layers stay selected");
+    assert_eq!(bounds_of(&app, raster), Some(Rect::new(30, 28, 50, 48)));
+    assert_eq!(bounds_of(&app, shape), Some(Rect::new(110, 108, 140, 138)));
+}
+
+/// 多选像素层和形状层且有选区：像素层只移动选区内的像素，形状层整体随同平移；放下一步历史。
+#[test]
+fn several_selected_layers_with_a_selection_move_selected_pixels_and_whole_shapes() {
+    let (mut app, raster, shape) = raster_and_shape();
+    // A green square on the raster outside the selection must stay put.
+    app.session.execute("layer.select", json!({"layer": raster.0})).unwrap();
+    app.session.execute("select.rect", json!({"x": 80, "y": 20, "width": 20, "height": 20})).unwrap();
+    app.session.execute("edit.fill", json!({"color": "#00ff00"})).unwrap();
+    app.session.execute("layer.select", json!({"layer": shape.0, "mode": "add"})).unwrap();
+    app.session.execute("select.rect", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    assert!(super::moves_selected_pixels_with(&app, Tool::Move), "the raster layer lets the selection float");
+    let steps = app.session.active().unwrap().history.past_len();
+    drag(&mut app, [30.0, 30.0], [40.0, 36.0], egui::Modifiers::NONE);
+    app.run("select.drop", json!({})).unwrap();
+    // Red moved to (30..50, 26..46); the green square on the same raster layer (80..100, 20..40) stayed put,
+    // so the layer's bounds are the union of both.
+    assert_eq!(bounds_of(&app, raster), Some(Rect::new(30, 20, 100, 46)), "red moved; green outside the selection stayed");
+    assert!(alpha(&app, raster, 22, 22) == 0.0 && alpha(&app, raster, 40, 32) == 1.0, "only the selected red pixels moved");
+    assert!(alpha(&app, raster, 85, 25) == 1.0, "the green square outside the selection stayed");
+    assert_eq!(bounds_of(&app, shape), Some(Rect::new(110, 106, 140, 136)), "the shape layer moved whole");
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps + 1, "one Move step");
+}
+
+/// 多选多个像素层 + 选区：按住 Ctrl/⌘ 用画笔拖动，移动所有选中层选区内的像素。
+#[test]
+fn command_drag_with_a_brush_moves_the_selected_pixels_of_several_layers() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.session.execute("file.new", json!({"width": 200, "height": 200, "background": "transparent"})).unwrap();
+    app.sync_views();
+    let a = app.session.active().unwrap().active_layer.unwrap();
+    app.session.execute("select.rect", json!({"x": 20, "y": 20, "width": 20, "height": 20})).unwrap();
+    app.session.execute("edit.fill", json!({"color": "#ff0000"})).unwrap();
+    app.session.execute("layer.new.layer", json!({})).unwrap();
+    let b = app.session.active().unwrap().active_layer.unwrap();
+    app.session.execute("select.rect", json!({"x": 60, "y": 20, "width": 20, "height": 20})).unwrap();
+    app.session.execute("edit.fill", json!({"color": "#0000ff"})).unwrap();
+    app.session.execute("select.deselect", json!({})).unwrap();
+    app.session.execute("layer.select", json!({"layer": a.0, "mode": "add"})).unwrap();
+    // A loose marquee covering both squares.
+    app.session.execute("select.rect", json!({"x": 10, "y": 10, "width": 80, "height": 40})).unwrap();
+    app.ui.tool = Tool::Brush;
+    app.ui.tool_options.move_auto_select = false;
+    app.ui.extras.snap = false;
+    app.ui.view.show.smart_guides = false;
+    let cmd = egui::Modifiers { mac_cmd: true, command: true, ..Default::default() };
+    drag(&mut app, [150.0, 150.0], [160.0, 156.0], cmd);
+    assert_eq!(offset(&app), Some((10, 6)), "both layers' selected pixels float together");
+    app.run("select.drop", json!({})).unwrap();
+    assert_eq!(bounds_of(&app, a), Some(Rect::new(30, 26, 50, 46)));
+    assert_eq!(bounds_of(&app, b), Some(Rect::new(70, 26, 90, 46)));
+}

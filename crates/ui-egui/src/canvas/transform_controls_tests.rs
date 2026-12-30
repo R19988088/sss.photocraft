@@ -27,16 +27,17 @@ fn transform_controls_frame_the_moved_pixels_not_the_marquee() {
     assert_eq!(frame(&app), [50, 45, 100, 85], "dropped");
 }
 
-/// #7538: with several layers selected the Move tool moves them whole, and the selection goes
-/// with them, as in Photoshop: its ants follow the drag and it lands with them in one step.
+/// 多选图层 + 选区：移动工具只移动选中各图层选区内的像素（选区内没有像素的图层不动），
+/// 放下是一步历史；Undo 一次还原所有图层和选区。
 #[test]
-fn moving_several_layers_carries_the_selection() {
+fn moving_several_layers_moves_the_selected_pixels_of_every_layer() {
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
     app.session.execute("file.new", json!({"width": 200, "height": 200, "background": "transparent"})).unwrap();
     let a = app.session.active().unwrap().active_layer.unwrap();
     app.session.execute("select.rect", json!({"x": 40, "y": 40, "width": 50, "height": 40})).unwrap();
     app.session.execute("edit.fill", json!({"color": "#ff0000"})).unwrap();
     app.session.execute("layer.new.layer", json!({})).unwrap();
+    let b = app.session.active().unwrap().active_layer.unwrap();
     app.session.execute("select.rect", json!({"x": 120, "y": 120, "width": 30, "height": 30})).unwrap();
     app.session.execute("edit.fill", json!({"color": "#0000ff"})).unwrap();
     app.session.execute("layer.select", json!({"layer": a.0, "mode": "add"})).unwrap();
@@ -50,30 +51,20 @@ fn moving_several_layers_carries_the_selection() {
     let m = egui::Modifiers::NONE;
     tool_event(&mut app, ToolEvent::Down { x: 60.0, y: 60.0, pressure: 1.0 }, m);
     tool_event(&mut app, ToolEvent::Move { x: 72.0, y: 68.0, pressure: 1.0 }, m);
-    assert_eq!(selection_shown_offset(&app), Some((12, 8)), "the ants follow the layers");
+    assert_eq!(selection_shown_offset(&app), Some((12, 8)), "the floating piece follows the drag");
     tool_event(&mut app, ToolEvent::Up { x: 72.0, y: 68.0 }, m);
+    app.run("select.drop", json!({})).unwrap();
     let st = app.session.active().unwrap();
-    assert!(photocraft_engine::float_cmds::floating(st).is_none(), "whole layers moved, nothing floats");
-    assert_eq!(st.doc.selection.as_ref().map(|s| s.content_bounds()), Some(photocraft_geom::Rect::new(32, 28, 132, 118)));
+    assert!(photocraft_engine::float_cmds::floating(st).is_none());
+    // The red layer's pixels inside the selection move; the blue layer's pixels are outside it.
     assert_eq!(st.doc.layer(a).unwrap().surface().unwrap().content_bounds(), photocraft_geom::Rect::new(52, 48, 102, 88));
+    assert_eq!(st.doc.layer(b).unwrap().surface().unwrap().content_bounds(), photocraft_geom::Rect::new(120, 120, 150, 150));
+    assert_eq!(st.doc.selection.as_ref().map(|s| s.content_bounds()), Some(photocraft_geom::Rect::new(52, 48, 102, 88)));
     assert_eq!(st.history.past_len(), steps + 1, "one Move step");
     assert!(app.session.undo());
-    let sel = app.session.active().unwrap().doc.selection.as_ref().map(|s| s.content_bounds());
-    assert_eq!(sel, Some(photocraft_geom::Rect::new(20, 20, 120, 110)), "Undo takes the selection back too");
-
-    // A piece floating (a marquee ⌘-drag with both selected) when the layers are dragged: the
-    // press drops it first, so the ants follow the drag from where it was dropped.
-    app.run("select.float", json!({"dx": 10, "dy": 5})).unwrap();
-    let outline = photocraft_engine::float_cmds::floating(app.session.active().unwrap()).unwrap().parts.outline().unwrap().content_bounds();
-    tool_event(&mut app, ToolEvent::Down { x: 60.0, y: 60.0, pressure: 1.0 }, m);
     let st = app.session.active().unwrap();
-    assert!(photocraft_engine::float_cmds::floating(st).is_none(), "the press dropped the piece");
-    assert_eq!(st.doc.selection.as_ref().map(|s| s.content_bounds()), Some(outline.translate(10, 5)), "at its offset");
-    tool_event(&mut app, ToolEvent::Move { x: 72.0, y: 68.0, pressure: 1.0 }, m);
-    assert_eq!(selection_shown_offset(&app), Some((12, 8)), "then the ants follow the drag");
-    tool_event(&mut app, ToolEvent::Up { x: 72.0, y: 68.0 }, m);
-    let sel = app.session.active().unwrap().doc.selection.as_ref().map(|s| s.content_bounds());
-    assert_eq!(sel, Some(outline.translate(22, 13)), "released where the ants were");
+    assert_eq!(st.doc.layer(a).unwrap().surface().unwrap().content_bounds(), photocraft_geom::Rect::new(40, 40, 90, 80));
+    assert_eq!(st.doc.selection.as_ref().map(|s| s.content_bounds()), Some(photocraft_geom::Rect::new(20, 20, 120, 110)), "Undo takes the selection back too");
 }
 
 /// A transparent 200² document: a red square (40..90, 40..80) on its layer, a loose marquee
@@ -103,10 +94,10 @@ fn a_press_in_the_margin_of_a_floating_piece_starts_a_new_selection() {
     }
 }
 
-/// Several selected layers keep one frame round them all while the active one's pixels float:
-/// the piece's outline frames it only when it is the only layer framed.
+/// 多选图层时选区浮动片是各像素层选区内容的并集：框跟并集轮廓（这里蓝色层在选区外，
+/// 只有红色层有内容），不再框住未移动的整层。
 #[test]
-fn a_floating_piece_among_several_selected_layers_keeps_the_shared_frame() {
+fn a_floating_piece_among_several_selected_layers_frames_the_floating_pixels() {
     let mut app = floating_square();
     app.session.execute("select.drop", json!({})).unwrap();
     let a = app.session.active().unwrap().active_layer.unwrap();
@@ -124,7 +115,11 @@ fn a_floating_piece_among_several_selected_layers_keeps_the_shared_frame() {
         ViewXform { rect: Rect::from_min_size(Pos2::ZERO, vec2(200.0, 200.0)), zoom: 1.0, center: [100.0, 100.0], flip: false, rotation: 0.0, aspect: 1.0 };
     let r = transform_controls_rect(&app, &xf).unwrap();
     let (lt, rb) = (xf.to_doc(r.left_top()), xf.to_doc(r.right_bottom()));
-    assert!(rb[0] - lt[0] > 60.0 && rb[1] - lt[1] > 60.0, "the frame isn't shrunk to the one piece: {lt:?} {rb:?}");
+    assert_eq!(
+        [lt[0], lt[1], rb[0], rb[1]].map(|v| v.round() as i32),
+        [55, 45, 105, 85],
+        "the frame follows the floating pixels (red piece moved by 5, 0; blue is outside the selection)"
+    );
 }
 
 #[test]

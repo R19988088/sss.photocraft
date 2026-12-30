@@ -959,3 +959,12 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
 - UI：Brush Settings → Halftone 在 Strength 下新增 `Edge Hardness` 数值行（1..=100 %），加入 `ROW_LABEL_KEYS` 保证标签列宽足够；`zh-hans.tsv` 增加 `Edge Hardness / 边缘硬度`。
 - 测试：`cargo test -p photocraft-paint --lib halftone --offline` 9 passed（新增 `edge_hardness_softens_round_dots_from_crisp_to_misty` 验证 100% 硬边/1% 朦胧圆/单调渐变，及 `edge_hardness_roundtrips_through_presets_and_defaults_for_old_files` 验证预设读写与旧文件默认值）；`halftone_section_has_a_top_preview_and_adjustment_layer_controls` UI 测试通过（Edge Hardness 控件存在且改动刷新预览）。
 - 交付：release 构建成功（16m39s），输出 `dist/photocraft-0.24.0-windows-x64-engine0235-halftone-edge-hardness.exe` 与 `-portable.zip`，并同步 `dist/photocraft.exe`；旧包未覆盖。
+
+## 29. 多选图层整体移动 / 多选选区内容一起移动（2026-12-30）
+
+用户要求：图层面板多选后，按住 Ctrl/⌘ 或用移动工具可直接移动全部选中图层（形状层与普通像素层都支持）；存在选区时改为只移动所有选中图层在选区内的内容。
+
+- 引擎（`cmd/float_cmds.rs`）：`Floating` 支持多片像素选区——`layers` 记录各像素层、`parts: Vec<Arc<CutParts>>` 记录各层切出的像素、`whole` 记录非像素层（形状/文字/智能对象/填充/调整/组）；新增 `float_layout`（按 `layer_multi_cmds::move_targets` 收集选中+链接层；单选保持旧语义；`select.float` 的选区蒙版只作用于像素层）与 `union_outline`（对各 `CutParts::outline()` 的 alpha 取逐 tile 最大值合并）；`displayed` / `place_into` 一次放置所有像素片，drop 时用 `layer_multi_cmds::move_layers` 把 `whole` 层整体平移，整个 drop 为一步 `Move` 历史；`copy=true`（Alt）只复制像素层选区像素，`whole` 层留在原地；`can_float` 检查所有部分的锁并给出单层/多层/带层名的提示。`layer_multi_cmds` 重导出 `move_layers`；`layer_copy_cmds::copy_to_document` 按 `floating.layers` 找对应 part 并应用 offset；`selection`/`snap_ui`/`tool_input` 改用 `Floating::outline()`。
+- UI：`move_ui::moves_selected_pixels_with` 允许多选，只要 `float_layout` 中存在可见像素层且 `select.float` 启用；`carries_selection` 仅在多选且无法浮动时携带选区；浮动预览的 bounds 并上 `whole` 层范围；`transform_controls` 的多选框按浮动 outline ∪ `whole` 层框绘制；`tool_input::handle_move_pointer` 多选时 Ctrl/⌘（含形状/画笔等临时移动工具）不再 `pickAt` 重选单层、形状工具不再抢去做单形状组件编辑，多选+选区+可浮动时不再走整层 `command_moves_layer`；`selection_drag_kind` 允许 Ctrl 在选区外也浮动。
+- 测试：UI `cargo test -p photocraft-ui-egui --lib -- canvas::move_ui::tests canvas::transform_controls_tests` 41 passed（新增多选 像素+形状移动工具、Ctrl+形状工具、多选+选区 像素层仅选区移动且形状整体移动、Ctrl+画笔多选选区移动，并改写多选选区历史/变换框测试）；引擎集成 `cargo test -p photocraft-engine --test it -- multi_layer_float_move` 3 passed（多片像素层一起 float/drop/undo、Alt 复制、像素+形状+选区整体平移形状）。引擎 lib 测试仍受仓库既有缺失符号编译错误阻塞，与本次改动无关。
+- 交付：release（`-j 6`，静态 CRT）17m48s 构建成功，输出 `dist/photocraft-0.24.0-windows-x64-engine0235-multi-layer-move.exe` 与 `-portable.zip`，并同步 `dist/photocraft.exe`；旧包未覆盖。

@@ -260,9 +260,12 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
     for id in &ids {
         let src_layer = sdoc.layer(*id).ok_or(EngineError::NoLayer(*id))?;
         let mut l = if selection_only {
-            let parts = match floating.as_ref().filter(|f| f.layer == *id) {
-                Some(f) if f.parts.is_mask() => return Err(bad("a floating layer mask cannot be transferred as selected pixels")),
-                Some(f) => f.parts.clone(),
+            let floating_part = floating.as_ref().and_then(|f| {
+                f.layers.iter().position(|l| *l == *id).map(|i| (f, &f.parts[i]))
+            });
+            let parts = match floating_part {
+                Some((_, p)) if p.is_mask() => return Err(bad("a floating layer mask cannot be transferred as selected pixels")),
+                Some((_, p)) => p.clone(),
                 None => std::sync::Arc::new(crate::float_cmds::CutParts::new(&sdoc, *id, true, s.tools.background, false)?),
             };
             if parts.selected_pixels().content_bounds().is_empty() {
@@ -270,7 +273,7 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let mut layer = Layer::new(src_layer.name.clone(), LayerContent::Raster(parts.selected_pixels().clone()));
             layer.opacity = src_layer.opacity;
-            if let Some(f) = floating.as_ref().filter(|f| f.layer == *id) {
+            if let Some((f, _)) = floating_part {
                 crate::commands::translate_layer(&sdoc, &mut layer, f.offset.0, f.offset.1);
             }
             layer

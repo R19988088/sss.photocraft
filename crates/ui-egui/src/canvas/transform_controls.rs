@@ -1,4 +1,3 @@
-use super::selection::floating_outline;
 use super::view_xform::ViewXform;
 use super::{Color32, LayerContent, PhotocraftApp, Pos2, Rect, Stroke, Tool, Vec2, vec2};
 
@@ -62,11 +61,21 @@ impl PhotocraftApp {
 pub(super) fn transform_controls_rect(app: &PhotocraftApp, xf: &ViewXform) -> Option<Rect> {
     let st = app.session.active()?;
     let layers = transform_controls_layers(app);
-    let b = layers.iter().map(|l| photocraft_engine::transform_cmds::transform_frame(&st.doc, l)).filter(|b| !b.is_empty()).reduce(|a, b| a.union(&b))?;
-    // Floating selected pixels are framed by their outline, as their ants are (#7538), not by the
-    // selection they were cut with; a frame round other selected layers too keeps them all.
-    let alone = matches!(layers.as_slice(), [l] if photocraft_engine::float_cmds::floating(st).is_some_and(|f| f.layer == l.id));
-    let b = app.session.active_index().filter(|_| alone).and_then(|idx| floating_outline(app, idx)).map_or(b, |o| o.content_bounds());
+    let normal = layers.iter().map(|l| photocraft_engine::transform_cmds::transform_frame(&st.doc, l)).filter(|b| !b.is_empty()).reduce(|a, b| a.union(&b))?;
+    // Floating selected pixels are framed by their outline(s), as their ants are (#7538), not by
+    // the selection they were cut with; a frame round other selected layers too keeps them all:
+    // non-pixel layers that moved whole add their own bounds.
+    let framed_by_float = photocraft_engine::float_cmds::floating(st).filter(|f| layers.iter().all(|l| f.layers.contains(&l.id) || f.whole.contains(&l.id)));
+    let b = match framed_by_float {
+        Some(f) => {
+            let mut b = f.outline().map(|o| o.content_bounds()).unwrap_or(photocraft_geom::Rect::EMPTY);
+            for l in layers.iter().filter(|l| f.whole.contains(&l.id)) {
+                b = b.union(&photocraft_engine::transform_cmds::transform_frame(&st.doc, l));
+            }
+            if b.is_empty() { normal } else { b }
+        }
+        None => normal,
+    };
     let (dx, dy) = crate::move_ui::floating_offset(app).unwrap_or((0, 0));
     let b = b.translate(dx, dy);
     if b.is_empty() {

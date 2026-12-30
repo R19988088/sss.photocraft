@@ -298,17 +298,166 @@ fn piece_outline(piece: &Surface, sample: photocraft_color::SampleType) -> Resul
 }
 
 /// A piece floating `offset` whole pixels from where it was cut, over document `revision`.
+///
+/// A single-layer float holds one [`CutParts`] (`parts`), as before. With several layers selected
+/// every pixel layer in the move targets has its selected pixels cut (`parts`, `layers`, one per
+/// layer); other selected layers (shape, type, Smart Object, fill, adjustment, group), which a
+/// pixel selection cannot cut, move whole with them (`whole`), so a multi-layer drag moves every
+/// selected layer.
 #[derive(Clone, Debug)]
 pub struct Floating {
+    /// The active layer when the piece was cut (the first cut layer).
     pub layer: LayerId,
+    /// Every pixel layer whose selected pixels float, in `parts` order.
+    pub layers: Vec<LayerId>,
+    /// One cut for each of `layers`.
+    pub parts: Vec<Arc<CutParts>>,
+    /// Non-pixel layers that move whole along with the selected pixels.
+    pub whole: Vec<LayerId>,
     pub offset: (i32, i32),
     pub revision: u64,
-    pub parts: Arc<CutParts>,
+    /// The selection the moved pixels take, unmoved: the alpha union of every piece's outline
+    /// (`None`: the selection keeps its shape and just moves).
+    pub outline: Option<Surface>,
+    /// The cut was a copy (⌥): pixel pieces left their originals; whole layers are left in place.
+    pub copy: bool,
     /// The piece has been moved at least once, even if it is back where it was cut (nudged away
     /// and back): its selection is the moved pixels' then, as each of Photoshop's nudges leaves it.
     pub moved: bool,
     /// History step name when dropped; `None` is "Move". The Move tool names a ⌥-drag copy "Duplicate".
     pub step_name: Option<String>,
+}
+
+impl Floating {
+    /// The selection the moved pixels take, where they were cut (`None`: the selection keeps its
+    /// shape).
+    pub fn outline(&self) -> Option<&Surface> {
+        self.outline.as_ref()
+    }
+
+    /// `doc` with every floating piece and every whole moving layer at (dx, dy).
+    fn placed(&self, doc: &Document, dx: i32, dy: i32) -> Result<Document> {
+        let mut d = doc.clone();
+        for p in &self.parts {
+            p.place(&mut d, dx, dy)?;
+        }
+        if !self.copy && !self.whole.is_empty() && (dx, dy) != (0, 0) {
+            d = crate::layer_multi_cmds::moved_target(&d, &self.whole, dx, dy, false)?;
+        }
+        Ok(d)
+    }
+
+    /// Put every floating piece and every whole moving layer at (dx, dy) into `doc`; `before` is
+    /// the document before the edit (for re-rendering moved vector layers).
+    fn place_into(&self, doc: &mut Document, before: &Document, dx: i32, dy: i32) -> Result<()> {
+        for p in &self.parts {
+            p.place(doc, dx, dy)?;
+        }
+        if !self.copy && !self.whole.is_empty() && (dx, dy) != (0, 0) {
+            let moves: Vec<(LayerId, i32, i32)> = self.whole.iter().map(|&id| (id, dx, dy)).collect();
+            crate::layer_multi_cmds::move_layers(doc, before, &moves)?;
+        }
+        Ok(())
+    }
+}
+
+/// The layers a floating cut covers: `parts` are the pixel layers whose selected pixels are cut
+/// into pieces; `whole` are the other targets (shape, type, Smart Object, fill, adjustment, group)
+/// that move whole with them, as a pixel selection cannot cut them.
+///
+/// A single selected layer behaves exactly as before: only the active layer is considered (and it
+/// must be a pixel layer to float). With several selected layers the move targets (selected +
+/// linked layers) are taken.
+pub fn float_layout(doc: &Document, selected: &[LayerId], active: Option<LayerId>, _mask: bool) -> (Vec<LayerId>, Vec<LayerId>) {
+    let targets: Vec<LayerId> = if selected.len() <= 1 {
+        active.into_iter().collect()
+    } else {
+        crate::layer_multi_cmds::move_targets(doc, selected)
+    };
+    let (mut parts, mut whole) = (Vec::new(), Vec::new());
+    for id in targets {
+        let Some(l) = doc.layer(id) else { continue };
+        if matches!(l.content, LayerContent::Raster(_)) {
+            parts.push(id);
+        } else {
+            whole.push(id);
+        }
+    }
+    (parts, whole)
+}
+
+/// The selection a multi-layer float takes: the alpha-wise union (maximum) of every piece's
+/// outline. `None` when no piece has an outline (a mask, or empty pieces).
+fn union_outline<'a>(outlines: impl Iterator<Item = &'a Surface>) -> Result<Option<Surface>> {
+    use photocraft_color::read_sample;
+    use photocraft_geom::TileCoord;
+
+    let list: Vec<&Surface> = outlines.filter(|o| !o.content_bounds().is_empty()).collect();
+    if list.is_empty() {
+        return Ok(None);
+    }
+    if list.len() == 1 {
+        return Ok(Some(list[0].clone()));
+    }
+    let fmt = list[0].format();
+    let bpp = fmt.bytes_per_pixel();
+    if bpp == 0 || bpp > 8 {
+        return Ok(Some(list[0].clone()));
+    }
+    let mut coords: Vec<(i32, i32)> = Vec::new();
+    for o in &list {
+        for (&c, _) in o.tiles() {
+            let key = (c.tx, c.ty);
+            if !coords.contains(&key) {
+                coords.push(key);
+            }
+        }
+    }
+    coords.sort_unstable();
+    let oom = |e| EngineError::Other(format!("not enough memory while floating selection ({e}); the document was not changed"));
+    let mut out = Surface::new(fmt);
+    let mut tiles = Vec::with_capacity(coords.len());
+    let mut enc = [0u8; 8];
+    let Some(enc) = enc.get_mut(..bpp) else { return Ok(Some(list[0].clone())) };
+    for (tx, ty) in coords {
+        let tc = TileCoord::new(tx, ty);
+        let mut out_tile = out.try_default_tile().map_err(oom)?;
+        let mut maxes = vec![0.0f32; (photocraft_geom::TILE_SIZE * photocraft_geom::TILE_SIZE) as usize];
+        let mut any = false;
+        for o in &list {
+            let Some(t) = o.tile(tc) else { continue };
+            let tb = t.try_bytes().map_err(|e| {
+                EngineError::Other(format!(
+                    "could not read the selection's pixels back from the scratch file ({e}) while floating it; the document was not changed"
+                ))
+            })?;
+            for (i, px) in tb.chunks_exact(bpp).enumerate() {
+                let v = read_sample(px, fmt.sample, 0);
+                if v > maxes[i] {
+                    maxes[i] = v;
+                    any |= v > 0.0;
+                }
+            }
+        }
+        if !any {
+            continue;
+        }
+        {
+            let mut bytes = out_tile.bytes_mut();
+            for (i, &v) in maxes.iter().enumerate() {
+                if v <= 0.0 {
+                    continue;
+                }
+                photocraft_raster::encode_pixel(&fmt, &[v], enc);
+                if let Some(dst) = bytes.get_mut(i * bpp..(i + 1) * bpp) {
+                    dst.copy_from_slice(enc);
+                }
+            }
+        }
+        tiles.push((tc, Arc::new(out_tile)));
+    }
+    out.put_tiles(tiles);
+    Ok((!out.content_bounds().is_empty()).then_some(out))
 }
 
 /// The floating piece of `st`, if it is still valid (the document hasn't changed under it).
@@ -320,7 +469,7 @@ pub fn floating(st: &DocState) -> Option<&Floating> {
 /// progress); `None` when nothing floats.
 pub fn displayed(st: &DocState, extra: (i32, i32)) -> Option<Document> {
     let f = floating(st)?;
-    f.parts.moved(&st.doc, f.offset.0 + extra.0, f.offset.1 + extra.1).ok()
+    f.placed(&st.doc, f.offset.0 + extra.0, f.offset.1 + extra.1).ok()
 }
 
 fn int_param(p: &Value, key: &str) -> i32 {
@@ -335,12 +484,22 @@ fn can_float(s: &Session) -> std::result::Result<(), String> {
     if st.doc.selection.is_none() {
         return Err("there is no selection".into());
     }
-    let l = st.active_layer.and_then(|id| st.doc.layer(id)).ok_or("no active layer")?;
-    if !matches!(l.content, LayerContent::Raster(_)) {
-        return Err("the active layer has no pixels to move".into());
+    let layer = st.active_layer.ok_or("no active layer")?;
+    let selected = st.selected_layers();
+    let (parts, whole) = float_layout(&st.doc, &selected, Some(layer), false);
+    if parts.is_empty() {
+        return Err(if selected.len() <= 1 {
+            "the active layer has no pixels to move".into()
+        } else {
+            "the selected layers have no pixels to move".into()
+        });
     }
-    if locked_for_float(&st.doc, l) {
-        return Err(format!("layer \"{}\" is locked", l.name));
+    for id in parts.iter().chain(whole.iter()) {
+        if let Some(l) = st.doc.layer(*id)
+            && locked_for_float(&st.doc, l)
+        {
+            return Err(format!("layer \"{}\" is locked", l.name));
+        }
     }
     Ok(())
 }
@@ -361,13 +520,38 @@ fn float(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.active_mut().ok_or(EngineError::NoDocument)?;
     if floating(st).is_none() {
         let layer = st.active_layer.ok_or_else(|| EngineError::Other("no active layer".into()))?;
-        let parts = CutParts::new(&st.doc, layer, copy, background, crate::channel_cmds::target_of(p) == crate::channel_cmds::Target::Mask)?;
-        st.floating = Some(Floating { layer, offset: (0, 0), revision: st.revision, parts: Arc::new(parts), moved: false, step_name });
+        let selected = st.selected_layers();
+        let mask = crate::channel_cmds::target_of(p) == crate::channel_cmds::Target::Mask;
+        let (part_layers, whole) = float_layout(&st.doc, &selected, Some(layer), mask);
+        if part_layers.is_empty() {
+            return Err(EngineError::Other(if selected.len() <= 1 {
+                "the active layer has no pixels to move".into()
+            } else {
+                "the selected layers have no pixels to move".into()
+            }));
+        }
+        let mut parts = Vec::with_capacity(part_layers.len());
+        for id in &part_layers {
+            parts.push(Arc::new(CutParts::new(&st.doc, *id, copy, background, mask)?));
+        }
+        let outline = union_outline(parts.iter().filter_map(|p| p.outline()))?;
+        st.floating = Some(Floating {
+            layer,
+            layers: part_layers,
+            parts,
+            whole,
+            offset: (0, 0),
+            revision: st.revision,
+            outline,
+            copy,
+            moved: false,
+            step_name,
+        });
     }
     let f = st.floating.as_mut().ok_or(EngineError::NoDocument)?;
     f.offset = (f.offset.0.saturating_add(dx), f.offset.1.saturating_add(dy));
     f.moved |= (dx, dy) != (0, 0);
-    Ok(json!({"layer": f.layer.0, "offset": [f.offset.0, f.offset.1]}))
+    Ok(json!({"layer": f.layer.0, "layers": f.layers.iter().map(|l| l.0).collect::<Vec<_>>(), "offset": [f.offset.0, f.offset.1]}))
 }
 
 /// Drop the floating piece into its layer and move the selection with it, shrunk to the piece's
@@ -384,7 +568,7 @@ pub fn drop_floating(s: &mut Session) -> Result<Value> {
     if (dx, dy) == (0, 0) {
         // Back where it was cut: the pixels are as they were. A piece that never moved (a click)
         // changes nothing; one nudged away and back keeps the moved pixels' selection (#7538).
-        if let Some(outline) = f.parts.outline().filter(|_| f.moved) {
+        if let Some(outline) = f.outline().filter(|_| f.moved) {
             let outline = outline.clone();
             s.edit(&name, |doc, _| {
                 doc.selection = Some(outline);
@@ -394,8 +578,9 @@ pub fn drop_floating(s: &mut Session) -> Result<Value> {
         return Ok(json!({"dropped": true, "offset": [0, 0]}));
     }
     s.edit(&name, |doc, _| {
-        f.parts.place(doc, dx, dy)?;
-        let sel = f.parts.outline().or(doc.selection.as_ref());
+        let before = doc.clone();
+        f.place_into(doc, &before, dx, dy)?;
+        let sel = f.outline().or(doc.selection.as_ref());
         doc.selection = sel.map(|sel| photocraft_algo::resample::translate_surface(sel, dx, dy));
         Ok(())
     })?;
