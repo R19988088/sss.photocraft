@@ -53,6 +53,25 @@ fn a_sampled_mark_stamps_the_patch_graphic() {
     assert!(painted < 76 * 28, "the stamp took the whole sample square, not the mark's shape: {painted} pixels");
 }
 
+/// 图案 armed before any pattern is sampled still paints: with no patch the stroke outputs the
+/// solid foreground colour, so the mode can be chosen first.
+#[test]
+fn pattern_mode_without_a_sample_paints_the_solid_colour() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width":40,"height":40,"depth":8,"mode":"rgb","background":"white"})).unwrap();
+    s.execute("layer.new.layer", json!({})).unwrap();
+    s.execute("tools.setColors", json!({"foreground": "#0000ff"})).unwrap();
+    s.execute("tools.setColorSource", json!({"pattern": true})).unwrap();
+    assert!(s.tools.brush.pattern_enabled);
+    assert!(s.tools.brush.sampled_pattern.is_none(), "no pattern sampled yet");
+    assert!(!s.tools.brush.pattern_solid, "not a solid pick — simply no patch yet");
+    s.execute("paint.stroke", json!({"points":[[20,20]],"size":12,"hardness":100})).unwrap();
+    let st = s.active().unwrap();
+    let surf = st.doc.layer(st.active_layer.unwrap()).unwrap().surface().unwrap();
+    let p = surf.rgba(20, 20);
+    assert!(p[3] > 0.5 && p[2] > 0.9 && p[0] < 0.1 && p[1] < 0.1, "图案 without a patch paints the solid colour: {p:?}");
+}
+
 /// 图案 can output a single colour too: a colour picked while the mode is armed keeps 图案 on and
 /// paints that colour (a monochrome stroke) instead of the patch, and the patch is kept for the
 /// way back.

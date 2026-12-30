@@ -995,6 +995,8 @@ impl BrushSettings {
 
     /// Whether the stroke paints the sampled patch: 图案 is on, no solid colour was picked since
     /// it was armed, and a patch was sampled. The brush's own tip still shapes every stamp.
+    /// Without a patch (图案 picked before any sample) the stroke paints the solid foreground
+    /// colour, as `!paints_pattern()` everywhere else does.
     pub fn paints_pattern(&self) -> bool {
         self.pattern_enabled && !self.pattern_solid && self.sampled_pattern.is_some()
     }

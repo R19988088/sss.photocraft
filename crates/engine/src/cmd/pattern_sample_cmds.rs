@@ -1,5 +1,7 @@
 //! The painting colour source: solid colour or a pattern sampled from the canvas (the Color
-//! panel's 实线/图案 switch, as in the reference application).
+//! panel's source chips, as in the reference palette — the sampled pattern on top, the solid
+//! colour under it). 图案 can be armed before any pattern is sampled: with no patch, or after a
+//! solid pick (`pattern_solid`), the brush paints the solid foreground colour.
 //!
 //! The pattern is a native-resolution square: [`sample`] renders the document around a point at
 //! the brush's size and stores those pixels on the brush, so painting reproduces them exactly
@@ -25,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Painting Color Source",
             menu: &[],
             shortcut: None,
-            params: r#"{"pattern":bool,"solid":bool=false} → select solid colour or sampled pattern; pattern mode can be armed before sampling, and `"solid":true` keeps 图案 armed while the picked solid foreground paints (a monochrome stroke) instead of the patch"#,
+            params: r#"{"pattern":bool,"solid":bool=false} → select the solid colour or sampled pattern source; 图案 can be armed before any sample (with no patch the stroke paints the solid foreground colour), and `"solid":true` keeps 图案 armed while the picked solid foreground paints (a monochrome stroke) instead of the patch"#,
             enabled: crate::commands::always,
             run: |s, p| {
                 let pattern = p.get("pattern").and_then(Value::as_bool).ok_or_else(|| bad("tools.setColorSource", "`pattern` must be a boolean"))?;

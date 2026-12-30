@@ -118,9 +118,13 @@ fn every_mode_works_in_every_theme() {
             let mut h = color_tab(kind, mode, [1.0, 0.0, 0.0, 1.0]);
             match mode {
                 ColorPanelMode::C2 => {
-                    // The C2 layout: the source switch, the chips and the hex readout.
-                    for label in ["Solid", "Pattern", "Foreground Color", "Background Color", "#"] {
+                    // The C2 layout: the source column (sampled pattern over the solid colour)
+                    // and the hex readout; no 实线/图案 text switch at the top.
+                    for label in ["Sampled Pattern", "Solid Color", "#"] {
                         assert!(h.query_by_label(label).is_some(), "{kind:?} {mode:?}: {label}");
+                    }
+                    for label in ["Solid", "Pattern"] {
+                        assert!(h.query_by_label(label).is_none(), "{kind:?} {mode:?}: no {label} text switch");
                     }
                     let field = h.get_by_label("Saturation / Brightness").rect().center();
                     press(&mut h, field, Modifiers::NONE);
@@ -609,18 +613,24 @@ fn the_c2_picker_keeps_a_168_pt_square_at_any_dock_width() {
     assert_eq!(sides, [(168.0, 168.0), (168.0, 168.0)], "the picker is fixed, not stretched with the dock");
 }
 
-/// The C2 layout's 实线/图案 switch at the top of the panel: 图案 arms the brush for a sampled
-/// pattern, 实线 takes it off again.
+/// The C2 source column: the sampled pattern chip on top arms 图案 (even before a pattern is
+/// sampled — 图案 then paints the solid colour), the solid chip under it switches back to the
+/// solid colour. There is no 实线/图案 text switch at the top of the panel.
 #[test]
-fn the_c2_source_switch_tops_the_panel() {
+fn the_c2_source_chips_switch_between_pattern_and_solid() {
     let mut h = color_tab(ThemeKind::Studio, ColorPanelMode::C2, [1.0, 0.0, 1.0, 1.0]);
-    assert!(!h.state().session.tools.brush.pattern_enabled, "实线 until asked");
-    h.get_by_label("Pattern").click();
+    assert!(!h.state().session.tools.brush.pattern_enabled, "solid until asked");
+    assert!(h.state().session.tools.brush.sampled_pattern.is_none(), "no pattern sampled yet");
+    let pattern = h.get_by_label("Sampled Pattern").rect();
+    let solid = h.get_by_label("Solid Color").rect();
+    assert!(pattern.top() < solid.top(), "the pattern chip sits above the solid colour: {pattern:?} {solid:?}");
+    h.get_by_label("Sampled Pattern").click();
     h.run_steps(2);
-    assert!(h.state().session.tools.brush.pattern_enabled, "图案 arms the pattern");
-    h.get_by_label("Solid").click();
+    assert!(h.state().session.tools.brush.pattern_enabled, "图案 arms without sampling first");
+    assert!(!h.state().session.tools.brush.pattern_solid, "and paints the solid colour while no patch exists");
+    h.get_by_label("Solid Color").click();
     h.run_steps(2);
-    assert!(!h.state().session.tools.brush.pattern_enabled, "实线 turns it off");
+    assert!(!h.state().session.tools.brush.pattern_enabled, "the solid chip turns 图案 off");
 }
 
 /// Picking a solid colour keeps 图案 on: the picked colour paints the stroke (a monochrome
@@ -639,9 +649,10 @@ fn picking_a_solid_colour_keeps_pattern_and_paints_it() {
     assert!(h.state().session.tools.brush.pattern_enabled, "a solid pick stays in 图案");
     assert!(h.state().session.tools.brush.pattern_solid, "and the picked colour paints, not the patch");
     assert_eq!(h.state().session.tools.brush.sampled_pattern, patch, "the patch is kept");
-    // 图案 again (the button, or a new sample) brings the patch back.
-    h.get_by_label("Pattern").click();
+    // The pattern chip again (or a new sample) brings the patch back.
+    h.get_by_label("Sampled Pattern").click();
     h.run_steps(2);
+    assert!(h.state().session.tools.brush.pattern_enabled, "图案 stays armed");
     assert!(!h.state().session.tools.brush.pattern_solid, "图案 paints the patch again");
 }
 

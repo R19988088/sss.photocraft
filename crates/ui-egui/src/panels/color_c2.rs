@@ -1,7 +1,8 @@
 //! The C2 Color panel layout: the reference application's own, side by side with Photoshop's
-//! modes in [`super::color_panel_ui`]. A colour/pattern source switch with the colour value at its
-//! right (over the hue strip), the colour chips, a large saturation/brightness field with its
-//! hue strip, the recent colours and the image palette.
+//! modes in [`super::color_panel_ui`]. The source column at the field's left (the sampled pattern
+//! on top, the solid colour and its complement under it, each a click that picks what the brush
+//! paints), the colour value at the top right over the hue strip, a large saturation/brightness
+//! field with its hue strip, the recent colours and the image palette.
 //!
 //! The geometry is the reference's 54 : 8 : 168 : 8 : 25 strip at the panel's width, so the whole
 //! panel scales with the dock instead of its height.
@@ -16,42 +17,71 @@ use crate::panels::c32;
 use crate::panels::color::{PALETTE_PICKER, PALETTE_WIDTH, hsva_color32, hsva_srgb, palette_scale, srgb_bytes, srgb_hsva};
 use crate::theme::Tokens;
 
-/// Foreground and background chips, complementary colour, and the recent swatches: the column at
-/// the field's left.
+/// The source column at the field's left, as the reference palette draws it: the sampled pattern
+/// on top, the solid colour and its complement under it, then the recent swatches. Clicking the
+/// top chip picks 图案, clicking the solid chip (or the complement) picks the solid colour — no
+/// text switch above the panel.
+///
+/// 图案 can be picked before any pattern is sampled: with no patch (or after a solid pick,
+/// `pattern_solid`) the brush paints the solid foreground colour, and the top chip shows that
+/// colour until a sample arrives. A sampled patch is shown but not active while the solid colour
+/// paints; the solid chip tells the two modes apart by its frame.
 fn sources(app: &mut PhotocraftApp, ui: &mut egui::Ui, r: Rect) {
     let t = Tokens::get(ui.ctx());
     let width = r.width();
     let scale = width / 54.0;
-    let fg = Rect::from_min_size(r.min, vec2(width, width));
-    let response = ui.interact(fg, ui.id().with("c2-foreground"), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Foreground Color"));
-    ui.painter().rect_filled(fg, t.radius_sm, c32(app.session.tools.foreground));
-    ui.painter().rect_stroke(fg, t.radius_sm, Stroke::new(if app.ui.color_panel.background { 1. } else { 2. }, t.accent), StrokeKind::Inside);
-    if response.clicked() {
-        app.ui.color_panel.background = false;
-        let _ = app.run("tools.setColorSource", json!({"pattern": false}));
+    let pattern = app.session.tools.brush.pattern_enabled;
+    let solid_output = app.session.tools.brush.pattern_solid;
+    let foreground = app.session.tools.foreground;
+    // Top chip: the sampled pattern. The frame marks 图案 as the armed source.
+    let top = Rect::from_min_size(r.min, vec2(width, width));
+    let response = ui.interact(top, ui.id().with("c2-pattern"), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Sampled Pattern"));
+    crate::widgets::checker_rounded(ui.painter(), top, 6.0 * scale, t.radius_sm);
+    let patch = app.session.tools.brush.sampled_pattern.as_ref();
+    if let Some(patch) = patch
+        && !(pattern && solid_output)
+    {
+        let tex = pattern_preview(ui, patch);
+        ui.painter().image(tex.id(), top.shrink(1.), Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
+    } else if pattern || patch.is_some() {
+        // 图案 with no patch yet, or after a solid pick, paints the solid colour: show what it paints.
+        ui.painter().rect_filled(top.shrink(1.), t.radius_sm, c32(foreground));
     }
-    if response.double_clicked() {
+    ui.painter().rect_stroke(top, t.radius_sm, Stroke::new(if pattern { 2. } else { 1. }, if pattern { t.accent } else { t.field_border }), StrokeKind::Inside);
+    if response.on_hover_text(tl!("Use Sampled Pattern")).clicked() {
+        app.ui.color_panel.background = false;
+        let _ = app.run("tools.setColorSource", json!({"pattern": true}));
+    }
+    // Under it: the solid colour (the bigger part of the row) and its complement, as the reference.
+    let gap = 3. * scale;
+    let square = width * 0.62;
+    let row = Rect::from_min_size(pos2(r.left(), top.bottom() + 5. * scale), vec2(width, square));
+    let solid = Rect::from_min_size(row.min, vec2(square, square));
+    let solid_resp = ui.interact(solid, ui.id().with("c2-solid"), Sense::click());
+    solid_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Solid Color"));
+    ui.painter().rect_filled(solid, t.radius_sm, c32(foreground));
+    ui.painter().rect_stroke(solid, t.radius_sm, Stroke::new(if pattern { 1. } else { 2. }, if pattern { t.field_border } else { t.accent }), StrokeKind::Inside);
+    if solid_resp.double_clicked() {
         crate::color_picker_ui::open(app, "foreground");
     }
-    let bg = Rect::from_min_size(r.min + vec2(0., width + 4. * scale), vec2(width, 18. * scale));
-    let response = ui.interact(bg, ui.id().with("c2-background"), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Background Color"));
-    ui.painter().rect_filled(bg, t.radius_sm, c32(app.session.tools.background));
-    ui.painter().rect_stroke(bg, t.radius_sm, Stroke::new(if app.ui.color_panel.background { 2. } else { 1. }, t.field_border), StrokeKind::Inside);
-    if response.clicked() {
-        app.ui.color_panel.background = true;
+    if solid_resp.on_hover_text(tl!("Monochrome")).clicked() {
+        app.ui.color_panel.background = false;
+        if app.session.tools.brush.pattern_enabled {
+            let _ = app.run("tools.setColorSource", json!({"pattern": false}));
+        }
     }
-    if response.double_clicked() {
-        crate::color_picker_ui::open(app, "background");
-    }
-    // The complementary colour of the foreground: click it to paint with it.
-    let c = srgb_hsva(app.session.tools.foreground);
+    // The complementary colour of the foreground: click it to paint with it (solid mode).
+    let c = srgb_hsva(foreground);
     let complement = egui::ecolor::Hsva::new((c.h + 0.5).rem_euclid(1.), c.s, c.v, 1.);
-    let comp = Rect::from_min_size(pos2(r.left(), bg.bottom() + 4. * scale), vec2(width, 18. * scale));
+    let comp = Rect::from_min_size(pos2(solid.right() + gap, row.top()), vec2(width - square - gap, square));
     ui.painter().rect_filled(comp, t.radius_sm, hsva_color32(complement));
+    ui.painter().rect_stroke(comp, t.radius_sm, Stroke::new(1., t.field_border), StrokeKind::Inside);
     if ui.interact(comp, ui.id().with("c2-complement"), Sense::click()).on_hover_text(tl!("Complementary Color")).clicked() {
         app.ui.color_panel.background = false;
+        if app.session.tools.brush.pattern_enabled {
+            let _ = app.run("tools.setColorSource", json!({"pattern": false}));
+        }
         super::color_panel_ui::set_color(app, ui.ctx(), false, panels_srgb(complement));
     }
     // The recent colours, two to a row.
@@ -59,7 +89,7 @@ fn sources(app: &mut PhotocraftApp, ui: &mut egui::Ui, r: Rect) {
     let recent = app.ui.color_panel.recent;
     for (i, c) in recent.into_iter().enumerate() {
         let recent = Rect::from_min_size(
-            pos2(r.left() + (i % 2) as f32 * (size + 5. * scale), comp.bottom() + 4. * scale + (i / 2) as f32 * 23. * scale),
+            pos2(r.left() + (i % 2) as f32 * (size + 5. * scale), row.bottom() + 5. * scale + (i / 2) as f32 * 23. * scale),
             vec2(size, 18. * scale),
         );
         ui.painter().rect_filled(recent, t.radius_sm, if c[3] > 0. { c32(c) } else { t.field });
@@ -131,42 +161,13 @@ fn panels_srgb(h: egui::ecolor::Hsva) -> [f32; 3] {
     [c[0], c[1], c[2]]
 }
 
-/// The 实线/图案 switch: the brush paints the solid foreground colour, or a pattern sampled from
-/// the canvas with the eyedropper. A click on the sampled patch selects it too. The colour value
-/// closes the row, flush with the hue strip's right edge under it.
-///
-/// 图案 can output a single colour too: a colour picked while it is armed keeps the mode and
-/// paints that colour (the patch is kept), and the patch's chip then shows the picked colour
-/// instead of the patch — a click on it brings the patch back.
-fn color_source(app: &mut PhotocraftApp, ui: &mut egui::Ui, scale: f32, readout_right: f32, color: &mut [f32; 4]) -> bool {
+/// The colour value at the panel's top right, flush with the hue strip's right edge under it.
+/// There is no text switch beside it: the source chips in the left column pick 图案 or the solid
+/// colour.
+fn color_source(app: &PhotocraftApp, ui: &mut egui::Ui, scale: f32, readout_right: f32, color: &mut [f32; 4]) -> bool {
     let t = Tokens::get(ui.ctx());
-    let pattern = app.session.tools.brush.pattern_enabled;
-    let solid_output = app.session.tools.brush.pattern_solid;
-    let foreground = app.session.tools.foreground;
     let mut changed = false;
     ui.horizontal(|ui| {
-        if ui.selectable_label(!pattern, tl!("Solid")).clicked() {
-            let _ = app.run("tools.setColorSource", json!({"pattern": false}));
-        }
-        if ui.selectable_label(pattern, tl!("Pattern")).clicked() {
-            let _ = app.run("tools.setColorSource", json!({"pattern": true}));
-        }
-        if let Some(patch) = app.session.tools.brush.sampled_pattern.as_ref() {
-            let (r, response) = ui.allocate_exact_size(vec2(26., 26.), Sense::click());
-            ui.painter().rect_filled(r, t.radius_sm, t.field);
-            if solid_output {
-                // The mono stroke's colour, the value the colour area shows too.
-                ui.painter().rect_filled(r.shrink(1.), t.radius_sm, c32(foreground));
-            } else {
-                let tex = pattern_preview(ui, patch);
-                ui.painter().image(tex.id(), r.shrink(1.), Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
-            }
-            ui.painter().rect_stroke(r, t.radius_sm, Stroke::new(1., if pattern { t.accent } else { t.field_border }), StrokeKind::Inside);
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Sampled Pattern"));
-            if response.on_hover_text(tl!("Use Sampled Pattern")).clicked() {
-                let _ = app.run("tools.setColorSource", json!({"pattern": true}));
-            }
-        }
         // The value the 2-column layout kept under the field, over the hue strip: `#` then the
         // box, the box's right edge on `readout_right`.
         let id = ui.id().with(("c2-color-value", app.ui.color_panel.background));
@@ -177,9 +178,6 @@ fn color_source(app: &mut PhotocraftApp, ui: &mut egui::Ui, scale: f32, readout_
             ui.label(egui::RichText::new("#").font(crate::theme::mono(12.0)).color(t.text_faint));
         });
     });
-    if pattern && app.session.tools.brush.sampled_pattern.is_none() {
-        ui.label(tl!("Use the eyedropper on the canvas to sample a pattern."));
-    }
     ui.add_space(4.);
     changed
 }
@@ -216,10 +214,10 @@ fn pattern_preview(ui: &egui::Ui, patch: &photocraft_paint::brush::ColorPattern)
     tex
 }
 
-/// The C2 Color tab.
-/// The 实线/图案 switch at the top of the C2 layout, with the sampled pattern's preview. The
-/// pattern itself comes from the eyedropper on the canvas (`document.samplePattern`), so the
-/// panel says where a pattern comes from while it has none.
+/// The C2 Color tab: the source column (sampled pattern over the solid colour), the colour value
+/// at the top right, the saturation/brightness field, its hue strip and the recent colours. The
+/// pattern itself comes from the eyedropper on the canvas (`document.samplePattern`); until one
+/// is sampled, 图案 paints the solid foreground colour.
 pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let background = app.ui.color_panel.background;
     // The reference's 54 : 8 : 168 : 8 : 25 strip is a fixed point size (PaletteLayerPanels:

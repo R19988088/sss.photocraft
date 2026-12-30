@@ -374,13 +374,19 @@ alpha / 覆盖率始终由各自的管线负责（`pigmentMergedPixel`、`carrie
 
 **色板移植细节**（对照旧版 `crates/ui-egui/src/color_panel.rs`）：
 
-- 顶部 `实线 / 图案` 在 **C2 颜色** 布局里（面板菜单默认就是它）。图案模式下用吸管在画布上采样：
+- 来源切换在 **C2 颜色** 布局左侧来源列（对照 C3 `SampledSourceStack`，面板菜单默认就是 C2）：
+  上面是采样图案（`c2-pattern`），下面是单色色块 + 互补色（`c2-solid` / `c2-complement`），
+  点击色块直接切换，**没有**顶部 `实线 / 图案` 文字按钮。图案模式下用吸管在画布上采样：
   `canvas::cursors::sample_eyedropper` 调 `document.samplePattern`（旧版同样逻辑），⌥ 采样图案、⌥ 之外按旧版行为。
+- 图案模式不要求先采样：未采样时点上面的图案块同样进入图案来源，笔画直接输出单色前景色
+  （`paint.stroke` 不再报 “sample a pattern with the eyedropper before painting”）；采样到方块后自动改画图案。
+  图案块在有方块时显示方块预览，没有方块或单色接管时显示实际输出的单色。
 - 图案采样后按笔刷大小取原生分辨率方块存在 `brush.sampled_pattern`，绘制时原样还原，不经过缩略图。
 - 采样同时把方块的平均色（按 alpha 加权，取整到文档位深）设成前景色：颜色面板的色块/十六进制/场
   因此显示一个平均色（参考版色板同口径），单色笔画画的就是这个值；全透明方块不改前景色。
 - 取纯色（场地/滑条/色块/数值）**不退出图案来源**：`brush.pattern_solid = true`，图案保持选中、笔画
-  输出这个纯色（单色输出），采样块保留；再点「图案」或重新采样恢复图案输出（`pattern_solid = false`）。
+  输出这个纯色（单色输出），采样块保留；再点上面的图案块或重新采样恢复图案输出（`pattern_solid = false`）。
+  （点下面的单色色块 / 互补色则退出图案来源，回到单色模式，与 C3 的 `onSolidSelected` 一致。）
 - `混合强度` 在颜色面板右键菜单里（旧版位置），写 `painting.pigmentMixStrength`（0–100），
   引擎在偏好变化时同步到 `brush.pigment_mix_strength`（0–1），随机重启保留；
   不随无关偏好变动覆盖笔刷自身值。
