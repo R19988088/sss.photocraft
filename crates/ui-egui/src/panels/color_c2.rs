@@ -1,8 +1,8 @@
 //! The C2 Color panel layout: the reference application's own, side by side with Photoshop's
 //! modes in [`super::color_panel_ui`]. The source column at the field's left (the sampled pattern
 //! on top, the solid colour and its complement under it, each a click that picks what the brush
-//! paints), the colour value at the top right over the hue strip, a large saturation/brightness
-//! field with its hue strip, the recent colours and the image palette.
+//! paints), a large saturation/brightness field with its hue strip, the recent colours and the
+//! image palette. The hex colour value is in the panel's right-click menu, not above the field.
 //!
 //! The geometry is the reference's 54 : 8 : 168 : 8 : 25 strip at the panel's width, so the whole
 //! panel scales with the dock instead of its height.
@@ -161,27 +161,6 @@ fn panels_srgb(h: egui::ecolor::Hsva) -> [f32; 3] {
     [c[0], c[1], c[2]]
 }
 
-/// The colour value at the panel's top right, flush with the hue strip's right edge under it.
-/// There is no text switch beside it: the source chips in the left column pick 图案 or the solid
-/// colour.
-fn color_source(app: &PhotocraftApp, ui: &mut egui::Ui, scale: f32, readout_right: f32, color: &mut [f32; 4]) -> bool {
-    let t = Tokens::get(ui.ctx());
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        // The value the 2-column layout kept under the field, over the hue strip: `#` then the
-        // box, the box's right edge on `readout_right`.
-        let id = ui.id().with(("c2-color-value", app.ui.color_panel.background));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let inset = (ui.max_rect().right() - readout_right).max(0.);
-            ui.add_space(inset);
-            changed = super::color::hex_field(ui, id, color, vec2(64. * scale, 24.));
-            ui.label(egui::RichText::new("#").font(crate::theme::mono(12.0)).color(t.text_faint));
-        });
-    });
-    ui.add_space(4.);
-    changed
-}
-
 /// Cells across the pattern preview. The patch can be 2048 x 2048, so the preview is a texture
 /// built once per sampled pattern rather than one filled quad per cell on every frame.
 const PREVIEW_CELLS: usize = 28;
@@ -214,10 +193,11 @@ fn pattern_preview(ui: &egui::Ui, patch: &photocraft_paint::brush::ColorPattern)
     tex
 }
 
-/// The C2 Color tab: the source column (sampled pattern over the solid colour), the colour value
-/// at the top right, the saturation/brightness field, its hue strip and the recent colours. The
-/// pattern itself comes from the eyedropper on the canvas (`document.samplePattern`); until one
-/// is sampled, 图案 paints the solid foreground colour.
+/// The C2 Color tab: the source column (sampled pattern over the solid colour), the
+/// saturation/brightness field, its hue strip and the recent colours. The pattern itself comes
+/// from the eyedropper on the canvas (`document.samplePattern`); until one is sampled, 图案 paints
+/// the solid foreground colour. The hex colour value lives in the panel's right-click menu (the
+/// panel menu), where it can be typed, copied and confirmed onto the solid colour.
 pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let background = app.ui.color_panel.background;
     // The reference's 54 : 8 : 168 : 8 : 25 strip is a fixed point size (PaletteLayerPanels:
@@ -229,14 +209,8 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let left = 54. * scale;
     let side = PALETTE_PICKER * scale;
     let pad = ((width - PALETTE_WIDTH * scale) / 2.).max(0.);
-    // The hue strip's right edge: where the colour value above it ends.
-    let strip_right = ui.max_rect().left() + pad + PALETTE_WIDTH * scale;
-    let mut c = if background { app.session.tools.background } else { app.session.tools.foreground };
-    let mut changed = color_source(app, ui, scale, strip_right, &mut c);
+    let mut changed = false;
     let key = egui::Id::new(("c2-hue", background));
-    if changed {
-        super::color_panel_ui::set_color(app, ui.ctx(), background, [c[0], c[1], c[2]]);
-    }
     let color = if background { app.session.tools.background } else { app.session.tools.foreground };
     let raw = srgb_hsva(color);
     // A grey carries no hue of its own and black neither hue nor saturation: remember what the

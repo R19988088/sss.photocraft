@@ -528,6 +528,11 @@ pub(crate) fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let open = ui.input(|i| {
         i.pointer.button_clicked(egui::PointerButton::Secondary) && i.pointer.interact_pos().is_some_and(|p| area.contains(p))
     });
+    if open {
+        // The menu's colour value starts from the colour in force: an unconfirmed value typed the
+        // last time the menu was open never comes back.
+        ui.data_mut(|d| d.insert_temp(menu_hex_key(), hex_code(active(app))));
+    }
     let popup = egui::Popup::context_menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     popup.open_memory(open.then_some(egui::SetOpenCommand::Bool(true))).show(|ui| panel_menu(app, ui));
     crate::apply_color::track_focus(ui.ctx());
@@ -562,10 +567,54 @@ fn section(ui: &mut egui::Ui, label: &str) {
     ui.label(egui::RichText::new(tl!(label)).color(t.text_dim).size(12.0));
 }
 
-/// The Color panel's panel menu, Photoshop's: the faces in two groups (色盘 and 色条), the
-/// mixing strength, the copy commands. Two narrow pages — the faces and the brush control, then
-/// the commands — with a page dot under them, so the menu never grows into a column wider or
-/// taller than the panel it belongs to.
+/// Temp storage key of the panel menu's colour-value field: the text as typed, reset every time
+/// the menu opens to the active colour's hex code.
+fn menu_hex_key() -> egui::Id {
+    egui::Id::unique("color-panel-menu-hex")
+}
+
+/// The colour value in the panel menu: the active colour's hex code in an editable field, a 复制
+/// button beside it and 确定 (or Enter) to commit what was typed to the solid colour (the active
+/// chip — the foreground unless the background chip is being edited). Nothing is applied while
+/// typing: a half-typed code changes no colour until confirmed.
+fn color_value_row(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    let background = app.ui.color_panel.background;
+    let mut text = ui.data(|d| d.get_temp::<String>(menu_hex_key())).unwrap_or_else(|| hex_code(active(app)));
+    let mut commit = false;
+    let mut copy = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(egui::RichText::new("#").font(crate::theme::mono(12.0)).color(t.text_faint));
+        let field = ui
+            .add(egui::TextEdit::singleline(&mut text).id(ui.make_persistent_id("color-panel-menu-hex-field")).char_limit(7).desired_width(68.0).font(crate::theme::mono(12.0)).hint_text("CAB6AD"))
+            .accessible_name(tl!("Color"));
+        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            commit = true;
+        }
+        if ui.button(tl!("Copy")).clicked() {
+            copy = true;
+        }
+        if ui.button(tl!("OK")).clicked() {
+            commit = true;
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(menu_hex_key(), text.clone()));
+    if copy {
+        // Copy the code shown when it is a valid colour, the colour in force otherwise.
+        let code = crate::color_picker_ui::parse_hex(&text).map(|c| hex_code([c[0], c[1], c[2]])).unwrap_or_else(|| hex_code(active(app)));
+        ui.ctx().copy_text(code);
+    }
+    if commit && let Some(c) = crate::color_picker_ui::parse_hex(&text) {
+        set_color(app, ui.ctx(), background, [c[0], c[1], c[2]]);
+        ui.close();
+    }
+}
+
+/// The Color panel's panel menu, Photoshop's: the colour value, the faces in two groups (色盘 and
+/// 色条), the mixing strength, the copy commands. Two narrow pages — the faces and the brush
+/// control, then the commands — with a page dot under them, so the menu never grows into a column
+/// wider or taller than the panel it belongs to.
 pub(crate) fn panel_menu(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     ui.set_width(MENU_WIDTH);
     ui.set_max_width(MENU_WIDTH);
@@ -574,6 +623,9 @@ pub(crate) fn panel_menu(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let page_id = ui.make_persistent_id("color_panel_menu_page");
     let page = ui.data(|d| d.get_temp::<usize>(page_id)).unwrap_or(0);
     if page == 0 {
+        // 颜色值: the hex code, typed or copied, committed to the solid colour on confirm.
+        color_value_row(app, ui);
+        ui.separator();
         // 色盘: the disc on top of the panel (the reference layout first and the default), one at
         // a time. A pick is remembered in the session.
         section(ui, "Color Discs");

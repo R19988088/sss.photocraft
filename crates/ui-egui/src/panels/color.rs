@@ -243,8 +243,7 @@ fn hex_edit(ui: &mut egui::Ui, id: egui::Id, color: &mut [f32; 4]) -> bool {
     hex_field(ui, id, color, vec2(64.0, 24.0))
 }
 
-/// [`hex_edit`] at a given box size: the C2 panel puts the colour value over the hue strip, so
-/// the field shrinks with the panel.
+/// [`hex_edit`] at a given box size (the readout sets its own 64 x 24 pt box).
 pub(crate) fn hex_field(ui: &mut egui::Ui, id: egui::Id, color: &mut [f32; 4], size: egui::Vec2) -> bool {
     let t = Tokens::get(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());

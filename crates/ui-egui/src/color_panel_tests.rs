@@ -118,13 +118,14 @@ fn every_mode_works_in_every_theme() {
             let mut h = color_tab(kind, mode, [1.0, 0.0, 0.0, 1.0]);
             match mode {
                 ColorPanelMode::C2 => {
-                    // The C2 layout: the source column (sampled pattern over the solid colour)
-                    // and the hex readout; no 实线/图案 text switch at the top.
-                    for label in ["Sampled Pattern", "Solid Color", "#"] {
+                    // The C2 layout: the source column (sampled pattern over the solid colour);
+                    // the colour value lives in the panel menu, not above the picker, and there
+                    // is no 实线/图案 text switch at the top.
+                    for label in ["Sampled Pattern", "Solid Color"] {
                         assert!(h.query_by_label(label).is_some(), "{kind:?} {mode:?}: {label}");
                     }
-                    for label in ["Solid", "Pattern"] {
-                        assert!(h.query_by_label(label).is_none(), "{kind:?} {mode:?}: no {label} text switch");
+                    for label in ["Solid", "Pattern", "#"] {
+                        assert!(h.query_by_label(label).is_none(), "{kind:?} {mode:?}: no {label} above the picker");
                     }
                     let field = h.get_by_label("Saturation / Brightness").rect().center();
                     press(&mut h, field, Modifiers::NONE);
@@ -475,8 +476,8 @@ fn the_strips_recolour_the_selected_shape_with_the_foreground() {
     assert_eq!(shape_fill(app), bytes(app.session.tools.foreground), "and the shape follows it");
 }
 
-/// A 色盘 face carries no slider rows under its field: 颜色数值 lives in the disc's own hex
-/// readout at its top right, never as strips below the colour area.
+/// A 色盘 face carries no slider rows under its field: the strips only come on when switched on,
+/// and the hex colour value lives in the panel's right-click menu, not above the field.
 #[test]
 fn the_disc_carries_no_sliders() {
     let mut h = color_tab(ThemeKind::Studio, ColorPanelMode::C2, [0.772, 0.361, 0.361, 1.0]);
@@ -484,13 +485,67 @@ fn the_disc_carries_no_sliders() {
     for name in ["Hue", "Saturation", "Brightness"] {
         assert!(h.query_by_label(name).is_none(), "no {name} row");
     }
-    // The hex field is there, at the panel's top right, above the field and the swatches.
-    let hex = h.get_by_label("#").rect();
+    // No hex readout above the picker any more: it moved into the panel menu (right-click).
+    assert!(h.query_by_label("#").is_none(), "no colour value above the field");
     let picker = h.get_by_label("Saturation / Brightness").rect();
     let swatch = h.query_all_by_label("Image Palette Color").next().expect("a swatch").rect();
-    assert!(hex.bottom() <= picker.top() && hex.top() < swatch.top(), "the value sits at the top: {hex:?} {picker:?}");
+    assert!(picker.top() < swatch.top(), "the field sits above the swatches: {picker:?} {swatch:?}");
     assert_eq!(h.query_all_by_label("Image Palette Color").count(), 10, "the swatch row is still there");
     h.run_steps(3);
+}
+
+/// The hex colour value sits in the panel's right-click menu: typing changes nothing on its own,
+/// 复制 copies the typed code, 确定 (or Enter) commits it to the solid colour — in 图案 mode that
+/// makes the output solid again — and reopening the menu shows the colour in force.
+#[test]
+fn the_panel_menu_types_copies_and_confirms_the_colour_value() {
+    let mut h = color_tab(ThemeKind::Studio, ColorPanelMode::C2, [0.2, 0.4, 0.6, 1.0]);
+    let at = h.get_by_label("Saturation / Brightness").rect().center();
+    let open_menu = |h: &mut Harness<'static, PhotocraftApp>| {
+        h.event(egui::Event::PointerMoved(at));
+        h.run_steps(1);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.run_steps(1);
+        }
+        h.run_steps(2);
+    };
+    let type_code = |h: &mut Harness<'static, PhotocraftApp>, code: &str| {
+        h.get_by_role(egui::accesskit::Role::TextInput).click();
+        h.run_steps(1);
+        h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+        h.run_steps(1);
+        for ch in code.chars() {
+            h.event(egui::Event::Text(ch.to_string()));
+            h.run_steps(1);
+        }
+    };
+    open_menu(&mut h);
+    type_code(&mut h, "0a0b0c");
+    assert_eq!(bytes(h.state().session.tools.foreground), [0x33, 0x66, 0x99], "typing alone changes nothing");
+    // 复制 copies the typed hex code.
+    h.get_by_label("Copy").click();
+    h.run_steps(1);
+    let copied: Vec<_> =
+        h.output().platform_output.commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(s) = c { Some(s.clone()) } else { None }).collect();
+    assert_eq!(copied, ["0a0b0c"]);
+    // 确定 commits it to the solid colour and closes the menu.
+    h.get_by_label("OK").click();
+    h.run_steps(2);
+    assert_eq!(bytes(h.state().session.tools.foreground), [0x0a, 0x0b, 0x0c]);
+    assert!(h.query_by_label("Color Discs").is_none(), "the menu closes after confirming");
+    // Arm 图案, then type another code and press Enter: the confirmed value is the solid colour
+    // the brush paints (图案 stays armed but outputs that colour), and the menu shows it next time.
+    h.get_by_label("Sampled Pattern").click();
+    h.run_steps(2);
+    assert!(h.state().session.tools.brush.pattern_enabled);
+    open_menu(&mut h);
+    type_code(&mut h, "123456");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert_eq!(bytes(h.state().session.tools.foreground), [0x12, 0x34, 0x56]);
+    assert!(h.state().session.tools.brush.pattern_enabled, "图案 stays armed");
+    assert!(h.state().session.tools.brush.pattern_solid, "and paints the confirmed solid colour");
 }
 
 /// A 色条 is a strip only: its rows go below the 色盘, it draws no field of its own, and the 色板
