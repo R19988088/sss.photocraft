@@ -21,10 +21,14 @@ pub const MICRO_CORE: f32 = 0.004;
 /// Unsharp mask gain at `sharpness = 100`, and the maximum per-pixel luma lift it may add.
 const SHARP_GAIN: f32 = 0.55;
 const SHARP_CAP: f32 = 0.15;
-/// Gain of the 浮雕 term at `emboss = 100` (top-left minus bottom-right of the micro-blurred
-/// luma, soft-cored like the sharpener and capped at [`SHARP_CAP`]). Keep in sync with
-/// `compose.wgsl` (`details_finish`).
+/// Gain of the 浮雕 (emboss) term at `emboss = 100`.
 pub const EMBOSS_GAIN: f32 = 0.55;
+/// Scale of the micro-blurred luma height gradient into surface-normal slope.
+pub const EMBOSS_SLOPE: f32 = 4.0;
+/// Light comes from the top (shining down), tilted this much towards the viewer.
+const EMBOSS_LIGHT_TILT: f32 = 0.8;
+/// Soft-coring threshold of the normal-lighting term (flat areas stay exactly unchanged).
+const EMBOSS_CORE: f32 = 0.002;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Params {
@@ -33,7 +37,8 @@ pub struct Params {
     pub dehaze: f32,
     pub structure: f32,
     pub center: f32,
-    /// 浮雕: directional relief (top-left lit) in percent (-100..=100). 0 is the identity.
+    /// 浮雕: height-normal lighting lit from the top (light shining down) in percent
+    /// (-100..=100). 0 is the identity.
     pub emboss: f32,
 }
 
@@ -133,18 +138,37 @@ pub fn soft_coring(d: f32, tau: f32) -> f32 {
     if ad <= tau { d * ad / (2.0 * tau) } else { d.signum() * (ad - 0.5 * tau) }
 }
 
-/// 浮雕 relief of the micro-blurred luma plane at `(x, y)`: blurred luma at the top-left
-/// neighbour minus the bottom-right neighbour. Positive means "raised" under top-left light
-/// (top-left rim brighter, bottom-right darker); flat areas are exactly 0.
-pub fn relief_at(py: &[f32], rect: Rect, x: i32, y: i32) -> f32 {
-    micro_luma_at(py, rect, x - 1, y - 1) - micro_luma_at(py, rect, x + 1, y + 1)
+/// Height-based normal lighting for 浮雕: `h_left`, `h_right`, `h_top`, `h_bottom` are the
+/// micro-blurred luma height at `(x±1, y)` and `(x, y±1)`. The height gradient gives a surface
+/// normal; light shines from the top (down the canvas, tilted towards the viewer), so upward-facing
+/// slopes are lit and downward-facing slopes are shaded. Flat (constant-height) areas are exactly 0.
+#[inline]
+pub fn emboss_lighting(h_left: f32, h_right: f32, h_top: f32, h_bottom: f32) -> f32 {
+    let dx = (h_right - h_left) * EMBOSS_SLOPE;
+    let dy = (h_bottom - h_top) * EMBOSS_SLOPE;
+    let inv_len = 1.0 / (dx * dx + dy * dy + 1.0).sqrt();
+    let light_len = (EMBOSS_LIGHT_TILT * EMBOSS_LIGHT_TILT + 1.0).sqrt();
+    let dot = (dy * EMBOSS_LIGHT_TILT + 1.0) * inv_len / light_len;
+    soft_coring(dot - 1.0 / light_len, EMBOSS_CORE)
 }
 
-/// The luma lift of the 浮雕 term for one relief sample (`amount` is `emboss % / 100`, clamped by
-/// the caller's sign convention; coring and cap match the sharpener).
+/// Height lighting at `(x, y)` from a micro-blurred luma plane whose rect is `rect`; neighbour
+/// coordinates clamp to the plane's rect like the blur taps do.
 #[inline]
-pub fn emboss_delta(relief: f32, amount: f32) -> f32 {
-    (amount * EMBOSS_GAIN * soft_coring(relief, MICRO_CORE)).clamp(-SHARP_CAP, SHARP_CAP)
+pub fn emboss_light_at(micro: &[f32], rect: Rect, x: i32, y: i32) -> f32 {
+    let at = |dx: i32, dy: i32| {
+        let cx = (x + dx).clamp(rect.x0, rect.x1 - 1);
+        let cy = (y + dy).clamp(rect.y0, rect.y1 - 1);
+        micro[(cy - rect.y0) as usize * rect.width() as usize + (cx - rect.x0) as usize]
+    };
+    emboss_lighting(at(-1, 0), at(1, 0), at(0, -1), at(0, 1))
+}
+
+/// The luma lift of the 浮雕 term for one lighting sample (`amount` is `emboss % / 100`, clamped by
+/// the caller's sign convention; the cap matches the sharpener).
+#[inline]
+pub fn emboss_delta(lighting: f32, amount: f32) -> f32 {
+    (amount * EMBOSS_GAIN * lighting).clamp(-SHARP_CAP, SHARP_CAP)
 }
 
 /// Maps a target luma back to RGB by a single gain so channel ratios (hue & saturation) survive.
@@ -168,7 +192,7 @@ pub struct BlurSample {
     pub micro: Option<f32>,
     pub clarity: Option<f32>,
     pub structure: Option<f32>,
-    /// 浮雕 relief (`relief_at`), when `Params::needs_emboss`.
+    /// 浮雕 height lighting (`emboss_light_at`), when `Params::needs_emboss`.
     pub emboss: Option<f32>,
 }
 
@@ -222,8 +246,9 @@ fn plane_map(rect: Rect, f: impl Fn(i32, i32) -> f32) -> Vec<f32> {
     out
 }
 
-/// Per-pixel `(micro, clarity, structure, relief)` luma blurs over `buf.rect`. Used by the GPU
-/// compositor's CPU fallback for the shared details field texture.
+/// Per-pixel `(micro, clarity, structure, 0)` luma blurs over `buf.rect`. Used by the GPU
+/// compositor's CPU fallback for the shared details field texture; 浮雕 lighting is derived from
+/// the micro channel's neighbours in the adjust pass.
 pub fn blur_texels(buf: &Buffer) -> Vec<[f32; 4]> {
     let py = luma_plane(&buf.px);
     let rect = buf.rect;
@@ -231,10 +256,7 @@ pub fn blur_texels(buf: &Buffer) -> Vec<[f32; 4]> {
     let micro = plane_map(rect, |x, y| micro_luma_at(&py, rect, x, y));
     let clarity = plane_map(rect, |x, y| luma_blur_at(&py, rect, x, y, cr));
     let structure = plane_map(rect, |x, y| luma_blur_at(&py, rect, x, y, sr));
-    let relief = plane_map(rect, |x, y| relief_at(&py, rect, x, y));
-    (0..micro.len())
-        .map(|i| [micro[i], clarity[i], structure[i], relief[i]])
-        .collect()
+    (0..micro.len()).map(|i| [micro[i], clarity[i], structure[i], 0.0]).collect()
 }
 
 /// Applies `params` to `dst` using luma blurs read from `source` (whose `rect` must cover
@@ -246,10 +268,13 @@ pub fn apply_from_source(source: &Buffer, dst: &mut Buffer, p: &Params, canvas: 
     let src_rect = source.rect;
     let py = luma_plane(&source.px);
     let (clarity_r, structure_r) = radii(canvas);
-    let micro = p.needs_micro().then(|| plane_map(src_rect, |x, y| micro_luma_at(&py, src_rect, x, y)));
+    let micro = (p.needs_micro() || p.needs_emboss()).then(|| plane_map(src_rect, |x, y| micro_luma_at(&py, src_rect, x, y)));
     let clarity = p.needs_clarity().then(|| plane_map(src_rect, |x, y| luma_blur_at(&py, src_rect, x, y, clarity_r)));
     let structure = p.needs_structure().then(|| plane_map(src_rect, |x, y| luma_blur_at(&py, src_rect, x, y, structure_r)));
-    let emboss = p.needs_emboss().then(|| plane_map(src_rect, |x, y| relief_at(&py, src_rect, x, y)));
+    let emboss = p.needs_emboss().then(|| {
+        let m = micro.as_ref().expect("emboss computes the micro height plane");
+        plane_map(src_rect, |x, y| emboss_light_at(m, src_rect, x, y))
+    });
     let sw = src_rect.width() as usize;
     let dw = dst.rect.width() as usize;
     for (i, px) in dst.px.iter_mut().enumerate() {
@@ -351,7 +376,7 @@ pub(super) fn apply_u8(reg: &mut super::quantized::U8Region<'_>, p: &Params) {
             micro: p.needs_micro().then(|| micro_luma_at(&py, one, 0, 0)),
             clarity: p.needs_clarity().then(|| luma_blur_at(&py, one, 0, 0, clarity_r)),
             structure: p.needs_structure().then(|| luma_blur_at(&py, one, 0, 0, structure_r)),
-            emboss: p.needs_emboss().then(|| relief_at(&py, one, 0, 0)),
+            emboss: p.needs_emboss().then(|| emboss_lighting(y, y, y, y)),
         };
         let o = combine(rgb, &blurs, p, canvas, doc_x, doc_y);
         let q = [super::quantized::q8(o[0]), super::quantized::q8(o[1]), super::quantized::q8(o[2])];
@@ -411,10 +436,16 @@ pub(super) fn apply_u8(reg: &mut super::quantized::U8Region<'_>, p: &Params) {
             }
         }
     }
-    let micro_plane = p.needs_micro().then(|| plane_micro_u8(&py, w, h));
+    let micro_plane = (p.needs_micro() || p.needs_emboss()).then(|| plane_micro_u8(&py, w, h));
     let clarity_plane = p.needs_clarity().then(|| plane_blur_u8(&py, w, h, clarity_r));
     let structure_plane = p.needs_structure().then(|| plane_blur_u8(&py, w, h, structure_r));
-    let relief_plane = p.needs_emboss().then(|| plane_relief_u8(&py, w, h));
+    let emboss_plane = p.needs_emboss().then(|| {
+        let rect = Rect { x0: 0, y0: 0, x1: w as i32, y1: h as i32 };
+        let m = micro_plane.as_ref().expect("emboss computes the micro height plane");
+        (0..w * h)
+            .map(|i| emboss_light_at(m, rect, (i % w) as i32, (i / w) as i32))
+            .collect::<Vec<f32>>()
+    });
 
     let sharpness = p.sharpness.clamp(-100.0, 100.0) / 100.0;
     let clarity = p.clarity.clamp(-100.0, 100.0) / 100.0;
@@ -424,10 +455,10 @@ pub(super) fn apply_u8(reg: &mut super::quantized::U8Region<'_>, p: &Params) {
     let clarity_coeff = clarity * 0.7 + dehaze * 0.18;
     let structure_coeff = structure * 0.95 + dehaze * 0.24;
     let emboss_lift_plane: Option<Vec<f32>> =
-        relief_plane.as_ref().map(|r| r.iter().map(|&e| emboss_delta(e, emboss_amount)).collect());
+        emboss_plane.as_ref().map(|r| r.iter().map(|&e| emboss_delta(e, emboss_amount)).collect());
     let fast_center = center_amount == 0.0;
 
-    if fast_center && micro_plane.is_none() {
+    if fast_center && !p.needs_micro() {
         if let (Some(cp), Some(sp)) = (clarity_plane.as_ref(), structure_plane.as_ref()) {
             let level = fearless_simd::Level::new();
             let py = &py;
@@ -454,9 +485,13 @@ pub(super) fn apply_u8(reg: &mut super::quantized::U8Region<'_>, p: &Params) {
             let base = [dec[px[0] as usize], dec[px[1] as usize], dec[px[2] as usize]];
             let o = if fast_center {
                 let base_luma = luma(base);
-                let sharp_delta = match &micro_plane {
-                    Some(mb) => (sharpness * SHARP_GAIN * soft_coring(base_luma - mb[i], MICRO_CORE)).clamp(-SHARP_CAP, SHARP_CAP),
-                    None => 0.0,
+                let sharp_delta = if sharpness != 0.0 {
+                    match &micro_plane {
+                        Some(mb) => (sharpness * SHARP_GAIN * soft_coring(base_luma - mb[i], MICRO_CORE)).clamp(-SHARP_CAP, SHARP_CAP),
+                        None => 0.0,
+                    }
+                } else {
+                    0.0
                 };
                 let clarity_detail = clarity_plane.as_ref().map_or(0.0, |v| base_luma - v[i]);
                 let structure_detail = structure_plane.as_ref().map_or(0.0, |v| base_luma - v[i]);
@@ -467,10 +502,10 @@ pub(super) fn apply_u8(reg: &mut super::quantized::U8Region<'_>, p: &Params) {
                 restore_color(base, base_luma, target_luma)
             } else {
                 let blurs = BlurSample {
-                    micro: micro_plane.as_ref().map(|v| v[i]),
+                    micro: p.needs_micro().then(|| micro_plane.as_ref().map(|v| v[i])).flatten(),
                     clarity: clarity_plane.as_ref().map(|v| v[i]),
                     structure: structure_plane.as_ref().map(|v| v[i]),
-                    emboss: relief_plane.as_ref().map(|v| v[i]),
+                    emboss: emboss_plane.as_ref().map(|v| v[i]),
                 };
                 combine(base, &blurs, p, canvas, doc_x + rx as i32, doc_y + ry as i32)
             };
@@ -487,18 +522,6 @@ fn plane_micro_u8(py: &[f32], w: usize, h: usize) -> Vec<f32> {
     for y in 0..h as i32 {
         for x in 0..w as i32 {
             out[y as usize * w + x as usize] = micro_luma_at(py, rect, x, y);
-        }
-    }
-    out
-}
-
-/// 浮雕 relief plane over a local tile (`py` is the tile's luma plane, edges clamped to it).
-fn plane_relief_u8(py: &[f32], w: usize, h: usize) -> Vec<f32> {
-    let rect = Rect { x0: 0, y0: 0, x1: w as i32, y1: h as i32 };
-    let mut out = vec![0.0f32; w * h];
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            out[y as usize * w + x as usize] = relief_at(py, rect, x, y);
         }
     }
     out
@@ -736,7 +759,7 @@ pub struct Field {
     micro: Vec<f32>,
     clarity: Vec<f32>,
     structure: Vec<f32>,
-    relief: Vec<f32>,
+    emboss: Vec<f32>,
 }
 
 /// Builds all luma blurs covering `out_rect`. `source` must hold everything within
@@ -748,8 +771,16 @@ pub fn build_field(source: &Buffer, out_rect: Rect, canvas: Rect) -> Field {
     let micro = plane_map(out_rect, |x, y| micro_luma_at(&py, source.rect, x, y));
     let clarity = plane_map(out_rect, |x, y| luma_blur_at(&py, source.rect, x, y, clarity_r));
     let structure = plane_map(out_rect, |x, y| luma_blur_at(&py, source.rect, x, y, structure_r));
-    let relief = plane_map(out_rect, |x, y| relief_at(&py, source.rect, x, y));
-    Field { rect: out_rect, canvas, micro, clarity, structure, relief }
+    let height_light_at = |x: i32, y: i32| {
+        let h = |dx: i32, dy: i32| {
+            let cx = (x + dx).clamp(source.rect.x0, source.rect.x1 - 1);
+            let cy = (y + dy).clamp(source.rect.y0, source.rect.y1 - 1);
+            micro_luma_at(&py, source.rect, cx, cy)
+        };
+        emboss_lighting(h(-1, 0), h(1, 0), h(0, -1), h(0, 1))
+    };
+    let emboss = plane_map(out_rect, height_light_at);
+    Field { rect: out_rect, canvas, micro, clarity, structure, emboss }
 }
 
 impl Field {
@@ -757,9 +788,10 @@ impl Field {
         self.rect.contains_rect(&rect)
     }
 
-    /// The field as upload-ready texels `[micro, clarity, structure, relief]`, row-major in `rect`.
+    /// The field as upload-ready texels `[micro, clarity, structure, 0]`, row-major in `rect`.
+    /// 浮雕 lighting is derived from the micro channel's neighbours by the adjust pass.
     pub fn texels(&self) -> Vec<[f32; 4]> {
-        (0..self.micro.len()).map(|i| [self.micro[i], self.clarity[i], self.structure[i], self.relief[i]]).collect()
+        (0..self.micro.len()).map(|i| [self.micro[i], self.clarity[i], self.structure[i], 0.0]).collect()
     }
 
     /// Applies `params` with the precomputed blurs to `buf` (its rect must be covered by `covers`).
@@ -780,7 +812,7 @@ impl Field {
                 micro: Some(self.micro[fi]),
                 clarity: Some(self.clarity[fi]),
                 structure: Some(self.structure[fi]),
-                emboss: Some(self.relief[fi]),
+                emboss: Some(self.emboss[fi]),
             };
             let o = combine([px[0], px[1], px[2]], &blurs, p, self.canvas, x, y);
             px[..3].copy_from_slice(&o);
@@ -1007,17 +1039,19 @@ mod tests {
         }
     }
 
-    /// 浮雕: a descending edge (bright top-left, dark bottom-right) is lit by positive emboss and
-    /// sunk by negative emboss; flat areas are untouched; hue/saturation and alpha survive.
+    /// 浮雕: height is the micro-blurred luma, normals come from its gradient, and light shines
+    /// from the top down. A raised horizontal band has its upper slope lit and its lower slope
+    /// shaded; negative emboss flips it; flat areas stay untouched and hue/alpha survive.
     #[test]
-    fn emboss_lights_top_left_rims_and_engraves_for_negative_values() {
+    fn emboss_lights_top_slopes_and_shades_bottom_slopes() {
         let rect = Rect::new(0, 0, 48, 48);
         let mut buf = Buffer::transparent(rect);
+        let shade = |v: f32| [0.9 * v, 0.7 * v, 0.4 * v, 1.0];
         for y in 0..48 {
             for x in 0..48 {
-                let t = if x + y < 48 { 0.85 } else { 0.25 };
+                let t = if (16..32).contains(&y) { 0.85 } else { 0.35 };
                 // Chromatic base so the colour-preserving gain is testable.
-                buf.px[(y * 48 + x) as usize] = [t * 0.9, t * 0.7, t * 0.4, 1.0];
+                buf.px[(y * 48 + x) as usize] = shade(t);
             }
         }
         let pos = Params { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0, emboss: 100.0 };
@@ -1027,12 +1061,15 @@ mod tests {
         apply(&mut up, &pos);
         apply(&mut down, &neg);
         let luma_of = |p: [f32; 4]| luma([p[0], p[1], p[2]]);
-        let edge = (24 * 48 + 24) as usize; // dark side of the x + y = 48 edge
-        let lit = (23 * 48 + 23) as usize; // bright side, just above the edge
-        assert!(luma_of(up.px[edge]) > luma_of(buf.px[edge]) + 0.01, "raised rim lights the dark side");
-        assert!(luma_of(down.px[edge]) < luma_of(buf.px[edge]) - 0.01, "engraved sinks the dark side");
-        assert!(luma_of(up.px[lit]) > luma_of(buf.px[lit]) + 0.005, "raised rim brightens the lit side");
-        assert!(luma_of(down.px[lit]) < luma_of(buf.px[lit]) - 0.005, "engraved darkens the lit side");        let flat = (4 * 48 + 4) as usize;
+        let at = |x: usize, y: usize| y * 48 + x;
+        // The upper slope faces the top light; the lower slope faces away from it.
+        let top_slope = at(24, 15);
+        let bottom_slope = at(24, 33);
+        assert!(luma_of(up.px[top_slope]) > luma_of(buf.px[top_slope]) + 0.01, "top slope is lit by raised emboss");
+        assert!(luma_of(down.px[top_slope]) < luma_of(buf.px[top_slope]) - 0.01, "engraved darkens the top slope");
+        assert!(luma_of(up.px[bottom_slope]) < luma_of(buf.px[bottom_slope]) - 0.01, "bottom slope is shaded by raised emboss");
+        assert!(luma_of(down.px[bottom_slope]) > luma_of(buf.px[bottom_slope]) + 0.01, "engraved lights the bottom slope");
+        let flat = at(4, 4);
         for out in [&up, &down] {
             for c in 0..4 {
                 assert!((out.px[flat][c] - buf.px[flat][c]).abs() < 1e-5, "flat pixel changed");
@@ -1041,9 +1078,9 @@ mod tests {
                 assert_eq!(out.px[i][3], buf.px[i][3], "alpha changed at {i}");
             }
         }
-        let base = buf.px[edge];
+        let base = buf.px[top_slope];
         let ratios = |p: [f32; 4]| [p[0] / p[1], p[2] / p[1]];
-        let (a, b) = (ratios(up.px[edge]), ratios(base));
+        let (a, b) = (ratios(up.px[top_slope]), ratios(base));
         assert!((a[0] - b[0]).abs() < 2e-3 && (a[1] - b[1]).abs() < 2e-3, "hue/saturation changed");
     }
 

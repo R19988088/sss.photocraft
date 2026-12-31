@@ -1278,7 +1278,7 @@ fn build() -> Vec<CommandSpec> {
         (
             "details",
             "细节…",
-            r##"{"sharpness":-100..100=0,"clarity":-100..100=15,"dehaze":-100..100=0,"structure":-100..100=10,"center":-100..100=0,"emboss":-100..100=0} (C3's 细节: sharpness is a chroma-only micro sharpen, clarity local contrast at a small radius, structure local contrast at a larger radius (both radii follow the shorter canvas side), dehaze lifts haze and adds contrast with both radii, center weights clarity towards the canvas centre, emboss is a top-left-lit luminance relief (positive raised, negative engraved); defaults match C3's new layer)"##,
+            r##"{"sharpness":-100..100=0,"clarity":-100..100=15,"dehaze":-100..100=0,"structure":-100..100=10,"center":-100..100=0,"emboss":-100..100=0} (C3's 细节: sharpness is a chroma-only micro sharpen, clarity local contrast at a small radius, structure local contrast at a larger radius (both radii follow the shorter canvas side), dehaze lifts haze and adds contrast with both radii, center weights clarity towards the canvas centre, emboss is height-normal luminance relief lit from the top (light shining down, positive raised, negative engraved); defaults match C3's new layer)"##,
         ),
         (
             "halftone",

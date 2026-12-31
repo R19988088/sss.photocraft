@@ -37,6 +37,22 @@ pub fn thumbnail_buffer(doc: &Document, max_side: u32) -> Buffer {
     }
 }
 
+/// Cheap thumbnail for colour summaries (the Color panel's image palette): always uses the
+/// downsampled proxy when that is faithful, even below [`PROXY_THUMBNAIL_PIXELS`], so a 4K
+/// document with a 细节 layer costs a tiny proxy composite instead of streaming the exact
+/// full-resolution composite. Callers should run it off the UI thread (the palette worker does).
+pub fn thumbnail_buffer_preview(doc: &Document, max_side: u32) -> Buffer {
+    let b = doc.bounds();
+    let longest = b.width().max(b.height()).max(1);
+    let (w, h) = thumbnail_size(doc, max_side);
+    let k = longest / max_side.max(1).saturating_mul(2);
+    if k >= 2 && proxy::proxy_faithful(doc) {
+        render_reduced(&proxy::proxy_document(doc, k), w, h)
+    } else {
+        render_reduced(doc, w, h)
+    }
+}
+
 /// The document's composite area-averaged (premultiplied) down to `w`×`h` (clamped to the
 /// document size), rendered in bands so no full-size composite is held.
 pub fn render_reduced(doc: &Document, w: u32, h: u32) -> Buffer {

@@ -275,23 +275,69 @@ pub(crate) fn hex_field(ui: &mut egui::Ui, id: egui::Id, color: &mut [f32; 4], s
     false
 }
 
+/// Background palette-preview worker state, kept in egui's temporary memory for the app lifetime.
+#[derive(Default)]
+struct PaletteState {
+    doc: Option<photocraft_doc::DocId>,
+    colors: Vec<[f32; 4]>,
+    colors_rev: u64,
+    in_flight: Option<(photocraft_doc::DocId, u64)>,
+    result: Option<(photocraft_doc::DocId, u64, Vec<[f32; 4]>)>,
+}
+
 /// The document's ten most telling colours, as the 色板 row every face carries above its own
 /// content: a strip of colours from the picture to pick with. Ten empty boxes without a document,
 /// so the panel's content below doesn't reflow when one opens.
+///
+/// The palette is computed on a background worker from a tiny proxy composite; the UI thread only
+/// picks up a finished result and never runs a document composite or colour extraction itself.
 pub(crate) fn palette_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, scale: f32) {
     let colors: Vec<[f32; 4]> = match app.session.active() {
         Some(st) => {
-            let key = (st.doc.id, st.revision);
-            let id = egui::Id::new("c2-image-palette");
-            let cached = ui.data(|d| d.get_temp::<((photocraft_doc::DocId, u64), Vec<[f32; 4]>)>(id));
-            if let Some((_, v)) = cached.filter(|(k, _)| *k == key) {
-                v
-            } else {
-                let image = photocraft_compose::thumbnail(&st.doc, 96);
-                let colors = extract_colors(&image.pixels);
-                ui.data_mut(|d| d.insert_temp(id, (key, colors.clone())));
-                colors
+            let id = egui::Id::new("c2-image-palette-worker");
+            let state = ui.data(|d| d.get_temp::<std::sync::Arc<std::sync::Mutex<PaletteState>>>(id)).unwrap_or_else(|| {
+                let state = std::sync::Arc::new(std::sync::Mutex::new(PaletteState::default()));
+                ui.data_mut(|d| d.insert_temp(id, state.clone()));
+                state
+            });
+            let doc_id = st.doc.id;
+            let revision = st.revision;
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((out_doc, out_rev, out_colors)) = s.result.take() {
+                if s.doc == Some(out_doc) && out_rev >= s.colors_rev {
+                    s.colors = out_colors;
+                    s.colors_rev = out_rev;
+                }
             }
+            if s.doc != Some(doc_id) {
+                s.doc = Some(doc_id);
+                s.colors.clear();
+                s.colors_rev = 0;
+            }
+            if s.in_flight.is_none() && s.colors_rev != revision {
+                s.in_flight = Some((doc_id, revision));
+                let doc = st.doc.clone();
+                let shared = state.clone();
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let colors = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let image = photocraft_compose::thumbnail_buffer_preview(&doc, 64).to_rgba8();
+                        extract_colors(&image.pixels)
+                    }))
+                    .unwrap_or_default();
+                    {
+                        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        if s.in_flight == Some((doc_id, revision)) {
+                            s.in_flight = None;
+                        }
+                        s.result = Some((doc_id, revision, colors));
+                    }
+                    ctx.request_repaint();
+                });
+            }
+            let colors = s.colors.clone();
+            drop(s);
+            colors
         }
         None => Vec::new(),
     };

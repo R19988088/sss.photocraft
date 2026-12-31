@@ -1589,9 +1589,16 @@ fn details_luma_blur(center: vec2<i32>, radius: i32) -> f32 {
     return s * (1.0 / 1.2);
 }
 
-// 浮雕 relief of the micro-blurred luma: top-left neighbour minus bottom-right neighbour.
-fn details_relief(center: vec2<i32>) -> f32 {
-    return details_micro_luma(center + vec2<i32>(-1, -1)) - details_micro_luma(center + vec2<i32>(1, 1));
+// 浮雕: height-normal lighting from the micro-blurred luma height; the light comes from the top
+// (shining down the canvas, tilted towards the viewer). Flat surfaces are exactly 0.
+fn details_emboss_lighting(h_left: f32, h_right: f32, h_top: f32, h_bottom: f32) -> f32 {
+    let dx = (h_right - h_left) * 4.0;
+    let dy = (h_bottom - h_top) * 4.0;
+    let inv_len = 1.0 / sqrt(dx * dx + dy * dy + 1.0);
+    let tilt = 0.8;
+    let light_len = sqrt(tilt * tilt + 1.0);
+    let dot = (dy * tilt + 1.0) * inv_len / light_len;
+    return details_soft_coring(dot - 1.0 / light_len, 0.002);
 }
 
 fn details_soft_coring(d: f32, tau: f32) -> f32 {
@@ -1615,7 +1622,7 @@ fn details_restore_color(base: vec3<f32>, base_luma: f32, target_luma: f32) -> v
 
 // Pointwise combination on luma, shared by inline `case 31` and field `case 32`. Parameters are
 // already normalised to -1..1. `abs_pos` is the pixel centre relative to the canvas origin.
-fn details_finish(base: vec3<f32>, micro_blur: f32, clarity_blur: f32, structure_blur: f32, relief: f32,
+fn details_finish(base: vec3<f32>, micro_blur: f32, clarity_blur: f32, structure_blur: f32, emboss_light: f32,
     sharpness: f32, clarity: f32, dehaze: f32, structure: f32, center_amount: f32, emboss: f32,
     needs_micro: bool, needs_clarity: bool, needs_structure: bool, needs_emboss: bool,
     canvas_size: vec2<f32>, abs_pos: vec2<f32>) -> vec3<f32> {
@@ -1637,13 +1644,23 @@ fn details_finish(base: vec3<f32>, micro_blur: f32, clarity_blur: f32, structure
     let luma_delta = clarity_detail * (clarity * 0.7 + dehaze * 0.18) + structure_detail * (structure * 0.95 + dehaze * 0.24);
     var emboss_lift = 0.0;
     if (needs_emboss) {
-        emboss_lift = clamp(emboss * 0.55 * details_soft_coring(relief, 0.004), -0.15, 0.15);
+        emboss_lift = clamp(emboss * 0.55 * emboss_light, -0.15, 0.15);
     }
     let target_luma = clamp(base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift + emboss_lift, 0.0, 1.0);
     return details_restore_color(base, base_luma, target_luma);
 }
 
-// Inline fallback computing the three luma blurs from `tex_a` (caller sets `near_lo`/`near_hi`).
+// Micro-blurred luma height at a neighbour coordinate clamped to the same canvas rect as the taps.
+fn details_micro_clamped(center: vec2<i32>) -> f32 {
+    let edge = near_texture_edge();
+    let lo = max(near_lo, vec2<i32>(0, 0));
+    let hi = min(near_hi, edge);
+    let q = clamp(center, lo, max(lo, hi));
+    return details_micro_luma(q);
+}
+
+// Inline fallback computing the three luma blurs and 浮雕 lighting from `tex_a` (caller sets
+// `near_lo`/`near_hi`).
 fn details_inline(base: vec3<f32>, q: vec2<i32>, sharpness: f32, clarity: f32, dehaze: f32, structure: f32, center_amount: f32,
     emboss: f32, canvas_size: vec2<f32>, abs_pos: vec2<f32>) -> vec3<f32> {
     let side = min(canvas_size.x, canvas_size.y);
@@ -1659,18 +1676,24 @@ fn details_inline(base: vec3<f32>, q: vec2<i32>, sharpness: f32, clarity: f32, d
     if (needs_clarity) { clarity_blur = details_luma_blur(q, clarity_r); }
     var structure_blur = 0.0;
     if (needs_structure) { structure_blur = details_luma_blur(q, structure_r); }
-    var relief = 0.0;
-    if (needs_emboss) { relief = details_relief(q); }
-    return details_finish(base, micro_blur, clarity_blur, structure_blur, relief, sharpness, clarity, dehaze, structure,
+    var emboss_light = 0.0;
+    if (needs_emboss) {
+        let hl = details_micro_clamped(q + vec2<i32>(-1, 0));
+        let hr = details_micro_clamped(q + vec2<i32>(1, 0));
+        let ht = details_micro_clamped(q + vec2<i32>(0, -1));
+        let hb = details_micro_clamped(q + vec2<i32>(0, 1));
+        emboss_light = details_emboss_lighting(hl, hr, ht, hb);
+    }
+    return details_finish(base, micro_blur, clarity_blur, structure_blur, emboss_light, sharpness, clarity, dehaze, structure,
         center_amount, emboss, needs_micro, needs_clarity, needs_structure, needs_emboss, canvas_size, abs_pos);
 }
 
-// 细节's shared field stores parameter-independent luma blurs `(micro, clarity, structure)` plus
-// 浮雕 `relief` in `.w` so slider changes never rebuild it. The pass can update a sub-rectangle of
-// a larger persistent field texture: `op.p0` = source rect `[x0, y0, w, h]` in document pixels,
-// `op.p1` = field origin `[x0, y0]` and canvas size `[w, h]`, `op.p3` = logical field size.
-// Fragment coordinates are absolute in the field texture (the caller sets the viewport offset to
-// the updated sub-rect).
+// 细节's shared field stores parameter-independent luma blurs `(micro, clarity, structure)` in
+// `.xyz` so slider changes never rebuild it; 浮雕 lighting is derived from micro's neighbours in
+// the adjust pass. The pass can update a sub-rectangle of a larger persistent field texture:
+// `op.p0` = source rect `[x0, y0, w, h]` in document pixels, `op.p1` = field origin `[x0, y0]` and
+// canvas size `[w, h]`, `op.p3` = logical field size. Fragment coordinates are absolute in the
+// field texture (the caller sets the viewport offset to the updated sub-rect).
 @fragment
 fn fs_details_field(in: VOut) -> @location(0) vec4<f32> {
     let frag = local(in.pos);
@@ -1688,8 +1711,7 @@ fn fs_details_field(in: VOut) -> @location(0) vec4<f32> {
     let micro_blur = details_micro_luma(p);
     let clarity_blur = details_luma_blur(p, clarity_r);
     let structure_blur = details_luma_blur(p, structure_r);
-    let relief = details_relief(p);
-    return vec4<f32>(micro_blur, clarity_blur, structure_blur, relief);
+    return vec4<f32>(micro_blur, clarity_blur, structure_blur, 0.0);
 }
 
 @fragment
@@ -1803,17 +1825,31 @@ fn fs_adjust_near(in: VOut) -> @location(0) vec4<f32> {
             let abs_pos = vec2<f32>(f32(doc_px(p).x) - op.p2.x + 0.5, f32(doc_px(p).y) - op.p2.y + 0.5);
             let f = doc_px(p) - vec2<i32>(i32(op.p3.x), i32(op.p3.y));
             let fdims = vec2<i32>(max(i32(op.p3.z), 1), max(i32(op.p3.w), 1));
-            if (f.x < 0 || f.y < 0 || f.x >= fdims.x || f.y >= fdims.y) {
+            let needs_micro = abs(sharpness) > 1e-6;
+            let needs_clarity = abs(clarity) > 1e-6 || abs(dehaze) > 1e-6 || abs(center_amount) > 1e-6;
+            let needs_structure = abs(structure) > 1e-6 || abs(dehaze) > 1e-6;
+            let needs_emboss = abs(emboss) > 1e-6;
+            let out_of_field = f.x < 0 || f.y < 0 || f.x >= fdims.x || f.y >= fdims.y;
+            if (out_of_field) {
                 near_lo = vec2<i32>(i32(op.p2.x), i32(op.p2.y)) - chunk.origin;
                 near_hi = vec2<i32>(i32(op.p2.x + op.p2.z) - 1, i32(op.p2.y + op.p2.w) - 1) - chunk.origin;
                 return vec4<f32>(details_inline(src.rgb, p, sharpness, clarity, dehaze, structure, center_amount, emboss, canvas_size, abs_pos), src.a);
             }
             let b = textureLoad(field_tex, f, 0);
-            let needs_micro = abs(sharpness) > 1e-6;
-            let needs_clarity = abs(clarity) > 1e-6 || abs(dehaze) > 1e-6 || abs(center_amount) > 1e-6;
-            let needs_structure = abs(structure) > 1e-6 || abs(dehaze) > 1e-6;
-            let needs_emboss = abs(emboss) > 1e-6;
-            let rgb = details_finish(src.rgb, b.x, b.y, b.z, b.w, sharpness, clarity, dehaze, structure,
+            var emboss_light = 0.0;
+            if (needs_emboss) {
+                let hi = fdims - vec2<i32>(1, 1);
+                let fl = clamp(f + vec2<i32>(-1, 0), vec2<i32>(0, 0), hi);
+                let fr = clamp(f + vec2<i32>(1, 0), vec2<i32>(0, 0), hi);
+                let ft = clamp(f + vec2<i32>(0, -1), vec2<i32>(0, 0), hi);
+                let fb = clamp(f + vec2<i32>(0, 1), vec2<i32>(0, 0), hi);
+                let hl = textureLoad(field_tex, fl, 0).x;
+                let hr = textureLoad(field_tex, fr, 0).x;
+                let ht = textureLoad(field_tex, ft, 0).x;
+                let hb = textureLoad(field_tex, fb, 0).x;
+                emboss_light = details_emboss_lighting(hl, hr, ht, hb);
+            }
+            let rgb = details_finish(src.rgb, b.x, b.y, b.z, emboss_light, sharpness, clarity, dehaze, structure,
                 center_amount, emboss, needs_micro, needs_clarity, needs_structure, needs_emboss, canvas_size, abs_pos);
             return vec4<f32>(rgb, src.a);
         }

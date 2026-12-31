@@ -653,8 +653,8 @@ pub(crate) fn field_op(thickness: f32) -> Vec<u8> {
 
 /// The `Op` record of the `fs_details_field` pass: `p0` = source rect `[x0, y0, w, h]` in
 /// document pixels, `p1` = field origin `[x0, y0]` + canvas `[w, h]`, `p3` = logical field
-/// `[w, h]`. The pass computes parameter-independent luma blurs `(micro, clarity, structure,
-/// relief)`.
+/// `[w, h]`. The pass computes parameter-independent luma blurs `(micro, clarity, structure)` in
+/// `.xyz`; `.w` is unused (浮雕 lighting comes from micro's neighbours in the adjust pass).
 pub(crate) fn details_field_op(source: Rect, field: Rect, canvas: Rect) -> Vec<u8> {
     let mut v: Vec<W> = vec![I(0), I(0), U(0), U(0), F(1.0), F(0.0), F(1.0), F(1.0)];
     v.extend((0..8).map(|_| I(0)));

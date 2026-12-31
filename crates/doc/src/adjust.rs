@@ -490,7 +490,7 @@ pub enum Adjustment {
         structure: f32,
         /// Centre-weighted clarity in percent (-100..=100).
         center: f32,
-        /// 浮雕: directional relief (top-left lit) in percent (-100..=100). 0 = none.
+        /// 浮雕: height-normal lighting lit from the top (light shining down) in percent (-100..=100). 0 = none.
         #[serde(default)]
         emboss: f32,
     },
