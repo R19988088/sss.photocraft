@@ -12,6 +12,7 @@ photocraft-geom = { workspace = true }
 photocraft-color = { workspace = true }
 photocraft-raster = { workspace = true }
 pulp = { workspace = true }
+bytemuck = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 

@@ -778,11 +778,9 @@ impl LiveStroke {
                 self.renderer.mark_dirty(old);
                 dmg = old;
             }
-            dmg = dmg.union(&self.renderer.composite(&self.pre, surf, self.sel.as_ref(), self.lock, false));
-            if let Some(mut tail) = self.renderer.tail_preview() {
-                self.tail = tail.composite(&self.pre, surf, self.sel.as_ref(), self.lock, false);
-                dmg = dmg.union(&self.tail);
-            }
+            let (dmg_r, tail) = self.renderer.composite_with_tail(&self.pre, surf, self.sel.as_ref(), self.lock);
+            dmg = dmg.union(&dmg_r);
+            self.tail = tail.unwrap_or(Rect::EMPTY);
             Ok(dmg)
         })
     }

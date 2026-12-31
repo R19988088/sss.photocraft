@@ -210,6 +210,97 @@ pub fn apply_mixer_dab(
     }
 }
 
+/// SIMD accumulation of the mixer's sample pass (no sample surface): sums premultiplied colour
+/// and coverage/alpha weights over one tile intersection.
+struct MixerSampleTile<'a> {
+    bytes: &'a [u32],
+    cov: &'a [f32],
+    fp_rect: Rect,
+    fpw: usize,
+    tr: Rect,
+    tx0: i32,
+    ty0: i32,
+    tw: usize,
+}
+
+impl pulp::WithSimd for MixerSampleTile<'_> {
+    type Output = ([f32; 3], f32, f32);
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, simd: S) -> Self::Output {
+        let lanes = S::F32_LANES;
+        let inv255 = simd.splat_f32s(1.0 / 255.0);
+        let magic_bits = simd.splat_u32s(0x4B00_0000);
+        let magic = simd.transmute_f32s_u32s(magic_bits);
+        let mask_byte = simd.splat_u32s(0xFF);
+        let sh8 = simd.splat_u32s(8);
+        let sh16 = simd.splat_u32s(16);
+        let zero = simd.splat_f32s(0.0);
+        let (mut a0v, mut a1v, mut a2v) = (zero, zero, zero);
+        let (mut wsv, mut asv) = (zero, zero);
+        let (mut sa0, mut sa1, mut sa2, mut sw, mut sa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let tw = self.tw;
+        for y in self.tr.y0..self.tr.y1 {
+            let cov_off = (y - self.fp_rect.y0) as usize * self.fpw + (self.tr.x0 - self.fp_rect.x0) as usize;
+            let cov = &self.cov[cov_off..cov_off + tw];
+            let pix_off = ((y - self.ty0) * TILE_SIZE + (self.tr.x0 - self.tx0)) as usize;
+            let px = &self.bytes[pix_off..pix_off + tw];
+            let mut x = 0;
+            while x + lanes <= tw {
+                let pv = S::as_simd_u32s(&px[x..x + lanes]).0[0];
+                let to_f = |b: S::u32s| {
+                    simd.mul_f32s(simd.sub_f32s(simd.transmute_f32s_u32s(simd.or_u32s(b, magic_bits)), magic), inv255)
+                };
+                let r = to_f(simd.and_u32s(pv, mask_byte));
+                let g = to_f(simd.and_u32s(simd.wrapping_dyn_shr_u32s(pv, sh8), mask_byte));
+                let b = to_f(simd.and_u32s(simd.wrapping_dyn_shr_u32s(pv, sh16), mask_byte));
+                let a = to_f(simd.and_u32s(simd.wrapping_dyn_shr_u32s(pv, simd.splat_u32s(24)), mask_byte));
+                let w = S::as_simd_f32s(&cov[x..x + lanes]).0[0];
+                let m = simd.mul_f32s(w, a);
+                a0v = simd.add_f32s(a0v, simd.mul_f32s(r, m));
+                a1v = simd.add_f32s(a1v, simd.mul_f32s(g, m));
+                a2v = simd.add_f32s(a2v, simd.mul_f32s(b, m));
+                wsv = simd.add_f32s(wsv, w);
+                asv = simd.add_f32s(asv, m);
+                x += lanes;
+            }
+            for i in x..tw {
+                let p = px[i].to_le_bytes();
+                let w = cov[i];
+                let al = p[3] as f32 * (1.0 / 255.0);
+                let m = w * al;
+                sa0 += p[0] as f32 * (1.0 / 255.0) * m;
+                sa1 += p[1] as f32 * (1.0 / 255.0) * m;
+                sa2 += p[2] as f32 * (1.0 / 255.0) * m;
+                sw += w;
+                sa += m;
+            }
+        }
+        let mut ta0 = [0.0f32; 16];
+        let mut ta1 = [0.0f32; 16];
+        let mut ta2 = [0.0f32; 16];
+        let mut tws = [0.0f32; 16];
+        let mut tas = [0.0f32; 16];
+        S::as_mut_simd_f32s(&mut ta0[..lanes]).0[0] = a0v;
+        S::as_mut_simd_f32s(&mut ta1[..lanes]).0[0] = a1v;
+        S::as_mut_simd_f32s(&mut ta2[..lanes]).0[0] = a2v;
+        S::as_mut_simd_f32s(&mut tws[..lanes]).0[0] = wsv;
+        S::as_mut_simd_f32s(&mut tas[..lanes]).0[0] = asv;
+        let mut out = [0.0f32; 3];
+        for k in 0..lanes {
+            out[0] += ta0[k];
+            out[1] += ta1[k];
+            out[2] += ta2[k];
+            sw += tws[k];
+            sa += tas[k];
+        }
+        out[0] += sa0;
+        out[1] += sa1;
+        out[2] += sa2;
+        (out, sw, sa)
+    }
+}
+
 /// [`apply_mixer_dab`] straight on an RGBA8 surface: samples and deposits tile by tile without
 /// copying the whole footprint through a dense `Region` (a 2000 px tip covers 4 M pixels).
 pub fn apply_mixer_dab_surface(
@@ -256,20 +347,35 @@ pub fn apply_mixer_dab_surface(
         let (mut wsum, mut asum) = (0.0f32, 0.0f32);
         let tw = tr.width() as usize;
         if sample.is_none() {
+            if let Ok(bu) = bytemuck::try_cast_slice::<u8, u32>(&bytes[..]) {
+                let (o, w, s) = pulp::Arch::new().dispatch(MixerSampleTile {
+                    bytes: bu,
+                    cov: &fp.cov,
+                    fp_rect: r,
+                    fpw,
+                    tr,
+                    tx0: tc.tx * TILE_SIZE,
+                    ty0: tc.ty * TILE_SIZE,
+                    tw,
+                });
+                let mut acc = [0.0f32; MAX_CH];
+                acc[0] = o[0];
+                acc[1] = o[1];
+                acc[2] = o[2];
+                return (acc, w, s);
+            }
             for y in tr.y0..tr.y1 {
                 let tile_row = (y - tc.ty * TILE_SIZE) as usize * TILE_SIZE as usize;
                 let cov = &fp.cov[((y - r.y0) as usize * fpw + (tr.x0 - r.x0) as usize)..][..tw];
                 let off = (tile_row + (tr.x0 - tc.tx * TILE_SIZE) as usize) * 4;
                 for (cov_w, px) in cov.iter().zip(bytes[off..off + tw * 4].chunks_exact(4)) {
-                    if *cov_w <= 0.0 {
-                        continue;
-                    }
+                    let w = *cov_w;
                     let al = px[3] as f32 * INV255;
-                    let m = *cov_w * al;
+                    let m = w * al;
                     a0 += px[0] as f32 * INV255 * m;
                     a1 += px[1] as f32 * INV255 * m;
                     a2 += px[2] as f32 * INV255 * m;
-                    wsum += *cov_w;
+                    wsum += w;
                     asum += m;
                 }
             }
@@ -339,6 +445,14 @@ pub fn apply_mixer_dab_surface(
                 for (cov_w, px) in cov.iter().zip(bytes[off..off + tw * 4].chunks_exact_mut(4)) {
                     let k = *cov_w * dep;
                     if k <= 0.0 {
+                        continue;
+                    }
+                    if px[3] == 255 && !lock_transparency {
+                        // Opaque canvas, opaque source: lerp toward the mixed colour, no division.
+                        let invk = 1.0 - k;
+                        px[0] = ((p0 * k + px[0] as f32 * INV255 * invk).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        px[1] = ((p1 * k + px[1] as f32 * INV255 * invk).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        px[2] = ((p2 * k + px[2] as f32 * INV255 * invk).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                         continue;
                     }
                     let (d0, d1, d2, da) = (px[0] as f32 * INV255, px[1] as f32 * INV255, px[2] as f32 * INV255, px[3] as f32 * INV255);

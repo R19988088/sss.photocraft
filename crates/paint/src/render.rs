@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use photocraft_color::{BlendMode, ColorMode, PixelFormat, SampleType};
-use photocraft_geom::{Point, Rect};
+use photocraft_geom::{Point, Rect, TILE_SIZE, TileCoord};
 use photocraft_raster::{Surface, from_rgba_into, to_rgba};
 
 use crate::brush::{BrushSettings, ColorPattern, MaskMode, Pattern, TipShape};
@@ -37,6 +37,178 @@ fn dither8(px: &mut [f32], x: i32, y: i32) {
     let d = (hash2(x, y, DITHER_SALT) - 0.5) / 255.0;
     for v in px.iter_mut() {
         *v += d;
+    }
+}
+
+/// SIMD coverage row for [`rasterize_round`]: writes `alpha * falloff` for each pixel inside the
+/// row's circle span (the row is already zeroed by the caller).
+struct RasterRoundRowSimd<'a> {
+    row: &'a mut [f32],
+    rect_x0: i32,
+    a: usize,
+    b: usize,
+    cx: f32,
+    dy2: f32,
+    ro: f32,
+    reach2: f32,
+    r0: f32,
+    s: f32,
+    alpha: f32,
+}
+
+impl pulp::WithSimd for RasterRoundRowSimd<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, simd: S) {
+        let lanes = S::F32_LANES;
+        let zero = simd.splat_f32s(0.0);
+        let one = simd.splat_f32s(1.0);
+        let c64 = simd.splat_f32s(64.0);
+        let v_cx = simd.splat_f32s(self.cx);
+        let v_ro = simd.splat_f32s(self.ro);
+        let v_dy2 = simd.splat_f32s(self.dy2);
+        let v_reach2 = simd.splat_f32s(self.reach2);
+        let v_r0 = simd.splat_f32s(self.r0);
+        let v_s = simd.splat_f32s(self.s);
+        let v_alpha = simd.splat_f32s(self.alpha);
+        let mut off = [0.0f32; 16];
+        for (j, o) in off.iter_mut().enumerate().take(lanes) {
+            *o = j as f32;
+        }
+        let offs = S::as_simd_f32s(&off[..lanes]).0[0];
+        let row = self.row;
+        let mut i = self.a;
+        while i + lanes <= self.b {
+            let base = simd.splat_f32s((self.rect_x0 + i as i32) as f32 + 0.5);
+            let dx = simd.sub_f32s(simd.add_f32s(base, offs), v_cx);
+            let dxr = simd.mul_f32s(dx, v_ro);
+            let d2 = simd.add_f32s(simd.mul_f32s(dxr, dxr), v_dy2);
+            let active = simd.less_than_f32s(d2, v_reach2);
+            let dd = simd.sqrt_f32s(d2);
+            let q = simd.div_f32s(simd.sub_f32s(dd, v_r0), v_s);
+            let u = simd.mul_f32s(q, q);
+            let mut g = simd.sub_f32s(one, simd.div_f32s(u, c64));
+            g = simd.max_f32s(simd.min_f32s(g, one), zero);
+            for _ in 0..6 {
+                g = simd.mul_f32s(g, g);
+            }
+            let core = simd.less_than_or_equal_f32s(dd, v_r0);
+            let fall = simd.select_f32s(core, one, g);
+            let val = simd.select_f32s(active, simd.mul_f32s(fall, v_alpha), zero);
+            S::as_mut_simd_f32s(&mut row[i..i + lanes]).0[0] = val;
+            i += lanes;
+        }
+        for xx in i..self.b {
+            let dx = (self.rect_x0 + xx as i32) as f32 + 0.5 - self.cx;
+            let d2 = (dx * self.ro).powi(2) + self.dy2;
+            if d2 >= self.reach2 {
+                continue;
+            }
+            let dd = d2.sqrt();
+            let val = if dd <= self.r0 {
+                1.0
+            } else {
+                let x = (dd - self.r0) / self.s;
+                crate::soft_exp(x * x)
+            };
+            if val > 0.0 {
+                row[xx] = val * self.alpha;
+            }
+        }
+    }
+}
+
+/// One row (up to 64 pixels) of the opaque plain RGBA8 blend, processed `S::F32_LANES` pixels at
+/// a time. RGBA bytes are converted through the exact `2^23 + n` float bit trick, so no SIMD
+/// integer/float conversion instruction is needed.
+struct PlainRowSimd<'a> {
+    dp: &'a mut [u32],
+    pp: &'a [u32],
+    cov: &'a [f32],
+    opacity: f32,
+    src: [f32; 4],
+    dither: bool,
+    x0: i32,
+    y: i32,
+}
+
+impl pulp::WithSimd for PlainRowSimd<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, simd: S) {
+        let lanes = S::F32_LANES;
+        let zero = simd.splat_f32s(0.0);
+        let one = simd.splat_f32s(1.0);
+        let v255 = simd.splat_f32s(255.0);
+        let vop = simd.splat_f32s(self.opacity);
+        let magic_bits = simd.splat_u32s(0x4B00_0000);
+        let magic = simd.transmute_f32s_u32s(magic_bits);
+        let mask_byte = simd.splat_u32s(0xFF);
+        let sh_u8 = simd.splat_u32s(8);
+        let sh_u16 = simd.splat_u32s(16);
+        let sr = simd.splat_f32s(self.src[0]);
+        let sg = simd.splat_f32s(self.src[1]);
+        let sb = simd.splat_f32s(self.src[2]);
+        let mut off_u32 = [0u32; 16];
+        for (j, o) in off_u32.iter_mut().enumerate().take(lanes) {
+            *o = j as u32;
+        }
+        let offs_u32 = S::as_simd_u32s(&off_u32[..lanes]).0[0];
+        let yh = simd.splat_u32s((self.y as u32).wrapping_mul(0x85EB_CA77));
+        let c1 = simd.splat_u32s(0x9E37_79B1);
+        let c2 = simd.splat_u32s(0x2C1B_3C6D);
+        let c3 = simd.splat_u32s(0x297A_2D39);
+        let to_f = |b: S::u32s| simd.sub_f32s(simd.transmute_f32s_u32s(simd.or_u32s(b, magic_bits)), magic);
+        let quant = |v: S::f32s| {
+            let cl = simd.max_f32s(simd.min_f32s(v, one), zero);
+            let qf = simd.add_f32s(simd.mul_f32s(cl, v255), magic);
+            simd.and_u32s(simd.transmute_u32s_f32s(qf), mask_byte)
+        };
+        let width = self.cov.len();
+        let mut i = 0;
+        while i + lanes <= width {
+            let mut noise = zero;
+            if self.dither {
+                let shr = |v, n: u32| simd.wrapping_dyn_shr_u32s(v, simd.splat_u32s(n));
+                let xv = simd.add_u32s(simd.splat_u32s(self.x0 as u32 + i as u32), offs_u32);
+                let mut h = simd.xor_u32s(simd.mul_u32s(xv, c1), yh);
+                h = simd.xor_u32s(h, shr(h, 15));
+                h = simd.mul_u32s(h, c2);
+                h = simd.xor_u32s(h, shr(h, 12));
+                h = simd.mul_u32s(h, c3);
+                h = simd.xor_u32s(h, shr(h, 15));
+                let hv = shr(h, 9);
+                let hf = to_f(hv);
+                noise = simd.div_f32s(simd.sub_f32s(simd.div_f32s(hf, simd.splat_f32s(8_388_608.0)), simd.splat_f32s(0.5)), v255);
+            }
+            let pv = S::as_simd_u32s(&self.pp[i..i + lanes]).0[0];
+            let pr = to_f(simd.and_u32s(pv, mask_byte));
+            let pg = to_f(simd.and_u32s(simd.wrapping_dyn_shr_u32s(pv, sh_u8), mask_byte));
+            let pb = to_f(simd.and_u32s(simd.wrapping_dyn_shr_u32s(pv, sh_u16), mask_byte));
+            let cov = S::as_simd_f32s(&self.cov[i..i + lanes]).0[0];
+            let k = simd.min_f32s(simd.mul_f32s(cov, vop), one);
+            let inv = simd.sub_f32s(one, k);
+            let kpos = simd.greater_than_f32s(k, zero);
+            let r = simd.add_f32s(simd.add_f32s(simd.mul_f32s(sr, k), simd.mul_f32s(simd.div_f32s(pr, v255), inv)), noise);
+            let g = simd.add_f32s(simd.add_f32s(simd.mul_f32s(sg, k), simd.mul_f32s(simd.div_f32s(pg, v255), inv)), noise);
+            let b = simd.add_f32s(simd.add_f32s(simd.mul_f32s(sb, k), simd.mul_f32s(simd.div_f32s(pb, v255), inv)), noise);
+            let qr = quant(r);
+            let qg = simd.wrapping_dyn_shl_u32s(quant(g), sh_u8);
+            let qb = simd.wrapping_dyn_shl_u32s(quant(b), sh_u16);
+            let out = simd.or_u32s(simd.or_u32s(qr, qg), simd.or_u32s(qb, simd.splat_u32s(0xFF00_0000)));
+            let px = simd.select_u32s(kpos, out, pv);
+            S::as_mut_simd_u32s(&mut self.dp[i..i + lanes]).0[0] = px;
+            i += lanes;
+        }
+        while i < width {
+            let p = self.pp[i].to_le_bytes();
+            let mut d = [p[0], p[1], p[2], p[3]];
+            StrokeRenderer::plain_blend_pixel(&mut d, &p, self.cov[i], self.opacity, self.src, self.dither, self.x0 + i as i32, self.y);
+            self.dp[i] = u32::from_le_bytes(d);
+            i += 1;
+        }
     }
 }
 
@@ -372,7 +544,7 @@ impl BrushContext {
     }
 
     /// A dab the fused round path can draw directly into the coverage tiles. Requires the plain round
-/// tip used by ordinary wet-edge strokes (no bitmap tip, texture, grain, scatter, tilt or dual).
+    /// tip used by ordinary and wet-edge strokes (no bitmap tip, texture, grain, scatter, tilt or dual).
     fn round_batch_dab(&self, d: &Dab) -> Option<RoundDab> {
         let b = &self.brush;
         if b.erase
@@ -390,7 +562,7 @@ impl BrushContext {
         {
             return None;
         }
-        b.wet_edge.as_ref().filter(|w| b.wet_edges && w.outline == WetOutline::Stroke)?;
+        let wet = b.wet_edge.as_ref().filter(|w| b.wet_edges && w.outline == WetOutline::Stroke).map(|_| d.wet_edge);
         let hardness = if b.hardness_dynamic.is_active() || b.pigment.is_some() || b.contour.is_some() { d.hardness } else { b.hardness };
         let ro = d.roundness.max(0.5 / d.radius).min(1.0);
         let rm = (d.radius * ro).max(0.5);
@@ -410,7 +582,7 @@ impl BrushContext {
             hardness,
             alpha: d.alpha,
             ceil: d.opacity,
-            wet: d.wet_edge,
+            wet,
         })
     }
 
@@ -585,14 +757,43 @@ impl BrushContext {
             && hardness.is_finite()
             && d.alpha.is_finite()
             && w > 0;
+        // Plain sampled (bitmap) tip with no extra features: hoist the bilinear mapping out of the
+        // per-pixel feature loop so large square/concrete tips stay fast enough for live strokes.
+        let plain_sampled = mips.is_some()
+            && !(b.c3_tip_math
+                || b.triangle
+                || small
+                || aliased
+                || noise
+                || grain.is_some()
+                || tex_tip
+                || single_wet.is_some())
+            && depth.is_none()
+            && proj.is_none()
+            && d.angle == 0.0
+            && !d.flip_x
+            && !d.flip_y
+            && d.radius.is_finite()
+            && d.roundness.is_finite()
+            && rm.is_finite()
+            && cx.is_finite()
+            && cy.is_finite()
+            && d.alpha.is_finite()
+            && w > 0;
         // The two plain round fast paths overwrite every pixel of `out`, so they reuse the scratch
         // buffer without zero-filling it; only the generic loop relies on cleared zeros.
-        if !(plain_round || plain_grain) || out.len() != w * h {
+        if !(plain_round || plain_grain || plain_sampled) || out.len() != w * h {
             out.clear();
             out.resize(w * h, 0.0);
         }
         if plain_round {
             rasterize_round(d, rect, out, hardness, aliased, row_parallel);
+            return;
+        }
+        if plain_sampled
+            && let Some(m) = mips
+        {
+            rasterize_plain_sampled(m, level, inv_scale, tw, th, cx, cy, ro, rect, out, d.alpha, row_parallel);
             return;
         }
         if plain_grain
@@ -971,40 +1172,193 @@ struct RoundDab {
     hardness: f32,
     alpha: f32,
     ceil: f32,
-    wet: ResolvedWet,
+    /// Wet Edges material per dab; `None` for plain round strokes, which need no depth/material tiles.
+    wet: Option<ResolvedWet>,
 }
 
 fn accumulate_round_tile(tile: &mut CovTile, tr: Rect, d: &RoundDab) {
     let (tx, ty) = (tr.x0.div_euclid(COV_TILE), tr.y0.div_euclid(COV_TILE));
+    let (r0, s) = crate::tip_shape(d.rm, d.hardness);
+    let reach_cut = crate::tip_reach(d.rm, d.hardness).max(d.rm) + 0.5;
+    let wet = d.wet;
+    let want_depth = wet.is_some() && !tile.depth.is_empty();
+    let want_material = wet.is_some() && !tile.material.is_empty();
+    let tile_x0 = tx * COV_TILE;
+    let tile_y0 = ty * COV_TILE;
     for y in tr.y0..tr.y1 {
         let dy = y as f32 + 0.5 - d.cy;
-        let trow = ((y - ty * COV_TILE) * COV_TILE) as usize;
-        for x in tr.x0..tr.x1 {
+        let dy2 = dy * dy;
+        if dy2 >= d.reach2 {
+            continue;
+        }
+        // Only the circle's span in this 64 px row can carry coverage; the corners stay zero.
+        let (xa, xb) = if d.cx.abs() > 1_000_000.0 || d.cy.abs() > 1_000_000.0 {
+            (tr.x0, tr.x1)
+        } else {
+            let half = (d.reach2 - dy2).max(0.0).sqrt();
+            let xa = ((d.cx - half - 0.5).floor() as i32 - 1).max(tr.x0);
+            let xb = ((d.cx + half - 0.5).ceil() as i32 + 1).min(tr.x1);
+            (xa, xb)
+        };
+        if xa >= xb {
+            continue;
+        }
+        let trow = ((y - tile_y0) * COV_TILE) as usize;
+        for x in xa..xb {
             let dx = x as f32 + 0.5 - d.cx;
-            let dist2 = dx * dx + dy * dy;
+            let dist2 = dx * dx + dy2;
             if dist2 >= d.reach2 {
                 continue;
             }
             let dist = dist2.sqrt();
-            let v = crate::dab_coverage(dist, d.rm, d.hardness) * d.alpha;
+            if dist >= reach_cut {
+                continue;
+            }
+            let fall = if dist <= r0 {
+                1.0
+            } else {
+                let q = (dist - r0) / s;
+                crate::soft_exp(q * q)
+            };
+            let v = fall * d.alpha;
             if v <= 0.0 {
                 continue;
             }
-            let ti = trow + (x - tx * COV_TILE) as usize;
-            let depth = (1.0 - dist / d.rm).clamp(0.0, 1.0);
-            if let Some(slot) = tile.depth.get_mut(ti) {
+            let ti = trow + (x - tile_x0) as usize;
+            if want_depth {
+                let depth = (1.0 - dist / d.rm).clamp(0.0, 1.0);
+                let slot = &mut tile.depth[ti];
                 *slot = slot.max(depth);
             }
             let c = tile.cov[ti];
             let nv = if d.ceil > c { c + v * (d.ceil - c) } else { c };
-            if let Some(slot) = tile.material.get_mut(ti) {
-                let incoming = [d.wet.strength, d.wet.width, d.wet.stamp_width, 0.0, d.wet.internal_opacity];
+            if want_material {
+                let w = wet.unwrap_or_default();
+                let incoming = [w.strength, w.width, w.stamp_width, 0.0, w.internal_opacity];
                 let weight = if nv > 0.0 { (nv - c) / nv } else { 0.0 };
+                let slot = &mut tile.material[ti];
                 for (dst, src) in slot.iter_mut().zip(incoming) {
                     *dst += (src - *dst) * weight;
                 }
             }
             tile.cov[ti] = nv;
+        }
+    }
+}
+
+/// SIMD version of the plain round-dab tile accumulation (no Wet Edges depth/material).
+struct AccumRoundTile<'a> {
+    cov: &'a mut [f32],
+    tile_x0: i32,
+    tile_y0: i32,
+    tr: Rect,
+    cx: f32,
+    cy: f32,
+    r0: f32,
+    s: f32,
+    reach2: f32,
+    reach_cut: f32,
+    alpha: f32,
+    ceil: f32,
+}
+
+impl pulp::WithSimd for AccumRoundTile<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, simd: S) {
+        let lanes = S::F32_LANES;
+        let zero = simd.splat_f32s(0.0);
+        let one = simd.splat_f32s(1.0);
+        let c64 = simd.splat_f32s(64.0);
+        let v_cx = simd.splat_f32s(self.cx);
+        let v_r0 = simd.splat_f32s(self.r0);
+        let v_s = simd.splat_f32s(self.s);
+        let v_alpha = simd.splat_f32s(self.alpha);
+        let v_ceil = simd.splat_f32s(self.ceil);
+        let v_reach2 = simd.splat_f32s(self.reach2);
+        let v_reach_cut = simd.splat_f32s(self.reach_cut);
+        let mut off_arr = [0.0f32; 16];
+        for (j, o) in off_arr.iter_mut().enumerate().take(lanes) {
+            *o = j as f32;
+        }
+        let offs = S::as_simd_f32s(&off_arr[..lanes]).0[0];
+        let (tile_x0, tile_y0) = (self.tile_x0, self.tile_y0);
+        let cov = self.cov;
+        for y in self.tr.y0..self.tr.y1 {
+            let dy = y as f32 + 0.5 - self.cy;
+            let dy2 = dy * dy;
+            if dy2 >= self.reach2 {
+                continue;
+            }
+            let (xa, xb) = if self.cx.abs() > 1_000_000.0 || self.cy.abs() > 1_000_000.0 {
+                (self.tr.x0, self.tr.x1)
+            } else {
+                let half = (self.reach2 - dy2).max(0.0).sqrt();
+                let xa = ((self.cx - half - 0.5).floor() as i32 - 1).max(self.tr.x0);
+                let xb = ((self.cx + half - 0.5).ceil() as i32 + 1).min(self.tr.x1);
+                (xa, xb)
+            };
+            if xa >= xb {
+                continue;
+            }
+            let trow = ((y - tile_y0) * COV_TILE) as usize;
+            let v_dy2 = simd.splat_f32s(dy2);
+            let mut x = xa;
+            while x + lanes as i32 <= xb {
+                let xf = simd.add_f32s(simd.splat_f32s(x as f32 + 0.5), offs);
+                let dx = simd.sub_f32s(xf, v_cx);
+                let dist2 = simd.add_f32s(simd.mul_f32s(dx, dx), v_dy2);
+                let dist = simd.sqrt_f32s(dist2);
+                let in2 = simd.less_than_f32s(dist2, v_reach2);
+                let incut = simd.less_than_f32s(dist, v_reach_cut);
+                let active = simd.and_m32s(in2, incut);
+                let q = simd.div_f32s(simd.sub_f32s(dist, v_r0), v_s);
+                let u = simd.mul_f32s(q, q);
+                let mut g = simd.sub_f32s(one, simd.div_f32s(u, c64));
+                g = simd.max_f32s(simd.min_f32s(g, one), zero);
+                for _ in 0..6 {
+                    g = simd.mul_f32s(g, g);
+                }
+                let core = simd.less_than_or_equal_f32s(dist, v_r0);
+                let fall = simd.select_f32s(core, one, g);
+                let v = simd.select_f32s(active, simd.mul_f32s(fall, v_alpha), zero);
+                let idx = trow + (x - tile_x0) as usize;
+                let c0 = S::as_simd_f32s(&cov[idx..idx + lanes]).0[0];
+                let greater = simd.greater_than_f32s(v_ceil, c0);
+                let pos = simd.greater_than_f32s(v, zero);
+                let upd = simd.and_m32s(greater, pos);
+                let nv = simd.add_f32s(c0, simd.mul_f32s(v, simd.sub_f32s(v_ceil, c0)));
+                let out = simd.select_f32s(upd, nv, c0);
+                S::as_mut_simd_f32s(&mut cov[idx..idx + lanes]).0[0] = out;
+                x += lanes as i32;
+            }
+            for x in x..xb {
+                let dx = x as f32 + 0.5 - self.cx;
+                let dist2 = dx * dx + dy2;
+                if dist2 >= self.reach2 {
+                    continue;
+                }
+                let dist = dist2.sqrt();
+                if dist >= self.reach_cut {
+                    continue;
+                }
+                let fall = if dist <= self.r0 {
+                    1.0
+                } else {
+                    let q = (dist - self.r0) / self.s;
+                    crate::soft_exp(q * q)
+                };
+                let v = fall * self.alpha;
+                if v <= 0.0 {
+                    continue;
+                }
+                let ti = trow + (x - tile_x0) as usize;
+                let c = cov[ti];
+                if self.ceil > c {
+                    cov[ti] = c + v * (self.ceil - c);
+                }
+            }
         }
     }
 }
@@ -1222,32 +1576,47 @@ fn accumulate_round_batch(cov: &mut CoverageMap, dabs: &[RoundDab], bounds: Rect
     cov.bounds = cov.bounds.union(&bounds);
     let mut keys = Vec::new();
     for d in dabs {
-        for ty in d.rect.y0.div_euclid(COV_TILE)..=(d.rect.y1 - 1).div_euclid(COV_TILE) {
-            for tx in d.rect.x0.div_euclid(COV_TILE)..=(d.rect.x1 - 1).div_euclid(COV_TILE) {
-                keys.push((tx, ty));
+        let ty0 = d.rect.y0.div_euclid(COV_TILE);
+        let ty1 = (d.rect.y1 - 1).div_euclid(COV_TILE);
+        let tx0 = d.rect.x0.div_euclid(COV_TILE);
+        let tx1 = (d.rect.x1 - 1).div_euclid(COV_TILE);
+        for ty in ty0..=ty1 {
+            // Nearest pixel centre in the tile, so a dab only allocates the tiles its circle reaches.
+            let lo_y = (ty * COV_TILE) as f32 + 0.5;
+            let hi_y = (ty * COV_TILE + COV_TILE - 1) as f32 + 0.5;
+            let dy = if d.cy < lo_y { lo_y - d.cy } else if d.cy > hi_y { d.cy - hi_y } else { 0.0 };
+            for tx in tx0..=tx1 {
+                let lo_x = (tx * COV_TILE) as f32 + 0.5;
+                let hi_x = (tx * COV_TILE + COV_TILE - 1) as f32 + 0.5;
+                let dx = if d.cx < lo_x { lo_x - d.cx } else if d.cx > hi_x { d.cx - hi_x } else { 0.0 };
+                if d.cx.abs() > 1_000_000.0 || d.cy.abs() > 1_000_000.0 || dx * dx + dy * dy < d.reach2 {
+                    keys.push((tx, ty));
+                }
             }
         }
     }
     keys.sort_unstable();
     keys.dedup();
+    let any_wet = dabs.iter().any(|d| d.wet.is_some());
+    let len = (COV_TILE * COV_TILE) as usize;
     let mut tiles: Vec<((i32, i32), CovTile)> = keys
         .into_iter()
         .map(|key| {
             let mut tile = cov.tiles.remove(&key).unwrap_or_else(|| CovTile {
-                cov: vec![0.0; (COV_TILE * COV_TILE) as usize],
-                depth: vec![0.0; (COV_TILE * COV_TILE) as usize],
-                material: vec![EMPTY_MATERIAL; (COV_TILE * COV_TILE) as usize],
+                cov: vec![0.0; len],
+                depth: Vec::new(),
+                material: Vec::new(),
                 pigment: Vec::new(),
                 pigment_settings: Vec::new(),
                 pigment_motion: Vec::new(),
                 saturation: Vec::new(),
                 col: Vec::new(),
             });
-            if tile.depth.is_empty() {
-                tile.depth = vec![0.0; (COV_TILE * COV_TILE) as usize];
+            if any_wet && tile.depth.is_empty() {
+                tile.depth = vec![0.0; len];
             }
-            if tile.material.is_empty() {
-                tile.material = vec![EMPTY_MATERIAL; (COV_TILE * COV_TILE) as usize];
+            if any_wet && tile.material.is_empty() {
+                tile.material = vec![EMPTY_MATERIAL; len];
             }
             (key, tile)
         })
@@ -1257,7 +1626,26 @@ fn accumulate_round_batch(cov: &mut CoverageMap, dabs: &[RoundDab], bounds: Rect
         for d in dabs {
             let tr = tile_rect.intersect(&d.rect);
             if !tr.is_empty() {
-                accumulate_round_tile(tile, tr, d);
+                if d.wet.is_none() && tile.cov.len() == (COV_TILE * COV_TILE) as usize {
+                    let (r0, s) = crate::tip_shape(d.rm, d.hardness);
+                    let reach_cut = crate::tip_reach(d.rm, d.hardness).max(d.rm) + 0.5;
+                    pulp::Arch::new().dispatch(AccumRoundTile {
+                        cov: &mut tile.cov,
+                        tile_x0: *tx * COV_TILE,
+                        tile_y0: *ty * COV_TILE,
+                        tr,
+                        cx: d.cx,
+                        cy: d.cy,
+                        r0,
+                        s,
+                        reach2: d.reach2,
+                        reach_cut,
+                        alpha: d.alpha,
+                        ceil: d.ceil,
+                    });
+                } else {
+                    accumulate_round_tile(tile, tr, d);
+                }
             }
         }
     });
@@ -3762,6 +4150,379 @@ impl StrokeRenderer {
         (b, out)
     }
 
+    /// Fast path for ordinary constant-colour normal strokes on RGBA8: blends the dirty coverage
+    /// tiles straight into the target surface's bytes, reading the untouched pixels from `pre`
+    /// without per-tile float buffers or the generic per-pixel feature checks.
+    /// Cheap uniform [-0.5, 0.5) / 255 dither noise for the live plain RGBA8 blender (a 32-bit
+    /// integer hash: identical statistical role as `dither8`, a fraction of the 64-bit cost).
+    #[inline(always)]
+    fn plain_dither(x: i32, y: i32) -> f32 {
+        let mut h = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2C1B_3C6D);
+        h ^= h >> 12;
+        h = h.wrapping_mul(0x297A_2D39);
+        h ^= h >> 15;
+        ((h >> 8) as f32 / 16_777_216.0 - 0.5) / 255.0
+    }
+
+    /// Whole-row SIMD blend for opaque constant colour over opaque RGBA8 pixels. Returns false
+    /// when the row is not eligible (the caller then uses `plain_blend_pixel`).
+    fn plain_blend_row_simd(dp: &mut [u8], pp: &[u8], cov: &[f32], opacity: f32, src: [f32; 4], dither: bool, x0: i32, y: i32) -> bool {
+        let width = cov.len();
+        if src[3] != 1.0 || width < 4 || !pp.chunks_exact(4).all(|p| p[3] == 255) {
+            return false;
+        }
+        let (Ok(pp_u32), Ok(dp_u32)) = (bytemuck::try_cast_slice::<u8, u32>(pp), bytemuck::try_cast_slice_mut::<u8, u32>(dp)) else {
+            return false;
+        };
+        pulp::Arch::new().dispatch(PlainRowSimd { dp: dp_u32, pp: pp_u32, cov, opacity, src, dither, x0, y });
+        true
+    }
+
+    /// Blend one RGBA8 pixel of a plain constant-colour stroke from the pre-stroke pixel `pp`.
+    #[inline(always)]
+    fn plain_blend_pixel(dp: &mut [u8], pp: &[u8], cov: f32, opacity: f32, src: [f32; 4], dither: bool, x: i32, y: i32) {
+        let k = (cov * opacity).min(1.0);
+        if k <= 0.0 {
+            dp.copy_from_slice(pp);
+            return;
+        }
+        // Byte to [0, 1] conversion table (exact `b as f32 / 255.0`).
+        const U8F: [f32; 256] = {
+            let mut t = [0.0f32; 256];
+            let mut i = 0;
+            while i < 256 {
+                t[i] = i as f32 / 255.0;
+                i += 1;
+            }
+            t
+        };
+        // Opaque brush over an opaque canvas: the result is opaque, so no un-premultiply
+        // division is needed. `k + (1 - k)` is exactly 1 here (Sterbenz), and the alpha byte is 255.
+        if src[3] == 1.0 && pp[3] == 255 {
+            let inv = 1.0 - k;
+            let d = if dither { Self::plain_dither(x, y) } else { 0.0 };
+            for c in 0..3 {
+                let v = src[c] * k + U8F[pp[c] as usize] * inv + d;
+                dp[c] = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+            dp[3] = 255;
+            return;
+        }
+        let (d0, d1, d2, da) = (U8F[pp[0] as usize], U8F[pp[1] as usize], U8F[pp[2] as usize], U8F[pp[3] as usize]);
+        let sa = src[3] * k;
+        let oa = sa + da * (1.0 - sa);
+        let mut out = [d0, d1, d2, oa];
+        if oa > 0.0 {
+            let back = da * (1.0 - sa);
+            out[0] = (src[0] * sa + d0 * back) / oa;
+            out[1] = (src[1] * sa + d1 * back) / oa;
+            out[2] = (src[2] * sa + d2 * back) / oa;
+        }
+        if dither {
+            let d = Self::plain_dither(x, y);
+            for v in out.iter_mut() {
+                *v += d;
+            }
+        }
+        for c in 0..4 {
+            dp[c] = (out[c].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+    }
+
+    fn composite_plain_rgba8(
+        &self,
+        pre: &Surface,
+        target: &mut Surface,
+        keys: &[(i32, i32)],
+        bounds: Rect,
+        src: [f32; 4],
+        opacity: f32,
+        dither: bool,
+    ) -> Rect {
+        const SPER: i32 = TILE_SIZE / COV_TILE;
+        let mut groups: HashMap<(i32, i32), Vec<(i32, i32, Rect)>> = HashMap::new();
+        let mut dmg = Rect::EMPTY;
+        for &(tx, ty) in keys {
+            if !self.cov.tiles.contains_key(&(tx, ty)) {
+                continue;
+            }
+            let tr = Rect::new(tx * COV_TILE, ty * COV_TILE, (tx + 1) * COV_TILE, (ty + 1) * COV_TILE).intersect(&bounds);
+            if tr.is_empty() {
+                continue;
+            }
+            dmg = dmg.union(&tr);
+            groups.entry((tx.div_euclid(SPER), ty.div_euclid(SPER))).or_default().push((tx, ty, tr));
+        }
+        if groups.is_empty() {
+            return dmg;
+        }
+        let blank = pre.try_default_tile().ok().map(Arc::new);
+        let mut items: Vec<(TileCoord, Vec<(i32, i32, Rect)>, Arc<photocraft_raster::Tile>, Arc<photocraft_raster::Tile>)> = groups
+            .into_iter()
+            .filter_map(|((stx, sty), list)| {
+                let tc = TileCoord::new(stx, sty);
+                let tile = target.take_tiles(tc.rect()).into_iter().next()?.1;
+                let pre_tile = pre.tile(tc).cloned().or_else(|| blank.clone())?;
+                Some((tc, list, tile, pre_tile))
+            })
+            .collect();
+        items.par_iter_mut().for_each(|(tc, list, tile, pre_tile)| {
+            let tile = Arc::make_mut(tile);
+            let mut dst = tile.bytes_mut();
+            let pre_bytes = pre_tile.bytes();
+            let (sx0, sy0) = (tc.tx * TILE_SIZE, tc.ty * TILE_SIZE);
+            for &(tx, ty, tr) in list.iter() {
+                let Some(cov_tile) = self.cov.tiles.get(&(tx, ty)) else { continue };
+                let cw = tr.width() as usize;
+                let cx0 = tx * COV_TILE;
+                let cy0 = ty * COV_TILE;
+                for y in tr.y0..tr.y1 {
+                    let crow = ((y - cy0) as usize) * COV_TILE as usize + (tr.x0 - cx0) as usize;
+                    let cov_row = &cov_tile.cov[crow..crow + cw];
+                    let drow = ((y - sy0) as usize) * TILE_SIZE as usize + (tr.x0 - sx0) as usize;
+                    let dbytes = &mut dst[drow * 4..(drow + cw) * 4];
+                    let pbytes = &pre_bytes[drow * 4..(drow + cw) * 4];
+                    if !Self::plain_blend_row_simd(dbytes, pbytes, cov_row, opacity, src, dither, tr.x0, y) {
+                        for i in 0..cw {
+                            let dp = &mut dbytes[i * 4..i * 4 + 4];
+                            let pp = &pbytes[i * 4..i * 4 + 4];
+                            Self::plain_blend_pixel(dp, pp, cov_row[i], opacity, src, dither, tr.x0 + i as i32, y);
+                        }
+                    }
+                }
+            }
+        });
+        target.put_tiles(items.into_iter().map(|(tc, _, tile, _)| (tc, tile)));
+        dmg
+    }
+
+    /// Plain RGBA8 strokes (constant colour, Normal, no wet/dual/transport/texture/selection)
+    /// blend straight into the target bytes.
+    fn plain_u8_eligible(&self, fmt: PixelFormat, selection: Option<&Surface>, lock_transparency: bool) -> bool {
+        let b = &self.ctx.brush;
+        let pigment_active = !b.erase
+            && (b.pigment.as_ref().is_some_and(|p| p.enabled)
+                || self.ctx.secondary.as_ref().is_some_and(|c| c.brush.pigment.as_ref().is_some_and(|p| p.enabled)));
+        fmt.mode == ColorMode::Rgb
+            && fmt.alpha
+            && fmt.sample == SampleType::U8
+            && fmt.channels() == 4
+            && !self.per_dab_color
+            && self.dual.is_none()
+            && self.ctx.secondary.is_none()
+            && self.transports.iter().all(Option::is_none)
+            && !b.color_attributes.enabled
+            && b.pigment_mix_strength <= 0.0
+            && b.wet_edge.is_none()
+            && b.dual_brush.wet_edge.is_none()
+            && !b.wet_edges
+            && !b.texture.enabled
+            && !b.halftone.enabled
+            && self.ctx.texture.is_none()
+            && b.canvas_material.is_none()
+            && !b.dual_brush.enabled
+            && b.dual_brush.primary_strength >= 1.0
+            && !b.erase
+            && b.mode == BlendMode::Normal
+            && selection.is_none()
+            && !lock_transparency
+            && !pigment_active
+    }
+
+    /// Composite the stroke plus the smoothing/last-dab `tail` preview in one pass where possible.
+    /// The tail is what finishing the stroke now would add; it is shown but not kept in `self.cov`.
+    /// Returns `(damage, tail_damage)` where `tail_damage` is `Some` when a tail was drawn (and
+    /// must be undone before the next composite). Falls back to the general two-pass preview.
+    pub fn composite_with_tail(&mut self, pre: &Surface, target: &mut Surface, selection: Option<&Surface>, lock_transparency: bool) -> (Rect, Option<Rect>) {
+        let mut generator = self.generator.clone();
+        let (mut dabs, mut duals) = (Vec::new(), Vec::new());
+        generator.finish(&mut dabs, &mut duals);
+        if dabs.is_empty() && duals.is_empty() {
+            return (self.composite(pre, target, selection, lock_transparency, false), None);
+        }
+        // Fast path: ordinary round tips on the plain RGBA8 compositor. The common case is one
+        // tail dab; evaluate its coverage while blending instead of cloning the whole stroke's
+        // coverage tiles into a throw-away renderer and compositing twice.
+        let fmt = target.format();
+        if duals.is_empty()
+            && dabs.len() <= 4
+            && selection.is_none()
+            && pre.format() == fmt
+            && self.plain_u8_eligible(fmt, None, lock_transparency)
+        {
+            let rounds: Option<Vec<RoundDab>> = dabs.iter().map(|d| self.ctx.round_batch_dab(d)).collect();
+            if let Some(rounds) = rounds.filter(|r| r.iter().all(|d| d.wet.is_none())) {
+                let mut src = [0.0f32; 8];
+                let b = &self.ctx.brush;
+                let opacity = if self.ctx.secondary.is_some() || b.halftone.enabled { 1.0 } else { b.opacity.clamp(0.0, 1.0) };
+                from_rgba_into(&fmt, b.color, &mut src);
+                let dither = fmt.sample == SampleType::U8 && !b.aliased;
+                let tail_bounds = rounds.iter().fold(Rect::EMPTY, |r, d| r.union(&d.rect));
+                let bounds = self.bounds().union(&tail_bounds);
+                let mut keys: Vec<(i32, i32)> = self.cov.take_dirty();
+                for d in &rounds {
+                    let ty0 = d.rect.y0.div_euclid(COV_TILE);
+                    let ty1 = (d.rect.y1 - 1).div_euclid(COV_TILE);
+                    let tx0 = d.rect.x0.div_euclid(COV_TILE);
+                    let tx1 = (d.rect.x1 - 1).div_euclid(COV_TILE);
+                    for ty in ty0..=ty1 {
+                        let lo_y = (ty * COV_TILE) as f32 + 0.5;
+                        let hi_y = (ty * COV_TILE + COV_TILE - 1) as f32 + 0.5;
+                        let dy = if d.cy < lo_y { lo_y - d.cy } else if d.cy > hi_y { d.cy - hi_y } else { 0.0 };
+                        for tx in tx0..=tx1 {
+                            let lo_x = (tx * COV_TILE) as f32 + 0.5;
+                            let hi_x = (tx * COV_TILE + COV_TILE - 1) as f32 + 0.5;
+                            let dx = if d.cx < lo_x { lo_x - d.cx } else if d.cx > hi_x { d.cx - hi_x } else { 0.0 };
+                            if d.cx.abs() > 1_000_000.0 || d.cy.abs() > 1_000_000.0 || dx * dx + dy * dy < d.reach2 {
+                                keys.push((tx, ty));
+                            }
+                        }
+                    }
+                }
+                keys.sort_unstable();
+                keys.dedup();
+                let dmg = self.composite_plain_rgba8_tail(pre, target, &keys, bounds, [src[0], src[1], src[2], src[3]], opacity, dither, &rounds);
+                return (dmg, Some(dmg));
+            }
+        }
+        let dmg = self.composite(pre, target, selection, lock_transparency, false);
+        if let Some(mut tail) = self.tail_preview() {
+            let td = tail.composite(pre, target, selection, lock_transparency, false);
+            return (dmg.union(&td), Some(td));
+        }
+        (dmg, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composite_plain_rgba8_tail(
+        &self,
+        pre: &Surface,
+        target: &mut Surface,
+        keys: &[(i32, i32)],
+        bounds: Rect,
+        src: [f32; 4],
+        opacity: f32,
+        dither: bool,
+        tail: &[RoundDab],
+    ) -> Rect {
+        const SPER: i32 = TILE_SIZE / COV_TILE;
+        struct TailShape {
+            cx: f32,
+            cy: f32,
+            rm: f32,
+            reach2: f32,
+            reach_cut: f32,
+            r0: f32,
+            s: f32,
+            alpha: f32,
+            ceil: f32,
+        }
+        let shapes: Vec<TailShape> = tail
+            .iter()
+            .map(|d| {
+                let (r0, s) = crate::tip_shape(d.rm, d.hardness);
+                let reach_cut = crate::tip_reach(d.rm, d.hardness).max(d.rm) + 0.5;
+                TailShape { cx: d.cx, cy: d.cy, rm: d.rm, reach2: d.reach2, reach_cut, r0, s, alpha: d.alpha, ceil: d.ceil }
+            })
+            .collect();
+        let mut groups: HashMap<(i32, i32), Vec<(i32, i32, Rect)>> = HashMap::new();
+        let mut dmg = Rect::EMPTY;
+        for &(tx, ty) in keys {
+            let has_cov = self.cov.tiles.contains_key(&(tx, ty));
+            let tr = Rect::new(tx * COV_TILE, ty * COV_TILE, (tx + 1) * COV_TILE, (ty + 1) * COV_TILE).intersect(&bounds);
+            if tr.is_empty() || (!has_cov && tail.is_empty()) {
+                continue;
+            }
+            dmg = dmg.union(&tr);
+            groups.entry((tx.div_euclid(SPER), ty.div_euclid(SPER))).or_default().push((tx, ty, tr));
+        }
+        if groups.is_empty() {
+            return dmg;
+        }
+        let blank = pre.try_default_tile().ok().map(Arc::new);
+        let mut items: Vec<(TileCoord, Vec<(i32, i32, Rect)>, Arc<photocraft_raster::Tile>, Arc<photocraft_raster::Tile>)> = groups
+            .into_iter()
+            .filter_map(|((stx, sty), list)| {
+                let tc = TileCoord::new(stx, sty);
+                let tile = target.take_tiles(tc.rect()).into_iter().next()?.1;
+                let pre_tile = pre.tile(tc).cloned().or_else(|| blank.clone())?;
+                Some((tc, list, tile, pre_tile))
+            })
+            .collect();
+        items.par_iter_mut().for_each(|(tc, list, tile, pre_tile)| {
+            let tile = Arc::make_mut(tile);
+            let mut dst = tile.bytes_mut();
+            let pre_bytes = pre_tile.bytes();
+            let (sx0, sy0) = (tc.tx * TILE_SIZE, tc.ty * TILE_SIZE);
+            for &(tx, ty, tr) in list.iter() {
+                let cov_tile = self.cov.tiles.get(&(tx, ty));
+                let cw = tr.width() as usize;
+                let cx0 = tx * COV_TILE;
+                let cy0 = ty * COV_TILE;
+                for y in tr.y0..tr.y1 {
+                    let crow = ((y - cy0) as usize) * COV_TILE as usize + (tr.x0 - cx0) as usize;
+                    let cov_row = cov_tile.map(|c| &c.cov[crow..crow + cw]);
+                    let drow = ((y - sy0) as usize) * TILE_SIZE as usize + (tr.x0 - sx0) as usize;
+                    let dbytes = &mut dst[drow * 4..(drow + cw) * 4];
+                    let pbytes = &pre_bytes[drow * 4..(drow + cw) * 4];
+                    let py = y as f32 + 0.5;
+                    if cov_row.is_some() && shapes.is_empty() {
+                        if !Self::plain_blend_row_simd(dbytes, pbytes, cov_row.unwrap(), opacity, src, dither, tr.x0, y) {
+                            for i in 0..cw {
+                                let dp = &mut dbytes[i * 4..i * 4 + 4];
+                                let pp = &pbytes[i * 4..i * 4 + 4];
+                                Self::plain_blend_pixel(dp, pp, cov_row.unwrap()[i], opacity, src, dither, tr.x0 + i as i32, y);
+                            }
+                        }
+                        continue;
+                    }
+                    let mut row_cov = [0.0f32; COV_TILE as usize];
+                    for i in 0..cw {
+                        let x = tr.x0 + i as i32;
+                        let mut c = cov_row.map_or(0.0, |r| r[i]);
+                        if !shapes.is_empty() {
+                            let px = x as f32 + 0.5;
+                            for sh in &shapes {
+                                let dx = px - sh.cx;
+                                let dy = py - sh.cy;
+                                let d2 = dx * dx + dy * dy;
+                                if d2 >= sh.reach2 {
+                                    continue;
+                                }
+                                let dist = d2.sqrt();
+                                if dist >= sh.reach_cut {
+                                    continue;
+                                }
+                                let fall = if dist <= sh.r0 {
+                                    1.0
+                                } else {
+                                    let q = (dist - sh.r0) / sh.s;
+                                    crate::soft_exp(q * q)
+                                };
+                                let v = fall * sh.alpha;
+                                if v > 0.0 && sh.ceil > c {
+                                    c = c + v * (sh.ceil - c);
+                                }
+                            }
+                        }
+                        row_cov[i] = c;
+                    }
+                    if !Self::plain_blend_row_simd(dbytes, pbytes, &row_cov[..cw], opacity, src, dither, tr.x0, y) {
+                        for i in 0..cw {
+                            let dp = &mut dbytes[i * 4..i * 4 + 4];
+                            let pp = &pbytes[i * 4..i * 4 + 4];
+                            Self::plain_blend_pixel(dp, pp, row_cov[i], opacity, src, dither, tr.x0 + i as i32, y);
+                        }
+                    }
+                }
+            }
+        });
+        target.put_tiles(items.into_iter().map(|(tc, _, tile, _)| (tc, tile)));
+        dmg
+    }
+
     /// Composite the stroke buffer onto `target`, reading original pixels from `pre` (the
     /// pre-stroke surface; pass a clone of the target taken before the first `push`). With
     /// `all = false` only tiles touched since the last composite are processed (interactive use).
@@ -3827,6 +4588,35 @@ impl StrokeRenderer {
         // gradient to band and are not dithered: a Pencil line at partial opacity is one flat
         // colour, as in Photoshop, not grain that a tolerance-0 Magic Wand or Paint Bucket trips on.
         let dither = fmt.sample == SampleType::U8 && !b.aliased;
+        let plain_u8 = fmt.mode == ColorMode::Rgb
+            && fmt.alpha
+            && fmt.sample == SampleType::U8
+            && n == 4
+            && !self.per_dab_color
+            && self.dual.is_none()
+            && self.ctx.secondary.is_none()
+            && self.transports.iter().all(Option::is_none)
+            && !b.color_attributes.enabled
+            && b.pigment_mix_strength <= 0.0
+            && b.wet_edge.is_none()
+            && b.dual_brush.wet_edge.is_none()
+            && !b.wet_edges
+            && !b.texture.enabled
+            && !b.halftone.enabled
+            && self.ctx.texture.is_none()
+            && b.canvas_material.is_none()
+            && !b.dual_brush.enabled
+            && b.dual_brush.primary_strength >= 1.0
+            && !b.erase
+            && b.mode == BlendMode::Normal
+            && selection.is_none()
+            && !lock_transparency
+            && !pigment_active;
+        if plain_u8 {
+            let dmg = self.composite_plain_rgba8(pre, target, &keys, bounds, [src[0], src[1], src[2], src[3]], opacity, dither);
+            self.prof_mark(7, t_comp);
+            return if all { bounds } else { dmg };
+        }
         let mut dmg = Rect::EMPTY;
         let mut candidates = std::mem::take(&mut self.material_candidates);
         let mut material_regions = Vec::new();
@@ -4331,6 +5121,95 @@ pub fn render_stroke(
 
 // The zero-angle transform only changes signs; squaring gives the same radial distance.
 #[inline(never)]
+/// Plain sampled tip: the generic per-pixel feature loop reduced to the same bilinear lookup as
+/// [`Mips::sample_clamped`], with column coordinates and the two source rows prepared once per row.
+fn rasterize_plain_sampled(
+    m: &Mips,
+    level: usize,
+    inv_scale: f32,
+    tw: f32,
+    th: f32,
+    cx: f32,
+    cy: f32,
+    ro: f32,
+    rect: Rect,
+    out: &mut [f32],
+    alpha: f32,
+    row_parallel: bool,
+) {
+    let w = rect.width() as usize;
+    let h = rect.height() as usize;
+    let (wsel_n, hsel_n, data) = &m.levels[level];
+    let (wl, hl) = (*wsel_n, *hsel_n);
+    let (wsel, hsel) = (wl as f32, hl as f32);
+    // Pad index: source x0 maps to pad[x0+3]; two leading entries cover x0 = -2/-1, trailing
+    // entries are the zero samples outside the bitmap.
+    let pad_len = wl + 6;
+    let cols: Vec<(usize, f32)> = (0..w)
+        .map(|xx| {
+            let x = rect.x0 + xx as i32;
+            let dx = x as f32 + 0.5 - cx;
+            let u = dx;
+            let px = u * inv_scale + tw / 2.0;
+            if px < -1.0 || px > tw + 1.0 {
+                return (wl + 4, 0.0);
+            }
+            let fx = (px / tw) * wsel - 0.5;
+            let x0 = fx.floor();
+            let tx = fx - x0;
+            let idx = (x0 as i64 + 3).clamp(0, (wl + 3) as i64) as usize;
+            (idx, tx)
+        })
+        .collect();
+    let render_row = |pad: (&mut Vec<f32>, &mut Vec<f32>), yy: usize, row: &mut [f32]| {
+        let (pad0, pad1) = pad;
+        pad0.clear();
+        pad0.resize(pad_len, 0.0);
+        pad1.clear();
+        pad1.resize(pad_len, 0.0);
+        let y = rect.y0 + yy as i32;
+        let dy = y as f32 + 0.5 - cy;
+        let v = -dy;
+        let py = -(v / ro) * inv_scale + th / 2.0;
+        if py < -1.0 || py > th + 1.0 {
+            row.fill(0.0);
+            return;
+        }
+        let fy = (py / th) * hsel - 0.5;
+        let y0 = fy.floor();
+        let ty = fy - y0;
+        let y0 = y0 as i64;
+        if y0 >= 0 && y0 < hl as i64 {
+            let src = &data[y0 as usize * wl..y0 as usize * wl + wl];
+            pad0[3..3 + wl].copy_from_slice(src);
+        }
+        let y1 = y0 + 1;
+        if y1 >= 0 && y1 < hl as i64 {
+            let src = &data[y1 as usize * wl..y1 as usize * wl + wl];
+            pad1[3..3 + wl].copy_from_slice(src);
+        }
+        for (xx, &(ix, tx)) in cols.iter().enumerate() {
+            let a = pad0[ix] + (pad0[ix + 1] - pad0[ix]) * tx;
+            let b = pad1[ix] + (pad1[ix + 1] - pad1[ix]) * tx;
+            let s = a + (b - a) * ty;
+            row[xx] = if s > 0.0 { s * alpha } else { 0.0 };
+        }
+    };
+    if w == 0 {
+        return;
+    }
+    if row_parallel && h > 1 && w * h >= 4096 {
+        out.par_chunks_mut(w).enumerate().for_each_init(|| (Vec::new(), Vec::new()), |pad, (yy, row)| {
+            render_row((&mut pad.0, &mut pad.1), yy, row);
+        });
+    } else {
+        let mut pad = (Vec::new(), Vec::new());
+        for yy in 0..h {
+            render_row((&mut pad.0, &mut pad.1), yy, &mut out[yy * w..(yy + 1) * w]);
+        }
+    }
+}
+
 fn rasterize_round(d: &Dab, rect: Rect, out: &mut [f32], hardness: f32, aliased: bool, row_parallel: bool) {
     let (cx, cy) = if aliased { grid_center(d.center.x, d.center.y, 2.0 * d.radius) } else { (d.center.x as f32, d.center.y as f32) };
     let ro = d.roundness.max(0.5 / d.radius).min(1.0);
@@ -4339,6 +5218,7 @@ fn rasterize_round(d: &Dab, rect: Rect, out: &mut [f32], hardness: f32, aliased:
     let h = rect.height() as usize;
     let reach = if aliased { rm } else { tip_reach(rm, hardness).max(rm) };
     let reach2 = (reach + 0.5) * (reach + 0.5);
+    let (r0, s) = if aliased { (0.0, 1.0) } else { crate::tip_shape(rm, hardness) };
     let render_row = |yy: usize, row: &mut [f32]| {
         let dy = (rect.y0 + yy as i32) as f32 + 0.5 - cy;
         if aliased {
@@ -4348,22 +5228,59 @@ fn rasterize_round(d: &Dab, rect: Rect, out: &mut [f32], hardness: f32, aliased:
                 *dst = if d2 < reach2 && d2.sqrt() <= rm { d.alpha } else { 0.0 };
             }
         } else {
-            let (r0, s) = crate::tip_shape(rm, hardness);
-            for (xx, dst) in row.iter_mut().enumerate() {
+            // The buffer may hold an older dab's row: clear it, then only evaluate the circle's
+            // horizontal span instead of every corner of its bounding square.
+            row.fill(0.0);
+            let dy2 = dy * dy;
+            if dy2 >= reach2 {
+                return;
+            }
+            // Far off-canvas coordinates lose integer precision in the span estimate: scan the
+            // whole row there, as before, so boundary pixels keep their exact coverage.
+            let (xa, xb) = if cx.abs() > 1_000_000.0 || cy.abs() > 1_000_000.0 {
+                (rect.x0, rect.x1)
+            } else {
+                let half = ((reach2 - dy2).max(0.0)).sqrt() / ro;
+                let xa = ((cx - half - 0.5).floor() as i32 - 1).max(rect.x0);
+                let xb = ((cx + half - 0.5).ceil() as i32 + 1).min(rect.x1);
+                (xa, xb)
+            };
+            if xa >= xb {
+                return;
+            }
+            let (a, b) = ((xa - rect.x0) as usize, (xb - rect.x0) as usize);
+            if !(cx.abs() > 1_000_000.0 || cy.abs() > 1_000_000.0) {
+                pulp::Arch::new().dispatch(RasterRoundRowSimd {
+                    row,
+                    rect_x0: rect.x0,
+                    a,
+                    b,
+                    cx,
+                    dy2,
+                    ro,
+                    reach2,
+                    r0,
+                    s,
+                    alpha: d.alpha,
+                });
+                return;
+            }
+            for xx in a..b {
                 let dx = (rect.x0 + xx as i32) as f32 + 0.5 - cx;
-                let d2 = (dx * ro).powi(2) + dy * dy;
-                let val = if d2 >= reach2 {
-                    0.0
+                let d2 = (dx * ro).powi(2) + dy2;
+                if d2 >= reach2 {
+                    continue;
+                }
+                let dd = d2.sqrt();
+                let val = if dd <= r0 {
+                    1.0
                 } else {
-                    let dd = d2.sqrt();
-                    if dd <= r0 {
-                        1.0
-                    } else {
-                        let x = (dd - r0) / s;
-                        crate::soft_exp(x * x)
-                    }
+                    let x = (dd - r0) / s;
+                    crate::soft_exp(x * x)
                 };
-                *dst = if val <= 0.0 { 0.0 } else { val * d.alpha };
+                if val > 0.0 {
+                    row[xx] = val * d.alpha;
+                }
             }
         }
     };
