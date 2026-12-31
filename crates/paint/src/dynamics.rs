@@ -479,6 +479,14 @@ impl PathWalker {
         self.last = Some(p);
     }
 
+    /// Emit a lone first point now, with the default direction (0), instead of waiting for a second
+    /// point: a live preview shows the dab on press immediately.
+    pub fn flush_first(&mut self, out: &mut impl FnMut(StepInput)) {
+        if let Some(f) = self.pending_first.take() {
+            self.emit(f, out);
+        }
+    }
+
     pub fn finish(&mut self, out: &mut impl FnMut(StepInput)) {
         if let Some(f) = self.pending_first.take() {
             self.emit(f, out);
@@ -1339,6 +1347,22 @@ impl DabGenerator {
                 smoother.push(point, &mut secondary);
             }
             self.walk_dual(&secondary, dual);
+        }
+    }
+
+    /// Emit the first dab immediately from a lone first point (direction 0) for live previews.
+    pub fn flush_pending_first(&mut self, dabs: &mut Vec<Dab>, dual: &mut Vec<Dab>) {
+        let mut steps = Vec::new();
+        self.walker.flush_first(&mut |s| steps.push(s));
+        for s in &steps {
+            self.builder.build(s, dabs);
+        }
+        if let (Some(w), Some(db)) = (self.dual_walker.as_mut(), self.dual.as_mut()) {
+            let mut steps = Vec::new();
+            w.flush_first(&mut |s| steps.push(s));
+            for s in &steps {
+                db.build(s, dual);
+            }
         }
     }
 

@@ -592,7 +592,7 @@ impl BrushContext {
             out.resize(w * h, 0.0);
         }
         if plain_round {
-            rasterize_round(d, rect, out, hardness, aliased);
+            rasterize_round(d, rect, out, hardness, aliased, row_parallel);
             return;
         }
         if plain_grain
@@ -767,6 +767,18 @@ impl BrushContext {
         let mut cov = Vec::new();
         self.rasterize(d, false, rect, &mut cov);
         Footprint { dab: *d, index, rect, cov }
+    }
+
+    /// [`footprint`](Self::footprint) reusing `out`'s coverage buffer when its size already fits:
+    /// large live dabs (a 2000 px tip) avoid allocating and zero-filling tens of megabytes per dab.
+    pub fn footprint_into(&self, d: &Dab, index: usize, out: &mut Footprint) {
+        let rect = self.dab_rect(d, false);
+        let mut cov = std::mem::take(&mut out.cov);
+        self.rasterize(d, false, rect, &mut cov);
+        out.dab = *d;
+        out.index = index;
+        out.rect = rect;
+        out.cov = cov;
     }
 
     /// Stroke-level masks applied to accumulated coverage `c` at a pixel.
@@ -4319,14 +4331,15 @@ pub fn render_stroke(
 
 // The zero-angle transform only changes signs; squaring gives the same radial distance.
 #[inline(never)]
-fn rasterize_round(d: &Dab, rect: Rect, out: &mut [f32], hardness: f32, aliased: bool) {
+fn rasterize_round(d: &Dab, rect: Rect, out: &mut [f32], hardness: f32, aliased: bool, row_parallel: bool) {
     let (cx, cy) = if aliased { grid_center(d.center.x, d.center.y, 2.0 * d.radius) } else { (d.center.x as f32, d.center.y as f32) };
     let ro = d.roundness.max(0.5 / d.radius).min(1.0);
     let rm = (d.radius * ro).max(0.5);
     let w = rect.width() as usize;
+    let h = rect.height() as usize;
     let reach = if aliased { rm } else { tip_reach(rm, hardness).max(rm) };
     let reach2 = (reach + 0.5) * (reach + 0.5);
-    for (yy, row) in out.chunks_exact_mut(w).enumerate() {
+    let render_row = |yy: usize, row: &mut [f32]| {
         let dy = (rect.y0 + yy as i32) as f32 + 0.5 - cy;
         if aliased {
             for (xx, dst) in row.iter_mut().enumerate() {
@@ -4335,12 +4348,30 @@ fn rasterize_round(d: &Dab, rect: Rect, out: &mut [f32], hardness: f32, aliased:
                 *dst = if d2 < reach2 && d2.sqrt() <= rm { d.alpha } else { 0.0 };
             }
         } else {
+            let (r0, s) = crate::tip_shape(rm, hardness);
             for (xx, dst) in row.iter_mut().enumerate() {
                 let dx = (rect.x0 + xx as i32) as f32 + 0.5 - cx;
                 let d2 = (dx * ro).powi(2) + dy * dy;
-                let val = if d2 >= reach2 { 0.0 } else { tip_falloff(d2.sqrt(), rm, hardness) };
+                let val = if d2 >= reach2 {
+                    0.0
+                } else {
+                    let dd = d2.sqrt();
+                    if dd <= r0 {
+                        1.0
+                    } else {
+                        let x = (dd - r0) / s;
+                        crate::soft_exp(x * x)
+                    }
+                };
                 *dst = if val <= 0.0 { 0.0 } else { val * d.alpha };
             }
+        }
+    };
+    if row_parallel && h > 1 && w * h >= 4096 {
+        out.par_chunks_mut(w).enumerate().for_each(|(yy, row)| render_row(yy, row));
+    } else {
+        for (yy, row) in out.chunks_exact_mut(w).enumerate() {
+            render_row(yy, row);
         }
     }
 }

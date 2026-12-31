@@ -6,14 +6,17 @@
 //! weight. The reservoir amount drains per dab unless `load` is 100 %, so low Load strokes dry out.
 //! A dry brush (`wet = 0`) paints only reservoir colour; an empty, wet brush smears canvas colour.
 
-use photocraft_raster::{Surface, from_rgba, to_rgba};
+use std::sync::Arc;
+
+use photocraft_raster::{Surface, from_rgba, from_rgba_into, to_rgba};
 use serde::{Deserialize, Serialize};
 
 use photocraft_color::PixelFormat;
-use photocraft_geom::Rect;
+use photocraft_geom::{Rect, TILE_SIZE};
 
 use crate::Stroke;
 use crate::retouch::{Footprint, Region, alpha_index, apply_dab_stroke, over_native};
+use rayon::prelude::*;
 
 /// Fraction of the way the pickup colour moves towards the canvas colour per dab at 100 % Wet.
 pub const PICKUP_RATE: f32 = 0.25;
@@ -79,17 +82,20 @@ pub fn apply_mixer_stroke(
     })
 }
 
-/// Mix one dab into the working pixels `work`, carrying `state` from dab to dab: the per-dab half
-/// of [`apply_mixer_stroke`], shared with live previews that run the dabs as they come.
-pub fn apply_mixer_dab(
-    work: &mut Region,
-    fp: &Footprint,
+/// Number of native channels a mixer dab works in (RGBA, CMYKA, GrayA…; all fit in 8).
+const MAX_CH: usize = 8;
+
+/// Finish one dab after its canvas samples were accumulated: update the pickup well and reservoir,
+/// and return the native deposited colour and its coverage multiplier.
+fn finish_mixer_dab(
     fmt: &PixelFormat,
-    sample: Option<&Surface>,
+    fp: &crate::retouch::Footprint,
     m: &MixerSettings,
     state: &mut MixerState,
-    lock_transparency: bool,
-) {
+    acc: &[f32; MAX_CH],
+    wsum: f32,
+    asum: f32,
+) -> Option<([f32; MAX_CH], f32)> {
     let n = fmt.channels();
     let a = alpha_index(fmt);
     let nc = fmt.mode.color_channels();
@@ -106,33 +112,6 @@ pub fn apply_mixer_dab(
     let (wet, mix, flow, load) = (m.wet.clamp(0.0, 1.0), m.mix.clamp(0.0, 1.0), m.flow.clamp(0.0, 1.0), m.load.clamp(0.0, 1.0));
     // Transfer › Wetness / Mix Jitter scale the settings per dab.
     let (wet, mix) = (wet * fp.dab.wet.clamp(0.0, 1.0), mix * fp.dab.mix.clamp(0.0, 1.0));
-    let mut acc = vec![0.0f32; n];
-    let mut paint = vec![0.0f32; n];
-    // Sample the canvas under the dab.
-    acc.iter_mut().for_each(|v| *v = 0.0);
-    let (mut wsum, mut asum) = (0.0f32, 0.0f32);
-    let r = fp.rect.intersect(&work.rect);
-    for y in r.y0..r.y1 {
-        for x in r.x0..r.x1 {
-            let w = fp.at(x, y);
-            if w <= 0.0 {
-                continue;
-            }
-            let px: Vec<f32> = match sample {
-                Some(s) => {
-                    let v = s.pixel(x, y);
-                    if s.format() == *fmt { v } else { from_rgba(fmt, s.rgba(x, y)) }
-                }
-                None => work.px(x, y).to_vec(),
-            };
-            let al = a.map_or(1.0, |ai| px[ai]);
-            for c in 0..nc {
-                acc[c] += px[c] * w * al;
-            }
-            wsum += w;
-            asum += w * al;
-        }
-    }
     if asum > 1e-6 && wet > 0.0 {
         let ca = asum / wsum.max(1e-6);
         let canvas: Vec<f32> = (0..n).map(|c| if c < nc { acc[c] / asum } else { 1.0 }).collect();
@@ -144,25 +123,246 @@ pub fn apply_mixer_dab(
     let wr = if res.is_some() { amount * (1.0 - mix * wet) } else { 0.0 };
     let wp = if pickup.is_some() { mix * wet } else { 0.0 };
     let total = wr + wp;
+    let mut paint = [0.0f32; MAX_CH];
     if total > 1e-6 {
         for c in 0..n {
             let rv = res.as_ref().map_or(0.0, |v| v[c]);
             let pv = pickup.as_ref().map_or(0.0, |v| v[c]);
             paint[c] = (rv * wr + pv * wp) / total;
         }
-        let dep = total.min(1.0) * flow;
-        for y in r.y0..r.y1 {
-            for x in r.x0..r.x1 {
-                let k = fp.at(x, y) * dep;
-                if k > 0.0 {
-                    over_native(fmt, work.px_mut(x, y), &paint, k, lock_transparency);
-                }
-            }
-        }
     }
     amount *= 1.0 - 0.08 * (1.0 - load);
     state.amount = amount;
     state.pickup = pickup.map(|p| to_rgba(fmt, &p));
+    (total > 1e-6).then_some((paint, total.min(1.0) * flow))
+}
+
+/// Mix one dab into the working pixels `work`, carrying `state` from dab to dab: the per-dab half
+/// of [`apply_mixer_stroke`], shared with live previews that run the dabs as they come.
+pub fn apply_mixer_dab(
+    work: &mut Region,
+    fp: &Footprint,
+    fmt: &PixelFormat,
+    sample: Option<&Surface>,
+    m: &MixerSettings,
+    state: &mut MixerState,
+    lock_transparency: bool,
+) {
+    let n = fmt.channels();
+    if n > MAX_CH {
+        return;
+    }
+    let a = alpha_index(fmt);
+    let nc = fmt.mode.color_channels();
+    let mut acc = [0.0f32; MAX_CH];
+    let (mut wsum, mut asum) = (0.0f32, 0.0f32);
+    let r = fp.rect.intersect(&work.rect);
+    if r.is_empty() {
+        return;
+    }
+    let (ww, fpw, work_ch) = (work.width() as usize, fp.rect.width() as usize, work.ch);
+    let (wx0, wy0) = (work.rect.x0, work.rect.y0);
+    let sample_same = sample.is_some_and(|s| s.format() == *fmt);
+    // Sample the canvas under the dab without per-pixel allocations.
+    for y in r.y0..r.y1 {
+        let cov_row = &fp.cov[(y - fp.rect.y0) as usize * fpw..];
+        let work_row = &work.data[((y - wy0) as usize * ww) * work_ch..];
+        for x in r.x0..r.x1 {
+            let w = cov_row[(x - fp.rect.x0) as usize];
+            if w <= 0.0 {
+                continue;
+            }
+            let mut tmp = [0.0f32; MAX_CH];
+            let px: &[f32] = match sample {
+                Some(s) => {
+                    if sample_same {
+                        s.read_pixel(x, y, &mut tmp[..n]);
+                    } else {
+                        from_rgba_into(fmt, s.rgba(x, y), &mut tmp[..n]);
+                    }
+                    &tmp[..n]
+                }
+                None => {
+                    let base = ((x - wx0) as usize) * work_ch;
+                    &work_row[base..base + work_ch]
+                }
+            };
+            let al = a.map_or(1.0, |ai| px[ai]);
+            for c in 0..nc {
+                acc[c] += px[c] * w * al;
+            }
+            wsum += w;
+            asum += w * al;
+        }
+    }
+    if let Some((paint, dep)) = finish_mixer_dab(fmt, fp, m, state, &acc, wsum, asum) {
+        for y in r.y0..r.y1 {
+            let cov_row = &fp.cov[(y - fp.rect.y0) as usize * fpw..];
+            let work_row = &mut work.data[((y - wy0) as usize * ww) * work_ch..];
+            for x in r.x0..r.x1 {
+                let k = cov_row[(x - fp.rect.x0) as usize] * dep;
+                if k > 0.0 {
+                    let base = ((x - wx0) as usize) * work_ch;
+                    over_native(fmt, &mut work_row[base..base + work_ch], &paint[..n], k, lock_transparency);
+                }
+            }
+        }
+    }
+}
+
+/// [`apply_mixer_dab`] straight on an RGBA8 surface: samples and deposits tile by tile without
+/// copying the whole footprint through a dense `Region` (a 2000 px tip covers 4 M pixels).
+pub fn apply_mixer_dab_surface(
+    surf: &mut Surface,
+    fp: &Footprint,
+    fmt: &PixelFormat,
+    sample: Option<&Surface>,
+    m: &MixerSettings,
+    state: &mut MixerState,
+    lock_transparency: bool,
+) -> bool {
+    let n = fmt.channels();
+    if n != 4 || surf.format() != *fmt || !matches!((fmt.mode, fmt.sample, fmt.alpha), (photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::U8, true)) {
+        return false;
+    }
+    let r = fp.rect;
+    if r.is_empty() {
+        return true;
+    }
+    let mut tiles = surf.take_tiles(r);
+    let fpw = r.width() as usize;
+    const INV255: f32 = 1.0 / 255.0;
+    // Sample All Layers reads the pre-stroke composite tile by tile (same tile coordinates) instead
+    // of a per-pixel surface lookup; RGBA8 and RGBA32F are the live and flattened-composite formats.
+    let sample_kind = sample.map(|s| {
+        let f = s.format();
+        if !matches!(f.mode, photocraft_color::ColorMode::Rgb) || !f.alpha {
+            0
+        } else if matches!(f.sample, photocraft_color::SampleType::U8) {
+            1
+        } else if matches!(f.sample, photocraft_color::SampleType::F32) {
+            2
+        } else {
+            0
+        }
+    });
+    let sample_default = sample.map(|s| to_rgba(&s.format(), &s.default_pixel()));
+    let part = |(tc, tile): &(photocraft_geom::TileCoord, Arc<photocraft_raster::Tile>)| {
+        let tr = tc.rect().intersect(&r);
+        let bytes = tile.bytes();
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let (mut wsum, mut asum) = (0.0f32, 0.0f32);
+        let tw = tr.width() as usize;
+        if sample.is_none() {
+            for y in tr.y0..tr.y1 {
+                let tile_row = (y - tc.ty * TILE_SIZE) as usize * TILE_SIZE as usize;
+                let cov = &fp.cov[((y - r.y0) as usize * fpw + (tr.x0 - r.x0) as usize)..][..tw];
+                let off = (tile_row + (tr.x0 - tc.tx * TILE_SIZE) as usize) * 4;
+                for (cov_w, px) in cov.iter().zip(bytes[off..off + tw * 4].chunks_exact(4)) {
+                    if *cov_w <= 0.0 {
+                        continue;
+                    }
+                    let al = px[3] as f32 * INV255;
+                    let m = *cov_w * al;
+                    a0 += px[0] as f32 * INV255 * m;
+                    a1 += px[1] as f32 * INV255 * m;
+                    a2 += px[2] as f32 * INV255 * m;
+                    wsum += *cov_w;
+                    asum += m;
+                }
+            }
+        } else {
+            let sample = sample.unwrap();
+            let sample_tile = sample_kind.filter(|k| *k != 0).and_then(|_| sample.tile(*tc));
+            let sbytes = sample_tile.map(|t| t.bytes());
+            for y in tr.y0..tr.y1 {
+                let tile_row = (y - tc.ty * TILE_SIZE) as usize * TILE_SIZE as usize;
+                let cov = &fp.cov[((y - r.y0) as usize * fpw + (tr.x0 - r.x0) as usize)..][..tw];
+                let mut pi = tile_row + (tr.x0 - tc.tx * TILE_SIZE) as usize;
+                for cov_w in cov {
+                    let w = *cov_w;
+                    if w > 0.0 {
+                        let px = match (sample_kind, sbytes.as_deref()) {
+                            (Some(1), Some(b)) => {
+                                let i = pi * 4;
+                                [b[i] as f32 * INV255, b[i + 1] as f32 * INV255, b[i + 2] as f32 * INV255, b[i + 3] as f32 * INV255]
+                            }
+                            (Some(2), Some(b)) => {
+                                let i = pi * 16;
+                                let f = |o: usize| f32::from_ne_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+                                [f(i), f(i + 4), f(i + 8), f(i + 12)]
+                            }
+                            (Some(1 | 2), None) => sample_default.unwrap_or([0.0; 4]),
+                            _ => sample.rgba(tc.tx * TILE_SIZE + (pi - tile_row) as i32, y),
+                        };
+                        let al = px[3];
+                        let m = w * al;
+                        a0 += px[0] * m;
+                        a1 += px[1] * m;
+                        a2 += px[2] * m;
+                        wsum += w;
+                        asum += m;
+                    }
+                    pi += 1;
+                }
+            }
+        }
+        let mut acc = [0.0f32; MAX_CH];
+        acc[0] = a0;
+        acc[1] = a1;
+        acc[2] = a2;
+        (acc, wsum, asum)
+    };
+    let parts: Vec<_> = if tiles.len() > 1 { tiles.par_iter().map(part).collect() } else { tiles.iter().map(part).collect() };
+    let mut acc = [0.0f32; MAX_CH];
+    let (mut wsum, mut asum) = (0.0f32, 0.0f32);
+    for (a, w, s) in parts {
+        for c in 0..4 {
+            acc[c] += a[c];
+        }
+        wsum += w;
+        asum += s;
+    }
+    if let Some((paint, dep)) = finish_mixer_dab(fmt, fp, m, state, &acc, wsum, asum) {
+        let (p0, p1, p2) = (paint[0], paint[1], paint[2]);
+        let deposit = |(tc, tile): &mut (photocraft_geom::TileCoord, Arc<photocraft_raster::Tile>)| {
+            let tr = tc.rect().intersect(&r);
+            let t = Arc::make_mut(tile);
+            let mut bytes = t.bytes_mut();
+            let tw = tr.width() as usize;
+            for y in tr.y0..tr.y1 {
+                let tile_row = (y - tc.ty * TILE_SIZE) as usize * TILE_SIZE as usize;
+                let cov = &fp.cov[((y - r.y0) as usize * fpw + (tr.x0 - r.x0) as usize)..][..tw];
+                let off = (tile_row + (tr.x0 - tc.tx * TILE_SIZE) as usize) * 4;
+                for (cov_w, px) in cov.iter().zip(bytes[off..off + tw * 4].chunks_exact_mut(4)) {
+                    let k = *cov_w * dep;
+                    if k <= 0.0 {
+                        continue;
+                    }
+                    let (d0, d1, d2, da) = (px[0] as f32 * INV255, px[1] as f32 * INV255, px[2] as f32 * INV255, px[3] as f32 * INV255);
+                    // over_native for RGBA8: the mixer's source alpha is 1, so sa = k.
+                    let oa = k + da * (1.0 - k);
+                    let inv = 1.0 / oa;
+                    let back = da * (1.0 - k);
+                    px[0] = (((p0 * k + d0 * back) * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    px[1] = (((p1 * k + d1 * back) * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    px[2] = (((p2 * k + d2 * back) * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    if !lock_transparency {
+                        px[3] = ((oa.clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
+                    }
+                }
+            }
+        };
+        if tiles.len() > 1 {
+            tiles.par_iter_mut().for_each(deposit);
+        } else {
+            tiles.iter_mut().for_each(deposit);
+        }
+    }
+    surf.put_tiles(tiles);
+    true
 }
 
 #[cfg(test)]

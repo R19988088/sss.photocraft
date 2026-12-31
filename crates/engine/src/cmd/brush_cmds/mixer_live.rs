@@ -8,19 +8,18 @@ use super::{
     EngineError, LiveCommit, MixerSettings, Result, Session, StrokePoint, Surface, Value, bad, check_coords, has_paintable, layer_id, mixer_start, parse_points,
 };
 use photocraft_doc::{Document, LayerId};
-use photocraft_geom::Rect;
+use photocraft_geom::{Rect, TileCoord};
 use photocraft_paint::dynamics::DabGenerator;
-use photocraft_paint::mixer::{MixerState, apply_mixer_dab};
-use photocraft_paint::retouch::{Region, mix_back};
+use photocraft_paint::mixer::{MixerState, apply_mixer_dab, apply_mixer_dab_surface};
+use photocraft_paint::retouch::{Footprint, Region, mix_back};
 use photocraft_paint::{BrushContext, Dab};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 const CMD: &str = "paint.mixerBrush";
-/// The largest tip the live preview renders: larger valid tips mix on release.
-const PREVIEW_SIZE: f32 = 1024.0;
 /// Dab and footprint budgets of the preview: a stroke past them is finished by the commit alone.
 const MAX_DABS: usize = 250_000;
-const MAX_DAB_PIXELS: u64 = 4_194_304;
+const MAX_DAB_PIXELS: u64 = 8_388_608;
 
 /// A cancellable Mixer Brush stroke shown while it is drawn.
 pub struct LiveMixer {
@@ -36,9 +35,12 @@ pub struct LiveMixer {
     params: Value,
     selection: Option<Surface>,
     lock: bool,
-    /// Sample All Layers: the composite before the stroke, grown a dab at a time.
+    /// Sample All Layers: the composite before the stroke, grown a tile at a time.
     sample: Option<Surface>,
     sample_doc: Option<Arc<Document>>,
+    sample_ready: HashSet<TileCoord>,
+    /// One reusable coverage buffer for the stroke's dabs (hundreds of MB saved on 2000 px tips).
+    footprint: Option<Footprint>,
     index: usize,
     bounds: Rect,
     points: Vec<StrokePoint>,
@@ -51,9 +53,6 @@ impl LiveMixer {
         has_paintable(s).map_err(EngineError::Other)?;
         let pts = parse_points(p, CMD)?;
         let (brush, settings, state) = mixer_start(s, p)?;
-        if brush.size > PREVIEW_SIZE {
-            return Err(bad(CMD, "the tip is too large to preview while it is drawn"));
-        }
         let layer = if crate::channel_cmds::is_channel_target(p) { None } else { Some(layer_id(s, p)?) };
         let st = s.active().ok_or(EngineError::NoDocument)?;
         let base = (st.doc.id, st.revision);
@@ -76,12 +75,18 @@ impl LiveMixer {
             lock,
             sample,
             sample_doc,
+            sample_ready: HashSet::new(),
+            footprint: None,
             index: 0,
             bounds: Rect::EMPTY,
             points: Vec::new(),
             base,
         };
         live.push(&pts)?;
+        // Show the first dab on press instead of holding it until the pointer moves (or releases).
+        let (mut dabs, mut dual) = (Vec::new(), Vec::new());
+        live.generator.flush_pending_first(&mut dabs, &mut dual);
+        live.apply_dabs(&dabs)?;
         Ok(live)
     }
 
@@ -138,13 +143,20 @@ impl LiveMixer {
         if u64::from(r.width()).saturating_mul(u64::from(r.height())) > MAX_DAB_PIXELS {
             return Err(bad(CMD, "Mixer Brush footprint exceeds 4194304 pixels"));
         }
-        let fp = self.ctx.footprint(dab, self.index);
+        let mut fp = self.footprint.take().unwrap_or_else(|| Footprint { dab: *dab, index: 0, rect: Rect::EMPTY, cov: Vec::new() });
+        self.ctx.footprint_into(dab, self.index, &mut fp);
         self.index += 1;
         if self.sample.is_some() {
             self.fill_sample(r);
         }
         let (surf, _) = crate::channel_cmds::target_surface(Arc::make_mut(&mut self.doc), self.layer, &self.params)?;
         let fmt = surf.format();
+        if self.selection.is_none()
+            && apply_mixer_dab_surface(surf, &fp, &fmt, self.sample.as_ref(), &self.settings, &mut self.state, self.lock)
+        {
+            self.footprint = Some(fp);
+            return Ok(r);
+        }
         let mut work = Region::read(surf, r);
         apply_mixer_dab(&mut work, &fp, &fmt, self.sample.as_ref(), &self.settings, &mut self.state, self.lock);
         match &self.selection {
@@ -157,17 +169,28 @@ impl LiveMixer {
                 mix_back(surf, &orig, &work, r, 1.0, Some(sel), self.lock);
             }
         }
+        self.footprint = Some(fp);
         Ok(r)
     }
 
     /// Composite the pre-stroke document over `r` for Sample All Layers, without the paint the
-    /// preview has laid down since.
+    /// preview has laid down since. Each 256 px tile is composited once per stroke, when a dab
+    /// first touches it, instead of recompositing the dab's whole rectangle on every dab.
     fn fill_sample(&mut self, r: Rect) {
-        let Some(doc) = &self.sample_doc else { return };
-        let buf = photocraft_compose::render(doc, r);
-        let flat: Vec<f32> = buf.px.iter().flatten().copied().collect();
-        if let Some(sample) = &mut self.sample {
-            sample.write_region(r, &flat);
+        if self.sample_doc.is_none() || self.sample.is_none() {
+            return;
+        }
+        let Some(doc) = self.sample_doc.as_ref() else { return };
+        for tc in r.tiles() {
+            if !self.sample_ready.insert(tc) {
+                continue;
+            }
+            let tr = tc.rect();
+            let buf = photocraft_compose::render(doc, tr);
+            let flat: Vec<f32> = buf.px.iter().flatten().copied().collect();
+            if let Some(sample) = &mut self.sample {
+                sample.write_region(tr, &flat);
+            }
         }
     }
 
