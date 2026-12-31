@@ -654,6 +654,17 @@ impl Surface {
         Arc::make_mut(arc)
     }
 
+    /// Replace one tile with already-encoded pixel bytes (takes ownership; no copy-on-write copy).
+    /// `data.len()` must equal `TILE_SIZE² × bytes_per_pixel` of this surface's format.
+    pub fn try_set_tile_bytes(&mut self, c: TileCoord, data: Vec<u8>) -> Result<(), AllocationError> {
+        let expected = (TILE_SIZE * TILE_SIZE) as usize * self.format.bytes_per_pixel();
+        if data.len() != expected {
+            return Err(AllocationError::SizeOverflow);
+        }
+        self.tiles.insert(c, Arc::new(Tile::from_vec(data)));
+        Ok(())
+    }
+
     /// Fallible counterpart to [`Surface::tile_mut`]. Pixel storage is reserved before changing
     /// the surface, and a shared tile is copied only after its replacement has been allocated.
     pub fn try_tile_mut(&mut self, c: TileCoord) -> Result<&mut Tile, AllocationError> {
@@ -695,11 +706,35 @@ impl Surface {
             let t = self.try_tile_mut(tc)?;
             let mut target = t.bytes_mut();
             let span = tr.width() as usize * n;
-            for y in tr.y0..tr.y1 {
-                let src = (((y - r.y0) as usize) * r.width() as usize + (tr.x0 - r.x0) as usize) * n;
-                let dst = (((y - tc.ty * TILE_SIZE) as usize) * TILE_SIZE as usize + (tr.x0 - tc.tx * TILE_SIZE) as usize) * n;
-                for (i, v) in data[src..src + span].iter().enumerate() {
-                    write_sample(&mut target, sample, dst + i, *v);
+            match sample {
+                SampleType::U8 => {
+                    for y in tr.y0..tr.y1 {
+                        let src = (((y - r.y0) as usize) * r.width() as usize + (tr.x0 - r.x0) as usize) * n;
+                        let dst = (((y - tc.ty * TILE_SIZE) as usize) * TILE_SIZE as usize + (tr.x0 - tc.tx * TILE_SIZE) as usize) * n;
+                        for (d, &v) in target[dst..dst + span].iter_mut().zip(&data[src..src + span]) {
+                            *d = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        }
+                    }
+                }
+                SampleType::F32 => {
+                    for y in tr.y0..tr.y1 {
+                        let src = (((y - r.y0) as usize) * r.width() as usize + (tr.x0 - r.x0) as usize) * n;
+                        let dst = (((y - tc.ty * TILE_SIZE) as usize) * TILE_SIZE as usize + (tr.x0 - tc.tx * TILE_SIZE) as usize) * n;
+                        let src_samples = &data[src..src + span];
+                        let dst_bytes = target[dst * 4..(dst + span) * 4].as_chunks_mut::<4>().0;
+                        for (d, &v) in dst_bytes.iter_mut().zip(src_samples) {
+                            *d = v.to_ne_bytes();
+                        }
+                    }
+                }
+                _ => {
+                    for y in tr.y0..tr.y1 {
+                        let src = (((y - r.y0) as usize) * r.width() as usize + (tr.x0 - r.x0) as usize) * n;
+                        let dst = (((y - tc.ty * TILE_SIZE) as usize) * TILE_SIZE as usize + (tr.x0 - tc.tx * TILE_SIZE) as usize) * n;
+                        for (i, v) in data[src..src + span].iter().enumerate() {
+                            write_sample(&mut target, sample, dst + i, *v);
+                        }
+                    }
                 }
             }
         }
@@ -1419,9 +1454,15 @@ impl Surface {
 
     /// Convert to another pixel format (depth and/or model; colour models via [`convert_pixel`]).
     pub fn convert(&self, to: PixelFormat) -> Surface {
+        // Same format: a surface clone only bumps the tile Arcs, no pixel pass at all.
+        if to == self.format {
+            return self.clone();
+        }
         let mut out = Surface::with_default(to, &convert_pixel(&self.format, &to, &self.default_pixel()));
         let from_n = self.channels();
-        let mut src = vec![0.0f32; from_n];
+        let to_n = to.channels();
+        let mut src = [0.0f32; 8];
+        let mut dst_px = [0.0f32; 8];
         // Each distinct tile converts once; coordinates sharing it share the result (#4531).
         let mut done: std::collections::HashMap<*const Tile, Arc<Tile>> = std::collections::HashMap::new();
         for (c, t) in &self.tiles {
@@ -1433,12 +1474,12 @@ impl Surface {
             let mut dst = out.tile_mut(*c).bytes_mut();
             let px_count = (TILE_SIZE * TILE_SIZE) as usize;
             for i in 0..px_count {
-                for (k, v) in src.iter_mut().enumerate() {
+                for (k, v) in src.iter_mut().enumerate().take(from_n) {
                     *v = read_sample(&source, self.format.sample, i * from_n + k);
                 }
-                let px = convert_pixel(&self.format, &to, &src);
-                for (k, v) in px.iter().enumerate() {
-                    write_sample(&mut dst, to.sample, i * to.channels() + k, *v);
+                convert_pixel_into(&self.format, &to, &src[..from_n], &mut dst_px);
+                for (k, v) in dst_px.iter().enumerate().take(to_n) {
+                    write_sample(&mut dst, to.sample, i * to_n + k, *v);
                 }
             }
             drop(dst);
@@ -1451,11 +1492,15 @@ impl Surface {
 
     /// Convert a surface while reserving each replacement tile fallibly.
     pub fn try_convert(&self, to: PixelFormat) -> Result<Surface, AllocationError> {
+        // Same format: a surface clone only bumps the tile Arcs, no pixel pass at all.
+        if to == self.format {
+            return Ok(self.clone());
+        }
         let mut out = Surface::with_default(to, &convert_pixel(&self.format, &to, &self.default_pixel()));
         let from_n = self.channels();
-        let mut src = Vec::new();
-        src.try_reserve_exact(from_n).map_err(|_| AllocationError::NotEnoughMemory { bytes: from_n * std::mem::size_of::<f32>() })?;
-        src.resize(from_n, 0.0f32);
+        let to_n = to.channels();
+        let mut src = [0.0f32; 8];
+        let mut dst_px = [0.0f32; 8];
         let mut done: std::collections::HashMap<*const Tile, Arc<Tile>> = std::collections::HashMap::new();
         for (c, t) in &self.tiles {
             if let Some(converted) = done.get(&Arc::as_ptr(t)) {
@@ -1467,12 +1512,12 @@ impl Surface {
             let mut dest_bytes = dst.bytes_mut();
             let px_count = (TILE_SIZE * TILE_SIZE) as usize;
             for i in 0..px_count {
-                for (k, v) in src.iter_mut().enumerate() {
+                for (k, v) in src.iter_mut().enumerate().take(from_n) {
                     *v = read_sample(&source_bytes, self.format.sample, i * from_n + k);
                 }
-                let px = convert_pixel(&self.format, &to, &src);
-                for (k, v) in px.iter().enumerate() {
-                    write_sample(&mut dest_bytes, to.sample, i * to.channels() + k, *v);
+                convert_pixel_into(&self.format, &to, &src[..from_n], &mut dst_px);
+                for (k, v) in dst_px.iter().enumerate().take(to_n) {
+                    write_sample(&mut dest_bytes, to.sample, i * to_n + k, *v);
                 }
             }
             drop(dest_bytes);
@@ -1505,16 +1550,26 @@ pub fn decode_pixel(format: &PixelFormat, bytes: &[u8]) -> Vec<f32> {
 /// Convert one pixel between formats via sRGB RGBA (CMYK through the built-in CMYK profile;
 /// the engine's mode conversions use the document's profiles instead).
 pub fn convert_pixel(from: &PixelFormat, to: &PixelFormat, px: &[f32]) -> Vec<f32> {
+    let mut out = [0.0f32; 8];
+    let n = convert_pixel_into(from, to, px, &mut out);
+    out[..n].to_vec()
+}
+
+/// [`convert_pixel`] without allocating: writes `to.channels()` values into `out`.
+#[inline]
+pub fn convert_pixel_into(from: &PixelFormat, to: &PixelFormat, px: &[f32], out: &mut [f32; 8]) -> usize {
     if from.mode == to.mode {
         let n = from.mode.color_channels();
-        let mut out: Vec<f32> = px[..n].to_vec();
+        out[..n].copy_from_slice(&px[..n]);
         if to.alpha {
-            out.push(if from.alpha { px[n] } else { 1.0 });
+            out[n] = if from.alpha { px[n] } else { 1.0 };
+            n + 1
+        } else {
+            n
         }
-        return out;
+    } else {
+        from_rgba_into(to, to_rgba(from, px), out)
     }
-    let rgba = to_rgba(from, px);
-    from_rgba(to, rgba)
 }
 
 pub fn to_rgba(format: &PixelFormat, px: &[f32]) -> [f32; 4] {

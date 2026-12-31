@@ -5,7 +5,7 @@ use photocraft_color::PixelFormat;
 #[cfg(test)]
 use photocraft_color::{ColorMode, SampleType};
 use photocraft_doc::{Document, Layer, LayerContent, LayerId, Locks};
-use photocraft_geom::{Affine, Rect};
+use photocraft_geom::{Affine, Rect, TILE_SIZE};
 use photocraft_raster::{Interrupt, Surface};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -135,16 +135,36 @@ pub fn split_gray_selected(s: &Surface, sel: &Surface) -> Result<Option<(Surface
     }
     let v = crate::allocation::read_region(s, area, "transforming a selected mask or channel")?;
     let w = area.width() as usize;
-    let mut lp = crate::allocation::capacity(
+    let h = area.height() as usize;
+    let mut lp = crate::allocation::filled(
         v.len().checked_mul(2).ok_or_else(|| bad("the selected mask is too large to transform"))?,
+        0.0,
         "transforming a selected mask or channel",
     )?;
-    let mut rp = crate::allocation::capacity(v.len(), "transforming a selected mask or channel")?;
-    for (i, g) in v.iter().enumerate() {
-        let (x, y) = (area.x0 + (i % w) as i32, area.y0 + (i / w) as i32);
-        let k = sel.sample_channel(x, y, 0);
-        lp.extend([*g, k]);
-        rp.push(g * (1.0 - k) + default * k);
+    let mut rp = crate::allocation::filled(v.len(), 0.0, "transforming a selected mask or channel")?;
+    let split_row = |y: usize, lrow: &mut [f32], rrow: &mut [f32], srow: &[f32]| {
+        for (dx, &k) in srow.iter().enumerate() {
+            let g = v[y * w + dx];
+            lrow[dx * 2] = g;
+            lrow[dx * 2 + 1] = k;
+            rrow[dx] = g * (1.0 - k) + default * k;
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        rp.par_chunks_mut(w).zip(lp.par_chunks_mut(w * 2)).enumerate().for_each_init(|| vec![0.0f32; w], |srow, (y, (rrow, lrow))| {
+            sel.sample_row_strided(area.y0 + y as i32, area.x0, 1, 0, srow);
+            split_row(y, lrow, rrow, srow);
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut srow = vec![0.0f32; w];
+        for y in 0..h {
+            sel.sample_row_strided(area.y0 + y as i32, area.x0, 1, 0, &mut srow);
+            split_row(y, &mut lp[y * w * 2..(y + 1) * w * 2], &mut rp[y * w..(y + 1) * w], &srow);
+        }
     }
     lifted.try_write_region(area, &lp)?;
     lifted.prune();
@@ -598,16 +618,76 @@ pub fn split_selected(surf: &Surface, sel: &Surface) -> Result<(Surface, Surface
     let with_alpha = PixelFormat::new(fmt.mode, fmt.sample, true);
     let mut lifted = Surface::new(with_alpha);
     let mut rest = surf.try_convert(with_alpha)?;
-    let src = surf.content_bounds();
+    // Only pixels under the selection change: outside its bounds `k` is 0, the lifted surface
+    // stays transparent and the rest keeps its pixels. Working on the intersection avoids reading
+    // and rewriting every tile of a large layer for a small selection.
+    let src = surf.content_bounds().intersect(&sel.content_bounds());
     if src.is_empty() {
         return Ok((lifted, rest));
     }
     let n = with_alpha.channels();
-    let px = crate::allocation::read_region(&rest, src, "transforming selected pixels")?;
-    let mut lp = crate::allocation::filled(px.len(), 0.0, "transforming selected pixels")?;
-    lp.copy_from_slice(&px);
-    let mut rp = px;
+    // RGBA8 is the common layer format. Split the tiles in place instead of going through two
+    // dense f32 regions (16 bytes per pixel) and per-sample read/write dispatch: selecting a full
+    // 2000×2000 layer was ~280 ms in the UI thread, which made Ctrl+T feel delayed.
+    if with_alpha == fmt
+        && matches!((fmt.mode, fmt.sample, fmt.alpha), (photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::U8, true))
+        && rest.default_pixel().iter().all(|&b| b == 0.0)
+    {
+        let tiles: Vec<_> = rest
+            .tiles()
+            .filter(|(c, _)| !c.rect().intersect(&src).is_empty())
+            .map(|(c, t)| (*c, t.clone()))
+            .collect();
+        let split_tile = |tc: &photocraft_geom::TileCoord, tile: &std::sync::Arc<photocraft_raster::Tile>| -> Result<(photocraft_geom::TileCoord, Vec<u8>, Vec<u8>)> {
+            let tr = tc.rect().intersect(&src);
+            let tw = tr.width() as usize;
+            let src_bytes = tile.bytes();
+            let mut rb = src_bytes.to_vec();
+            drop(src_bytes);
+            let mut lb = vec![0u8; rb.len()];
+            let mut srow = vec![0.0f32; tw];
+            for y in tr.y0..tr.y1 {
+                sel.sample_row_strided(y, tr.x0, 1, 0, &mut srow);
+                let row = (y - tc.ty * TILE_SIZE) as usize * TILE_SIZE as usize;
+                let start_x = (tr.x0 - tc.tx * TILE_SIZE) as usize;
+                for dx in 0..tw {
+                    let p = (row + start_x + dx) * 4;
+                    let a = rb[p + 3] as f32 / 255.0;
+                    let k = srow[dx];
+                    let lifted_a = a.min(k.max(0.0));
+                    let rest_a = (a - lifted_a).max(0.0);
+                    if lifted_a > 0.0 {
+                        lb[p..p + 3].copy_from_slice(&rb[p..p + 3]);
+                        lb[p + 3] = (lifted_a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    }
+                    if rest_a <= 0.0 {
+                        rb[p..p + 4].fill(0);
+                    } else {
+                        rb[p + 3] = (rest_a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    }
+                }
+            }
+            Ok((*tc, rb, lb))
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let results: Vec<_> = {
+            use rayon::prelude::*;
+            tiles.par_iter().map(|(tc, tile)| split_tile(tc, tile)).collect::<Result<Vec<_>>>()?
+        };
+        #[cfg(target_arch = "wasm32")]
+        let results: Vec<_> = tiles.iter().map(|(tc, tile)| split_tile(tc, tile)).collect::<Result<Vec<_>>>()?;
+        for (tc, rb, lb) in results {
+            rest.try_set_tile_bytes(tc, rb)?;
+            lifted.try_set_tile_bytes(tc, lb)?;
+        }
+        lifted.prune();
+        return Ok((lifted, rest));
+    }
     let w = src.width() as usize;
+    let h = src.height() as usize;
+    let mut rp = crate::allocation::read_region(&rest, src, "transforming selected pixels")?;
+    let mut lp = crate::allocation::filled(rp.len(), 0.0, "transforming selected pixels")?;
+    lp.copy_from_slice(&rp);
     // A pixel the selection fully lifts out is reset to the surface's (transparent) default;
     // keeping its colour would make `content_bounds` still count it, so the layer's bounds would
     // include the area the pixels were moved from.
@@ -615,25 +695,44 @@ pub fn split_selected(surf: &Surface, sel: &Surface) -> Result<(Surface, Surface
     if rest_clear.last().is_some_and(|a| *a > 0.0) {
         rest_clear.fill(0.0);
     }
-    for (i, (l, r)) in lp.chunks_exact_mut(n).zip(rp.chunks_exact_mut(n)).enumerate() {
-        let (x, y) = (src.x0 + (i % w) as i32, src.y0 + (i / w) as i32);
-        let k = sel.sample_channel(x, y, 0);
-        // The selection lifts its share of a pixel's coverage, up to all of it, as Move does
-        // (`float_cmds::cut_piece`, #7655): a layer's own transparency loaded as the selection
-        // lifts it whole and leaves no ghost behind (#5595), and so does the selection a move
-        // leaves, the moved pixels' alpha, with no a × (1 − a) of a soft edge behind (#10461).
-        // An opaque pixel splits as k and 1 − k.
-        let a = l[n - 1];
-        let lifted = a.min(k.max(0.0));
-        l[n - 1] = lifted;
-        r[n - 1] = (a - lifted).max(0.0);
-        // Likewise an unselected pixel leaves nothing in the lifted surface, so its bounds are the
-        // selected pixels' (what a stretch repeats at the edge, #3773).
-        if l[n - 1] <= 0.0 {
-            l.fill(0.0);
+    let split_row = |lrow: &mut [f32], rrow: &mut [f32], srow: &[f32]| {
+        for (i, (l, r)) in lrow.chunks_exact_mut(n).zip(rrow.chunks_exact_mut(n)).enumerate() {
+            let k = srow[i];
+            // The selection lifts its share of a pixel's coverage, up to all of it, as Move does
+            // (`float_cmds::cut_piece`, #7655): a layer's own transparency loaded as the selection
+            // lifts it whole and leaves no ghost behind (#5595), and so does the selection a move
+            // leaves, the moved pixels' alpha, with no a × (1 − a) of a soft edge behind (#10461).
+            // An opaque pixel splits as k and 1 − k.
+            let a = l[n - 1];
+            let lifted_a = a.min(k.max(0.0));
+            l[n - 1] = lifted_a;
+            r[n - 1] = (a - lifted_a).max(0.0);
+            // Likewise an unselected pixel leaves nothing in the lifted surface, so its bounds are the
+            // selected pixels' (what a stretch repeats at the edge, #3773).
+            if l[n - 1] <= 0.0 {
+                l.fill(0.0);
+            }
+            if r[n - 1] <= 0.0 {
+                r.iter_mut().zip(&rest_clear).for_each(|(d, c)| *d = *c);
+            }
         }
-        if r[n - 1] <= 0.0 {
-            r.iter_mut().zip(&rest_clear).for_each(|(d, c)| *d = *c);
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        // Rows are independent and share one selection row buffer per worker.
+        lp.par_chunks_mut(w * n).zip(rp.par_chunks_mut(w * n)).enumerate().for_each_init(|| vec![0.0f32; w], |srow, (y, (lrow, rrow))| {
+            sel.sample_row_strided(src.y0 + y as i32, src.x0, 1, 0, srow);
+            split_row(lrow, rrow, srow);
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut srow = vec![0.0f32; w];
+        for y in 0..h {
+            sel.sample_row_strided(src.y0 + y as i32, src.x0, 1, 0, &mut srow);
+            let range = y * w * n..(y + 1) * w * n;
+            split_row(&mut lp[range.clone()], &mut rp[range], &srow);
         }
     }
     lifted.try_write_region(src, &lp)?;
