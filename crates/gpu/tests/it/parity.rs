@@ -346,7 +346,7 @@ fn near_adjustments_ignore_stale_chunk_texels_on_partial_refresh() {
         ),
         (
             "details inline",
-            Adjustment::Details { sharpness: 80.0, clarity: 60.0, dehaze: 25.0, structure: 55.0, center: 20.0 },
+            Adjustment::Details { sharpness: 80.0, clarity: 60.0, dehaze: 25.0, structure: 55.0, center: 20.0, emboss: 45.0 },
             true,
         ),
         (

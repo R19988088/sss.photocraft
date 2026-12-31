@@ -55,8 +55,8 @@ pub fn line_art_params(adj: &Adjustment) -> Option<LineArtParams> {
 /// 细节's parameters, when `adj` is a details adjustment.
 pub fn details_params(adj: &Adjustment) -> Option<DetailsParams> {
     match adj {
-        Adjustment::Details { sharpness, clarity, dehaze, structure, center } => {
-            Some(DetailsParams { sharpness: *sharpness, clarity: *clarity, dehaze: *dehaze, structure: *structure, center: *center })
+        Adjustment::Details { sharpness, clarity, dehaze, structure, center, emboss } => {
+            Some(DetailsParams { sharpness: *sharpness, clarity: *clarity, dehaze: *dehaze, structure: *structure, center: *center, emboss: *emboss })
         }
         _ => None,
     }

@@ -1589,6 +1589,11 @@ fn details_luma_blur(center: vec2<i32>, radius: i32) -> f32 {
     return s * (1.0 / 1.2);
 }
 
+// 浮雕 relief of the micro-blurred luma: top-left neighbour minus bottom-right neighbour.
+fn details_relief(center: vec2<i32>) -> f32 {
+    return details_micro_luma(center + vec2<i32>(-1, -1)) - details_micro_luma(center + vec2<i32>(1, 1));
+}
+
 fn details_soft_coring(d: f32, tau: f32) -> f32 {
     let ad = abs(d);
     if (ad <= tau) { return d * ad / (2.0 * tau); }
@@ -1610,9 +1615,9 @@ fn details_restore_color(base: vec3<f32>, base_luma: f32, target_luma: f32) -> v
 
 // Pointwise combination on luma, shared by inline `case 31` and field `case 32`. Parameters are
 // already normalised to -1..1. `abs_pos` is the pixel centre relative to the canvas origin.
-fn details_finish(base: vec3<f32>, micro_blur: f32, clarity_blur: f32, structure_blur: f32,
-    sharpness: f32, clarity: f32, dehaze: f32, structure: f32, center_amount: f32,
-    needs_micro: bool, needs_clarity: bool, needs_structure: bool,
+fn details_finish(base: vec3<f32>, micro_blur: f32, clarity_blur: f32, structure_blur: f32, relief: f32,
+    sharpness: f32, clarity: f32, dehaze: f32, structure: f32, center_amount: f32, emboss: f32,
+    needs_micro: bool, needs_clarity: bool, needs_structure: bool, needs_emboss: bool,
     canvas_size: vec2<f32>, abs_pos: vec2<f32>) -> vec3<f32> {
     let base_luma = luma709(base);
     var sharp_delta = 0.0;
@@ -1630,47 +1635,61 @@ fn details_finish(base: vec3<f32>, micro_blur: f32, clarity_blur: f32, structure
     let center_detail = clarity_detail * center_strength;
     let dehaze_lift = dehaze * (0.6 - base_luma) * 0.22;
     let luma_delta = clarity_detail * (clarity * 0.7 + dehaze * 0.18) + structure_detail * (structure * 0.95 + dehaze * 0.24);
-    let target_luma = clamp(base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift, 0.0, 1.0);
+    var emboss_lift = 0.0;
+    if (needs_emboss) {
+        emboss_lift = clamp(emboss * 0.55 * details_soft_coring(relief, 0.004), -0.15, 0.15);
+    }
+    let target_luma = clamp(base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift + emboss_lift, 0.0, 1.0);
     return details_restore_color(base, base_luma, target_luma);
 }
 
 // Inline fallback computing the three luma blurs from `tex_a` (caller sets `near_lo`/`near_hi`).
 fn details_inline(base: vec3<f32>, q: vec2<i32>, sharpness: f32, clarity: f32, dehaze: f32, structure: f32, center_amount: f32,
-    canvas_size: vec2<f32>, abs_pos: vec2<f32>) -> vec3<f32> {
+    emboss: f32, canvas_size: vec2<f32>, abs_pos: vec2<f32>) -> vec3<f32> {
     let side = min(canvas_size.x, canvas_size.y);
     let clarity_r = max(i32(floor(side / 512.0 + 0.5)), 1);
     let structure_r = max(i32(floor(side / 160.0 + 0.5)), clarity_r + 2);
     let needs_micro = abs(sharpness) > 1e-6;
     let needs_clarity = abs(clarity) > 1e-6 || abs(dehaze) > 1e-6 || abs(center_amount) > 1e-6;
     let needs_structure = abs(structure) > 1e-6 || abs(dehaze) > 1e-6;
+    let needs_emboss = abs(emboss) > 1e-6;
     var micro_blur = 0.0;
     if (needs_micro) { micro_blur = details_micro_luma(q); }
     var clarity_blur = 0.0;
     if (needs_clarity) { clarity_blur = details_luma_blur(q, clarity_r); }
     var structure_blur = 0.0;
     if (needs_structure) { structure_blur = details_luma_blur(q, structure_r); }
-    return details_finish(base, micro_blur, clarity_blur, structure_blur, sharpness, clarity, dehaze, structure,
-        center_amount, needs_micro, needs_clarity, needs_structure, canvas_size, abs_pos);
+    var relief = 0.0;
+    if (needs_emboss) { relief = details_relief(q); }
+    return details_finish(base, micro_blur, clarity_blur, structure_blur, relief, sharpness, clarity, dehaze, structure,
+        center_amount, emboss, needs_micro, needs_clarity, needs_structure, needs_emboss, canvas_size, abs_pos);
 }
 
-// 细节's shared field stores parameter-independent luma blurs `(micro, clarity, structure)` so
-// slider changes never rebuild it. `op.p1.yz` = canvas width/height.
+// 细节's shared field stores parameter-independent luma blurs `(micro, clarity, structure)` plus
+// 浮雕 `relief` in `.w` so slider changes never rebuild it. The pass can update a sub-rectangle of
+// a larger persistent field texture: `op.p0` = source rect `[x0, y0, w, h]` in document pixels,
+// `op.p1` = field origin `[x0, y0]` and canvas size `[w, h]`, `op.p3` = logical field size.
+// Fragment coordinates are absolute in the field texture (the caller sets the viewport offset to
+// the updated sub-rect).
 @fragment
 fn fs_details_field(in: VOut) -> @location(0) vec4<f32> {
-    let p = local(in.pos);
-    // The field texture can be larger than the field rect (it is recycled by capacity), so the
-    // logical field size comes from the op record, not textureDimensions.
-    let dims = vec2<i32>(max(i32(op.p3.x), 1), max(i32(op.p3.y), 1));
+    let frag = local(in.pos);
+    let field_origin = vec2<i32>(i32(op.p1.x), i32(op.p1.y));
+    let doc = field_origin + frag;
+    let src_origin = vec2<i32>(i32(op.p0.x), i32(op.p0.y));
+    let src_dims = vec2<i32>(max(i32(op.p0.z), 1), max(i32(op.p0.w), 1));
+    let p = doc - src_origin;
     near_lo = vec2<i32>(0, 0);
-    near_hi = dims - vec2<i32>(1, 1);
-    let canvas_size = vec2<f32>(max(op.p1.y, 1.0), max(op.p1.z, 1.0));
+    near_hi = src_dims - vec2<i32>(1, 1);
+    let canvas_size = vec2<f32>(max(op.p1.z, 1.0), max(op.p1.w, 1.0));
     let side = min(canvas_size.x, canvas_size.y);
     let clarity_r = max(i32(floor(side / 512.0 + 0.5)), 1);
     let structure_r = max(i32(floor(side / 160.0 + 0.5)), clarity_r + 2);
     let micro_blur = details_micro_luma(p);
     let clarity_blur = details_luma_blur(p, clarity_r);
     let structure_blur = details_luma_blur(p, structure_r);
-    return vec4<f32>(micro_blur, clarity_blur, structure_blur, 1.0);
+    let relief = details_relief(p);
+    return vec4<f32>(micro_blur, clarity_blur, structure_blur, relief);
 }
 
 @fragment
@@ -1759,7 +1778,7 @@ fn fs_adjust_near(in: VOut) -> @location(0) vec4<f32> {
             return vec4<f32>(red_sample, mix(base.g, green_tap, green_weight), blue_sample, src.a);
         }
         case 31: {                                                          // 细节 inline (compose::adjust::details)
-            // p0 = sharpness, clarity, dehaze, structure %; p1.x = center %; p3 = canvas rect.
+            // p0 = sharpness, clarity, dehaze, structure %; p1.x = center %, p1.y = emboss %; p3 = canvas rect.
             near_lo = vec2<i32>(i32(op.p3.x), i32(op.p3.y)) - chunk.origin;
             near_hi = vec2<i32>(i32(op.p3.z) - 1, i32(op.p3.w) - 1) - chunk.origin;
             let sharpness = clamp(op.p0.x, -100.0, 100.0) / 100.0;
@@ -1767,17 +1786,19 @@ fn fs_adjust_near(in: VOut) -> @location(0) vec4<f32> {
             let dehaze = clamp(op.p0.z, -100.0, 100.0) / 100.0;
             let structure = clamp(op.p0.w, -100.0, 100.0) / 100.0;
             let center_amount = clamp(op.p1.x, -100.0, 100.0) / 100.0;
+            let emboss = clamp(op.p1.y, -100.0, 100.0) / 100.0;
             let canvas_size = vec2<f32>(max(op.p3.z - op.p3.x, 1.0), max(op.p3.w - op.p3.y, 1.0));
             let abs_pos = vec2<f32>(f32(chunk.origin.x + p.x - i32(op.p3.x)) + 0.5, f32(chunk.origin.y + p.y - i32(op.p3.y)) + 0.5);
-            return vec4<f32>(details_inline(src.rgb, p, sharpness, clarity, dehaze, structure, center_amount, canvas_size, abs_pos), src.a);
+            return vec4<f32>(details_inline(src.rgb, p, sharpness, clarity, dehaze, structure, center_amount, emboss, canvas_size, abs_pos), src.a);
         }
         case 32: {                                                          // 细节 from luma-blur field
-            // op.p0/p1.x = params; op.p2 = canvas [x0, y0, w, h]; op.p3 = field rect [x0, y0, w, h].
+            // op.p0/p1.x/p1.y = params; op.p2 = canvas [x0, y0, w, h]; op.p3 = field rect [x0, y0, w, h].
             let sharpness = clamp(op.p0.x, -100.0, 100.0) / 100.0;
             let clarity = clamp(op.p0.y, -100.0, 100.0) / 100.0;
             let dehaze = clamp(op.p0.z, -100.0, 100.0) / 100.0;
             let structure = clamp(op.p0.w, -100.0, 100.0) / 100.0;
             let center_amount = clamp(op.p1.x, -100.0, 100.0) / 100.0;
+            let emboss = clamp(op.p1.y, -100.0, 100.0) / 100.0;
             let canvas_size = vec2<f32>(max(op.p2.z, 1.0), max(op.p2.w, 1.0));
             let abs_pos = vec2<f32>(f32(doc_px(p).x) - op.p2.x + 0.5, f32(doc_px(p).y) - op.p2.y + 0.5);
             let f = doc_px(p) - vec2<i32>(i32(op.p3.x), i32(op.p3.y));
@@ -1785,14 +1806,15 @@ fn fs_adjust_near(in: VOut) -> @location(0) vec4<f32> {
             if (f.x < 0 || f.y < 0 || f.x >= fdims.x || f.y >= fdims.y) {
                 near_lo = vec2<i32>(i32(op.p2.x), i32(op.p2.y)) - chunk.origin;
                 near_hi = vec2<i32>(i32(op.p2.x + op.p2.z) - 1, i32(op.p2.y + op.p2.w) - 1) - chunk.origin;
-                return vec4<f32>(details_inline(src.rgb, p, sharpness, clarity, dehaze, structure, center_amount, canvas_size, abs_pos), src.a);
+                return vec4<f32>(details_inline(src.rgb, p, sharpness, clarity, dehaze, structure, center_amount, emboss, canvas_size, abs_pos), src.a);
             }
             let b = textureLoad(field_tex, f, 0);
             let needs_micro = abs(sharpness) > 1e-6;
             let needs_clarity = abs(clarity) > 1e-6 || abs(dehaze) > 1e-6 || abs(center_amount) > 1e-6;
             let needs_structure = abs(structure) > 1e-6 || abs(dehaze) > 1e-6;
-            let rgb = details_finish(src.rgb, b.x, b.y, b.z, sharpness, clarity, dehaze, structure,
-                center_amount, needs_micro, needs_clarity, needs_structure, canvas_size, abs_pos);
+            let needs_emboss = abs(emboss) > 1e-6;
+            let rgb = details_finish(src.rgb, b.x, b.y, b.z, b.w, sharpness, clarity, dehaze, structure,
+                center_amount, emboss, needs_micro, needs_clarity, needs_structure, needs_emboss, canvas_size, abs_pos);
             return vec4<f32>(rgb, src.a);
         }
         case 29: {                                                          // Line art from the field

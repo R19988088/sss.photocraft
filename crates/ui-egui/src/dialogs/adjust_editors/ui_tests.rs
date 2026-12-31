@@ -219,15 +219,16 @@ fn line_art_previews_appearance_and_commits_thickness_on_release() {
     assert!(h.state().live_adjust.is_none(), "the release commits rather than previewing");
 }
 
-/// 细节 (details) keeps C3's five sliders and its new-layer defaults (clarity 15, structure 10);
-/// dragging Clarity previews live and commits one history step.
+/// 细节 (details) keeps C3's five sliders plus 浮雕 and its new-layer defaults (clarity 15,
+/// structure 10, emboss 0); dragging Clarity previews live and commits one history step.
 #[test]
-fn details_editor_shows_five_sliders_and_previews_clarity() {
+fn details_editor_shows_six_sliders_and_previews_clarity() {
     let mut h = app_harness("details", "rgb", 8);
     let (_, before) = layer(&h);
-    let Adjustment::Details { sharpness, clarity, dehaze, structure, center } = before else { panic!("details layer") };
+    let Adjustment::Details { sharpness, clarity, dehaze, structure, center, emboss } = before else { panic!("details layer") };
+    assert_eq!(emboss, 0.0, "emboss defaults to off");
     assert_eq!((sharpness, clarity, dehaze, structure, center), (0.0, 15.0, 0.0, 10.0, 0.0));
-    for label in ["Sharpen", "Clarity", "Dehaze", "Structure", "Center Weight"] {
+    for label in ["Sharpen", "Clarity", "Dehaze", "Structure", "Center Weight", "Emboss"] {
         assert!(label_rect(&h, label).is_some(), "{label} row");
     }
     let steps = h.state().session.active().unwrap().history.past_len();

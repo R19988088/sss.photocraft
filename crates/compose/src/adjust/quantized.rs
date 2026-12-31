@@ -939,13 +939,14 @@ pub fn apply_u8(adj: &Adjustment, reg: &mut U8Region<'_>, transfer: Transfer, de
             };
             super::chromatic_aberration::apply_u8(reg, &params);
         }
-        Adjustment::Details { sharpness, clarity, dehaze, structure, center } => {
+        Adjustment::Details { sharpness, clarity, dehaze, structure, center, emboss } => {
             let params = super::details::Params {
                 sharpness: *sharpness,
                 clarity: *clarity,
                 dehaze: *dehaze,
                 structure: *structure,
                 center: *center,
+                emboss: *emboss,
             };
             super::details::apply_u8(reg, &params);
         }

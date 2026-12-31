@@ -392,17 +392,18 @@ fn curves(adjustment: &Value) -> Option<Adjustment> {
     })
 }
 
-/// `kind: "details"` (C3's 细节): five percentages under `payload.details`.
+/// `kind: "details"` (C3's 细节): percentages under `payload.details` (`emboss` is PhotoCraft's
+/// extra 浮雕 parameter; missing in C3 files and their preserved payloads → 0).
 ///
 /// C3's decode fills a missing `payload` key with `defaultPayload(for: .details)` (clarity 15,
 /// structure 10); when the payload exists but `details` or one of its fields is missing, those
 /// values decode as 0.
 fn details(adjustment: &Value) -> Option<Adjustment> {
     let Some(payload) = adjustment.get("payload").filter(|v| v.is_object()) else {
-        return Some(Adjustment::Details { sharpness: 0.0, clarity: 15.0, dehaze: 0.0, structure: 10.0, center: 0.0 });
+        return Some(Adjustment::Details { sharpness: 0.0, clarity: 15.0, dehaze: 0.0, structure: 10.0, center: 0.0, emboss: 0.0 });
     };
     let Some(d) = payload.get("details").filter(|v| v.is_object()) else {
-        return Some(Adjustment::Details { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0 });
+        return Some(Adjustment::Details { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0, emboss: 0.0 });
     };
     let f = |key: &str| number(d, key).unwrap_or(0.0).clamp(-100.0, 100.0) as f32;
     Some(Adjustment::Details {
@@ -411,6 +412,7 @@ fn details(adjustment: &Value) -> Option<Adjustment> {
         dehaze: f("dehaze"),
         structure: f("structure"),
         center: f("center"),
+        emboss: f("emboss"),
     })
 }
 
@@ -2003,9 +2005,9 @@ fn chromatic_aberration_json(adjustment: &Adjustment) -> Option<Value> {
     }))
 }
 
-/// `details` (细节): C3 keeps its five values under `payload.details`.
+/// `details` (细节): C3 keeps its five values under `payload.details`, plus PhotoCraft's `emboss`.
 fn details_json(adjustment: &Adjustment) -> Option<Value> {
-    let Adjustment::Details { sharpness, clarity, dehaze, structure, center } = adjustment else {
+    let Adjustment::Details { sharpness, clarity, dehaze, structure, center, emboss } = adjustment else {
         return None;
     };
     Some(serde_json::json!({
@@ -2014,7 +2016,7 @@ fn details_json(adjustment: &Adjustment) -> Option<Value> {
             "mode": "details",
             "details": {
                 "sharpness": sharpness, "clarity": clarity, "dehaze": dehaze,
-                "structure": structure, "center": center,
+                "structure": structure, "center": center, "emboss": emboss,
             },
         },
         "enabledKinds": ["details"],
@@ -2266,7 +2268,7 @@ fn refresh_recorded_stack(recorded: &mut Value, adjustment: &Adjustment) {
             merge_fields(
                 &mut recorded["payload"]["details"],
                 &refreshed["payload"]["details"],
-                &["sharpness", "clarity", "dehaze", "structure", "center"],
+                &["sharpness", "clarity", "dehaze", "structure", "center", "emboss"],
             );
         }
     }
@@ -3701,7 +3703,7 @@ mod tests {
             ("CMYK", Adjustment::CmykScreenPrint { dot_size: 60.0, angle: 15.0, cyan: 0.0, magenta: 0.0, yellow: 0.0, black: 0.0 }),
             ("Line", Adjustment::LineArt { intensity: 100.0, sharpness: 100.0, thickness: 13.0, shadows: 24.0, midtones: 32.0, highlights: 90.0, color: [0.0; 3], blend: photocraft_doc::adjust::LineArtBlend::Normal }),
             ("Split", Adjustment::ChromaticAberration { strength: 35.0, edge_sharpen: 40.0, angle: 0.0, corner_boost: 0.0, dynamic_blur: 0.0 }),
-            ("Details", Adjustment::Details { sharpness: -20.0, clarity: 15.0, dehaze: 8.0, structure: 10.0, center: 30.0 }),
+            ("Details", Adjustment::Details { sharpness: -20.0, clarity: 15.0, dehaze: 8.0, structure: 10.0, center: 30.0, emboss: 0.0 }),
             ("PsUnsupported", Adjustment::Unsupported { psd_key: "curv".into(), raw: std::sync::Arc::from(b"not json".as_slice()) }),
         ];
         let mut doc = adjustment_document("BackgroundDummy", adjustments[0].1.clone());
@@ -3901,7 +3903,7 @@ mod tests {
                 "adjustment": {
                     "kind": "details", "enabledKinds": ["details"], "strengths": {}, "processingOrder": ["details"],
                     "payload": { "mode": "details", "details": {
-                        "sharpness": -20, "clarity": 15, "dehaze": 8, "structure": 10, "center": 30
+                        "sharpness": -20, "clarity": 15, "dehaze": 8, "structure": 10, "center": 30, "emboss": -15
                     } }
                 }
             },
@@ -3933,27 +3935,28 @@ mod tests {
         let bytes = photocraft_sssp::write_bytes(&project).expect("write");
         let mut result = import("details.sssp", &bytes).expect("import");
 
-        let params = |doc: &Document, name: &str| -> (f32, f32, f32, f32, f32) {
+        let params = |doc: &Document, name: &str| -> (f32, f32, f32, f32, f32, f32) {
             doc.layers.iter().find_map(|l| match &l.content {
-                LayerContent::Adjustment(Adjustment::Details { sharpness, clarity, dehaze, structure, center }) if l.name == name => {
-                    Some((*sharpness, *clarity, *dehaze, *structure, *center))
+                LayerContent::Adjustment(Adjustment::Details { sharpness, clarity, dehaze, structure, center, emboss }) if l.name == name => {
+                    Some((*sharpness, *clarity, *dehaze, *structure, *center, *emboss))
                 }
                 _ => None,
             }).unwrap_or_else(|| panic!("no details layer {name}: {:?}", result.warnings))
         };
-        assert_eq!(params(&result.document, "细节 1"), (-20.0, 15.0, 8.0, 10.0, 30.0));
-        assert_eq!(params(&result.document, "细节 2"), (0.0, 0.0, 0.0, 0.0, 0.0));
-        assert_eq!(params(&result.document, "细节 3"), (0.0, 15.0, 0.0, 10.0, 0.0));
-        assert_eq!(params(&result.document, "细节 合并"), (5.0, 12.0, 0.0, 9.0, 0.0));
+        assert_eq!(params(&result.document, "细节 1"), (-20.0, 15.0, 8.0, 10.0, 30.0, -15.0));
+        assert_eq!(params(&result.document, "细节 2"), (0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        assert_eq!(params(&result.document, "细节 3"), (0.0, 15.0, 0.0, 10.0, 0.0, 0.0));
+        assert_eq!(params(&result.document, "细节 合并"), (5.0, 12.0, 0.0, 9.0, 0.0, 0.0));
         assert!(result.warnings.iter().any(|w| w.contains("2 effects")), "merged panel warning: {:?}", result.warnings);
 
-        // Edit the merged layer: only the five details fields change, the rest stays verbatim.
+        // Edit the merged layer: only the six details fields change, the rest stays verbatim.
         for layer in &mut result.document.layers {
             if layer.name == "细节 合并"
-                && let LayerContent::Adjustment(Adjustment::Details { sharpness, clarity, .. }) = &mut layer.content
+                && let LayerContent::Adjustment(Adjustment::Details { sharpness, clarity, emboss, .. }) = &mut layer.content
             {
                 *sharpness = 44.0;
                 *clarity = 66.0;
+                *emboss = 25.0;
             }
         }
         let saved = export(&result.document, &photocraft_raster::Interrupt::NONE).expect("export");
@@ -3965,7 +3968,7 @@ mod tests {
         assert_eq!(d1["adjustment"]["processingOrder"], serde_json::json!(["details"]));
         assert_eq!(d1["adjustment"]["strengths"], serde_json::json!({}));
         assert_eq!(d1["adjustment"]["payload"]["mode"].as_str(), Some("details"));
-        for (key, value) in [("sharpness", -20.0), ("clarity", 15.0), ("dehaze", 8.0), ("structure", 10.0), ("center", 30.0)] {
+        for (key, value) in [("sharpness", -20.0), ("clarity", 15.0), ("dehaze", 8.0), ("structure", 10.0), ("center", 30.0), ("emboss", -15.0)] {
             assert_eq!(d1["adjustment"]["payload"]["details"][key].as_f64(), Some(value), "{key}");
         }
         let merged = layers.iter().find(|l| l["name"] == "细节 合并").expect("merged").clone();
@@ -3975,6 +3978,7 @@ mod tests {
         assert_eq!(adj["processingOrder"], serde_json::json!(["details", "chromaticAberration"]));
         assert_eq!(adj["payload"]["details"]["sharpness"].as_f64(), Some(44.0));
         assert_eq!(adj["payload"]["details"]["clarity"].as_f64(), Some(66.0));
+        assert_eq!(adj["payload"]["details"]["emboss"].as_f64(), Some(25.0));
         assert_eq!(adj["payload"]["details"]["extra"].as_f64(), Some(7.0), "unmanaged details fields stay");
         assert_eq!(adj["payload"]["chromaticAberration"]["strength"].as_f64(), Some(62.0));
         assert_eq!(adj["payload"]["chromaticAberration"]["dynamicBlur"].as_f64(), Some(40.0));

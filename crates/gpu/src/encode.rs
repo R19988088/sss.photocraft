@@ -55,6 +55,21 @@ impl Compositor {
         queue: &wgpu::Queue,
         doc: &Document,
         region: Rect,
+        sink: impl FnMut(&mut wgpu::CommandEncoder, ChunkOut<'_>),
+    ) -> Result<Stats, Unsupported> {
+        self.render_dirty(device, queue, doc, region, None, sink)
+    }
+
+    /// [`Self::render`] with `damage`: the document region that changed since the previous render
+    /// (`Some(rect)`, a single rect covering every changed pixel), or `None` when unknown/whole
+    /// region. Neighbour fields (细节) use it to refresh only the stale part of their field.
+    pub fn render_dirty(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        region: Rect,
+        damage: Option<Rect>,
         mut sink: impl FnMut(&mut wgpu::CommandEncoder, ChunkOut<'_>),
     ) -> Result<Stats, Unsupported> {
         let result = scoped_work(device, self.health.clone(), || {
@@ -76,7 +91,7 @@ impl Compositor {
                 let r = region.intersect(&doc.bounds());
                 t.start(&mut encoder, r.width() as u64 * r.height() as u64);
             }
-            let mut stats = self.encode_inner(device, queue, &mut encoder, doc, region, &mut sink, true);
+            let mut stats = self.encode_inner(device, queue, &mut encoder, doc, region, damage, &mut sink, true);
             if let Ok(s) = &mut stats {
                 s.gpu_time = landed;
             }
@@ -118,7 +133,7 @@ impl Compositor {
         region: Rect,
         sink: &mut dyn FnMut(&mut wgpu::CommandEncoder, ChunkOut<'_>),
     ) -> Result<Stats, Unsupported> {
-        let result = scoped_work(device, self.health.clone(), || self.encode_inner(device, queue, encoder, doc, region, sink, false));
+        let result = scoped_work(device, self.health.clone(), || self.encode_inner(device, queue, encoder, doc, region, None, sink, false));
         if result.is_err() {
             self.discard_failed_work();
         }
@@ -136,6 +151,7 @@ impl Compositor {
         self.temps.clear();
         self.pool.clear();
         self.chain_cache.clear();
+        self.line_fields.clear();
     }
 
     /// Stage storage buffer + bind group for one chain pass, reused while the stage bytes are
@@ -169,6 +185,7 @@ impl Compositor {
         encoder: &mut wgpu::CommandEncoder,
         doc: &Document,
         region: Rect,
+        damage: Option<Rect>,
         sink: &mut dyn FnMut(&mut wgpu::CommandEncoder, ChunkOut<'_>),
         flush: bool,
     ) -> Result<Stats, Unsupported> {
@@ -178,7 +195,7 @@ impl Compositor {
         // CMYK layers convert through the document's own CMYK profile (uploads and plan colours).
         let space = photocraft_compose::cmyk_space(doc);
         self.cmyk = space.as_ref().map_or(0, |s| s.id);
-        photocraft_color::convert::with_cmyk_space(space.as_ref(), || self.encode_scoped(device, queue, encoder, doc, region, sink, flush))
+        photocraft_color::convert::with_cmyk_space(space.as_ref(), || self.encode_scoped(device, queue, encoder, doc, region, damage, sink, flush))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -189,6 +206,7 @@ impl Compositor {
         encoder: &mut wgpu::CommandEncoder,
         doc: &Document,
         region: Rect,
+        damage: Option<Rect>,
         sink: &mut dyn FnMut(&mut wgpu::CommandEncoder, ChunkOut<'_>),
         flush: bool,
     ) -> Result<Stats, Unsupported> {
@@ -201,7 +219,7 @@ impl Compositor {
         // entire canvas (~0.5 s on the CPU ring, ~20 ms after the GPU move), however small the
         // damage was.
         let chain = self.chain_ready_for_plan(device, queue);
-        let plan = super::plan_region_with(doc, plan_region, chain)?;
+        let mut plan = super::plan_region_with(doc, plan_region, chain)?;
         self.check_fx(doc, &plan)?;
         self.pattern_mode = doc.pixel_format().mode;
         self.pattern_doc = doc.id;
@@ -258,7 +276,7 @@ impl Compositor {
         let changed = if flush { self.prefix.changed() } else { Some(0) };
         let stage_log = std::env::var_os("PHOTOCRAFT_STAGE_LOG").is_some();
         let t0 = std::time::Instant::now();
-        let (fields, fields_cpu, fields_px) = self.sync_fields(device, queue, doc, &plan, changed);
+        let (fields, fields_cpu, fields_px) = self.sync_fields(device, queue, doc, &mut plan, changed, if flush { damage } else { None });
         let t_fields = t0.elapsed().as_secs_f64() * 1000.0;
         stats.fields_built += fields;
         stats.fields_cpu += fields_cpu;

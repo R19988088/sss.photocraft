@@ -94,7 +94,7 @@ fn details_adjustment_matches_cpu_and_reuses_luma_field_across_sliders() {
     art.surface_mut().unwrap().write_region(Rect::new(0, 0, w as i32, h as i32), &px);
     let rect = doc.bounds();
     doc.layers = vec![art.clone(), Layer::new("details", LayerContent::Adjustment(Adjustment::Details {
-        sharpness: 0.0, clarity: 15.0, dehaze: 0.0, structure: 10.0, center: 0.0,
+        sharpness: 0.0, clarity: 15.0, dehaze: 0.0, structure: 10.0, center: 0.0, emboss: 0.0,
     }))];
 
     // First render builds the shared luma field once.
@@ -109,22 +109,29 @@ fn details_adjustment_matches_cpu_and_reuses_luma_field_across_sliders() {
 
     // Slider drags: change each parameter (and combinations) without touching layers below.
     let cases = [
-        (70.0, 15.0, 0.0, 10.0, 0.0),
-        (70.0, 55.0, 0.0, 10.0, 0.0),
-        (70.0, 55.0, 40.0, 10.0, 0.0),
-        (70.0, 55.0, 40.0, 65.0, 0.0),
-        (70.0, 55.0, 40.0, 65.0, 60.0),
-        (70.0, 55.0, 40.0, 65.0, -80.0),
-        (-80.0, -60.0, 0.0, 0.0, 0.0),
-        (30.0, 0.0, 80.0, -50.0, -70.0),
-        (100.0, 100.0, 100.0, 100.0, 100.0),
-        (-100.0, -100.0, -100.0, -100.0, -100.0),
-        (0.0, 0.0, 0.0, 0.0, 0.0),
-        (40.0, 20.0, -10.0, 35.0, 15.0),
+        (70.0, 15.0, 0.0, 10.0, 0.0, 0.0),
+        (70.0, 55.0, 0.0, 10.0, 0.0, 0.0),
+        (70.0, 55.0, 40.0, 10.0, 0.0, 0.0),
+        (70.0, 55.0, 40.0, 65.0, 0.0, 0.0),
+        (70.0, 55.0, 40.0, 65.0, 60.0, 0.0),
+        (70.0, 55.0, 40.0, 65.0, -80.0, 0.0),
+        (-80.0, -60.0, 0.0, 0.0, 0.0, 0.0),
+        (30.0, 0.0, 80.0, -50.0, -70.0, 0.0),
+        (100.0, 100.0, 100.0, 100.0, 100.0, 0.0),
+        (-100.0, -100.0, -100.0, -100.0, -100.0, 0.0),
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        (40.0, 20.0, -10.0, 35.0, 15.0, 0.0),
+        // 浮雕: positive (raised), negative (engraved), full strength, and on its own.
+        (0.0, 0.0, 0.0, 0.0, 0.0, 100.0),
+        (0.0, 0.0, 0.0, 0.0, 0.0, -100.0),
+        (0.0, 0.0, 0.0, 0.0, 0.0, 55.0),
+        (0.0, 0.0, 0.0, 0.0, 0.0, -35.0),
+        (60.0, 30.0, 10.0, 25.0, 20.0, 80.0),
+        (60.0, 30.0, 10.0, 25.0, 20.0, -80.0),
     ];
     let mut cached_slider_ms = 0.0f64;
-    for (s, c, d, st, ce) in cases {
-        let adj = Adjustment::Details { sharpness: s, clarity: c, dehaze: d, structure: st, center: ce };
+    for (s, c, d, st, ce, em) in cases {
+        let adj = Adjustment::Details { sharpness: s, clarity: c, dehaze: d, structure: st, center: ce, emboss: em };
         doc.layers[1].content = LayerContent::Adjustment(adj.clone());
         let cpu = photocraft_compose::render(&doc, rect);
         let t0 = std::time::Instant::now();
@@ -148,9 +155,10 @@ fn details_adjustment_matches_cpu_and_reuses_luma_field_across_sliders() {
     let (out, stats) = photocraft_gpu::render_to_vec_stats(&mut comp, &device, &queue, &doc, rect).expect("after backdrop edit");
     let rebuild_ms = t_rebuild.elapsed().as_secs_f64() * 1000.0;
     eprintln!(
-        "details timing on {}: cached slider render avg {:.2} ms (12 renders), backdrop-change rebuild {:.2} ms",
+        "details timing on {}: cached slider render avg {:.2} ms ({} renders), backdrop-change rebuild {:.2} ms",
         info.name,
         cached_slider_ms / cases.len() as f64,
+        cases.len(),
         rebuild_ms
     );
     assert_eq!(stats.fields_built, 1, "a change below the details layer rebuilds the field");

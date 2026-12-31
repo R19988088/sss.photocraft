@@ -698,6 +698,18 @@ impl GpuCanvas {
         region: photocraft_geom::Rect,
         encode_srgb: bool,
     ) -> Result<photocraft_gpu::Stats, photocraft_gpu::Unsupported> {
+        self.composite_dirty(doc, region, encode_srgb, None)
+    }
+
+    /// [`Self::composite`] with the damaged document region (`None` = whole region), letting the
+    /// GPU compositor update its neighbour fields (细节) incrementally.
+    pub fn composite_dirty(
+        &self,
+        doc: &photocraft_doc::Document,
+        region: photocraft_geom::Rect,
+        encode_srgb: bool,
+        damage: Option<photocraft_geom::Rect>,
+    ) -> Result<photocraft_gpu::Stats, photocraft_gpu::Unsupported> {
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let size = [doc.size.width, doc.size.height];
         if size[0] == 0 || size[1] == 0 {
@@ -793,7 +805,7 @@ impl GpuCanvas {
         // Last-resort guard: a wgpu panic (e.g. polling a device lost mid-refresh) marks the
         // device lost instead of taking the app and its documents down.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            comp.render(device, queue, doc, region, |enc, out| {
+            comp.render_dirty(device, queue, doc, region, damage, |enc, out| {
                 for t in &d.tiles {
                     let [tx, ty, tw, th] = t.rect.map(|v| v as i32);
                     let tile_rect = photocraft_geom::Rect::from_xywh(tx, ty, tw as u32, th as u32);
@@ -919,7 +931,7 @@ impl GpuCanvas {
         let region = damage.unwrap_or(bounds);
         let encode_srgb = display.is_some_and(|d| d.encode_srgb);
         let gpu = if key == doc.id.0 {
-            self.composite(doc, region, encode_srgb)
+            self.composite_dirty(doc, region, encode_srgb, damage)
         } else {
             Err(photocraft_gpu::Unsupported("preview texture".into()))
         };

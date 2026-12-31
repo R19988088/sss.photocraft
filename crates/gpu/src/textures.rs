@@ -140,8 +140,13 @@ pub(crate) struct CachedField {
     /// The adjustment layer it belongs to (its backdrop is the layers below this root index).
     pub(crate) layer_index: usize,
     pub(crate) kind: crate::plan::FieldKind,
+    /// Logical rect the texture's valid texels cover (the texture itself may be larger).
     pub(crate) rect: Rect,
     pub(crate) texture: Tex,
+    /// Stale sub-rects of `rect` (details' persistent field; empty for whole-rect fields).
+    pub(crate) dirty: Vec<Rect>,
+    /// The document a persistent field was built for.
+    pub(crate) doc: Option<photocraft_doc::DocId>,
     /// GPU bytes of the texture.
     pub(crate) bytes: u64,
 }

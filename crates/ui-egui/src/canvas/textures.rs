@@ -354,7 +354,7 @@ pub(crate) fn damage_since(
     if seen.0 + 1 == now.0
         && let Some(st) = app.session.documents().get(idx)
         && let Some(c) = app.committed_stroke.as_ref().filter(|c| c.doc == st.doc.id && c.revision == now.0)
-        && let Some(r) = c.since(seen.1 ^ display_key)
+        && let Some(r) = c.since(seen.1 ^ display_key).or_else(|| c.since(0))
     {
         let r = if c.relayout.is_empty() {
             r

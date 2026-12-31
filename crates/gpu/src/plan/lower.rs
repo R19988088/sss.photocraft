@@ -495,12 +495,12 @@ pub fn adjustment_program(adj: &Adjustment, transfer: Transfer, depth: photocraf
             p[2] = [color[2], photocraft_doc::adjust::LineArtBlend::index(*blend) as f32, 0.0, 0.0];
             (28, p, None)
         }
-        Adjustment::Details { sharpness, clarity, dehaze, structure, center } => {
+        Adjustment::Details { sharpness, clarity, dehaze, structure, center, emboss } => {
             // C3's 细节, drawn by `fs_adjust_near` (three 17-tap blurs clamped to the canvas rect
             // in `p3`, which the planner fills). p0 = sharpness, clarity, dehaze, structure %;
-            // p1.x = center %.
+            // p1.x = center %, p1.y = emboss %.
             p[0] = [sharpness.clamp(-100.0, 100.0), clarity.clamp(-100.0, 100.0), dehaze.clamp(-100.0, 100.0), structure.clamp(-100.0, 100.0)];
-            p[1] = [center.clamp(-100.0, 100.0), 0.0, 0.0, 0.0];
+            p[1] = [center.clamp(-100.0, 100.0), emboss.clamp(-100.0, 100.0), 0.0, 0.0];
             (31, p, None)
         }
         Adjustment::SelectiveColor { relative, adjustments } => {

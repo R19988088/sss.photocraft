@@ -475,9 +475,10 @@ pub enum Adjustment {
         /// Directional blur in percent (0..=100), stronger in the highlights.
         dynamic_blur: f32,
     },
-    /// 细节 (`details`): luma-only sharpening, clarity, dehaze, structure and a centre mask.
-    /// Evaluated colour-preservingly in `photocraft_compose::adjust::details` and the GPU shader
-    /// (normalised blurs on luma, single-gain RGB reconstruction). PSD has no such layer.
+    /// 细节 (`details`): luma-only sharpening, clarity, dehaze, structure, a centre mask and
+    /// 浮雕 (emboss). Evaluated colour-preservingly in `photocraft_compose::adjust::details` and
+    /// the GPU shader (normalised blurs on luma, single-gain RGB reconstruction). PSD has no such
+    /// layer.
     Details {
         /// Edge sharpening on luma in percent (-100..=100).
         sharpness: f32,
@@ -489,6 +490,9 @@ pub enum Adjustment {
         structure: f32,
         /// Centre-weighted clarity in percent (-100..=100).
         center: f32,
+        /// 浮雕: directional relief (top-left lit) in percent (-100..=100). 0 = none.
+        #[serde(default)]
+        emboss: f32,
     },
     /// A PSD adjustment we can't evaluate yet; preserved raw for round-trip, shared between
     /// document snapshots (#4535).

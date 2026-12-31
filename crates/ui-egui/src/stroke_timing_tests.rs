@@ -40,6 +40,56 @@ fn harness() -> Harness<'static, PhotocraftApp> {
     h
 }
 
+#[test]
+fn details_adjustment_layer_brush_lift_stays_partial() {
+    let _gpu = photocraft_testkit::gpu_lock();
+    let built = std::panic::catch_unwind(|| {
+        egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1100.0, 760.0))
+            .with_pixels_per_point(1.0)
+            .with_max_steps(64)
+            .wgpu_setup(crate::gpu_canvas::wgpu_setup())
+            .build_eframe(|cc| {
+                PhotocraftApp::setup_context(&cc.egui_ctx, crate::theme::ThemeKind::ALL[0]);
+                let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+                if let Some(rs) = cc.wgpu_render_state.as_ref() {
+                    app.set_wgpu(rs.clone());
+                }
+                app.run("file.new", json!({"width": 300, "height": 200, "background": "white"})).unwrap();
+                app.run("layer.newAdjustmentLayer.details", json!({"sharpness": 45, "clarity": 60})).unwrap();
+                app.run("layer.renameLayer", json!({"name": "Details"})).unwrap();
+                let bottom = app.session.active().unwrap().doc.layers[0].id;
+                app.run("layer.select", json!({"layer": bottom.0})).unwrap();
+                app.ui.tool = Tool::Brush;
+                app.session.tools.brush.size = 30.0;
+                app.session.tools.brush.smoothing.enabled = false;
+                app.sync_views();
+                app
+            })
+    });
+    let Ok(mut h) = built else { return };
+    h.run_steps(6);
+    if !h.state().perf.gpu {
+        eprintln!("skipping: the canvas fell back to the CPU here");
+        return;
+    }
+    let p = h.state().last_canvas_rect.center();
+    h.event(egui::Event::PointerMoved(p));
+    h.run_steps(1);
+    h.event(egui::Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    for i in 1..=8 {
+        h.event(egui::Event::PointerMoved(p + vec2(i as f32 * 8.0, 0.0)));
+        h.run_steps(1);
+    }
+    h.event(egui::Event::PointerButton { pos: p + vec2(64.0, 0.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    let app = h.state();
+    assert!(app.committed_stroke.is_some(), "the brush commit took the live pixels");
+    assert_ne!(app.perf.last_refresh, "gpu-full", "pen-up must not refresh the whole canvas");
+    assert!(app.perf.last_refresh_px <= 120 * 60, "pen-up refresh stays in the last stroke tile, got {} px", app.perf.last_refresh_px);
+}
+
 fn screen(h: &Harness<'static, PhotocraftApp>, x: f32, y: f32) -> Pos2 {
     let app = h.state();
     let v = &app.ui.views[0];

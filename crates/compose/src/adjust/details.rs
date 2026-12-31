@@ -21,6 +21,10 @@ pub const MICRO_CORE: f32 = 0.004;
 /// Unsharp mask gain at `sharpness = 100`, and the maximum per-pixel luma lift it may add.
 const SHARP_GAIN: f32 = 0.55;
 const SHARP_CAP: f32 = 0.15;
+/// Gain of the 浮雕 term at `emboss = 100` (top-left minus bottom-right of the micro-blurred
+/// luma, soft-cored like the sharpener and capped at [`SHARP_CAP`]). Keep in sync with
+/// `compose.wgsl` (`details_finish`).
+pub const EMBOSS_GAIN: f32 = 0.55;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Params {
@@ -29,17 +33,19 @@ pub struct Params {
     pub dehaze: f32,
     pub structure: f32,
     pub center: f32,
+    /// 浮雕: directional relief (top-left lit) in percent (-100..=100). 0 is the identity.
+    pub emboss: f32,
 }
 
 impl Params {
     /// Default payload: clarity 15, structure 10.
     pub fn defaults() -> Self {
-        Self { sharpness: 0.0, clarity: 15.0, dehaze: 0.0, structure: 10.0, center: 0.0 }
+        Self { sharpness: 0.0, clarity: 15.0, dehaze: 0.0, structure: 10.0, center: 0.0, emboss: 0.0 }
     }
 
     /// True when the adjustment changes nothing.
     pub fn is_identity(&self) -> bool {
-        [self.sharpness, self.clarity, self.dehaze, self.structure, self.center].iter().all(|v| v.abs() <= EPS)
+        [self.sharpness, self.clarity, self.dehaze, self.structure, self.center, self.emboss].iter().all(|v| v.abs() <= EPS)
     }
 
     pub fn needs_micro(&self) -> bool {
@@ -52,6 +58,10 @@ impl Params {
 
     pub fn needs_structure(&self) -> bool {
         self.structure.abs() > EPS || self.dehaze.abs() > EPS
+    }
+
+    pub fn needs_emboss(&self) -> bool {
+        self.emboss.abs() > EPS
     }
 }
 
@@ -123,6 +133,20 @@ pub fn soft_coring(d: f32, tau: f32) -> f32 {
     if ad <= tau { d * ad / (2.0 * tau) } else { d.signum() * (ad - 0.5 * tau) }
 }
 
+/// 浮雕 relief of the micro-blurred luma plane at `(x, y)`: blurred luma at the top-left
+/// neighbour minus the bottom-right neighbour. Positive means "raised" under top-left light
+/// (top-left rim brighter, bottom-right darker); flat areas are exactly 0.
+pub fn relief_at(py: &[f32], rect: Rect, x: i32, y: i32) -> f32 {
+    micro_luma_at(py, rect, x - 1, y - 1) - micro_luma_at(py, rect, x + 1, y + 1)
+}
+
+/// The luma lift of the 浮雕 term for one relief sample (`amount` is `emboss % / 100`, clamped by
+/// the caller's sign convention; coring and cap match the sharpener).
+#[inline]
+pub fn emboss_delta(relief: f32, amount: f32) -> f32 {
+    (amount * EMBOSS_GAIN * soft_coring(relief, MICRO_CORE)).clamp(-SHARP_CAP, SHARP_CAP)
+}
+
 /// Maps a target luma back to RGB by a single gain so channel ratios (hue & saturation) survive.
 /// Clamps the gain to the gamut boundary along the constant-chrominance ray (`max(R,G,B) == 1`)
 /// rather than clipping channels, which would wash highlights towards white. Alpha is untouched.
@@ -144,6 +168,8 @@ pub struct BlurSample {
     pub micro: Option<f32>,
     pub clarity: Option<f32>,
     pub structure: Option<f32>,
+    /// 浮雕 relief (`relief_at`), when `Params::needs_emboss`.
+    pub emboss: Option<f32>,
 }
 
 /// Pointwise combination on luma, then applied back to RGB with a single colour-preserving gain
@@ -155,6 +181,7 @@ pub fn combine(base: [f32; 3], blurs: &BlurSample, p: &Params, canvas: Rect, x: 
     let dehaze = p.dehaze.clamp(-100.0, 100.0) / 100.0;
     let structure = p.structure.clamp(-100.0, 100.0) / 100.0;
     let center_amount = p.center.clamp(-100.0, 100.0) / 100.0;
+    let emboss_amount = p.emboss.clamp(-100.0, 100.0) / 100.0;
 
     let base_luma = luma(base);
     let sharp_delta = match blurs.micro {
@@ -179,7 +206,8 @@ pub fn combine(base: [f32; 3], blurs: &BlurSample, p: &Params, canvas: Rect, x: 
 
     let dehaze_lift = dehaze * (0.6 - base_luma) * 0.22;
     let luma_delta = clarity_detail * (clarity * 0.7 + dehaze * 0.18) + structure_detail * (structure * 0.95 + dehaze * 0.24);
-    let target_luma = (base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift).clamp(0.0, 1.0);
+    let emboss_lift = blurs.emboss.map_or(0.0, |r| emboss_delta(r, emboss_amount));
+    let target_luma = (base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift + emboss_lift).clamp(0.0, 1.0);
     restore_color(base, base_luma, target_luma)
 }
 
@@ -194,7 +222,7 @@ fn plane_map(rect: Rect, f: impl Fn(i32, i32) -> f32) -> Vec<f32> {
     out
 }
 
-/// Per-pixel `(micro, clarity, structure, Y)` luma blurs over `buf.rect`. Used by the GPU
+/// Per-pixel `(micro, clarity, structure, relief)` luma blurs over `buf.rect`. Used by the GPU
 /// compositor's CPU fallback for the shared details field texture.
 pub fn blur_texels(buf: &Buffer) -> Vec<[f32; 4]> {
     let py = luma_plane(&buf.px);
@@ -203,9 +231,9 @@ pub fn blur_texels(buf: &Buffer) -> Vec<[f32; 4]> {
     let micro = plane_map(rect, |x, y| micro_luma_at(&py, rect, x, y));
     let clarity = plane_map(rect, |x, y| luma_blur_at(&py, rect, x, y, cr));
     let structure = plane_map(rect, |x, y| luma_blur_at(&py, rect, x, y, sr));
-    py.iter()
-        .enumerate()
-        .map(|(i, &y)| [micro[i], clarity[i], structure[i], y])
+    let relief = plane_map(rect, |x, y| relief_at(&py, rect, x, y));
+    (0..micro.len())
+        .map(|i| [micro[i], clarity[i], structure[i], relief[i]])
         .collect()
 }
 
@@ -221,6 +249,7 @@ pub fn apply_from_source(source: &Buffer, dst: &mut Buffer, p: &Params, canvas: 
     let micro = p.needs_micro().then(|| plane_map(src_rect, |x, y| micro_luma_at(&py, src_rect, x, y)));
     let clarity = p.needs_clarity().then(|| plane_map(src_rect, |x, y| luma_blur_at(&py, src_rect, x, y, clarity_r)));
     let structure = p.needs_structure().then(|| plane_map(src_rect, |x, y| luma_blur_at(&py, src_rect, x, y, structure_r)));
+    let emboss = p.needs_emboss().then(|| plane_map(src_rect, |x, y| relief_at(&py, src_rect, x, y)));
     let sw = src_rect.width() as usize;
     let dw = dst.rect.width() as usize;
     for (i, px) in dst.px.iter_mut().enumerate() {
@@ -237,6 +266,7 @@ pub fn apply_from_source(source: &Buffer, dst: &mut Buffer, p: &Params, canvas: 
             micro: micro.as_ref().map(|v| v[si]),
             clarity: clarity.as_ref().map(|v| v[si]),
             structure: structure.as_ref().map(|v| v[si]),
+            emboss: emboss.as_ref().map(|v| v[si]),
         };
         let o = combine([px[0], px[1], px[2]], &blurs, p, canvas, x, y);
         px[..3].copy_from_slice(&o);
@@ -321,6 +351,7 @@ pub(super) fn apply_u8(reg: &mut super::quantized::U8Region<'_>, p: &Params) {
             micro: p.needs_micro().then(|| micro_luma_at(&py, one, 0, 0)),
             clarity: p.needs_clarity().then(|| luma_blur_at(&py, one, 0, 0, clarity_r)),
             structure: p.needs_structure().then(|| luma_blur_at(&py, one, 0, 0, structure_r)),
+            emboss: p.needs_emboss().then(|| relief_at(&py, one, 0, 0)),
         };
         let o = combine(rgb, &blurs, p, canvas, doc_x, doc_y);
         let q = [super::quantized::q8(o[0]), super::quantized::q8(o[1]), super::quantized::q8(o[2])];
@@ -383,13 +414,17 @@ pub(super) fn apply_u8(reg: &mut super::quantized::U8Region<'_>, p: &Params) {
     let micro_plane = p.needs_micro().then(|| plane_micro_u8(&py, w, h));
     let clarity_plane = p.needs_clarity().then(|| plane_blur_u8(&py, w, h, clarity_r));
     let structure_plane = p.needs_structure().then(|| plane_blur_u8(&py, w, h, structure_r));
+    let relief_plane = p.needs_emboss().then(|| plane_relief_u8(&py, w, h));
 
     let sharpness = p.sharpness.clamp(-100.0, 100.0) / 100.0;
     let clarity = p.clarity.clamp(-100.0, 100.0) / 100.0;
     let dehaze = p.dehaze.clamp(-100.0, 100.0) / 100.0;
     let structure = p.structure.clamp(-100.0, 100.0) / 100.0;
+    let emboss_amount = p.emboss.clamp(-100.0, 100.0) / 100.0;
     let clarity_coeff = clarity * 0.7 + dehaze * 0.18;
     let structure_coeff = structure * 0.95 + dehaze * 0.24;
+    let emboss_lift_plane: Option<Vec<f32>> =
+        relief_plane.as_ref().map(|r| r.iter().map(|&e| emboss_delta(e, emboss_amount)).collect());
     let fast_center = center_amount == 0.0;
 
     if fast_center && micro_plane.is_none() {
@@ -401,7 +436,8 @@ pub(super) fn apply_u8(reg: &mut super::quantized::U8Region<'_>, p: &Params) {
             let pb = &pb;
             let cp = cp.as_slice();
             let sp = sp.as_slice();
-            fearless_simd::dispatch!(level, simd => details_rows_simd(simd, reg, py, pr, pg, pb, cp, sp, clarity_coeff, structure_coeff, dehaze));
+            let emb = emboss_lift_plane.as_deref();
+            fearless_simd::dispatch!(level, simd => details_rows_simd(simd, reg, py, pr, pg, pb, cp, sp, emb, clarity_coeff, structure_coeff, dehaze));
             return;
         }
     }
@@ -426,13 +462,15 @@ pub(super) fn apply_u8(reg: &mut super::quantized::U8Region<'_>, p: &Params) {
                 let structure_detail = structure_plane.as_ref().map_or(0.0, |v| base_luma - v[i]);
                 let dehaze_lift = dehaze * (0.6 - base_luma) * 0.22;
                 let luma_delta = clarity_detail * clarity_coeff + structure_detail * structure_coeff;
-                let target_luma = (base_luma + sharp_delta + luma_delta + dehaze_lift).clamp(0.0, 1.0);
+                let emboss_lift = emboss_lift_plane.as_ref().map_or(0.0, |v| v[i]);
+                let target_luma = (base_luma + sharp_delta + luma_delta + dehaze_lift + emboss_lift).clamp(0.0, 1.0);
                 restore_color(base, base_luma, target_luma)
             } else {
                 let blurs = BlurSample {
                     micro: micro_plane.as_ref().map(|v| v[i]),
                     clarity: clarity_plane.as_ref().map(|v| v[i]),
                     structure: structure_plane.as_ref().map(|v| v[i]),
+                    emboss: relief_plane.as_ref().map(|v| v[i]),
                 };
                 combine(base, &blurs, p, canvas, doc_x + rx as i32, doc_y + ry as i32)
             };
@@ -449,6 +487,18 @@ fn plane_micro_u8(py: &[f32], w: usize, h: usize) -> Vec<f32> {
     for y in 0..h as i32 {
         for x in 0..w as i32 {
             out[y as usize * w + x as usize] = micro_luma_at(py, rect, x, y);
+        }
+    }
+    out
+}
+
+/// 浮雕 relief plane over a local tile (`py` is the tile's luma plane, edges clamped to it).
+fn plane_relief_u8(py: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let rect = Rect { x0: 0, y0: 0, x1: w as i32, y1: h as i32 };
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            out[y as usize * w + x as usize] = relief_at(py, rect, x, y);
         }
     }
     out
@@ -581,6 +631,7 @@ fn details_rows_simd<S: fearless_simd::Simd>(
     pb: &[f32],
     clarity: &[f32],
     structure: &[f32],
+    emboss: Option<&[f32]>,
     clarity_coeff: f32,
     structure_coeff: f32,
     dehaze: f32,
@@ -608,7 +659,11 @@ fn details_rows_simd<S: fearless_simd::Simd>(
             let structure_detail = base_l - sv;
             let dehaze_lift = (f(dehaze) * (f(0.6) - base_l)) * f(0.22);
             let luma_delta = (clarity_detail * f(clarity_coeff)) + (structure_detail * f(structure_coeff));
-            let target = ((base_l + luma_delta) + dehaze_lift).max(zero).min(one);
+            let emb = match emboss {
+                Some(e) => S::f32s::from_slice(simd, &e[i..i + n]),
+                None => zero,
+            };
+            let target = (((base_l + luma_delta) + dehaze_lift) + emb).max(zero).min(one);
             let low = base_l.simd_le(f(1e-4));
             let d = target - base_l;
             let low_r = (r + d).max(zero).min(one);
@@ -653,7 +708,8 @@ fn details_rows_simd<S: fearless_simd::Simd>(
             let structure_detail = base_luma - structure[i];
             let dehaze_lift = dehaze * (0.6 - base_luma) * 0.22;
             let luma_delta = clarity_detail * clarity_coeff + structure_detail * structure_coeff;
-            let target_luma = (base_luma + luma_delta + dehaze_lift).clamp(0.0, 1.0);
+            let emb = emboss.map_or(0.0, |e| e[i]);
+            let target_luma = (base_luma + luma_delta + dehaze_lift + emb).clamp(0.0, 1.0);
             let o = restore_color(base, base_luma, target_luma);
             px[0] = super::quantized::q8(o[0]);
             px[1] = super::quantized::q8(o[1]);
@@ -672,7 +728,7 @@ pub fn apply(buf: &mut Buffer, p: &Params) {
 }
 
 /// Precomputed luma blurs over `rect` for one details adjustment layer, shared by all tiles and
-/// independent of the five slider values.
+/// independent of the six slider values.
 #[derive(Clone, Debug)]
 pub struct Field {
     pub rect: Rect,
@@ -680,9 +736,10 @@ pub struct Field {
     micro: Vec<f32>,
     clarity: Vec<f32>,
     structure: Vec<f32>,
+    relief: Vec<f32>,
 }
 
-/// Builds all three luma blurs covering `out_rect`. `source` must hold everything within
+/// Builds all luma blurs covering `out_rect`. `source` must hold everything within
 /// `field_margin(canvas)` around `out_rect` (clamped to the canvas), so taps inside `out_rect`
 /// equal canvas-clamped taps.
 pub fn build_field(source: &Buffer, out_rect: Rect, canvas: Rect) -> Field {
@@ -691,12 +748,18 @@ pub fn build_field(source: &Buffer, out_rect: Rect, canvas: Rect) -> Field {
     let micro = plane_map(out_rect, |x, y| micro_luma_at(&py, source.rect, x, y));
     let clarity = plane_map(out_rect, |x, y| luma_blur_at(&py, source.rect, x, y, clarity_r));
     let structure = plane_map(out_rect, |x, y| luma_blur_at(&py, source.rect, x, y, structure_r));
-    Field { rect: out_rect, canvas, micro, clarity, structure }
+    let relief = plane_map(out_rect, |x, y| relief_at(&py, source.rect, x, y));
+    Field { rect: out_rect, canvas, micro, clarity, structure, relief }
 }
 
 impl Field {
     pub fn covers(&self, rect: Rect) -> bool {
         self.rect.contains_rect(&rect)
+    }
+
+    /// The field as upload-ready texels `[micro, clarity, structure, relief]`, row-major in `rect`.
+    pub fn texels(&self) -> Vec<[f32; 4]> {
+        (0..self.micro.len()).map(|i| [self.micro[i], self.clarity[i], self.structure[i], self.relief[i]]).collect()
     }
 
     /// Applies `params` with the precomputed blurs to `buf` (its rect must be covered by `covers`).
@@ -713,7 +776,12 @@ impl Field {
             let x = buf.rect.x0 + (i % dw) as i32;
             let y = buf.rect.y0 + (i / dw) as i32;
             let fi = (y - self.rect.y0) as usize * w + (x - self.rect.x0) as usize;
-            let blurs = BlurSample { micro: Some(self.micro[fi]), clarity: Some(self.clarity[fi]), structure: Some(self.structure[fi]) };
+            let blurs = BlurSample {
+                micro: Some(self.micro[fi]),
+                clarity: Some(self.clarity[fi]),
+                structure: Some(self.structure[fi]),
+                emboss: Some(self.relief[fi]),
+            };
             let o = combine([px[0], px[1], px[2]], &blurs, p, self.canvas, x, y);
             px[..3].copy_from_slice(&o);
         }
@@ -731,8 +799,8 @@ mod tests {
         let d = Params::defaults();
         assert_eq!((d.sharpness, d.clarity, d.dehaze, d.structure, d.center), (0.0, 15.0, 0.0, 10.0, 0.0));
         assert!(!d.is_identity());
-        assert!(Params { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0 }.is_identity());
-        assert!(Params { sharpness: 1e-7, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0 }.is_identity());
+        assert!(Params { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0, emboss: 0.0 }.is_identity());
+        assert!(Params { sharpness: 1e-7, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0, emboss: 0.0 }.is_identity());
     }
 
     #[test]
@@ -788,9 +856,11 @@ mod tests {
             let buf = Buffer { rect: canvas, px: vec![[rgb[0], rgb[1], rgb[2], 1.0]; (96 * 64) as usize] };
             for p in [
                 Params::defaults(),
-                Params { sharpness: 100.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0 },
-                Params { sharpness: -100.0, clarity: 100.0, dehaze: 0.0, structure: -100.0, center: 0.0 },
-                Params { sharpness: 80.0, clarity: 70.0, dehaze: 0.0, structure: 60.0, center: -50.0 },
+                Params { sharpness: 100.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0, emboss: 0.0 },
+                Params { sharpness: -100.0, clarity: 100.0, dehaze: 0.0, structure: -100.0, center: 0.0, emboss: 0.0 },
+                Params { sharpness: 80.0, clarity: 70.0, dehaze: 0.0, structure: 60.0, center: -50.0, emboss: 0.0 },
+                Params { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0, emboss: 100.0 },
+                Params { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0, emboss: -100.0 },
             ] {
                 let mut out = buf.clone();
                 apply(&mut out, &p);
@@ -811,7 +881,7 @@ mod tests {
             *p = if i % 5 == 0 { [0.8, 0.2, 0.1, 0.0] } else { [0.2 + (i % 7) as f32 * 0.07, 0.15 + (i % 5) as f32 * 0.06, 0.4, 0.5] };
         }
         let before = buf.clone();
-        apply(&mut buf, &Params { sharpness: 80.0, clarity: 40.0, dehaze: 30.0, structure: 50.0, center: 30.0 });
+        apply(&mut buf, &Params { sharpness: 80.0, clarity: 40.0, dehaze: 30.0, structure: 50.0, center: 30.0, emboss: 0.0 });
         for (i, (a, b)) in buf.px.iter().zip(&before.px).enumerate() {
             assert_eq!(a[3], b[3], "pixel {i}: alpha changed");
             if b[3] <= 0.0 {
@@ -849,6 +919,7 @@ mod tests {
             dehaze: params.dehaze,
             structure: params.structure,
             center: params.center,
+            emboss: params.emboss,
         })));
         doc
     }
@@ -865,7 +936,7 @@ mod tests {
 
     #[test]
     fn shared_field_matches_the_whole_canvas_reference_and_can_reuse_params() {
-        let params = Params { sharpness: 45.0, clarity: 35.0, dehaze: -25.0, structure: 30.0, center: 60.0 };
+        let params = Params { sharpness: 45.0, clarity: 35.0, dehaze: -25.0, structure: 30.0, center: 60.0, emboss: 0.0 };
         let doc = textured_colour_document(params);
         let mut expected = expected_source(&doc);
         apply(&mut expected, &params);
@@ -875,8 +946,12 @@ mod tests {
         let source = expected_source(&doc);
         let field = build_field(&source, doc.bounds(), doc.bounds());
         for p in [
-            Params { sharpness: 80.0, clarity: 10.0, dehaze: 0.0, structure: 20.0, center: -40.0 },
-            Params { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0 },
+            Params { sharpness: 80.0, clarity: 10.0, dehaze: 0.0, structure: 20.0, center: -40.0, emboss: 0.0 },
+            Params { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0, emboss: 0.0 },
+            Params { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0, emboss: 90.0 },
+            Params { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0, emboss: -70.0 },
+            Params { sharpness: 40.0, clarity: 25.0, dehaze: 10.0, structure: 15.0, center: 30.0, emboss: 60.0 },
+            Params { sharpness: 40.0, clarity: 25.0, dehaze: 10.0, structure: 15.0, center: 30.0, emboss: -60.0 },
         ] {
             let mut via_field = source.clone();
             field.apply(&mut via_field, &p);
@@ -888,7 +963,7 @@ mod tests {
 
     #[test]
     fn render_is_independent_of_tiles_and_subrects() {
-        let params = Params { sharpness: 30.0, clarity: 20.0, dehaze: 0.0, structure: 15.0, center: 25.0 };
+        let params = Params { sharpness: 30.0, clarity: 20.0, dehaze: 0.0, structure: 15.0, center: 25.0, emboss: 55.0 };
         let doc = textured_colour_document(params);
         let full = crate::render(&doc, doc.bounds());
         for tile in [1, 7, 32, 64] {
@@ -908,7 +983,8 @@ mod tests {
 
     #[test]
     fn apply_from_source_matches_full_canvas_on_a_subrect() {
-        let params = Params { sharpness: 60.0, clarity: 40.0, dehaze: 25.0, structure: 35.0, center: 45.0 };
+        for emboss in [0.0, 65.0, -45.0] {
+        let params = Params { sharpness: 60.0, clarity: 40.0, dehaze: 25.0, structure: 35.0, center: 45.0, emboss };
         let doc = textured_colour_document(params);
         let mut full = expected_source(&doc);
         apply(&mut full, &params);
@@ -926,6 +1002,89 @@ mod tests {
                 let a = cropped.get(x, y);
                 let b = full.get(x, y);
                 assert!((0..4).all(|c| (a[c] - b[c]).abs() < 1e-5), "({x},{y}): {a:?} vs {b:?}");
+            }
+        }
+        }
+    }
+
+    /// 浮雕: a descending edge (bright top-left, dark bottom-right) is lit by positive emboss and
+    /// sunk by negative emboss; flat areas are untouched; hue/saturation and alpha survive.
+    #[test]
+    fn emboss_lights_top_left_rims_and_engraves_for_negative_values() {
+        let rect = Rect::new(0, 0, 48, 48);
+        let mut buf = Buffer::transparent(rect);
+        for y in 0..48 {
+            for x in 0..48 {
+                let t = if x + y < 48 { 0.85 } else { 0.25 };
+                // Chromatic base so the colour-preserving gain is testable.
+                buf.px[(y * 48 + x) as usize] = [t * 0.9, t * 0.7, t * 0.4, 1.0];
+            }
+        }
+        let pos = Params { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0, emboss: 100.0 };
+        let neg = Params { emboss: -100.0, ..pos };
+        let mut up = buf.clone();
+        let mut down = buf.clone();
+        apply(&mut up, &pos);
+        apply(&mut down, &neg);
+        let luma_of = |p: [f32; 4]| luma([p[0], p[1], p[2]]);
+        let edge = (24 * 48 + 24) as usize; // dark side of the x + y = 48 edge
+        let lit = (23 * 48 + 23) as usize; // bright side, just above the edge
+        assert!(luma_of(up.px[edge]) > luma_of(buf.px[edge]) + 0.01, "raised rim lights the dark side");
+        assert!(luma_of(down.px[edge]) < luma_of(buf.px[edge]) - 0.01, "engraved sinks the dark side");
+        assert!(luma_of(up.px[lit]) > luma_of(buf.px[lit]) + 0.005, "raised rim brightens the lit side");
+        assert!(luma_of(down.px[lit]) < luma_of(buf.px[lit]) - 0.005, "engraved darkens the lit side");        let flat = (4 * 48 + 4) as usize;
+        for out in [&up, &down] {
+            for c in 0..4 {
+                assert!((out.px[flat][c] - buf.px[flat][c]).abs() < 1e-5, "flat pixel changed");
+            }
+            for i in 0..buf.px.len() {
+                assert_eq!(out.px[i][3], buf.px[i][3], "alpha changed at {i}");
+            }
+        }
+        let base = buf.px[edge];
+        let ratios = |p: [f32; 4]| [p[0] / p[1], p[2] / p[1]];
+        let (a, b) = (ratios(up.px[edge]), ratios(base));
+        assert!((a[0] - b[0]).abs() < 2e-3 && (a[1] - b[1]).abs() < 2e-3, "hue/saturation changed");
+    }
+
+    /// The 8-bit fast path must match the float path (scalar and SIMD rows, uniform and textured).
+    #[test]
+    fn apply_u8_matches_the_float_path_with_emboss() {
+        use super::super::quantized::{U8Region, apply_u8};
+        let (w, h) = (40usize, 24usize);
+        let mut data = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let t = if x + y < 32 { 220.0 } else { 60.0 } + ((x * 7 + y * 5) % 23) as f32;
+                data[i] = t.clamp(0.0, 255.0) as u8;
+                data[i + 1] = (t * 0.5).clamp(0.0, 255.0) as u8;
+                data[i + 2] = (255.0 - t * 0.8).clamp(0.0, 255.0) as u8;
+                data[i + 3] = 255;
+            }
+        }
+        for (sharpness, emboss, center) in [(0.0, 80.0, 0.0), (45.0, -70.0, 0.0), (0.0, 60.0, 35.0), (45.0, 0.0, 0.0)] {
+            let p = Params { sharpness, clarity: 20.0, dehaze: 5.0, structure: 10.0, center, emboss };
+            let mut float_doc = Document::with_background("u8", Size::new(w as u32, h as u32), ColorMode::Rgb, SampleType::F32, Color::rgba(0.0, 0.0, 0.0, 1.0));
+            let rect = float_doc.bounds();
+            let mut fpx = Vec::with_capacity(w * h);
+            let mut flat = Vec::with_capacity(w * h * 4);
+            for px in data.chunks_exact(4) {
+                let c = [px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0, 1.0];
+                fpx.push(c);
+                flat.extend_from_slice(&c);
+            }
+            float_doc.layers[0].surface_mut().expect("surface").write_region(rect, &flat);
+            let mut expected = Buffer { rect, px: fpx };
+            apply(&mut expected, &p);
+            let mut reg = U8Region { data: &mut data.clone(), stride: w, bpp: 4, x0: 0, y0: 0, w, h, doc_x: 0, doc_y: 0 };
+            let adj = Adjustment::Details { sharpness: p.sharpness, clarity: p.clarity, dehaze: p.dehaze, structure: p.structure, center: p.center, emboss: p.emboss };
+            assert!(apply_u8(&adj, &mut reg, super::super::Transfer::Srgb, None, ColorMode::Rgb));
+            for (i, px) in reg.data.chunks_exact(4).enumerate() {
+                for c in 0..3 {
+                    let want = (expected.px[i][c].clamp(0.0, 1.0) * 255.0).round();
+                    assert!((px[c] as f32 - want).abs() <= 1.0, "params {p:?} pixel {i} ch {c}: got {} want {want}", px[c]);
+                }
             }
         }
     }
