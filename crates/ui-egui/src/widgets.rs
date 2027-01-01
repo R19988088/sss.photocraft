@@ -45,6 +45,7 @@ pub use color::{
 };
 #[cfg(test)]
 use color::{checker_tile_id, checker_uv};
+pub(crate) use dropdown::combo_button;
 pub use dropdown::{
     combo_list, dropdown, dropdown_hovered, dropdown_literal, dropdown_wheel_grouped, dropdown_wheel_grouped_badged, dropdown_wheel_hovered,
     dropdown_with_tooltips, menu_scroll, swatch_popup,

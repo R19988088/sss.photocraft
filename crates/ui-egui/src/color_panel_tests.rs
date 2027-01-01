@@ -711,10 +711,10 @@ fn picking_a_solid_colour_keeps_pattern_and_paints_it() {
     assert!(!h.state().session.tools.brush.pattern_solid, "图案 paints the patch again");
 }
 
-/// 混合强度 lives in the Color tab's panel menu and drives the brush's pigment response
-/// through the `painting.pigmentMixStrength` preference, which survives a restart.
+/// 混合强度 moved out of the Color tab's panel menu into the Help menu; the panel menu no longer
+/// offers it.
 #[test]
-fn the_panel_menu_sets_the_brush_mixing_strength() {
+fn the_panel_menu_no_longer_offers_mixing_strength() {
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
     let mut h = Harness::builder().with_size(vec2(320.0, 500.0)).build_ui_state(
         |ui, app: &mut PhotocraftApp| {
@@ -726,11 +726,8 @@ fn the_panel_menu_sets_the_brush_mixing_strength() {
     );
     PhotocraftApp::setup_context(&h.ctx, ThemeKind::Studio);
     h.run_steps(3);
-    assert_eq!(h.query_all_by_label("Mixing Strength").count(), 2, "the row: its caption and its slider");
-    assert_eq!(h.state().session.prefs().painting.pigment_mix_strength, 0.0);
-    type_into(&mut h, egui::accesskit::Role::SpinButton, 0, "70");
-    assert_eq!(h.state().session.prefs().painting.pigment_mix_strength, 70.0);
-    assert!((h.state().session.tools.brush.pigment_mix_strength - 0.7).abs() < 1e-6, "the engine copies it onto the brush");
+    assert_eq!(h.query_all_by_label("Mixing Strength").count(), 0);
+    assert_eq!(h.query_all_by_label("Pigment Mixing Strength").count(), 0);
 }
 
 /// Presses the primary button at `at` (the pointer arrives there first) and runs exactly the

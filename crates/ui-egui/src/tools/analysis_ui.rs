@@ -560,7 +560,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
             readout(ui, "A:", g("angle"));
             readout(ui, "L1:", g("l1").map(|v| v * f));
             readout(ui, "L2:", g("l2").map(|v| v * f));
-            crate::widgets::vline(ui, 22.0);
             crate::widgets::checkbox(ui, &mut app.ui.analysis.use_measurement_scale, tl!("Use Measurement Scale"));
             let has = doc.measurement.ruler.is_some();
             // The engine decides this button's state, so it goes grey for exactly the targets
@@ -593,7 +592,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
             let t = Tokens::get(ui.ctx());
             let m = &doc.measurement;
             ui.label(RichText::new(crate::i18n::fmt(tl!("Count: {n}"), &[("n", &m.count_total().to_string())])).color(t.text).size(11.0));
-            crate::widgets::vline(ui, 22.0);
             if !m.count_groups.is_empty() {
                 let mut gi = m.active_count_group.min(m.count_groups.len() - 1);
                 let opts: Vec<(usize, &str)> = m.count_groups.iter().enumerate().map(|(i, g)| (i, g.name.as_str())).collect();
@@ -627,7 +625,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
                 let _ = app.run("count.clear", json!({}));
             }
             if let Some(g) = m.count_groups.get(m.active_count_group) {
-                crate::widgets::vline(ui, 22.0);
                 let (mut ms, mut ls) = (g.marker_size as f32, g.label_size as f32);
                 ui.label(RichText::new(tl!("Marker Size")).color(t.text_dim).size(11.0));
                 let a = crate::widgets::value_field(ui, &mut ms, 1.0..=10.0, "", 40.0).accessible_name(tl!("Marker Size")).changed();
@@ -668,12 +665,9 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
                 .color(t.text)
                 .size(11.0),
             );
-            crate::widgets::vline(ui, 22.0);
             if ui.add_enabled_ui(n > 0, |ui| crate::widgets::secondary_button(ui, tl!("Clear All"), 0.0)).inner.clicked() {
                 let _ = app.run("view.colorSamplers.clear", json!({}));
             }
-            crate::widgets::vline(ui, 22.0);
-            ui.label(RichText::new(tl!("Click to place · Alt-click or drag off-canvas to remove")).color(t.text_dim).size(11.0));
             true
         }
         _ => false,

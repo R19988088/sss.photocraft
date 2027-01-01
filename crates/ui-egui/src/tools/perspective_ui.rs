@@ -318,7 +318,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if crate::widgets::pill_tab(ui, "Warp", s.mode == PerspMode::Warp).clicked() && !s.planes.is_empty() {
         set_mode(s, PerspMode::Warp);
     }
-    crate::widgets::vline(ui, 22.0);
     if s.mode == PerspMode::Warp {
         for (label, tip, m) in [
             (tl!("Straighten"), tl!("Automatically straighten near-vertical line segments"), Straighten::Vertical),

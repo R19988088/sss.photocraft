@@ -672,7 +672,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
     if app.ui.frame_tool.shape == "custom" {
         crate::preset_panels::shape_picker(app, ui);
     }
-    crate::widgets::vline(ui, 22.);
     let gesture = crate::vector_ui::paint_gesture(ui, ui.scope_id().with("frame-options-gesture"));
     let coalesce = format!("frame-stroke-{}-{gesture}", ui.scope_id().value());
     let mut stroke = selected(app).and_then(|l| l.frame.as_ref()).map_or_else(|| app.ui.frame_tool.stroke.clone(), |f| f.stroke.clone());

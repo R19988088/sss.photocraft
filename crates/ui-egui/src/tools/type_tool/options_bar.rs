@@ -85,7 +85,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             let _ = app.run(&format!("type.antiAlias.{aa}"), params);
         }
     }
-    crate::widgets::vline(ui, 22.0);
     ui.spacing_mut().item_spacing.x = 2.0;
     // Alignment and direction show the target paragraph's, as Photoshop's bar follows the text
     // being edited or the selected type layer; the tool defaults otherwise. A justified paragraph
@@ -124,7 +123,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
     }
     ui.spacing_mut().item_spacing.x = 8.0;
-    crate::widgets::vline(ui, 22.0);
     ui.spacing_mut().item_spacing.x = 2.0;
     for (key, tip, d) in direction_items() {
         let on = para.as_ref().map_or(o.type_direction == key, |p| p.direction == d);
@@ -134,7 +132,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
     }
     ui.spacing_mut().item_spacing.x = 8.0;
-    crate::widgets::vline(ui, 22.0);
     // Text colour swatch with a picker popup.
     let c = shown
         .as_ref()

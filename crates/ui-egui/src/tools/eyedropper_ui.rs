@@ -6,8 +6,6 @@
 //! as in Photoshop.
 
 use crate::PhotocraftApp;
-use crate::theme::Tokens;
-use crate::widgets;
 
 /// The Sample Size menu: each size with its label, in Photoshop's order.
 pub fn size_options() -> [(u32, &'static str); 7] {
@@ -33,26 +31,8 @@ pub fn layer_options() -> [(String, &'static str); 5] {
     ]
 }
 
-fn opt(ui: &mut egui::Ui, text: &str) {
-    let t = Tokens::get(ui.ctx());
-    ui.label(egui::RichText::new(text).color(t.text_dim).size(12.0));
-}
-
-/// The options bar for the Eyedropper tool. The sampling ring's hint line at the far end is gone
-/// in this build (the owner's bar): Sample Size and Sample are the whole bar.
-pub fn options(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    let o = &mut app.ui.tool_options;
-    opt(ui, tl!("Sample Size:"));
-    widgets::dropdown(ui, "eyedropper-size", tl!("Size"), &mut o.eyedropper_size, &size_options(), 130.0);
-    opt(ui, tl!("Sample:"));
-    widgets::dropdown(ui, "eyedropper-sample", tl!("Source"), &mut o.eyedropper_sample, &layer_options(), 190.0);
-}
-
 #[cfg(test)]
 mod tests {
-    use egui::vec2;
-    use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
     use serde_json::json;
 
     use crate::PhotocraftApp;
@@ -178,40 +158,5 @@ mod tests {
         for (id, _) in super::layer_options() {
             assert!(photocraft_engine::sample_cmds::SampleLayers::parse(&id).is_some(), "{id}");
         }
-    }
-
-    /// The options bar: the Sample Size dropdown sets the size, and the next click on the canvas
-    /// samples that average.
-    #[test]
-    fn the_options_bar_dropdown_sets_the_sample_size() {
-        let mut h = Harness::builder().with_size(vec2(1400.0, 600.0)).build_ui_state(
-            |ui, app: &mut PhotocraftApp| {
-                if !ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
-                    return;
-                }
-                crate::panels::options_bar(app, ui);
-            },
-            app(),
-        );
-        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::Studio);
-        h.run_steps(4);
-        for label in ["Sample Size:", "Sample:"] {
-            assert!(h.get_by_label(label).rect().is_positive(), "missing Eyedropper option {label}");
-        }
-        let combo = |h: &Harness<'static, PhotocraftApp>, i: usize| h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(i).unwrap().click();
-        combo(&h, 0);
-        h.run_steps(3);
-        h.get_by_label("5 by 5 Average").click();
-        h.run_steps(3);
-        assert_eq!(h.state().ui.tool_options.eyedropper_size, 5);
-        combo(&h, 1);
-        h.run_steps(3);
-        h.get_by_label("Current Layer").click();
-        h.run_steps(3);
-        assert_eq!(h.state().ui.tool_options.eyedropper_sample, "current");
-        // A click at (1, 3) now averages the 5×5 around it: rows 1..6 × cols 0..4 hold 6 black.
-        click(h.state_mut(), 1.5, 3.5, egui::Modifiers::NONE);
-        let want = (255.0f32 * 14.0 / 20.0).round() / 255.0;
-        assert_eq!(fg(h.state()), [want, want, want, 1.0]);
     }
 }

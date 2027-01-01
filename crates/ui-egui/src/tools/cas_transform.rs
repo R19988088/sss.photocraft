@@ -210,11 +210,9 @@ pub fn fields(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &TransformSession) 
         crate::widgets::scrub_option_label(ui, &label);
     };
     crate::transform_tool::position_size_fields(app, ui, t);
-    crate::widgets::vline(ui, 22.0);
     let mut next = o.clone();
     lbl(ui, tl!("Amount:"));
     crate::widgets::value_field(ui, &mut next.amount, 0.0..=100.0, "%", 60.0);
-    crate::widgets::vline(ui, 22.0);
     lbl(ui, tl!("Protect:"));
     let channels: Vec<String> = app.session.active().map(|st| st.doc.channels.iter().map(|c| c.name.clone()).collect()).unwrap_or_default();
     let mut options: Vec<(Option<String>, &str)> = vec![(None, tl!("None"))];

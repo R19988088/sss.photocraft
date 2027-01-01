@@ -431,7 +431,7 @@ pub fn combo_list<R>(
 }
 
 /// The button of a [`combo_list`], drawn as egui's `ComboBox` draws its own.
-fn combo_button(ui: &mut Ui, id: egui::Id, text: &egui::WidgetText, width: f32, open: bool) -> Response {
+pub(crate) fn combo_button(ui: &mut Ui, id: egui::Id, text: &egui::WidgetText, width: f32, open: bool) -> Response {
     let background = ui.painter().add(egui::Shape::Noop);
     let margin = ui.spacing().button_padding;
     let min_height = ui.spacing().interact_size.y;

@@ -26,37 +26,20 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
     let target = selected_shape(&app.session);
     if tool == Tool::PathSelection && !crate::direct_select::active_paths(app).is_empty() {
         path_operations_menu(app, ui);
-        crate::widgets::vline(ui, 22.0);
     }
     let o = &mut app.ui.tool_options;
     if tool == Tool::PathSelection && target.is_none() {
-        lbl(ui, if app.ui.vector_mask_target { "Drag to move the targeted vector mask" } else { tl!("Drag to move the selected path") });
         return true;
     }
     if tool == Tool::DirectSelection && target.is_none() {
-        let (shift, alt) = (crate::shortcuts::pretty("Shift"), crate::shortcuts::pretty("Alt"));
-        lbl(
-            ui,
-            &crate::i18n::fmt(
-                tl!("Click: select anchor · Drag: move anchor, handle or segment · {shift}-click: add · {alt}-click: whole subpath"),
-                &[("shift", &shift), ("alt", &alt)],
-            ),
-        );
         return true;
     }
     if matches!(tool, Tool::AddAnchorPoint | Tool::DeleteAnchorPoint) {
-        let hint = if tool == Tool::AddAnchorPoint {
-            tl!("Click a segment to add an anchor point · {alt}-click an anchor to delete it")
-        } else {
-            tl!("Click an anchor point to delete it · {alt}-click a segment to add one")
-        };
-        lbl(ui, &crate::i18n::fmt(hint, &[("alt", &crate::shortcuts::pretty("Alt"))]));
         return true;
     }
     if matches!(tool, Tool::Pen | Tool::FreeformPen | Tool::CurvaturePen) {
         let opts = [("path".to_string(), tl!("Path")), ("shape".to_string(), tl!("Shape"))];
         crate::widgets::dropdown(ui, "pen-mode", tl!("Mode"), &mut o.vector_mode, &opts, 80.0);
-        crate::widgets::vline(ui, 22.0);
         if o.vector_mode == "shape" {
             crate::widgets::value_field(ui, &mut o.stroke_width, 0.0..=288.0, "px", 58.0).accessible_name(tl!("Stroke:"));
             if let Some(change) =
@@ -66,43 +49,19 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
                 o.stroke_width = enabled_stroke_width(o.stroke_width);
             }
         }
-        crate::widgets::vline(ui, 22.0);
         path_operations_menu(app, ui);
         let o = &mut app.ui.tool_options;
         if tool == Tool::Pen {
-            crate::widgets::vline(ui, 22.0);
             crate::widgets::checkbox(ui, &mut o.pen_auto_add_delete, tl!("Auto Add/Delete"));
         }
-        crate::widgets::vline(ui, 22.0);
         crate::widgets::checkbox(ui, &mut o.cross_layer_select, tl!("Select Across Layers"));
-        let enter = crate::shortcuts::pretty("Enter");
-        match tool {
-            Tool::FreeformPen => {
-                crate::widgets::vline(ui, 22.0);
-                lbl(ui, tl!("Curve Fit:"));
-                crate::widgets::value_field(ui, &mut o.curve_fit, 0.5..=10.0, "px", 58.0);
-                let alt = crate::shortcuts::pretty("Alt");
-                lbl(ui, &crate::i18n::fmt(tl!("Drag: draw freehand · {alt}-click: straight segment · Release on the start point: close"), &[("alt", &alt)]));
-            }
-            Tool::CurvaturePen => lbl(
-                ui,
-                &crate::i18n::fmt(
-                    tl!("Click: smooth point · Double-click: corner · Drag a point: move · Click first point: close · {key} finish"),
-                    &[("key", &enter)],
-                ),
-            ),
-            _ => lbl(
-                ui,
-                &crate::i18n::fmt(
-                    tl!("Click: corner · Drag: smooth · {alt}-drag: break handle · Click or drag first point: close · {key} finish · Esc cancel"),
-                    &[("alt", &crate::shortcuts::pretty("Alt")), ("key", &enter)],
-                ),
-            ),
+        if tool == Tool::FreeformPen {
+            lbl(ui, tl!("Curve Fit:"));
+            crate::widgets::value_field(ui, &mut o.curve_fit, 0.5..=10.0, "px", 58.0);
         }
         // Path mode: Make Selection from the path being drawn or the active path, as Photoshop's
         // options bar's "Make: Selection…" does (#5703).
         if app.ui.tool_options.vector_mode == "path" {
-            crate::widgets::vline(ui, 22.0);
             let has_path = active_path_name(app).is_some() || app.ui.pen.as_ref().is_some_and(|p| p.knots.len() >= 2);
             if ui.add_enabled(has_path, egui::Button::new(tl!("Make Selection"))).clicked()
                 && let Err(e) = crate::canvas_tool_menu::make_selection(app)
@@ -131,18 +90,15 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
         let mut mode = "shape".to_string();
         crate::widgets::dropdown(ui, "shape-mode", tl!("Mode"), &mut mode, &[("shape".to_string(), tl!("Shape"))], 80.0);
     }
-    crate::widgets::vline(ui, 22.0);
     // The Shape tools' Path mode hides Fill and Stroke (an outline has no paint); the tool's
     // geometry, the Line's arrowheads included, stays.
     let paint = !(is_shape_tool(tool) && draws_path(&app.ui.tool_options));
     crate::shape_options::options_bar(app, ui, tool, paint);
     if is_shape_tool(tool) {
-        crate::widgets::vline(ui, 22.0);
         crate::widgets::checkbox(ui, &mut app.ui.tool_options.cross_layer_select, tl!("Select Across Layers"));
     }
     // Photoshop-style arrowhead settings at the right of Line options.
     if tool == Tool::Line {
-        crate::widgets::vline(ui, 22.0);
         ui.menu_image_button(crate::icons::image("settings", 18.0, t.icon), |ui| {
             let o = &mut app.ui.tool_options;
             ui.set_min_width(170.0);

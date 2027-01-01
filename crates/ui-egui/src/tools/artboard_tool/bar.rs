@@ -304,7 +304,6 @@ pub fn background(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 /// The Align button with its panel, and the gear button with its menu.
 pub fn align_and_gear(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    crate::widgets::vline(ui, 22.0);
     let align = icons::button_with_icon_size(ui, "align-edge-left", 28.0, 20.0, false, tl!("Align"));
     egui::Popup::menu(&align).show(|ui| {
         ui.set_min_width(200.0);

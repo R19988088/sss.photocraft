@@ -747,7 +747,22 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> bool {
     }
     if app.distort.liquify_brush.is_none() {
         if app.distort.liquify_brush_failed {
-            return true;
+            // The bar stays available on a target that cannot be warped (e.g. a type layer):
+            // the controls edit the remembered brush settings, and opening is retried once a
+            // raster layer is active again.
+            let raster = app
+                .session
+                .active()
+                .and_then(|st| st.active_layer.and_then(|id| st.doc.layer(id)))
+                .is_some_and(|l| matches!(l.content, LayerContent::Raster(_)));
+            if raster && app.ui.transform.is_none() && app.distort.puppet.is_none() && app.distort.perspective.is_none() {
+                app.distort.liquify_brush_failed = false;
+            } else {
+                if app.session.active().is_some() {
+                    fallback_bar(app, ui);
+                }
+                return true;
+            }
         }
         if app.session.active().is_none() {
             return true;
@@ -755,54 +770,14 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> bool {
         if let Err(error) = open(app, ui.ctx()) {
             crate::notices::error(app, error);
             app.distort.liquify_brush_failed = true;
+            fallback_bar(app, ui);
             return true;
         }
     }
     let Some(mut s) = app.distort.liquify_brush.take() else { return true };
-    let mut scope_changed = false;
-
-    // The owner's trimmed strip: Move (Forward Warp), Expand (Bloat) and Contract (Pucker). The
-    // other tools keep their letter shortcuts.
-    for tool in [LiquifyTool::ForwardWarp, LiquifyTool::Bloat, LiquifyTool::Pucker] {
-        let tip = tl!(tool.label()).to_string();
-        if crate::icons::button(ui, tool_icon(tool), 26.0, s.opts.tool == tool, &tip).on_hover_text(tip).clicked() {
-            s.opts.tool = tool;
-        }
-    }
-    widgets::vline(ui, 22.0);
-    ui.label(tl!("Scope"));
     let scope_before = s.scope.clone();
-    widgets::dropdown(
-        ui,
-        "liquify-brush-scope",
-        tl!("Scope"),
-        &mut s.scope,
-        &[("layer".to_string(), scope_label("layer")), ("group".to_string(), scope_label("group")), ("all".to_string(), scope_label("all"))],
-        84.0,
-    );
-    scope_changed = s.scope != scope_before;
-    widgets::vline(ui, 22.0);
-
-    ui.label(tl!("Size"));
-    let mut size = s.opts.size;
-    if widgets::value_field_integer(ui, &mut size, 1.0..=15000.0, "px", 64.0).on_hover_text(tl!("Size")).changed() {
-        s.opts.size = size;
-    }
-    ui.label(tl!("Hardness"));
-    let mut hardness = s.opts.density;
-    if widgets::value_field(ui, &mut hardness, 0.0..=100.0, "%", 54.0).on_hover_text(tl!("Hardness")).changed() {
-        s.opts.density = hardness;
-    }
-    widgets::vline(ui, 22.0);
-    // Reconstruct is a switch, not a button (the owner's bars): on, the brush rebuilds the field
-    // under the pointer (the Reconstruct tool, R); off, it warps with the shaping brush again.
-    let mut reconstruct = s.opts.tool == LiquifyTool::Reconstruct;
-    if widgets::switch(ui, &mut reconstruct, tl!("Reconstruct"))
-        .on_hover_text(tl!("Reconstructs the field under the brush instead of warping it"))
-        .changed()
-    {
-        s.opts.tool = if reconstruct { LiquifyTool::Reconstruct } else { LiquifyTool::ForwardWarp };
-    }
+    bar_controls(ui, &mut s.opts, &mut s.scope);
+    let scope_changed = s.scope != scope_before;
     // No OK / Cancel here: leaving the tool commits the strokes as one history step
     // (`tool_memory::select`). The strip is content only.
 
@@ -816,6 +791,78 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> bool {
     }
     app.distort.liquify_brush = Some(s);
     true
+}
+
+/// The Liquify controls: the three shaping brushes the owner keeps (Move, Expand, Contract),
+/// Scope, Size, Hardness and the Reconstruct switch.
+fn bar_controls(ui: &mut egui::Ui, opts: &mut LiquifyOpts, scope: &mut String) {
+    // The owner's trimmed strip: Move (Forward Warp), Expand (Bloat) and Contract (Pucker). The
+    // other tools keep their letter shortcuts.
+    for tool in [LiquifyTool::ForwardWarp, LiquifyTool::Bloat, LiquifyTool::Pucker] {
+        let tip = tl!(tool.label()).to_string();
+        if crate::icons::button(ui, tool_icon(tool), 26.0, opts.tool == tool, &tip).on_hover_text(tip).clicked() {
+            opts.tool = tool;
+        }
+    }
+    ui.label(tl!("Scope"));
+    widgets::dropdown(
+        ui,
+        "liquify-brush-scope",
+        tl!("Scope"),
+        scope,
+        &[("layer".to_string(), scope_label("layer")), ("group".to_string(), scope_label("group")), ("all".to_string(), scope_label("all"))],
+        84.0,
+    );
+
+    ui.label(tl!("Size"));
+    let mut size = opts.size;
+    if widgets::value_field_integer(ui, &mut size, 1.0..=15000.0, "px", 64.0).on_hover_text(tl!("Size")).changed() {
+        opts.size = size;
+    }
+    ui.label(tl!("Hardness"));
+    let mut hardness = opts.density;
+    if widgets::value_field(ui, &mut hardness, 0.0..=100.0, "%", 54.0).on_hover_text(tl!("Hardness")).changed() {
+        opts.density = hardness;
+    }
+    // Reconstruct is a switch, not a button (the owner's bars): on, the brush rebuilds the field
+    // under the pointer (the Reconstruct tool, R); off, it warps with the shaping brush again.
+    let mut reconstruct = opts.tool == LiquifyTool::Reconstruct;
+    if widgets::switch(ui, &mut reconstruct, tl!("Reconstruct"))
+        .on_hover_text(tl!("Reconstructs the field under the brush instead of warping it"))
+        .changed()
+    {
+        opts.tool = if reconstruct { LiquifyTool::Reconstruct } else { LiquifyTool::ForwardWarp };
+    }
+}
+
+/// The Liquify bar while no live session can open: the same controls, editing the remembered
+/// settings (shared with the Liquify dialog) so Size and Hardness stay visible and adjustable.
+fn fallback_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    let canvas = app.session.active().map(|st| st.doc.bounds()).unwrap_or_default();
+    let fresh = (f64::from(canvas.width().max(canvas.height())) / 10.0).round().clamp(10.0, 1500.0);
+    let mut opts = LiquifyOpts::default();
+    let mut scope = "layer".to_string();
+    let saved = app.session.prefs().dialogs.get(REMEMBERED).cloned();
+    if let Some(saved) = &saved {
+        opts.apply(saved).ok();
+        if let Some(s) = saved.get("scope").and_then(Value::as_str)
+            && matches!(s, "layer" | "group" | "all")
+        {
+            scope = s.to_string();
+        }
+    }
+    if saved.as_ref().is_none_or(|s| s.get("size").is_none()) {
+        opts.size = fresh as f32;
+    }
+    let before = (opts.to_json(), scope.clone());
+    bar_controls(ui, &mut opts, &mut scope);
+    if (opts.to_json(), scope.clone()) != before {
+        let mut v = opts.to_json();
+        if let Some(o) = v.as_object_mut() {
+            o.insert("scope".into(), json!(scope));
+        }
+        app.session.prefs.edit(|p| p.dialogs.insert(REMEMBERED.into(), v));
+    }
 }
 
 // ---- preview ----
@@ -1261,4 +1308,34 @@ mod tests {
         app.session.active().unwrap().doc.layer(second).unwrap().surface().unwrap().read_pixel(70, 50, &mut px);
         assert!(px[3] > 0.0);
     }
+
+    /// The Liquify bar keeps Size and Hardness visible even when the active layer cannot be
+    /// warped (a type layer), editing the remembered brush instead of showing an empty strip.
+    #[test]
+    fn options_bar_keeps_size_and_hardness_on_a_non_pixel_layer() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+        app.session.execute("file.new", json!({"width": 160, "height": 100, "depth": 8})).unwrap();
+        app.session.execute("type.create", json!({"x": 10, "y": 40, "text": "Hi", "size": 16})).unwrap();
+        app.ui.tool = Tool::Liquify;
+        let mut h = Harness::builder().with_size(egui::vec2(900.0, 120.0)).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                    egui::CentralPanel::default().show(ui, |ui| crate::panels::options_bar(app, ui));
+                }
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::Studio);
+        h.run_steps(4);
+        for label in ["Scope", "Size", "Hardness"] {
+            assert!(h.query_all_by_label(label).count() > 0, "Liquify bar shows {label}");
+        }
+        assert!(h.state().distort.liquify_brush.is_none(), "no live session on a type layer");
+        // Editing still works while the fallback is shown.
+        let scope = h.query_all_by_role(egui::accesskit::Role::ComboBox).next().expect("scope dropdown").rect();
+        assert!(scope.width() > 30.0 && scope.height() > 10.0, "scope dropdown is laid out: {scope:?}");
+    }
 }
+

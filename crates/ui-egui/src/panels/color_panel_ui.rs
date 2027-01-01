@@ -645,18 +645,6 @@ pub(crate) fn panel_menu(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 ui.ctx().request_repaint();
             }
         }
-        ui.separator();
-        // 混合强度: the brush's pigment mixing, one value for every brush, beside the colour field
-        // as the reference application keeps it. The slider writes the `painting.pigmentMixStrength`
-        // preference and the engine copies it onto the brush, so it survives a restart with the rest
-        // of the preferences.
-        let mut strength = app.session.prefs().painting.pigment_mix_strength;
-        if widgets::slider_row(ui, tl!("Mixing Strength"), &mut strength, 0.0..=100.0, "%", None).changed() {
-            if let Err(e) = app.run("prefs.set", json!({"path": "painting.pigmentMixStrength", "value": strength})) {
-                app.ui.status = e;
-                app.ui.status_error = true;
-            }
-        }
     } else {
         let rgb = active(app);
         if ui.button(tl!("Copy Color as HTML")).clicked() {

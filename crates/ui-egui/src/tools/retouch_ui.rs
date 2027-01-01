@@ -745,7 +745,6 @@ fn content_aware_move_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let live = crate::cam_transform::active(app);
     ui.add_enabled_ui(!live, |ui| {
         crate::panels::selection_mode_buttons(&mut app.ui.selection_mode, ui);
-        crate::widgets::vline(ui, 22.0);
         opt(ui, tl!("Mode:"));
         let modes = [("move".to_string(), tl!("Move")), ("extend".to_string(), tl!("Extend"))];
         crate::widgets::dropdown(ui, "cam-mode", tl!("Mode"), &mut app.ui.tool_options.cam_mode, &modes, 90.0);
@@ -765,25 +764,20 @@ fn content_aware_move_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         crate::widgets::checkbox(ui, &mut app.ui.tool_options.cam_transform_on_drop, tl!("Transform On Drop"))
             .on_hover_text(tl!("Allows rotation and scaling of selection"));
     });
-    crate::widgets::vline(ui, 22.0);
     if live {
-        // right_to_left places the first widget at the right, so Commit is the rightmost and
-        // Cancel sits just to its left.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let tip = crate::i18n::fmt(tl!("Commit transform ({key})"), &[("key", &crate::shortcuts::pretty("Enter"))]);
-            let commit = crate::icons::button(ui, "check", 26.0, false, &tip);
-            commit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Commit transform"));
-            if commit.clicked() {
-                crate::cam_transform::commit(app);
-            }
-            let cancel = crate::icons::button(ui, "ban", 26.0, false, tl!("Cancel transform (Esc)"));
-            cancel.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Cancel transform"));
-            if cancel.clicked() {
-                crate::cam_transform::cancel(app);
-            }
-        });
-    } else {
-        opt(ui, tl!("Lasso around an area, then drag the selection"));
+        // Inline right after the greying controls: the pair stays beside them with no empty gap
+        // and never overlaps them when the bar is narrow.
+        let cancel = crate::icons::button(ui, "ban", 26.0, false, tl!("Cancel transform (Esc)"));
+        cancel.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Cancel transform"));
+        if cancel.clicked() {
+            crate::cam_transform::cancel(app);
+        }
+        let tip = crate::i18n::fmt(tl!("Commit transform ({key})"), &[("key", &crate::shortcuts::pretty("Enter"))]);
+        let commit = crate::icons::button(ui, "check", 26.0, false, &tip);
+        commit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Commit transform"));
+        if commit.clicked() {
+            crate::cam_transform::commit(app);
+        }
     }
 }
 
@@ -843,7 +837,6 @@ pub(crate) fn color_replacement_mode(o: &mut crate::state::ToolOptions, ui: &mut
 
 /// Sampling, Limits, Tolerance and Anti-alias: what the Brush appends to the right of its switches.
 pub(crate) fn color_replacement_extra_options(o: &mut crate::state::ToolOptions, ui: &mut egui::Ui) -> bool {
-    crate::widgets::vline(ui, 22.0);
     ui.spacing_mut().item_spacing.x = 2.0;
     for (k, icon, tip) in [
         ("continuous", "pipette", "Sampling: Continuous"),
@@ -855,7 +848,6 @@ pub(crate) fn color_replacement_extra_options(o: &mut crate::state::ToolOptions,
         }
     }
     ui.spacing_mut().item_spacing.x = 8.0;
-    crate::widgets::vline(ui, 22.0);
     opt(ui, tl!("Limits:"));
     let limits = [
         ("discontiguous".to_string(), tl!("Discontiguous")),
@@ -924,7 +916,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
                     o.spot_type = k.into();
                 }
             }
-            crate::widgets::vline(ui, 22.0);
             crate::widgets::checkbox(ui, &mut o.sample_all.spot_healing, tl!("Sample All Layers"));
         }
         Tool::Remove => {
@@ -934,23 +925,20 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
             ui.add_enabled_ui(composite, |ui| crate::widgets::checkbox(ui, &mut o.remove_new_layer, tl!("Create a new layer")));
             crate::widgets::checkbox(ui, &mut o.remove_after_each_stroke, tl!("Remove after each stroke"));
             if !app.remove_pending.is_empty() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if crate::widgets::primary_button(ui, "✓", 32.0)
-                        .on_hover_text(crate::i18n::fmt(tl!("Apply the removal ({key})"), &[("key", &crate::shortcuts::pretty("Enter"))]))
-                        .clicked()
-                    {
-                        remove_pending_commit(app);
-                    } else if crate::widgets::secondary_button(ui, "⊘", 32.0).on_hover_text(tl!("Cancel (Esc)")).clicked() {
-                        remove_pending_cancel(app);
-                    }
-                });
+                if crate::widgets::secondary_button(ui, "⊘", 32.0).on_hover_text(tl!("Cancel (Esc)")).clicked() {
+                    remove_pending_cancel(app);
+                } else if crate::widgets::primary_button(ui, "✓", 32.0)
+                    .on_hover_text(crate::i18n::fmt(tl!("Apply the removal ({key})"), &[("key", &crate::shortcuts::pretty("Enter"))]))
+                    .clicked()
+                {
+                    remove_pending_commit(app);
+                }
             }
         }
         Tool::Patch => {
             // Photoshop's options bar: the lasso's selection mode, then Patch: Normal (Source /
             // Destination) or Content-Aware (Structure, Color, Sample All Layers).
             crate::panels::selection_mode_buttons(&mut app.ui.selection_mode, ui);
-            crate::widgets::vline(ui, 22.0);
             opt(ui, tl!("Patch:"));
             let kinds = [("normal".to_string(), tl!("Normal")), ("contentAware".to_string(), tl!("Content-Aware"))];
             let mut kind = if o.patch_content_aware { "contentAware" } else { "normal" }.to_string();
@@ -970,8 +958,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
                     }
                 }
             }
-            crate::widgets::vline(ui, 22.0);
-            opt(ui, tl!("Lasso around an area, then drag the selection"));
         }
         Tool::PatternStamp => {
             pattern_stamp_options(app, ui);
@@ -985,10 +971,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
                 ("all".to_string(), tl!("All Layers")),
             ];
             crate::widgets::dropdown(ui, "clone-sample", tl!("Source"), &mut o.clone_sample, &opts, 130.0);
-            if app.ui.clone_source.is_none() {
-                crate::widgets::vline(ui, 22.0);
-                opt(ui, &crate::i18n::fmt(tl!("{key}-click to set the source"), &[("key", &crate::shortcuts::pretty("Alt"))]));
-            }
         }
         Tool::Dodge | Tool::Burn => {
             let tooltip = |response: egui::Response, text: &str, accessibility_id: egui::Id| {
@@ -1054,14 +1036,10 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
             crate::widgets::value_field(ui, &mut o.art_history_area, 0.0..=100.0, "", 50.0);
             opt(ui, tl!("Tolerance"));
             crate::widgets::value_field(ui, &mut o.art_history_tolerance, 0.0..=100.0, "", 50.0);
-            crate::widgets::vline(ui, 22.0);
-            opt(ui, tl!("Stylized dabs from a history state"));
         }
         Tool::QuickSelection => {
             crate::widgets::checkbox(ui, &mut o.sample_all.quick_selection, tl!("Sample All Layers"));
             crate::widgets::checkbox(ui, &mut o.enhance_edge, tl!("Enhance Edge"));
-            opt(ui, &crate::i18n::fmt(tl!("{key} to subtract"), &[("key", &crate::shortcuts::pretty("Alt"))]));
-            crate::widgets::vline(ui, 22.0);
             if crate::widgets::secondary_button(ui, tl!("Select Subject"), 0.0).clicked() {
                 let r = app.run("select.subject", json!({}));
                 report_smart_result(app, r, tl!("No subject found — try Object Selection or the Lasso"));
@@ -1070,8 +1048,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
         Tool::ObjectSelection => {
             crate::widgets::checkbox(ui, &mut o.object_finder, tl!("Object Finder"));
             crate::widgets::checkbox(ui, &mut o.sample_all.object_selection, tl!("Sample All Layers"));
-            opt(ui, tl!("Drag a rectangle around the object"));
-            crate::widgets::vline(ui, 22.0);
             if crate::widgets::secondary_button(ui, tl!("Select Subject"), 0.0).clicked() {
                 let r = app.run("select.subject", json!({}));
                 report_smart_result(app, r, tl!("No subject found — try a rectangle around the object"));
@@ -1082,8 +1058,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
             crate::widgets::value_field(ui, &mut o.red_eye_pupil_size, 1.0..=100.0, "", 50.0);
             opt(ui, tl!("Darken Amount"));
             crate::widgets::value_field(ui, &mut o.red_eye_darken, 0.0..=100.0, "", 50.0);
-            crate::widgets::vline(ui, 22.0);
-            opt(ui, tl!("Click a red pupil to neutralize it"));
         }
         _ => {}
     }
@@ -1096,7 +1070,6 @@ fn pattern_stamp_options(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let o = &mut app.ui.tool_options;
     crate::widgets::checkbox(ui, &mut o.pattern_stamp_aligned, tl!("Aligned"));
     crate::widgets::checkbox(ui, &mut o.pattern_stamp_impressionist, tl!("Impressionist"));
-    crate::widgets::vline(ui, 22.0);
     opt(ui, tl!("Pattern"));
     let opts_ref: Vec<(String, &str)> = opts.iter().map(|(id, n)| (id.clone(), n.as_str())).collect();
     let picked = if opts_ref.is_empty() {

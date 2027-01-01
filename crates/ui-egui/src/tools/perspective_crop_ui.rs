@@ -401,21 +401,18 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if crate::widgets::secondary_button(ui, tl!("Clear"), 0.0).clicked() {
         crate::crop_size::clear(&mut app.ui.tool_options);
     }
-    crate::widgets::vline(ui, 22.0);
     crate::widgets::checkbox(ui, &mut app.ui.tool_options.perspective_crop_grid, tl!("Show Grid"));
     // Commit and Cancel show only during a session: a quad, clicked corners, or a drag (#11978).
     if !pending(app) {
         return;
     }
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let commit_tip = crate::i18n::fmt(tl!("Commit current crop operation  ({key})"), &[("key", &crate::shortcuts::pretty("Enter"))]);
-        if crate::icons::button(ui, "check", 26.0, false, &commit_tip).clicked() {
-            commit(app);
-        }
-        if crate::icons::button(ui, "ban", 26.0, false, tl!("Cancel current crop operation  (Esc)")).clicked() {
-            cancel(app);
-        }
-    });
+    let commit_tip = crate::i18n::fmt(tl!("Commit current crop operation  ({key})"), &[("key", &crate::shortcuts::pretty("Enter"))]);
+    if crate::icons::button(ui, "ban", 26.0, false, tl!("Cancel current crop operation  (Esc)")).clicked() {
+        cancel(app);
+    }
+    if crate::icons::button(ui, "check", 26.0, false, &commit_tip).clicked() {
+        commit(app);
+    }
 }
 
 #[cfg(test)]

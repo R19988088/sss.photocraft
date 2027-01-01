@@ -628,3 +628,71 @@ fn transform_warp_is_checked_for_a_warped_layer() {
     app.run("layer.smartObjects.warp", json!({"style": "cylinder", "values": [8, 32, 32, 8, 0.5, 0.5, 0.85], "rect": [8, 8, 32, 32]})).unwrap();
     assert_eq!(checked(&app, "edit.transform.warp"), Some(true), "a stored warp");
 }
+
+/// The Help menu carries the eyedropper's sampling mode and size and the pigment mixing strength,
+/// aligned in two columns; the dropdowns keep Help open and the field updates the preference.
+#[test]
+fn help_menu_holds_the_eyedropper_and_pigment_settings_aligned() {
+    use egui::accesskit::Role;
+    use egui_kittest::{Harness, kittest::{NodeT, Queryable}};
+
+    let app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_ui_state(
+        |ui, app: &mut PhotocraftApp| {
+            menu_bar(app, ui);
+        },
+        app,
+    );
+    PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::Studio);
+    h.run_steps(3);
+    h.get_by_label("Help").click();
+    h.run_steps(3);
+
+    let labels = ["Eyedropper Mode", "Eyedropper Sample Size", "Pigment Mixing Strength"];
+    let label_rect = |h: &Harness<'static, PhotocraftApp>, text: &str| {
+        h.query_all_by_label(text)
+            .find(|n| n.accesskit_node().role() == Role::Label)
+            .unwrap_or_else(|| panic!("label {text}"))
+            .rect()
+    };
+    let lefts: Vec<f32> = labels.iter().map(|l| label_rect(&h, l).left()).collect();
+    assert!(lefts.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5), "labels share a column: {lefts:?}");
+    let combos: Vec<_> = h.query_all_by_role(Role::ComboBox).collect();
+    assert!(combos.len() >= 2, "two dropdowns in Help");
+    let (mode, size) = (combos[0].rect(), combos[1].rect());
+    assert!((mode.left() - size.left()).abs() < 0.5 && (mode.width() - size.width()).abs() < 0.5, "dropdowns line up: {mode:?} {size:?}");
+    let field = h.query_all_by_role(Role::SpinButton).next().expect("mixing strength field").rect();
+    // The SpinButton node is the edit area inside the field's rounded box (a few px inset).
+    assert!(field.left() >= mode.left() - 0.5 && field.left() - mode.left() < 12.0, "field aligns with the dropdowns: {field:?} vs {mode:?}");
+    assert!((field.right() - mode.right()).abs() < 12.0, "field shares the dropdowns' right edge: {field:?} vs {mode:?}");
+
+    // Pick a sampling mode; the Help menu stays open.
+    combos[0].click();
+    h.run_steps(3);
+    h.get_by_label("All Layers").click();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.tool_options.eyedropper_sample, "all");
+    assert!(h.query_by_role_and_label(Role::ComboBox, "Eyedropper Sample Size").is_some(), "Help stays open");
+
+    // Pick a sample size.
+    h.get_by_role_and_label(Role::ComboBox, "Eyedropper Sample Size").click();
+    h.run_steps(3);
+    h.get_by_label("5 by 5 Average").click();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.tool_options.eyedropper_size, 5);
+    assert!(h.query_by_role(Role::SpinButton).is_some(), "Help stays open");
+
+    // Type the pigment mixing strength (a value field opens its editor on a double click).
+    let field = h.query_all_by_role(Role::SpinButton).next().unwrap();
+    field.click();
+    field.click();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(1);
+    h.event(egui::Event::Text("70".into()));
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().session.prefs().painting.pigment_mix_strength, 70.0);
+    assert!((h.state().session.tools.brush.pigment_mix_strength - 0.7).abs() < 1e-6);
+}

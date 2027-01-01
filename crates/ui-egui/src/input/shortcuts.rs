@@ -934,7 +934,18 @@ fn select_tool_by_key(app: &mut PhotocraftApp, ctx: &egui::Context, pressed: &im
         let cycle_shift = shift_switch && ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, k));
         if cycle_shift || pressed(k) {
             let before = app.ui.tool;
-            let mut group: Vec<Tool> = Tool::ALL.iter().copied().filter(|x| x.key() == t.key() && crate::tool_shortcuts::uses_default(app, *x)).collect();
+            let mut group: Vec<Tool> = Tool::ALL
+                .iter()
+                .copied()
+                .filter(|x| {
+                    x.key() == t.key()
+                        && crate::tool_shortcuts::uses_default(app, *x)
+                        && (!cycle_shift || crate::panels::toolbar::toolbar_position(*x) != usize::MAX)
+                })
+                .collect();
+            if group.is_empty() {
+                group.push(t);
+            }
             // Shift+key cycles in toolbar flyout order.
             if cycle_shift {
                 group.sort_by_key(|x| crate::panels::toolbar::toolbar_position(*x));

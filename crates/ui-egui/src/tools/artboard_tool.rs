@@ -354,7 +354,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
         report(app, r);
     }
     bar::background(app, ui);
-    crate::widgets::vline(ui, 22.0);
     let has_doc = app.session.active().is_some();
     // Drawn as the primary button while the placing mode is on.
     let adding = add_mode::active(app);

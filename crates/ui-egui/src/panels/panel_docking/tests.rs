@@ -533,7 +533,7 @@ fn the_color_tabs_menu_is_the_panels_own_only() {
     let offers = |h: &Harness<'static, PhotocraftApp>, label: &str| {
         ["✔ ", "   ", ""].iter().any(|mark| h.query_all_by_label(&format!("{mark}{label}")).count() > 0)
     };
-    for label in ["Mixing Strength", "Copy Color as HTML", "Copy Color's Hex Code"] {
+    for label in ["Copy Color as HTML", "Copy Color's Hex Code"] {
         assert!(h.query_all_by_label(label).count() > 0, "the Color tab's menu offers {label}");
     }
     for label in ["RGB Spectrum", "CMYK Spectrum", "Grayscale Ramp", "Current Colors", "Make Ramp Web Safe"] {

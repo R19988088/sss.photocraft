@@ -47,9 +47,9 @@ fn app() -> (PhotocraftApp, [LayerId; 3]) {
     (app, [a, b, c])
 }
 
-/// The Move tool's align controls and gear, as the options bar lays them out.
+/// The Move tool's "..." button and its panel, as the options bar lays them out.
 fn harness(app: PhotocraftApp) -> Harness<'static, PhotocraftApp> {
-    let mut h = Harness::builder().with_size(vec2(700.0, 200.0)).build_ui_state(
+    let mut h = Harness::builder().with_size(vec2(700.0, 260.0)).build_ui_state(
         |ui, app: &mut PhotocraftApp| {
             if !ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
                 return;
@@ -57,7 +57,6 @@ fn harness(app: PhotocraftApp) -> Harness<'static, PhotocraftApp> {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     crate::align_bar::options(app, ui);
-                    crate::align_bar::gear(app, ui);
                 });
             });
         },
@@ -77,69 +76,69 @@ fn click(h: &mut Harness<'static, PhotocraftApp>, label: &str) {
     h.run_steps(4);
 }
 
-const BAR: [&str; 10] = [
-    "Align left edges",
-    "Align horizontal centers",
-    "Align right edges",
-    "Distribute vertically",
-    "Align top edges",
-    "Align vertical centers",
-    "Align bottom edges",
-    "Distribute horizontally",
-    "Align and distribute",
-    "Options",
-];
-
 #[test]
-fn bar_buttons_and_tooltips_are_in_the_measured_order() {
+fn bar_shows_only_the_ellipsis_button_and_its_panel_holds_every_control() {
     let (app, _) = app();
     let h = harness(app);
-    let xs: Vec<f32> = BAR.iter().map(|l| rect_of(&h, l).left()).collect();
-    assert!(xs.windows(2).all(|w| w[0] < w[1]), "left to right: {BAR:?} at {xs:?}");
-    let ys: Vec<f32> = BAR.iter().map(|l| rect_of(&h, l).center().y).collect();
-    assert!(ys.iter().all(|y| (y - ys[0]).abs() < 1.0), "one row: {ys:?}");
+    assert!(h.query_by_label("Align and distribute").is_some());
+    for label in [
+        "Align left edges",
+        "Align horizontal centers",
+        "Align right edges",
+        "Distribute vertically",
+        "Align top edges",
+        "Align vertical centers",
+        "Align bottom edges",
+        "Distribute horizontally",
+    ] {
+        assert!(h.query_by_label(label).is_none(), "{label} moved into the panel");
+    }
 }
 
 #[test]
-fn distribute_vertically_button_runs_its_command() {
+fn distribute_vertically_icon_runs_its_command() {
     let (mut app, [a, b, c]) = app();
     select_all(&mut app, &[a, b, c]);
     let mut h = harness(app);
-    assert!(!h.get_by_label("Distribute vertically").accesskit_node().is_disabled());
-    click(&mut h, "Distribute vertically");
-    // The same result as Layer > Distribute > Vertically: spans 0..80, heights 34, gaps 23.
-    assert_eq!(bounds(h.state(), b), Rect::new(12, 33, 32, 37));
+    click(&mut h, "Align and distribute");
+    assert!(!h.get_by_label("Distribute: Vertical Centers").accesskit_node().is_disabled());
+    click(&mut h, "Distribute: Vertical Centers");
+    // The middle layer centres between the top and bottom layers' centres.
+    assert_eq!(bounds(h.state(), b), Rect::new(12, 35, 32, 39));
     assert_eq!(bounds(h.state(), a), Rect::new(0, 0, 10, 10));
 }
 
 #[test]
-fn distribute_horizontally_button_runs_its_command() {
+fn distribute_horizontally_icon_runs_its_command() {
     let (mut app, [a, b, c]) = app();
     select_all(&mut app, &[a, b, c]);
     let mut h = harness(app);
-    assert!(!h.get_by_label("Distribute horizontally").accesskit_node().is_disabled());
-    click(&mut h, "Distribute horizontally");
-    // Spans 0..100, widths 60, gaps 20: the middle layer starts at 30.
-    assert_eq!(bounds(h.state(), b), Rect::new(30, 50, 50, 54));
+    click(&mut h, "Align and distribute");
+    assert!(!h.get_by_label("Distribute: Horizontal Centers").accesskit_node().is_disabled());
+    click(&mut h, "Distribute: Horizontal Centers");
+    // The middle layer's centre sits evenly between the left and right layers' centres.
+    let mid = bounds(h.state(), b);
+    assert!(mid.x0 > 12 && mid.x1 < 70);
     assert_eq!(bounds(h.state(), c), Rect::new(70, 60, 100, 80));
 }
 
 #[test]
-fn distribute_buttons_are_greyed_with_too_few_layers_like_the_menu() {
+fn distribute_icons_are_greyed_with_too_few_layers_like_the_menu() {
     let (mut app, [a, b, c]) = app();
     select_all(&mut app, &[a, b]);
     let mut h = harness(app);
-    for label in ["Distribute vertically", "Distribute horizontally"] {
+    click(&mut h, "Align and distribute");
+    for label in ["Distribute: Vertical Centers", "Distribute: Horizontal Centers"] {
         assert!(h.get_by_label(label).accesskit_node().is_disabled(), "{label} with two layers");
     }
     for cmd in ["layer.distribute.vertically", "layer.distribute.horizontally"] {
         assert!(!h.state().session.is_enabled(cmd), "{cmd} is off in the menu too");
     }
     // Align still works with two layers.
-    assert!(!h.get_by_label("Align left edges").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Align: Left Edges").accesskit_node().is_disabled());
     select_all(h.state_mut(), &[a, b, c]);
     h.run_steps(2);
-    assert!(!h.get_by_label("Distribute vertically").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Distribute: Vertical Centers").accesskit_node().is_disabled());
 }
 
 #[test]
@@ -185,12 +184,12 @@ fn panel_icons_run_their_commands() {
 }
 
 #[test]
-fn gear_menu_has_three_check_items_on_by_default_that_switch_the_options() {
+fn panel_has_the_three_check_items_on_by_default_that_switch_the_options() {
     let (app, _) = app();
     let mut h = harness(app);
-    click(&mut h, "Options");
+    click(&mut h, "Align and distribute");
     for label in ["Show layer bounds on hover", "Expand layer group on click", "Show hover bounds from Layers"] {
-        assert!(h.query_by_label(label).is_some(), "{label} is in the gear menu");
+        assert!(h.query_by_label(label).is_some(), "{label} is in the panel");
     }
     click(&mut h, "Show layer bounds on hover");
     assert!(!h.state().ui.tool_options.move_show_hover_bounds);

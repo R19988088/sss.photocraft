@@ -145,7 +145,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
             widgets::checkbox(ui, &mut o.anti_alias, tl!("Anti-alias"));
             widgets::checkbox(ui, &mut o.contiguous, tl!("Contiguous"));
             widgets::checkbox(ui, &mut o.sample_all.magic_eraser, tl!("Sample All Layers"));
-            widgets::vline(ui, 22.0);
             opt(ui, tl!("Opacity:"));
             widgets::value_field(ui, &mut o.magic_eraser_opacity, 1.0..=100.0, "%", 62.0);
         }
@@ -162,7 +161,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
                 }
             }
             ui.spacing_mut().item_spacing.x = 8.0;
-            widgets::vline(ui, 22.0);
             opt(ui, tl!("Limits:"));
             let limits = [
                 ("discontiguous".to_string(), tl!("Discontiguous")),

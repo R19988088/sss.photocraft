@@ -1827,8 +1827,8 @@ mod tests {
         }
         h.get_by_label("8").click();
         h.run_steps(1);
-        assert_eq!(h.state().0.rail_selected, RailSelection::Month(2026, 8));
-        assert_eq!(h.state().0.rail_jump, Some(RailSelection::Month(2026, 8)));
+        assert_eq!(h.state().1.rail_selected, RailSelection::Month(2026, 8));
+        assert_eq!(h.state().1.rail_jump, Some(RailSelection::Month(2026, 8)));
     }
 
     #[test]

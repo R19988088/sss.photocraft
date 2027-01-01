@@ -1242,7 +1242,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         s.tool = VpTool::Stamp;
         s.pending.clear();
     }
-    crate::widgets::vline(ui, 22.0);
     if s.tool == VpTool::Stamp {
         let st = &mut s.stamp;
         for (label, value, range, unit) in [
@@ -1257,7 +1256,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
         }
         crate::widgets::checkbox(ui, &mut st.aligned, tl!("Aligned"));
-        crate::widgets::vline(ui, 22.0);
     }
     ui.label(tl!("Grid Size:"));
     let mut g = s.grid_size as f32;
@@ -1265,7 +1263,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         s.grid_size = f64::from(g);
     }
     if s.clip.is_some() {
-        crate::widgets::vline(ui, 22.0);
         crate::widgets::checkbox(ui, &mut s.paste, tl!("Paste"));
         if s.paste {
             ui.label(tl!("Width:"));

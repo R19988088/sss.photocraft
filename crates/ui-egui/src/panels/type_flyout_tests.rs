@@ -188,7 +188,7 @@ fn no_tooltips_over_an_open_tool_flyout() {
     });
     buttons.sort_by(|a, b| a.top().total_cmp(&b.top()));
     let slot_of = |tool: Tool| TOOL_SECTIONS.iter().flat_map(|section| section.iter()).position(|slot| slot.contains(&tool)).unwrap();
-    let (eyedropper, brush) = (buttons[slot_of(Tool::Eyedropper)].center(), buttons[slot_of(Tool::Brush)].center());
+    let (held, brush) = (buttons[slot_of(Tool::ColorSampler)].center(), buttons[slot_of(Tool::Brush)].center());
     let tip = |tool: Tool| format!("{}  ({})", tl!(tool.label()), tool.key());
     let pointer = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     // A plain hover shows the tooltip.
@@ -198,16 +198,16 @@ fn no_tooltips_over_an_open_tool_flyout() {
         texts = frame_texts(&mut app, &ctx, 1.0 + 0.1 * f64::from(k), vec![]);
     }
     assert!(texts.contains(&tip(Tool::Brush)), "hovered long enough: {texts:?}");
-    // Held on the Eyedropper: no tooltip before or after its flyout opens.
-    frame(&mut app, &ctx, 3.0, vec![egui::Event::PointerMoved(eyedropper), pointer(eyedropper, true)]);
+    // Held on the sampler: no tooltip before or after its flyout opens.
+    frame(&mut app, &ctx, 3.0, vec![egui::Event::PointerMoved(held), pointer(held, true)]);
     for k in 1..=10 {
         let texts = frame_texts(&mut app, &ctx, 3.0 + 0.1 * f64::from(k), vec![]);
-        assert!(!texts.contains(&tip(Tool::Eyedropper)), "held {k}: {texts:?}");
+        assert!(!texts.contains(&tip(Tool::ColorSampler)), "held {k}: {texts:?}");
     }
     assert!(ctx.data(|d| d.get_temp::<(egui::Id, Rect)>(egui::Id::unique("tool-flyout"))).is_some(), "the flyout is open");
     // Released, with the flyout still open: none for the held tool or another one.
-    frame(&mut app, &ctx, 4.1, vec![pointer(eyedropper, false)]);
-    for (start, at, tool) in [(4.5, eyedropper, Tool::Eyedropper), (6.0, brush, Tool::Brush)] {
+    frame(&mut app, &ctx, 4.1, vec![pointer(held, false)]);
+    for (start, at, tool) in [(4.5, held, Tool::ColorSampler), (6.0, brush, Tool::Brush)] {
         frame(&mut app, &ctx, start, vec![egui::Event::PointerMoved(at)]);
         for k in 1..=10 {
             let texts = frame_texts(&mut app, &ctx, start + 0.1 * f64::from(k), vec![]);

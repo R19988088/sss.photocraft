@@ -432,7 +432,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         remesh = true;
     }
     crate::widgets::checkbox(ui, &mut s.show_mesh, tl!("Show Mesh"));
-    crate::widgets::vline(ui, 22.0);
     if let Some(i) = s.selected.filter(|i| *i < s.warp.pins.len()) {
         ui.label(tl!("Pin Depth:"));
         if ui.small_button("+").on_hover_text(tl!("Bring the selected pin forward")).clicked() {
@@ -458,7 +457,6 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 resolve = true;
             }
         }
-        crate::widgets::vline(ui, 22.0);
     }
     if ui.button(tl!("Remove All Pins")).clicked() {
         s.warp.pins.clear();

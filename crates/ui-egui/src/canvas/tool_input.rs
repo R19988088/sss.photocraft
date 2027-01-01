@@ -629,7 +629,8 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
                 }
                 Tool::PaintBucket => {
                     let o = app.ui.tool_options.clone();
-                    let contents = if o.bucket_fill_pattern { "pattern" } else { "foreground" };
+                    // The Fill source switch is gone: the bucket always fills with the foreground.
+                    let contents = "foreground";
                     let mode = if o.bucket_clear { "clear" } else { o.bucket_blend_mode.label() };
                     let mut params = json!({"x": x.floor(), "y": y.floor(), "tolerance": o.tolerance, "contiguous": o.contiguous, "antiAlias": o.anti_alias, "sampleAllLayers": o.sample_all.paint_bucket, "opacity": o.fill_opacity, "contents": contents, "mode": mode, "target": paint_target(app)});
                     if let Some(h) = crate::fill_halftone_ui::halftone_param(app, Tool::PaintBucket) {

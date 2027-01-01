@@ -154,7 +154,7 @@ fn a_live_transform_box_greys_the_bar_and_puts_cancel_then_commit_at_the_right()
     let h = app_harness(false);
     assert!(h.query_by_label("Commit transform").is_none());
     assert!(h.query_by_label("Cancel transform").is_none());
-    assert!(h.query_by_label("Lasso around an area, then drag the selection").is_some());
+    assert!(h.query_by_label("Mode:").is_some());
 
     let mut h = app_harness(true);
     for (role, label) in [
@@ -168,15 +168,14 @@ fn a_live_transform_box_greys_the_bar_and_puts_cancel_then_commit_at_the_right()
         let node = h.query_all_by_role(role).find(|n| n.accesskit_node().label().as_deref() == Some(label)).unwrap_or_else(|| panic!("{label}"));
         assert!(node.accesskit_node().is_disabled(), "{label} is greyed while the box is up");
     }
-    assert!(h.query_by_label("Lasso around an area, then drag the selection").is_none());
     let cancel = h.get_by_label("Cancel transform");
     let commit = h.get_by_label("Commit transform");
     assert!(!cancel.accesskit_node().is_disabled() && !commit.accesskit_node().is_disabled());
     let (cancel, commit) = (cancel.rect(), commit.rect());
     assert!(cancel.right() <= commit.left() + 1.0, "Cancel then Commit: {cancel:?} {commit:?}");
     let sample = h.get_by_role_and_label(Role::CheckBox, "Transform On Drop").rect();
-    assert!(cancel.left() > sample.right(), "the pair sits to the right of the controls");
-    assert!(commit.right() > 1200.0, "Commit is at the right end of the bar: {commit:?}");
+    assert!(cancel.left() > sample.right() - 0.5, "the pair sits right after the controls: cancel={cancel:?} commit={commit:?} sample={sample:?}");
+    assert!(commit.left() >= cancel.right() - 1.0, "Cancel then Commit: {cancel:?} {commit:?}");
 
     let before = steps(&h);
     h.get_by_label("Cancel transform").click();

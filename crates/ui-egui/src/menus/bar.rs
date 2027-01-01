@@ -18,6 +18,9 @@ pub fn menu_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> f32 {
     let mut edge = if rtl { ui.cursor().right() } else { ui.cursor().left() };
     let lang = crate::i18n::current();
     let mut clicked: Option<String> = None;
+    let mut help_sample = app.ui.tool_options.eyedropper_sample.clone();
+    let mut help_size = app.ui.tool_options.eyedropper_size;
+    let mut help_strength = app.session.prefs().painting.pigment_mix_strength;
     let t = crate::theme::Tokens::get(ui.ctx());
     let mut nav = crate::menu_nav::Nav::load(ui.ctx());
     // The keyboard on the bar (#4988): Alt / F10 focus, Alt+letter, mnemonics.
@@ -68,13 +71,14 @@ pub fn menu_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> f32 {
                 let close = if opening {
                     egui::PopupCloseBehavior::IgnoreClicks
                 } else if *top == "Help" {
-                    // Menus close on any click, inside them too; a click in Help's search field
-                    // must keep it open. Its items close it themselves when chosen.
-                    egui::PopupCloseBehavior::CloseOnClickOutside
+                    // Help keeps open on clicks inside it (search field, settings, dropdown
+                    // lists); its items close it themselves, and clicks truly outside close it
+                    // after the popup has been shown.
+                    egui::PopupCloseBehavior::IgnoreClicks
                 } else {
                     config.close_behavior
                 };
-                egui::Popup::menu(&title)
+                let help_shown = egui::Popup::menu(&title)
                     .align(crate::direction::below())
                     .open_memory(open)
                     .close_behavior(close)
@@ -98,12 +102,45 @@ pub fn menu_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> f32 {
                             // The search field scrolls with the rows, as part of the menu's content.
                             crate::menu_nav::level(ui, 1, &mut nav, |ui, nav| {
                                 help_search(ui, items, opening, &mut clicked, nav);
-                                render_level_rows(ui, &mine, 1, &mut clicked, nav);
+                                // The eyedropper and pigment settings sit after the Help commands,
+                                // before the separator that sets System Info and About apart.
+                                let cut = mine
+                                    .iter()
+                                    .position(|i| i.id == "help.systemInfo")
+                                    .map(|p| if p > 0 && mine[p - 1].label == "---" { p - 1 } else { p })
+                                    .unwrap_or(mine.len());
+                                render_level_rows(ui, &mine[..cut], 1, &mut clicked, nav);
+                                ui.add(egui::Separator::default().spacing(9.0));
+                                help_settings(ui, &mut help_sample, &mut help_size, &mut help_strength);
+                                if cut < mine.len() {
+                                    ui.add(egui::Separator::default().spacing(9.0));
+                                    render_level_rows(ui, &mine[cut..], 1, &mut clicked, nav);
+                                }
                             });
                         } else {
                             render_level(ui, &mine, 1, &mut clicked, &mut nav);
                         }
                     });
+                if *top == "Help"
+                    && !opening
+                    && ui.ctx().input(|i| i.pointer.any_click())
+                    && let Some(pos) = ui.ctx().pointer_interact_pos()
+                {
+                    let ctx = ui.ctx();
+                    // Clicks on an open choice list keep Help open; any other click outside
+                    // Help closes it (and an open list is forgotten).
+                    let on_list = ctx
+                        .data(|d| d.get_temp::<Option<egui::Id>>(help_open_choice_id()))
+                        .flatten()
+                        .is_some_and(|id| ctx.memory(|m| m.area_rect(id.with("list"))).is_some_and(|r| r.contains(pos)));
+                    let inside_help = help_shown.as_ref().is_some_and(|r| r.response.rect.contains(pos));
+                    if !on_list && !inside_help {
+                        egui::Popup::close_id(ctx, egui::Popup::default_response_id(&title));
+                        ctx.data_mut(|d| d.insert_temp(help_open_choice_id(), None::<egui::Id>));
+                    }
+                } else if *top == "Help" && help_shown.is_none() {
+                    ui.ctx().data_mut(|d| d.insert_temp(help_open_choice_id(), None::<egui::Id>));
+                }
                 buttons.push(title);
             }
             edge = if rtl { buttons.iter().map(|b| b.rect.left()).fold(edge, f32::min) } else { buttons.iter().map(|b| b.rect.right()).fold(edge, f32::max) };
@@ -126,6 +163,19 @@ pub fn menu_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> f32 {
     });
     keys.store(ui.ctx());
     nav.store(ui.ctx());
+    // Help menu's tool settings, applied once the menu frame is over.
+    if help_sample != app.ui.tool_options.eyedropper_sample {
+        app.ui.tool_options.eyedropper_sample = help_sample;
+    }
+    if help_size != app.ui.tool_options.eyedropper_size {
+        app.ui.tool_options.eyedropper_size = help_size;
+    }
+    if (help_strength - app.session.prefs().painting.pigment_mix_strength).abs() > 1e-6
+        && let Err(e) = app.run("prefs.set", json!({"path": "painting.pigmentMixStrength", "value": help_strength}))
+    {
+        app.ui.status = e;
+        app.ui.status_error = true;
+    }
     // No menu open this frame: nothing is kept.
     app.menu_cache = built.into_inner();
     // The press-drag gesture ends with the button (its release was handled by the rows above).
@@ -152,6 +202,95 @@ pub fn menu_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> f32 {
         }
     }
     edge
+}
+
+/// The Help menu's tool settings: the eyedropper's sampling mode and sample size, and the
+/// pigment mixing strength. Labels and controls line up in two columns.
+fn help_open_choice_id() -> egui::Id {
+    egui::Id::unique("help-menu-open-choice")
+}
+
+fn help_choice_chosen_id() -> egui::Id {
+    egui::Id::unique("help-menu-choice-chosen")
+}
+
+fn help_settings(ui: &mut egui::Ui, sample: &mut String, size: &mut u32, strength: &mut f32) {
+    const CONTROL_WIDTH: f32 = 220.0;
+    let layers = crate::eyedropper_ui::layer_options();
+    let sizes = crate::eyedropper_ui::size_options();
+    egui::Grid::new("help-settings-grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+        ui.label(tl!("Eyedropper Mode"));
+        help_choice(ui, "help-eyedropper-sample", tl!("Eyedropper Mode"), sample, &layers, CONTROL_WIDTH);
+        ui.end_row();
+
+        ui.label(tl!("Eyedropper Sample Size"));
+        help_choice(ui, "help-eyedropper-size", tl!("Eyedropper Sample Size"), size, &sizes, CONTROL_WIDTH);
+        ui.end_row();
+
+        ui.label(tl!("Pigment Mixing Strength"));
+        crate::widgets::value_field_named(ui, tl!("Pigment Mixing Strength"), strength, 0.0..=100.0, "", CONTROL_WIDTH);
+        ui.end_row();
+    });
+}
+
+/// A dropdown-like choice for a menu popup. The editor keeps only one egui popup open at a
+/// time, so [`crate::widgets::dropdown`]'s list would close the Help menu itself; the list here
+/// is an ordinary foreground area above the menu and leaves the popup stack alone.
+fn help_choice<T: PartialEq + Clone>(ui: &mut egui::Ui, id: &str, name: &str, current: &mut T, options: &[(T, &str)], width: f32) -> bool {
+    let ctx = ui.ctx().clone();
+    let button_id = ui.make_persistent_id(("help-choice", id));
+    // The choice made last frame closes its list now; the open id stays one more frame so the
+    // menu's outside-click check still sees the option's click as inside its list.
+    if ctx.data(|d| d.get_temp::<Option<egui::Id>>(help_choice_chosen_id())).flatten() == Some(button_id) {
+        ctx.data_mut(|d| {
+            d.insert_temp(help_choice_chosen_id(), None::<egui::Id>);
+            d.insert_temp(help_open_choice_id(), None::<egui::Id>);
+        });
+    }
+    let open = ctx.data(|d| d.get_temp::<Option<egui::Id>>(help_open_choice_id())).flatten() == Some(button_id);
+    let label = options.iter().find(|(v, _)| v == current).map(|(_, l)| (*l).to_string()).unwrap_or_else(|| "—".to_owned());
+    let text: egui::WidgetText = label.clone().into();
+    let response = crate::widgets::combo_button(ui, button_id, &text, width, open);
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::new(egui::Role::ComboBox);
+        info.enabled = ui.is_enabled();
+        info.current_text_value = Some(label.clone());
+        info
+    });
+    let response = response.accessible_name(name);
+    if response.clicked() {
+        ctx.data_mut(|d| d.insert_temp(help_open_choice_id(), if open { None } else { Some(button_id) }));
+    }
+    if !open {
+        return false;
+    }
+    let mut chosen = false;
+    let list = egui::Area::new(button_id.with("list"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(response.rect.left(), response.rect.bottom() + 2.0))
+        .show(&ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_min_width(response.rect.width());
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                for (value, text) in options {
+                    if ui.selectable_label(*current == *value, *text).clicked() {
+                        *current = value.clone();
+                        chosen = true;
+                    }
+                }
+            });
+        });
+    if chosen {
+        ctx.data_mut(|d| d.insert_temp(help_choice_chosen_id(), Some(button_id)));
+    } else if ctx.input(|i| i.pointer.any_click()) {
+        let pos = ctx.pointer_interact_pos();
+        let inside_button = response.contains_pointer();
+        let inside_list = pos.is_some_and(|p| list.response.rect.contains(p));
+        if !inside_button && !inside_list {
+            ctx.data_mut(|d| d.insert_temp(help_open_choice_id(), None::<egui::Id>));
+        }
+    }
+    chosen
 }
 
 fn press_gesture_id() -> egui::Id {

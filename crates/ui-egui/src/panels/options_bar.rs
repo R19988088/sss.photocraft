@@ -165,7 +165,6 @@ fn options_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens) {
             opt_label(ui, tl!("Size"));
             widgets::value_field_integer(ui, &mut brush.size, 1.0..=photocraft_engine::paint::MAX_BRUSH_SIZE, "px", 76.0);
             crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &brush);
-            widgets::vline(ui, 22.0);
         }
         if matches!(tool, Tool::CloneStamp | Tool::PatternStamp | Tool::HistoryBrush | Tool::Healing | Tool::ArtHistoryBrush) {
             let before = app.session.tools.brush.clone();
@@ -185,7 +184,6 @@ fn options_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens) {
                 percent_field(ui, tl!("Opacity"), &mut brush.opacity, 1.0..=100.0, width);
             }
             crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &brush);
-            widgets::vline(ui, 22.0);
         }
         if crate::eraser_ui::options_bar(app, ui, tool)
             || crate::retouch_ui::options_bar(app, ui, tool)
@@ -234,7 +232,6 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
                 opt_label(ui, tl!("Size"));
                 widgets::value_field_integer(ui, &mut b.size, 1.0..=photocraft_engine::paint::MAX_BRUSH_SIZE, "px", 76.0);
             });
-            widgets::vline(ui, 22.0);
             // The Eraser has no blend mode: its Mode is Brush, Pencil or Block (#2662).
             if app.ui.tool == Tool::Eraser {
                 crate::eraser_ui::mode_dropdown(ui, &mut app.ui.tool_options.eraser_mode);
@@ -275,13 +272,11 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
             // Size is the bar's field in both themes, as the Brush's; the old chip is gone.
             opt_label(ui, tl!("Size"));
             widgets::value_field_integer(ui, &mut b.size, 1.0..=photocraft_engine::paint::MAX_BRUSH_SIZE, "px", 76.0);
-            widgets::vline(ui, 22.0);
             opt_label(ui, tl!("Mode"));
             let held = app.held_erase;
             paint_mode_dropdown(ui, "pencil-mode", b, &mut app.ui.tool_options.pencil_clear, held);
             whole_percent_field(ui, tl!("Opacity"), &mut b.opacity, 1.0..=100.0, if t.pro { 62.0 } else { 66.0 });
             // Smoothing and the pressure switches are hidden in this build (the owner's bars).
-            widgets::vline(ui, 22.0);
             widgets::checkbox(ui, &mut app.ui.tool_options.pencil_auto_erase, tl!("Auto Erase"))
                 .on_hover_text(tl!("Draws background color over foreground colors"));
         }
@@ -294,7 +289,6 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
                 opt_label(ui, tl!("Size"));
                 widgets::value_field_integer(ui, &mut b.size, 1.0..=photocraft_engine::paint::MAX_BRUSH_SIZE, "px", 76.0);
             });
-            widgets::vline(ui, 22.0);
             // The Brush's own tooltips here too (#11813); the Eraser keeps its texts.
             let brush = app.ui.tool == Tool::Brush;
             let tip = |r: egui::Response, text: &str| if brush { r.on_hover_text(text) } else { r };
@@ -326,18 +320,15 @@ fn brush_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens,
             // owner's bar): the Mixer Brush's own size is what the bar shows first.
             opt_label(ui, tl!("Size"));
             widgets::value_field_integer(ui, &mut b.size, 1.0..=photocraft_engine::paint::MAX_BRUSH_SIZE, "px", 76.0);
-            widgets::vline(ui, 22.0);
             if let Some(r) = mixer_combination_dropdown(ui, &mut app.ui.tool_options.mixer_combination, &mut b.mixer) {
                 r.on_hover_text(tl!("Useful mixer brush combinations"));
             }
-            widgets::vline(ui, 22.0);
             for (label, value) in
                 [(tl!("Wet"), &mut b.mixer.wet), (tl!("Load"), &mut b.mixer.load), (tl!("Mix"), &mut b.mixer.mix), (tl!("Flow"), &mut b.mixer.flow)]
             {
                 percent_field(ui, label, value, 0.0..=100.0, 62.0);
             }
             blend_field(ui, b, 62.0);
-            widgets::vline(ui, 22.0);
             widgets::checkbox(ui, &mut b.mixer.sample_all_layers, tl!("Sample All Layers"));
         }
         _ => {}
@@ -356,7 +347,6 @@ fn retouch_brush_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool)
     let b = &mut brush;
     opt_label(ui, tl!("Size"));
     widgets::value_field_integer(ui, &mut b.size, 1.0..=photocraft_engine::paint::MAX_BRUSH_SIZE, "px", 76.0);
-    widgets::vline(ui, 22.0);
     if tool == Tool::Smudge {
         opt_label(ui, tl!("Mode"));
         let held = app.held_erase;
@@ -364,17 +354,14 @@ fn retouch_brush_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool)
         paint_mode_dropdown(ui, "smudge-mode", b, &mut clear, held);
         whole_percent_field(ui, tl!("Opacity"), &mut b.opacity, 1.0..=100.0, 62.0);
         blend_field(ui, b, 62.0);
-        widgets::vline(ui, 22.0);
     } else {
         percent_field(ui, tl!("Hardness"), &mut b.hardness, 0.0..=100.0, 60.0);
-        widgets::vline(ui, 22.0);
         opt_label(ui, tl!("Scope"));
         let scope = if tool == Tool::Blur { &mut app.ui.tool_options.blur_scope } else { &mut app.ui.tool_options.sharpen_scope };
         let opts = [("layer".to_string(), tl!("Layer")), ("group".to_string(), tl!("Group")), ("all".to_string(), tl!("All Layers"))];
         widgets::dropdown(ui, "retouch-scope", tl!("Scope"), scope, &opts, 116.0);
     }
     if tool == Tool::Smudge {
-        widgets::vline(ui, 22.0);
         crate::symmetry_ui::menu(app, ui);
     }
     crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &brush);
@@ -398,14 +385,12 @@ fn marquee_options(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
     }
     ui.spacing_mut().item_spacing.x = 8.0;
-    widgets::vline(ui, 22.0);
     let (units, size) = fixed_size_units(app);
     let o = &mut app.ui.tool_options;
     opt_label(ui, tl!("Feather"));
     widgets::value_field(ui, &mut o.feather, 0.0..=1000.0, "px", 62.0);
     // Photoshop greys Anti-alias for the Rectangular Marquee (its edges are always hard).
     ui.add_enabled_ui(app.ui.tool == Tool::EllipseMarquee, |ui| widgets::checkbox(ui, &mut o.anti_alias, tl!("Anti-alias")));
-    widgets::vline(ui, 22.0);
     // A single row or column has no style or size: Photoshop greys them.
     let sized = matches!(app.ui.tool, Tool::RectMarquee | Tool::EllipseMarquee);
     ui.add_enabled_ui(sized, |ui| opt_label(ui, tl!("Style")));
@@ -438,18 +423,15 @@ fn marquee_options(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             o.marquee_unit = name.into();
         }
     });
-    widgets::vline(ui, 22.0);
     select_and_mask_button(app, ui);
 }
 
 /// Lasso family: selection mode, feather, anti-alias, magnetic settings and the drawing hints.
 fn lasso_options(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     selection_mode_buttons(&mut app.ui.selection_mode, ui);
-    widgets::vline(ui, 22.0);
     opt_label(ui, tl!("Feather"));
     widgets::value_field(ui, &mut app.ui.tool_options.feather, 0.0..=1000.0, "px", 62.0);
     widgets::checkbox(ui, &mut app.ui.tool_options.anti_alias, tl!("Anti-alias"));
-    widgets::vline(ui, 22.0);
     if app.ui.tool == Tool::MagneticLasso {
         let o = &mut app.ui.tool_options;
         opt_label(ui, tl!("Width"));
@@ -463,23 +445,8 @@ fn lasso_options(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         if icons::button(ui, "circle-dot", 24.0, o.magnetic_pressure, tl!("Use tablet pressure to change pen width")).clicked() {
             o.magnetic_pressure = !o.magnetic_pressure;
         }
-        widgets::vline(ui, 22.0);
     }
     select_and_mask_button(app, ui);
-    if crate::lasso_ui::active(app) || (app.ui.tool == Tool::PolygonLasso && !app.ui.polygon.is_empty()) {
-        hint(ui, &crate::i18n::fmt(tl!("Click the first point or press {key} to close · Esc cancels"), &[("key", &crate::shortcuts::pretty("Enter"))]));
-    } else if app.ui.tool == Tool::Lasso {
-        hint(ui, tl!("Hold Alt while drawing for straight segments"));
-    }
-    if app.ui.tool == Tool::MagneticLasso && app.ui.magnetic.active() {
-        hint(
-            ui,
-            &crate::i18n::fmt(
-                tl!("Click the first point or press {key} to close · {del} removes a point · Esc cancels"),
-                &[("key", &crate::shortcuts::pretty("Enter")), ("del", &crate::shortcuts::pretty("Backspace"))],
-            ),
-        );
-    }
 }
 
 /// Selection and paint tools expose their controls as a family of options rows.
@@ -493,13 +460,11 @@ fn selection_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
         }
         Tool::MagicWand => {
             selection_mode_buttons(&mut app.ui.selection_mode, ui);
-            widgets::vline(ui, 22.0);
             opt_label(ui, tl!("Tolerance"));
             widgets::value_field(ui, &mut app.ui.tool_options.tolerance, 0.0..=255.0, "", 58.0);
             widgets::checkbox(ui, &mut app.ui.tool_options.anti_alias, tl!("Anti-alias"));
             widgets::checkbox(ui, &mut app.ui.tool_options.contiguous, tl!("Contiguous"));
             widgets::checkbox(ui, &mut app.ui.tool_options.sample_all.magic_wand, tl!("Sample All Layers"));
-            widgets::vline(ui, 22.0);
             if widgets::secondary_button(ui, tl!("Select Subject"), 0.0).clicked() {
                 let r = app.run("select.subject", json!({}));
                 crate::retouch_ui::report_smart_result(app, r, tl!("No subject found — try Object Selection or the Lasso"));
@@ -508,12 +473,6 @@ fn selection_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
         }
         Tool::PaintBucket => {
             crate::fill_halftone_ui::button(app, ui, tool);
-            widgets::vline(ui, 22.0);
-            opt_label(ui, tl!("Fill"));
-            let mut src = u8::from(app.ui.tool_options.bucket_fill_pattern);
-            if widgets::dropdown(ui, "bucket-src", tl!("Source"), &mut src, &[(0u8, tl!("Foreground")), (1, tl!("Pattern"))], 100.0) {
-                app.ui.tool_options.bucket_fill_pattern = src == 1;
-            }
             opt_label(ui, tl!("Mode"));
             if let Some(modes) = crate::blend_keys::tool_modes(tool) {
                 let o = &mut app.ui.tool_options;
@@ -535,7 +494,6 @@ fn selection_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
         }
         Tool::EncloseFill => {
             crate::fill_halftone_ui::button(app, ui, tool);
-            widgets::vline(ui, 22.0);
             let o = &mut app.ui.tool_options;
             opt_label(ui, tl!("Tolerance"));
             widgets::value_field(ui, &mut o.enclose_tolerance, 0.0..=255.0, "", 58.0)
@@ -556,7 +514,6 @@ fn selection_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
         }
         Tool::LassoFill => {
             crate::fill_halftone_ui::button(app, ui, tool);
-            widgets::vline(ui, 22.0);
             opt_label(ui, tl!("Fill"));
             let mut expand = u8::from(app.ui.tool_options.lasso_fill_mode == "expand");
             if widgets::dropdown(ui, "lasso-fill-shape", tl!("Shape"), &mut expand, &[(0u8, tl!("Interlace")), (1, tl!("Expand"))], 92.0) {
@@ -590,7 +547,6 @@ fn selection_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
             if crate::gradient_ui::preset_swatch(app, ui) {
                 app.ui.panels.gradient_editor = true;
             }
-            widgets::vline(ui, 22.0);
             ui.spacing_mut().item_spacing.x = 2.0;
             let before = app.ui.tool_options.clone();
             for (style, icon, tip) in [
@@ -608,7 +564,6 @@ fn selection_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
             // Only the Classic gradient paints pixels with a blend Mode and Opacity; the live
             // Gradient makes a Normal, 100 % fill layer, changed in the Layers panel (#12007).
             if classic {
-                widgets::vline(ui, 22.0);
                 opt_label(ui, tl!("Mode"));
                 let opts: Vec<(BlendMode, &str)> = BlendMode::LAYER_MODES.iter().map(|m| (*m, m.label())).collect();
                 // The wheel over it steps the mode, as over the Layers panel's (#2061).
@@ -663,7 +618,6 @@ fn selection_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
                     ui.data_mut(|d| d.insert_temp(base_id, base));
                 }
             }
-            widgets::vline(ui, 22.0);
             if widgets::secondary_button(ui, tl!("Clear"), 0.0).clicked() {
                 crate::crop_size::clear_ratio(o);
             }
@@ -697,25 +651,23 @@ fn selection_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
             if pick_shield_color {
                 crate::crop_shield::pick_custom_color(app);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icons::button(
-                    ui,
-                    "check",
-                    26.0,
-                    false,
-                    &crate::i18n::fmt(tl!("Commit current crop operation  ({key})"), &[("key", &crate::shortcuts::pretty("Enter"))]),
-                )
-                .clicked()
-                {
-                    crate::canvas::commit_crop(app);
-                }
-                if icons::button(ui, "ban", 26.0, false, tl!("Cancel current crop operation  (Esc)")).clicked() {
-                    crate::crop_ui::dismiss(app);
-                }
-                // No Reset button here: moving the crop frame must not put a second undo entry
-                // beside Commit and Cancel. `crop_ui::reset` stays available to commands and
-                // tests; only its options-bar button is hidden.
-            });
+            if icons::button(ui, "ban", 26.0, false, tl!("Cancel current crop operation  (Esc)")).clicked() {
+                crate::crop_ui::dismiss(app);
+            }
+            if icons::button(
+                ui,
+                "check",
+                26.0,
+                false,
+                &crate::i18n::fmt(tl!("Commit current crop operation  ({key})"), &[("key", &crate::shortcuts::pretty("Enter"))]),
+            )
+            .clicked()
+            {
+                crate::canvas::commit_crop(app);
+            }
+            // No Reset button here: moving the crop frame must not put a second undo entry
+            // beside Commit and Cancel. `crop_ui::reset` stays available to commands and
+            // tests; only its options-bar button is hidden.
         }
         // Every theme gets the font, style and size controls (#1387), as with Auto-Select (#1275).
         Tool::Type | Tool::VerticalType | Tool::HorizontalTypeMask | Tool::VerticalTypeMask => crate::type_tool::options_bar(app, ui),
@@ -752,7 +704,6 @@ fn is_selection_options_tool(tool: Tool) -> bool {
 /// it starts on). They are independent, so both can be on: the History source restored through the
 /// replacement's blend mode.
 fn brush_mode_switches(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    widgets::vline(ui, 22.0);
     let o = &mut app.ui.tool_options;
     for (icon, on, name) in
         [("history-brush", &mut o.brush_history_mode, "History Brush"), ("brush-replace", &mut o.brush_replace_mode, "Color Replacement")]
@@ -775,7 +726,6 @@ fn brush_mode_options(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
     }
     if history {
-        widgets::vline(ui, 22.0);
         crate::retouch_ui::history_source_label(&app.session, ui);
     }
 }
@@ -801,13 +751,9 @@ fn tool_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens, 
                 &[("group".to_string(), tl!("Group")), ("layer".to_string(), tl!("Layer"))],
                 76.0,
             );
-            widgets::vline(ui, 22.0);
             widgets::checkbox(ui, &mut o.move_show_transform, tl!("Show Transform Controls"));
-            widgets::vline(ui, 22.0);
             crate::align_bar::options(app, ui);
-            crate::align_bar::gear(app, ui);
         }
-        Tool::Eyedropper => crate::eyedropper_ui::options(app, ui),
         Tool::Zoom => {
             // Resize Windows to Fit is Preferences › Zoom Resizes Windows itself, as in
             // Photoshop: one setting, shown in both places (zoom_window_fit.rs).
@@ -821,7 +767,6 @@ fn tool_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens, 
             zoom_screen_buttons(app, ui);
         }
         Tool::RotateView => {
-            hint(ui, tl!("Drag around the center to rotate the view  ·  Shift constrains to 15°"));
             if let Some(i) = app.session.active_index() {
                 ui.label(tl!("Angle"));
                 let mut angle = app.command_view(i).map(|v| v.rotation).unwrap_or(0.0);
@@ -1043,11 +988,6 @@ fn blend_field(ui: &mut egui::Ui, b: &mut BrushSettings, width: f32) -> egui::Re
         b.mix_settings.set_blend_from_options(percent);
     }
     r
-}
-
-fn hint(ui: &mut egui::Ui, s: &str) {
-    let t = Tokens::get(ui.ctx());
-    ui.label(RichText::new(s).color(t.text_faint));
 }
 
 #[cfg(test)]

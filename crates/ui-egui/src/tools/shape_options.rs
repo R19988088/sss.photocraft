@@ -116,7 +116,6 @@ pub(crate) fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool
     }
     match tool {
         Tool::Rectangle => {
-            crate::widgets::vline(ui, 22.0);
             lbl(ui, tl!("Radius:"));
             let mut r = match target.as_ref().and_then(|s| s.live.as_ref()) {
                 Some(photocraft_doc::LiveShape::Rect { radii, .. }) => radii[0] as f32,
@@ -129,7 +128,6 @@ pub(crate) fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool
             }
         }
         Tool::Polygon => {
-            crate::widgets::vline(ui, 22.0);
             lbl(ui, tl!("Sides:"));
             let mut s = o.polygon_sides as f32;
             if crate::widgets::value_field_integer(ui, &mut s, 3.0..=100.0, "", 48.0).changed() {
@@ -137,17 +135,14 @@ pub(crate) fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool
             }
         }
         Tool::Line => {
-            crate::widgets::vline(ui, 22.0);
             lbl(ui, tl!("Weight:"));
             crate::widgets::value_field_integer(ui, &mut o.line_weight, 1.0..=1000.0, "px", 58.0);
         }
         Tool::CustomShape => {
-            crate::widgets::vline(ui, 22.0);
             crate::preset_panels::shape_picker(app, ui);
         }
         _ if matches!(tool, Tool::PathSelection | Tool::DirectSelection) => {
             if let Some(photocraft_doc::LiveShape::Rect { radii, .. }) = target.as_ref().and_then(|s| s.live.as_ref()) {
-                crate::widgets::vline(ui, 22.0);
                 lbl(ui, tl!("Radius:"));
                 let mut r = radii[0] as f32;
                 if crate::widgets::value_field_integer(ui, &mut r, 0.0..=10000.0, "px", 62.0).changed() {
