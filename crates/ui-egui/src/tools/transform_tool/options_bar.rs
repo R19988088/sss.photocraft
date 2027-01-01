@@ -196,6 +196,41 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let fields = egui::Rect::from_min_max(bar.min, egui::pos2(split, bar.bottom()));
     let mut row = ui.new_child(egui::UiBuilder::new().id_salt("transform-fields").max_rect(fields).layout(egui::Layout::left_to_right(egui::Align::Center)));
     row.set_clip_rect(fields);
+    // Scope: the same Layer / Group / All Layers choice Liquify's strip offers. A compact layers
+    // menu keeps the bar's numeric fields reachable; changing it restarts the box over the new
+    // targets, keeping the chosen scope for the next ⌘T.
+    let scope = app.ui.tool_options.transform_scope.clone();
+    let scope_label = match scope.as_str() {
+        "group" => tl!("Group"),
+        "all" => tl!("All Layers"),
+        _ => tl!("Layer"),
+    };
+    let scope_tip = format!("{}: {}", tl!("Scope"), scope_label);
+    let scope_resp = crate::icons::button(&mut row, "layers", 24.0, false, &scope_tip);
+    let scope_popup = egui::Popup::menu(&scope_resp)
+        .id(row.make_persistent_id("transform-scope-popup"))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let mut chosen_scope: Option<String> = None;
+    scope_popup.show(|ui| {
+        ui.set_min_width(116.0);
+        for (key, label) in [("layer", tl!("Layer")), ("group", tl!("Group")), ("all", tl!("All Layers"))] {
+            if ui.add(egui::Button::selectable(scope == key, label)).clicked() {
+                chosen_scope = Some(key.to_string());
+                ui.close();
+            }
+        }
+    });
+    if let Some(scope) = chosen_scope {
+        if scope != app.ui.tool_options.transform_scope {
+            app.ui.tool_options.transform_scope = scope;
+            let ctx = ui.ctx().clone();
+            cancel(app);
+            if let Err(error) = crate::transform_tool::begin(app, &ctx) {
+                crate::notices::error(app, error);
+            }
+        }
+        return;
+    }
     if let Some(w) = t.warp.clone() {
         warp_fields(app, &mut row, &w);
     } else if t.content_aware.is_some() {

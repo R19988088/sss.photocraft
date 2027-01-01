@@ -13,12 +13,45 @@ pub const HIDDEN: &str = "Could not use the {tool} because the target layer is h
 pub const LOCKED: &str = "Could not use the {tool} because the layer is locked.";
 pub const GROUP: &str = "Could not use the {tool} because the pixels in a group cannot be edited without merging the group.";
 
-/// The tool's name in the alerts, for the tools whose wording was measured: the Brush.
+/// The tool's name in the alerts, for every tool that paints on or moves the target layer.
+/// Selection, navigation and vector tools return `None`: they never prompt about the target
+/// layer being hidden, locked or a group's pixels.
 pub fn tool_name(tool: Tool) -> Option<&'static str> {
-    match tool {
-        Tool::Brush => Some(tl!("brush tool")),
-        _ => None,
-    }
+    Some(match tool {
+        Tool::Brush => tl!("brush tool"),
+        Tool::Pencil => tl!("pencil tool"),
+        Tool::MixerBrush => tl!("mixer brush tool"),
+        Tool::ColorReplacement => tl!("color replacement tool"),
+        Tool::Eraser => tl!("eraser tool"),
+        Tool::BackgroundEraser => tl!("background eraser tool"),
+        Tool::MagicEraser => tl!("magic eraser tool"),
+        Tool::Remove => tl!("remove tool"),
+        Tool::SpotHealing => tl!("spot healing brush tool"),
+        Tool::Healing => tl!("healing brush tool"),
+        Tool::CloneStamp => tl!("clone stamp tool"),
+        Tool::PatternStamp => tl!("pattern stamp tool"),
+        Tool::HistoryBrush => tl!("history brush tool"),
+        Tool::ArtHistoryBrush => tl!("art history brush tool"),
+        Tool::Blur => tl!("blur tool"),
+        Tool::Sharpen => tl!("sharpen tool"),
+        Tool::Smudge => tl!("smudge tool"),
+        Tool::Dodge => tl!("dodge tool"),
+        Tool::Burn => tl!("burn tool"),
+        Tool::Sponge => tl!("sponge tool"),
+        Tool::PaintBucket => tl!("paint bucket tool"),
+        Tool::Gradient => tl!("gradient tool"),
+        Tool::LassoFill => tl!("lasso fill tool"),
+        Tool::EncloseFill => tl!("enclose fill tool"),
+        Tool::Move => tl!("move tool"),
+        Tool::Liquify => tl!("liquify tool"),
+        _ => return None,
+    })
+}
+
+/// Whether `tool` edits the target layer's pixels (so a group's pixels and Lock All refuse it).
+/// The Move tool only needs a shown, movable layer.
+fn paints_pixels(tool: Tool) -> bool {
+    tool.is_brushlike() || matches!(tool, Tool::PaintBucket | Tool::Gradient | Tool::MagicEraser | Tool::LassoFill | Tool::EncloseFill)
 }
 
 /// The alert a press with `tool` gets, if any. `hidden` is the press-time hidden-target refusal
@@ -28,6 +61,8 @@ pub fn alert(app: &PhotocraftApp, tool: Tool, hidden: bool) -> Option<String> {
     let name = tool_name(tool)?;
     let template = if hidden {
         tl!(HIDDEN)
+    } else if !paints_pixels(tool) {
+        return None;
     } else {
         let st = app.session.active()?;
         let layer = st.active_layer.and_then(|id| st.doc.layer(id))?;
@@ -43,6 +78,13 @@ pub fn alert(app: &PhotocraftApp, tool: Tool, hidden: bool) -> Option<String> {
         }
     };
     Some(crate::i18n::fmt(template, &[("tool", name)]))
+}
+
+/// The alert for Free Transform (⌘T) starting on a hidden layer, with the tool's own name.
+pub const TRANSFORM_TOOL: &str = "transform tool";
+
+pub fn transform_hidden_alert() -> String {
+    crate::i18n::fmt(tl!(HIDDEN), &[("tool", tl!(TRANSFORM_TOOL))])
 }
 
 /// Opens the alert: ordinary dialog state, listed by `ui.inspect` and closed by `ui.dialog.confirm`.

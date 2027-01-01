@@ -127,6 +127,17 @@ pub(crate) struct Preparing {
     made: Option<MadeLayer>,
 }
 
+/// A box already open on a fast, reduced preview, upgrading to full resolution in the background
+/// without locking the document or resetting the box (`begin::on_prepared` swaps the textures).
+pub(crate) struct Refining {
+    job: JobId,
+    out: Arc<std::sync::Mutex<Option<begin::Prepared>>>,
+    session: u64,
+    revision: u64,
+    max_side: usize,
+    ctx: egui::Context,
+}
+
 /// The canvas key of an open box's preview document (`display_doc`).
 pub(crate) fn preview_key(session: u64) -> u64 {
     (1 << 40) + session

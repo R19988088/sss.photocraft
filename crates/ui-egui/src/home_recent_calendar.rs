@@ -29,9 +29,10 @@ use crate::home_recent_ui::{self, RecentAction};
 use crate::theme::Tokens;
 use crate::{PhotocraftApp, icons};
 
-/// C3's `BookshelfTimelineRailList`: "Recent" first, then every year with its twelve months.
-/// PhotoCraft paints it in the left navigation rail, as C3 does. It is a reading marker only:
-/// no row is clickable, so the calendar is browsed by scrolling, never by jumping from here.
+/// C3's `BookshelfTimelineRailList` idea: "Recent" first, then every year that has artwork
+/// (newest year first) with only the months that hold artwork (newest month first). Empty
+/// future months are never generated; the current month is always present so today's cell
+/// stays reachable. Clicking a row selects it and asks the calendar body to scroll there.
 
 /// Cells in the "recently modified" row above the calendar (C3's limit).
 const RECENT_ROW_CELLS: usize = 7;
@@ -190,7 +191,7 @@ enum RailSelection {
     #[default]
     Auto,
     Recent,
-    Month(u32),
+    Month(i32, u32),
 }
 
 #[derive(Clone, Copy)]
@@ -265,6 +266,25 @@ impl CalendarData {
     /// Empty-state wording that names the active source.
     pub(crate) fn empty_message(&self) -> &str {
         if self.folder.is_some() { tl!("No files in this folder") } else { tl!("No recent files") }
+    }
+
+    /// Months that get a rail row and a calendar section, newest first: every month that
+    /// holds artwork plus the current month (so today's cell and its "+" stay reachable even
+    /// before the month's first artwork). Empty months — in particular future months — are
+    /// never invented just because a year has twelve slots.
+    fn feed_months(&self) -> Vec<(i32, u32)> {
+        let mut months: Vec<(i32, u32)> = self.months.keys().copied().collect();
+        let current = (self.today.year(), self.today.month());
+        if !self.months.contains_key(&current) {
+            months.push(current);
+        }
+        months.sort_unstable_by(|a, b| b.cmp(a));
+        months
+    }
+
+    /// The newest month that actually holds artwork, if any.
+    fn newest_month_with_artwork(&self) -> Option<(i32, u32)> {
+        self.months.keys().next_back().copied()
     }
 }
 
@@ -365,27 +385,25 @@ fn cell_size(width: f32) -> f32 {
     ((width - CELL_GAP * 6.0) / 7.0).clamp(MIN_CELL, MAX_CELL)
 }
 
-/// Months shown in one year, newest first. C3's rail lists all twelve; the calendar below
-/// draws those same twelve sections so the markers and the feed stay in sync.
-fn months_for_year() -> Vec<u32> {
-    (1..=12).rev().collect()
-}
-
 fn alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
-/// C3's left year/month rail, ported from `BookshelfTimelineRailList`: "Recent" first, then
-/// the displayed year and its twelve months. It lives in Home's left navigation column.
-/// Clicking a row moves the selection and asks the calendar body to scroll to that section.
+/// C3's left year/month rail, adapted for PhotoCraft's Recent list: "Recent" first, then
+/// every year with artwork (newest first) and under it only the months that hold artwork
+/// (newest first), plus the current month. Months are listed in descending order and no
+/// future placeholder months are generated. Clicking a row moves the selection and asks the
+/// calendar body to scroll to that section.
 /// `reserve_bottom` is the space kept for the pinned links below the scroll area.
 pub(crate) fn rail(ui: &mut Ui, width: f32, data: &CalendarData, state: &mut State, reserve_bottom: f32) {
     let t = Tokens::get(ui.ctx());
-    let year = data.years.first().copied().unwrap_or(data.today.year());
-    let latest = (1..=12).rev().find(|month| data.months.contains_key(&(year, *month))).unwrap_or(data.today.month());
+    let feed = data.feed_months();
+    let latest = data.newest_month_with_artwork().unwrap_or((data.today.year(), data.today.month()));
     match state.rail_selected {
-        RailSelection::Auto => state.rail_selected = RailSelection::Month(latest),
-        RailSelection::Month(month) if !data.months.contains_key(&(year, month)) => state.rail_selected = RailSelection::Month(latest),
+        RailSelection::Auto => state.rail_selected = RailSelection::Month(latest.0, latest.1),
+        RailSelection::Month(year, month) if !feed.contains(&(year, month)) => {
+            state.rail_selected = RailSelection::Month(latest.0, latest.1);
+        }
         _ => {}
     }
 
@@ -405,25 +423,30 @@ pub(crate) fn rail(ui: &mut Ui, width: f32, data: &CalendarData, state: &mut Sta
             }
             ui.add_space(4.0);
 
-            let year_color = if year == data.today.year() { alpha(t.text, 224) } else { alpha(t.text, 107) };
-            ui.painter().text(
-                pos2(ui.cursor().left() + 4.0, ui.cursor().top() + 11.0),
-                Align2::LEFT_CENTER,
-                year.to_string(),
-                crate::theme::semibold(12.0),
-                year_color,
-            );
-            ui.add_space(20.0);
+            for (index, &year) in data.years.iter().enumerate() {
+                // Breathing room between year groups, mirroring the red reference sketch:
+                // 2027 with its months, a gap, then 2026 with its months.
+                if index > 0 {
+                    ui.add_space(12.0);
+                }
+                let year_color = if year == data.today.year() { alpha(t.text, 224) } else { alpha(t.text, 107) };
+                ui.painter().text(
+                    pos2(ui.cursor().left() + 4.0, ui.cursor().top() + 11.0),
+                    Align2::LEFT_CENTER,
+                    year.to_string(),
+                    crate::theme::semibold(12.0),
+                    year_color,
+                );
+                ui.add_space(20.0);
 
-            for month in months_for_year() {
-                let count = data.months.get(&(year, month)).copied().unwrap_or(0);
-                let selected = state.rail_selected == RailSelection::Month(month);
-                let font = if count > 0 { crate::theme::semibold(12.0) } else { FontId::proportional(12.0) };
-                let label = if count > 0 { month.to_string() } else { "–".to_owned() };
-                let resp = rail_item(ui, &t, width, 26.0, &label, font, selected, count > 0, 0.0);
-                if resp.clicked() {
-                    state.rail_selected = RailSelection::Month(month);
-                    state.rail_jump = Some(RailSelection::Month(month));
+                for &(month_year, month) in feed.iter().filter(|(month_year, _)| *month_year == year) {
+                    let selected = state.rail_selected == RailSelection::Month(month_year, month);
+                    let label = month.to_string();
+                    let resp = rail_item(ui, &t, width, 26.0, &label, crate::theme::semibold(12.0), selected, true, 0.0);
+                    if resp.clicked() {
+                        state.rail_selected = RailSelection::Month(month_year, month);
+                        state.rail_jump = Some(RailSelection::Month(month_year, month));
+                    }
                 }
             }
             ui.add_space(6.0);
@@ -440,15 +463,7 @@ fn rail_item(ui: &mut Ui, t: &Tokens, width: f32, height: f32, label: &str, font
             if enabled { t.text } else { alpha(t.text_dim, 70) },
         );
     }
-    let color = if !enabled {
-        alpha(t.text_dim, 70)
-    } else if selected {
-        t.text
-    } else if label == "–" {
-        t.text_dim
-    } else {
-        t.text
-    };
+    let color = if enabled { t.text } else { alpha(t.text_dim, 70) };
     ui.painter().text(pos2(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER, label, font, color);
     if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
 }
@@ -587,12 +602,12 @@ fn draw_calendar(app: &PhotocraftApp, ui: &mut Ui, width: f32, data: &CalendarDa
 
     ui.add_space(26.0);
 
-    // ── The displayed year's twelve months, newest first ─────────────────────────────────
-    // The left rail lists the same year and months; scrolling moves through the year.
+    // ── Every month that has artwork, newest first, across all years ───────────────────
+    // The left rail lists the same months in the same order, so a rail click scrolls to a
+    // section that exists. Empty future months are not drawn.
     let weekday = weekday_symbols(lang.code());
     let mut first_month = true;
-    let year = data.years.first().copied().unwrap_or(data.today.year());
-    for month_no in months_for_year() {
+    for (year, month_no) in data.feed_months() {
         let Some(first) = NaiveDate::from_ymd_opt(year, month_no, 1) else { continue };
 
         if !first_month {
@@ -605,7 +620,7 @@ fn draw_calendar(app: &PhotocraftApp, ui: &mut Ui, width: f32, data: &CalendarDa
 
         // Month title, aligned with the grid.
         let (title_rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
-        if state.rail_jump == Some(RailSelection::Month(month_no)) {
+        if state.rail_jump == Some(RailSelection::Month(year, month_no)) {
             ui.scroll_to_rect(title_rect, Some(egui::Align::TOP));
             state.rail_jump = None;
         }
@@ -1764,9 +1779,56 @@ mod tests {
         assert_eq!(panel.top(), anchor.top() - STRIP_ANCHOR_GAP - STRIP_HEIGHT, "the panel flips above when it cannot fit below");
     }
 
+    fn calendar_with_months(months_with_art: &[(i32, u32)], today: NaiveDate) -> CalendarData {
+        let months: BTreeMap<(i32, u32), usize> = months_with_art.iter().map(|&(year, month)| ((year, month), 1)).collect();
+        let mut years: Vec<i32> = months.keys().map(|(year, _)| *year).collect();
+        years.push(today.year());
+        years.sort_unstable();
+        years.dedup();
+        years.reverse();
+        CalendarData { days: BTreeMap::new(), months, years, paths: Vec::new(), dated: Vec::new(), recent: Vec::new(), folder: None, today }
+    }
+
     #[test]
-    fn the_timeline_lists_every_month_of_every_year() {
-        assert_eq!(months_for_year(), (1..=12).rev().collect::<Vec<u32>>(), "C3's rail runs December → January");
+    fn timeline_feed_lists_artwork_months_newest_first_without_future_placeholders() {
+        let new_year = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let data = calendar_with_months(&[(2026, 12)], new_year);
+        assert_eq!(data.years, vec![2027, 2026], "years run newest first");
+        assert_eq!(data.feed_months(), vec![(2027, 1), (2026, 12)], "current month plus artwork months; no February–December placeholders");
+        assert!(data.feed_months().iter().all(|&(year, month)| year == 2026 || month <= 1), "future months are never generated");
+
+        let red_today = NaiveDate::from_ymd_opt(2027, 2, 10).unwrap();
+        let data = calendar_with_months(&[(2027, 2), (2027, 1), (2026, 12), (2026, 11), (2026, 10), (2026, 8)], red_today);
+        assert_eq!(data.years, vec![2027, 2026]);
+        assert_eq!(
+            data.feed_months(),
+            vec![(2027, 2), (2027, 1), (2026, 12), (2026, 11), (2026, 10), (2026, 8)],
+            "matches the red reference: years then months descending, empty months (2026-09) skipped"
+        );
+    }
+
+    #[test]
+    fn rail_lists_only_artwork_months_descending() {
+        let today = NaiveDate::from_ymd_opt(2027, 2, 10).unwrap();
+        let data = calendar_with_months(&[(2027, 2), (2027, 1), (2026, 12), (2026, 11), (2026, 10), (2026, 8)], today);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(320.0, 760.0)).build_ui_state(
+            |ui, (data, state): &mut (CalendarData, State)| {
+                rail(ui, 150.0, data, state, 100.0);
+            },
+            (data, State::default()),
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::default());
+        h.run_steps(2);
+        for present in ["2", "1", "12", "11", "10", "8"] {
+            assert!(h.query_by_label(present).is_some(), "month {present} with artwork must be listed");
+        }
+        for absent in ["3", "4", "5", "6", "7", "9"] {
+            assert!(h.query_by_label(absent).is_none(), "empty month {absent} must not be listed");
+        }
+        h.get_by_label("8").click();
+        h.run_steps(1);
+        assert_eq!(h.state().0.rail_selected, RailSelection::Month(2026, 8));
+        assert_eq!(h.state().0.rail_jump, Some(RailSelection::Month(2026, 8)));
     }
 
     #[test]
@@ -1784,10 +1846,12 @@ mod tests {
         PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::default());
         h.state_mut().1 = true;
         h.run_steps(2);
-        h.get_by_label("10").click();
+        // The sample artworks sit in the current month and the two months before it, so the
+        // newest non-current month is December of the previous year on 1 January.
+        h.get_by_label("12").click();
         h.run_steps(1);
-        assert_eq!(h.state().0.home_calendar.rail_selected, RailSelection::Month(10));
-        assert_eq!(h.state().0.home_calendar.rail_jump, Some(RailSelection::Month(10)));
+        assert_eq!(h.state().0.home_calendar.rail_selected, RailSelection::Month(2026, 12));
+        assert_eq!(h.state().0.home_calendar.rail_jump, Some(RailSelection::Month(2026, 12)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -30,12 +30,22 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
         return begin_lone(app, ctx, doc, surf, target);
     }
     let id = st.active_layer.ok_or("no active layer")?;
-    // Several layers selected: one box moves them all, as in Photoshop (#6501).
-    let targets = photocraft_engine::transform_cmds::selection_targets(st);
+    // The options bar's Scope: Layer (the selected layers), Group or All Layers, like Liquify.
+    let scope = app.ui.tool_options.transform_scope.clone();
+    let targets = photocraft_engine::transform_cmds::scope_targets(st, &scope);
+    if targets.is_empty() && scope != "layer" {
+        return Err("Free Transform: there are no visible layers to transform in this scope".into());
+    }
     // The selection takes its linked layers along, as `edit.transform` does: in Photoshop the box
     // over one linked layer frames and moves the whole link group (#11217), but not a linked
     // Background (`box_targets`). Unlinked, unchanged.
     let targets = photocraft_engine::transform_cmds::box_targets(&doc, &targets);
+    let hidden_targets = if scope == "layer" { targets.clone() } else { Vec::new() };
+    if hidden_targets.iter().copied().any(|t| photocraft_engine::hidden_target::layer_hidden(&doc, t)) {
+        let message = crate::brush_refusal::transform_hidden_alert();
+        app.ui.open_dialog(crate::state::DialogKind::Error, json!({"message": message}).as_object().cloned().unwrap_or_default());
+        return Err(message);
+    }
     if targets != [id] {
         return begin_several(app, ctx, doc, revision, id, targets);
     }
@@ -163,34 +173,43 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
         start_steps(app);
         Ok(())
     };
-    // `canceled` is asked between the two images, so a canceled job doesn't make the second.
-    let prepare = move |canceled: &dyn Fn() -> bool| -> Option<Prepared> {
-        let above = plan.image(max_side);
-        if canceled() {
-            return None;
-        }
-        Some(Prepared { above, image: preview_image(&source, id, lifted.as_ref(), b, max_side, styled), plan })
-    };
     if !(big && app.background_jobs) {
-        let prepared = prepare(&|| false).ok_or("Free Transform: nothing was prepared")?;
+        let above = plan.image(max_side);
+        let prepared = Prepared { above, image: preview_image(&source, id, lifted.as_ref(), b, max_side, styled), plan };
         return finish(app, prepared);
     }
-    // The worker leaves its result here; the job's own result is only the jobs window's.
-    let out = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let slot = out.clone();
+    // Like Liquify, a large layer's box opens at once instead of waiting for the heavy full
+    // resolution read: the coarse preview (long side ≤ 1024 px: tiny upload, cheap to filter while
+    // dragging) lands in the same frame, and the full-resolution textures replace it in the
+    // background without locking the document or touching the box the user is already dragging.
+    const FAST_PREVIEW_SIDE: usize = 1024;
+    let fast = FAST_PREVIEW_SIDE.min(max_side);
+    let fast_plan = AbovePlan::new(&source, id);
+    let coarse = Prepared { above: fast_plan.image(fast), image: preview_image(&source, id, lifted.as_ref(), b, fast, styled), plan: fast_plan };
+    finish(app, coarse)?;
+    let refine_out = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let refine_slot = refine_out.clone();
+    let refine_ctx = ctx.clone();
+    let revision = app.session.active().filter(|st| st.doc.id == doc_id).map_or(0, |st| st.revision);
     let started = app
         .session
         .start_job(
             "edit.freeTransform",
             json!({}),
-            tl!("Preparing Free Transform"),
-            true,
+            tl!("Refining Free Transform"),
+            false,
             move |job| {
-                job.progress(0.0, "Reading the layer");
-                let prepared = prepare(&|| job.cancelled());
-                job.check()?;
-                if let Ok(mut s) = slot.lock() {
-                    *s = prepared;
+                job.progress(0.0, "Refining the preview");
+                let above = plan.image(max_side);
+                if job.cancelled() {
+                    return Ok(());
+                }
+                let image = preview_image(&source, id, lifted.as_ref(), b, max_side, styled);
+                if job.cancelled() {
+                    return Ok(());
+                }
+                if let Ok(mut s) = refine_slot.lock() {
+                    *s = Some(Prepared { above, image, plan });
                 }
                 Ok(())
             },
@@ -199,14 +218,36 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
         .map_err(|e| e.to_string())?;
     match started {
         photocraft_engine::jobs::Started::Job(job) => {
-            app.transform_preparing = Some(super::Preparing { job, out, finish: Box::new(finish), layer: (doc_id, id), made: None });
-            Ok(())
+            app.transform_refining = Some(super::Refining { job, out: refine_out, session, revision, max_side, ctx: refine_ctx });
         }
-        // Ran inline after all (a session without workers).
         photocraft_engine::jobs::Started::Done(_) => {
-            let prepared = out.lock().ok().and_then(|mut o| o.take()).ok_or("Free Transform: nothing was prepared")?;
-            finish(app, prepared)
+            if let Some(prepared) = refine_out.lock().ok().and_then(|mut o| o.take()) {
+                swap_refined(app, session, revision, max_side, &refine_ctx, prepared);
+            }
         }
+    }
+    Ok(())
+}
+
+/// Puts the full-resolution textures of a refined preview into the open box, when it is still the
+/// same box on the same document revision.
+fn swap_refined(app: &mut PhotocraftApp, session: u64, revision: u64, max_side: usize, ctx: &egui::Context, prepared: Prepared) {
+    let Prepared { plan, above, image: (image, uv) } = prepared;
+    let same_box = app.ui.transform.as_ref().is_some_and(|t| t.session == session) && app.transform_preview.as_ref().is_some_and(|pv| pv.session == session);
+    let doc_now = app.transform_preview.as_ref().map(|pv| pv.doc.id);
+    let rev_now = app.session.active().filter(|st| Some(st.doc.id) == doc_now).map(|st| st.revision);
+    if !(same_box && rev_now == Some(revision)) {
+        return;
+    }
+    if let Some(pv) = app.transform_preview.as_mut() {
+        pv.texture = crate::transform_tex::PreviewTextures::new(ctx, format!("transform-{session}"), image, uv);
+        if pv.above.is_some() {
+            pv.above = Some(Above::from_plan(ctx, format!("transform-{session}-above"), max_side, plan, above));
+        }
+        if pv.styled.is_some() {
+            pv.styled = Some(crate::transform_fx::StyledPreview::new(format!("transform-{session}-styled")));
+        }
+        ctx.request_repaint();
     }
 }
 
@@ -225,9 +266,18 @@ fn plan_pixels(plan: &AbovePlan) -> u64 {
     plan.area()
 }
 
-/// The preparing job of a large layer's box ended: open the box, or drop it (canceled, failed).
-/// `true` when the event was that job's.
+/// The preparing or refining job of a layer's box ended: open the box or upgrade its preview,
+/// or drop it (canceled, failed). `true` when the event was that job's.
 pub(crate) fn on_prepared(app: &mut PhotocraftApp, e: &photocraft_engine::jobs::JobEvent) -> bool {
+    if let Some(r) = app.transform_refining.as_ref().filter(|r| r.job == e.id) {
+        let (session, revision, max_side, ctx) = (r.session, r.revision, r.max_side, r.ctx.clone());
+        let Some(r) = app.transform_refining.take() else { return true };
+        let prepared = if matches!(e.outcome, photocraft_engine::jobs::JobOutcome::Done(_)) { r.out.lock().ok().and_then(|mut o| o.take()) } else { None };
+        if let Some(prepared) = prepared {
+            swap_refined(app, session, revision, max_side, &ctx, prepared);
+        }
+        return true;
+    }
     if app.transform_preparing.as_ref().is_none_or(|p| p.job != e.id) {
         return false;
     }
@@ -278,6 +328,11 @@ pub(super) fn interpolation_preference(interpolation: &str) -> Option<photocraft
 /// layer move when there is a selection; type, shapes, smart objects and groups move whole.
 fn begin_several(app: &mut PhotocraftApp, ctx: &egui::Context, doc: Arc<Document>, revision: u64, active: LayerId, ids: Vec<LayerId>) -> Result<(), String> {
     use photocraft_engine::transform_cmds as tc;
+    if ids.iter().copied().any(|t| photocraft_engine::hidden_target::layer_hidden(&doc, t)) {
+        let message = crate::brush_refusal::transform_hidden_alert();
+        app.ui.open_dialog(crate::state::DialogKind::Error, json!({"message": message}).as_object().cloned().unwrap_or_default());
+        return Err(message);
+    }
     // The Background among them refuses the same way, rather than being left out (#11101).
     if tc::background_among(&doc, &ids).is_some() || ids.iter().any(|id| tc::locked_for_transform(&doc, *id)) {
         app.ui.open_dialog(crate::state::DialogKind::Error, json!({"message": tl!(LOCKED)}).as_object().cloned().unwrap_or_default());

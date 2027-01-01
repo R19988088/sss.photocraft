@@ -348,8 +348,11 @@ fn bar_harness(setup: impl FnOnce(&mut PhotocraftApp)) -> egui_kittest::Harness<
 fn type_into_bar_field_with(setup: impl FnOnce(&mut PhotocraftApp), n: usize, text: &str) -> TransformSession {
     use egui_kittest::kittest::Queryable;
     let mut h = bar_harness(setup);
-    h.get_all_by_role(egui::accesskit::Role::SpinButton).nth(n).unwrap().click();
-    h.run();
+    // Number fields open their editor on a double click (the first click arms the field).
+    for _ in 0..2 {
+        h.get_all_by_role(egui::accesskit::Role::SpinButton).nth(n).unwrap().click();
+        h.run();
+    }
     for c in text.chars() {
         h.event(egui::Event::Text(c.to_string()));
         h.run();

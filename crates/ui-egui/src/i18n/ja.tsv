@@ -4563,3 +4563,30 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Dwell	停留
 	Off only applies the Maximum Opacity cap	コントロールをオフにすると最大不透明度の上限のみ適用
 	Show Quick Sizes	クイックサイズを表示
+	pencil tool	鉛筆ツール
+	mixer brush tool	ミックスブラシツール
+	color replacement tool	色を置き換えツール
+	eraser tool	消しゴムツール
+	background eraser tool	背景消しゴムツール
+	magic eraser tool	マジック消しゴムツール
+	remove tool	オブジェクト除去ツール
+	spot healing brush tool	スポット修復ブラシツール
+	healing brush tool	修復ブラシツール
+	clone stamp tool	コピースタンプツール
+	pattern stamp tool	パターンスタンプツール
+	history brush tool	履歴ブラシツール
+	art history brush tool	アート履歴ブラシツール
+	blur tool	ぼかしツール
+	sharpen tool	シャープツール
+	smudge tool	指先ツール
+	dodge tool	覆い焼きツール
+	burn tool	焼き込みツール
+	sponge tool	スポンジツール
+	paint bucket tool	塗りつぶしツール
+	gradient tool	グラデーションツール
+	lasso fill tool	柳葉筆ツール
+	enclose fill tool	囲み塗りつぶしツール
+	move tool	移動ツール
+	liquify tool	液状化ツール
+	transform tool	変形ツール
+	Refining Free Transform	変形プレビューを高解像度化

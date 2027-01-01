@@ -44,6 +44,11 @@ fn shown(doc: &Document, id: LayerId) -> bool {
     doc.path_of(id).is_some_and(|path| (1..=path.len()).all(|n| path.get(..n).and_then(|p| doc.layer_at(p)).is_some_and(|l| l.visible)))
 }
 
+/// Whether layer `id` exists and is hidden (itself or inside a hidden group).
+pub fn layer_hidden(doc: &Document, id: LayerId) -> bool {
+    doc.layer(id).is_some() && !shown(doc, id)
+}
+
 /// Why command `id` with `params` must not run: its target layer is hidden. `None` for other
 /// commands, channel targets, and visible layers.
 pub fn refusal(s: &Session, id: &str, params: &Value) -> Option<&'static str> {

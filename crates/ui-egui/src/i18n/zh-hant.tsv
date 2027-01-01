@@ -3666,3 +3666,30 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	Bridges openings up to this wide in the line art	橋接線稿中不超過此寬度的缺口
 	Grows (+) or shrinks (−) the fill past the line art	讓填充越過線稿向外擴張（+）或向內收縮（−）
 	Reads the boundary from the other visible layers; paint already on this layer is ignored	從其他可見圖層讀取邊界；忽略本層已有的顏料
+	pencil tool	鉛筆工具
+	mixer brush tool	混合筆刷工具
+	color replacement tool	色彩替換工具
+	eraser tool	橡皮擦工具
+	background eraser tool	背景橡皮擦工具
+	magic eraser tool	魔術橡皮擦工具
+	remove tool	移除工具
+	spot healing brush tool	污點修復筆刷工具
+	healing brush tool	修復筆刷工具
+	clone stamp tool	仿製印章工具
+	pattern stamp tool	圖案印章工具
+	history brush tool	歷史記錄筆刷工具
+	art history brush tool	歷史記錄藝術筆刷工具
+	blur tool	模糊工具
+	sharpen tool	銳利化工具
+	smudge tool	塗抹工具
+	dodge tool	加亮工具
+	burn tool	加深工具
+	sponge tool	海綿工具
+	paint bucket tool	油漆桶工具
+	gradient tool	漸層工具
+	lasso fill tool	柳葉筆工具
+	enclose fill tool	包圍填滿工具
+	move tool	移動工具
+	liquify tool	液化工具
+	transform tool	變形工具
+	Refining Free Transform	最佳化變形預覽

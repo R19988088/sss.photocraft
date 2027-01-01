@@ -93,14 +93,44 @@ fn a_groups_targeted_mask_and_lock_transparency_still_paint() {
 }
 
 #[test]
-fn other_tools_keep_the_status_bar() {
-    // Wording not measured for them: today's message, no dialog.
-    let mut app = app(Tool::Pencil);
+fn transform_on_a_hidden_layer_names_the_transform_tool() {
+    let mut app = app(Tool::Brush);
     let id = active(&app);
     app.run("layer.setProps", json!({"layer": id, "visible": false})).unwrap();
-    stroke(&mut app);
-    assert!(alerts(&app).is_empty());
-    assert_eq!(app.ui.status, photocraft_engine::hidden_target::HIDDEN);
-    assert_eq!(tool_name(Tool::Pencil), None);
-    assert_eq!(tool_name(Tool::Brush), Some("brush tool"), "the one place that names the tool");
+    assert!(crate::transform_tool::begin(&mut app, &egui::Context::default()).is_err());
+    assert_eq!(alerts(&app), ["Could not use the transform tool because the target layer is hidden."]);
+    assert!(app.ui.transform.is_none(), "no box opens");
+}
+
+#[test]
+fn other_painting_tools_name_themselves() {
+    for (tool, name) in [(Tool::Pencil, "pencil tool"), (Tool::Eraser, "eraser tool"), (Tool::Smudge, "smudge tool")] {
+        let mut app = app(tool);
+        let id = active(&app);
+        app.run("layer.setProps", json!({"layer": id, "visible": false})).unwrap();
+        refused(&mut app, &format!("Could not use the {name} because the target layer is hidden."));
+        assert_eq!(tool_name(tool), Some(name));
+    }
+}
+
+#[test]
+fn selection_tools_never_prompt_about_the_target_layer() {
+    // Marquee, lasso and brush-based selection tools work on a hidden layer without any alert.
+    for tool in [
+        Tool::RectMarquee,
+        Tool::EllipseMarquee,
+        Tool::Lasso,
+        Tool::PolygonLasso,
+        Tool::MagneticLasso,
+        Tool::QuickSelection,
+        Tool::ObjectSelection,
+        Tool::MagicWand,
+    ] {
+        let mut app = app(tool);
+        let id = active(&app);
+        app.run("layer.setProps", json!({"layer": id, "visible": false})).unwrap();
+        stroke(&mut app);
+        assert!(alerts(&app).is_empty(), "{tool:?} must not open a dialog: {:?}", alerts(&app));
+        assert_eq!(tool_name(tool), None, "{tool:?} has no refusable tool name");
+    }
 }

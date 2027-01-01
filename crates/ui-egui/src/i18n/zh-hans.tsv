@@ -3803,3 +3803,30 @@ mixerBrush	Very Wet, Heavy Mix	非常潮湿，深混合
 	Grows (+) or shrinks (−) the fill past the line art	让填充越过线稿向外扩张（+）或向内收缩（−）
 	Reads the boundary from the other visible layers; paint already on this layer is ignored	从其他可见图层读取边界；忽略本层已有的颜料
 	Brush Preset	画笔预设
+	pencil tool	铅笔工具
+	mixer brush tool	混合器画笔工具
+	color replacement tool	颜色替换工具
+	eraser tool	橡皮擦工具
+	background eraser tool	背景橡皮擦工具
+	magic eraser tool	魔术橡皮擦工具
+	remove tool	移除工具
+	spot healing brush tool	污点修复画笔工具
+	healing brush tool	修复画笔工具
+	clone stamp tool	仿制图章工具
+	pattern stamp tool	图案图章工具
+	history brush tool	历史记录画笔工具
+	art history brush tool	历史记录艺术画笔工具
+	blur tool	模糊工具
+	sharpen tool	锐化工具
+	smudge tool	涂抹工具
+	dodge tool	减淡工具
+	burn tool	加深工具
+	sponge tool	海绵工具
+	paint bucket tool	油漆桶工具
+	gradient tool	渐变工具
+	lasso fill tool	柳叶笔工具
+	enclose fill tool	包围填充工具
+	move tool	移动工具
+	liquify tool	液化工具
+	transform tool	变形工具
+	Refining Free Transform	优化变形预览

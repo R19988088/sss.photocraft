@@ -141,7 +141,8 @@ const SAVE_CANCELLED: &str = "cancelled";
 pub struct SaveJob {
     pub job: JobId,
     pub doc: DocId,
-    /// The document's revision when the save started (the job locks it against edits).
+    /// The document's revision when the save started (the worker writes that snapshot, not
+    /// later edits: the document stays editable while it saves).
     pub revision: u64,
     pub path: String,
     /// A copy leaves the document's path and unsaved state alone.
@@ -409,7 +410,9 @@ pub fn start_save(
         SAVE_JOB,
         json!({"path": path}),
         &label,
-        true,
+        // The worker writes the Arc snapshot it was given: the live document does not need to be
+        // locked, so painting and other edits keep running while the file is saved in background.
+        false,
         move |ctx| {
             let _done = WorkerDone(worker);
             let ctl = SaveCtl { job: ctx.clone() };

@@ -309,6 +309,21 @@ pub(crate) fn targets_of(doc: &Document, selected: &[LayerId], active: Option<La
     if ids.is_empty() { active.into_iter().collect() } else { ids }
 }
 
+/// Free Transform targets for the options bar's Scope: `layer` keeps the Layers panel's
+/// selection (including several selected layers); `group` moves the group holding them and `all`
+/// moves every top-level layer, like Liquify's Scope. Group and All Layers skip hidden, locked
+/// and Background roots, which a single box cannot move together.
+pub fn scope_targets(st: &crate::DocState, scope: &str) -> Vec<LayerId> {
+    if !matches!(scope, "group" | "all") {
+        return selection_targets(st);
+    }
+    let roots = crate::cmd::edit_scope::roots(&st.doc, &st.selected_layers(), st.active_layer, scope);
+    roots
+        .into_iter()
+        .filter(|id| st.doc.layer(*id).is_some_and(|l| l.visible) && !st.doc.is_background(*id) && !locked_for_transform(&st.doc, *id))
+        .collect()
+}
+
 /// The Background when it is among several layers one box would move: Photoshop refuses that Free
 /// Transform with its locked-layer alert rather than leaving the Background out (#11101).
 pub fn background_among(doc: &Document, ids: &[LayerId]) -> Option<LayerId> {

@@ -14,6 +14,7 @@ pub fn commit(app: &mut PhotocraftApp) {
     if committing(app).is_some() {
         return;
     }
+    stop_refining(app);
     let document = app.transform_preview.as_ref().map(|pv| pv.doc.id);
     if document.is_some_and(|id| app.session.active().is_none_or(|st| st.doc.id != id)) {
         cancel(app);
@@ -274,7 +275,15 @@ pub fn follow_edits(app: &mut PhotocraftApp) {
     pv.doc = Arc::new(pd);
 }
 
+/// Ends the background upgrade of an open box's preview, if one is running.
+fn stop_refining(app: &mut PhotocraftApp) {
+    if let Some(r) = app.transform_refining.take() {
+        app.session.cancel_job(r.job);
+    }
+}
+
 pub fn cancel(app: &mut PhotocraftApp) {
+    stop_refining(app);
     if app.ui.transform.as_ref().is_some_and(crate::frame_tool::frame_transform) {
         app.frame_preview = None;
     }

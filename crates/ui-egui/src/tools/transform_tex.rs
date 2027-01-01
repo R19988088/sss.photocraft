@@ -212,16 +212,19 @@ pub fn read_surface(surf: &photocraft_raster::Surface, mask: Option<&PreviewMask
             }
             return;
         }
+        // Average premultiplied bytes straight: no Color32 conversion per source pixel, which
+        // made reading a reduced preview of a 24 MP layer noticeably slow.
         for (tx, o) in out.iter_mut().enumerate() {
             let (x0, x1) = (tx * k, ((tx + 1) * k).min(w));
             let mut acc = [0u32; 4];
             let mut n = 0u32;
             for r in 0..rows {
                 for p in buf.get(r * w + x0..r * w + x1).unwrap_or(&[]) {
-                    let c = Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]);
-                    for (a, v) in acc.iter_mut().zip(c.to_array()) {
-                        *a += u32::from(v);
-                    }
+                    let a = u32::from(p[3]);
+                    acc[0] += (u32::from(p[0]) * a + 127) / 255;
+                    acc[1] += (u32::from(p[1]) * a + 127) / 255;
+                    acc[2] += (u32::from(p[2]) * a + 127) / 255;
+                    acc[3] += a;
                     n += 1;
                 }
             }

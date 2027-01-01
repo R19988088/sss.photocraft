@@ -441,12 +441,14 @@ fn saves_run_in_the_background_and_are_recorded_when_they_end() {
     assert_eq!(r["job"].as_u64(), h.state().jobs.saves.first().map(|s| s.job.0), "control clients get the job to wait on");
     assert!(h.state().saving());
 
-    // The window keeps drawing; the document stays unsaved and can't be edited meanwhile.
+    // The window keeps drawing; the document stays editable meanwhile: the save writes the
+    // snapshot it took, not a locked live document.
     let (frames, _) = frames_for_at_least(&mut h, 400, 4);
     assert!(frames >= 4, "only {frames} frames while saving");
     let st = h.state().session.active().unwrap();
     assert!(st.is_dirty() && st.path.is_none());
-    assert!(h.state_mut().run("layer.new.layer", json!({})).is_err(), "the saving document is locked");
+    assert!(h.state_mut().run("layer.new.layer", json!({})).is_ok(), "the document stays editable while saving in background");
+    let edited_revision = h.state().session.active().unwrap().revision;
     // Save in Background is on by default: no modal dialog, so the rest of the app stays usable
     // (#6207); the status bar reads "Saving 0%" until the encoder reports progress (#3389).
     assert!(h.query_by_label("Esc to cancel").is_none() && h.query_by_label("Encoding").is_none(), "no progress dialog");
@@ -461,12 +463,19 @@ fn saves_run_in_the_background_and_are_recorded_when_they_end() {
     step_until(&mut h, |a| !a.saving());
     assert_eq!(gates.written(), ["/tmp/photocraft-test/big.psd"]);
     let st = h.state().session.active().unwrap();
-    assert!(!st.is_dirty());
+    assert!(st.is_dirty(), "the edit made while saving is newer than the snapshot written");
+    assert!(st.saved_revision < edited_revision && edited_revision == st.revision);
     assert_eq!(st.path.as_deref(), Some("/tmp/photocraft-test/big.psd"));
     assert_eq!(st.doc.name, "big.psd", "the document takes the saved file's name, as a synchronous Save As does");
     assert_eq!(h.state().ui.status, "Saved /tmp/photocraft-test/big.psd", "the status bar keeps the saved path and does not repeat the warning");
     assert!(!h.state().ui.status_error);
     assert!(noticed(h.state(), "a warning"), "the export warnings are shown");
+    // Saving again with no edits in between records the newer revision and clears the dirty mark.
+    let gates2 = Gates::open();
+    h.state_mut().services.save_file = Some(gates2.save(None));
+    h.state_mut().save_as(Some("/tmp/photocraft-test/big.psd".into())).unwrap();
+    step_until(&mut h, |a| !a.saving());
+    assert!(!h.state().session.active().unwrap().is_dirty(), "the second save wrote the edit");
     assert!(h.state_mut().run("layer.new.layer", json!({})).is_ok(), "unlocked again");
 }
 

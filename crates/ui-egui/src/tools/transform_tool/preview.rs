@@ -15,11 +15,14 @@ pub(super) fn preview_image(
     let layer = doc.layer(id);
     // Linked masks move with the pixels, so the moving texels carry them (#205).
     let mask = layer.and_then(|l| preview_mask(l, b));
-    // Groups and type/fill layers preview from a flattened render of just that layer.
-    let rendered;
+    // Groups, type, shapes and smart objects preview from a flattened render of just that layer.
+    // The render is made straight at the preview's resolution (`composite_image` downsamples in
+    // the compositor), so a large group or several-layer box doesn't render hundreds of
+    // megapixels only to box-filter them on the UI thread.
+    let is_raster = layer.is_some_and(|l| matches!(l.content, LayerContent::Raster(_)));
     let surf: Option<&photocraft_raster::Surface> = match (lifted, layer.and_then(|l| l.surface())) {
         (Some(s), _) => Some(s),
-        (None, Some(s)) if layer.is_some_and(|l| matches!(l.content, LayerContent::Raster(_))) => Some(s),
+        (None, Some(s)) if is_raster => Some(s),
         _ => {
             let mut solo = doc.clone();
             if layer.is_some() {
@@ -36,17 +39,12 @@ pub(super) fn preview_image(
                 l.opacity = 1.0;
                 l.fill_opacity = 1.0;
             }
-            let buf = photocraft_compose::render(&solo, b);
-            let mut s = photocraft_raster::Surface::new(photocraft_color::PixelFormat::RGBA8);
-            let flat: Vec<f32> = buf.px.iter().flat_map(|p| *p).collect();
-            s.write_region(b, &flat);
-            rendered = s;
-            Some(&rendered)
+            return composite_image(&solo, b, max_side);
         }
     };
     let Some(surf) = surf else { return (egui::ColorImage::new([1, 1], vec![Color32::TRANSPARENT]), [1.0, 1.0]) };
     // A flattened render already has the masks applied.
-    let raw = lifted.is_some() || layer.is_some_and(|l| matches!(l.content, LayerContent::Raster(_)));
+    let raw = lifted.is_some() || is_raster;
     crate::transform_tex::read_surface(surf, mask.as_ref().filter(|_| raw), b, max_side)
 }
 

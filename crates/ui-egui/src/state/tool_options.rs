@@ -216,6 +216,10 @@ pub struct ToolOptions {
     /// Last interpolation selected in the Transform options bar; unset follows General's default.
     #[serde(default)]
     pub transform_interpolation: Option<photocraft_engine::prefs::Interpolation>,
+    /// Transform options bar: which layers ⌘T transforms: the selected layers ("layer"), the
+    /// group holding them ("group"), or every top-level layer ("all"), like Liquify's Scope.
+    #[serde(default = "default_transform_scope")]
+    pub transform_scope: String,
     /// Crop options bar: aspect ratio ("" = Ratio/unconstrained, "w:h", or "original") and
     /// Delete Cropped Pixels.
     #[serde(default)]
@@ -356,6 +360,10 @@ fn default_crop_resolution_unit() -> String {
 }
 
 fn default_move_target() -> String {
+    "layer".into()
+}
+
+fn default_transform_scope() -> String {
     "layer".into()
 }
 
@@ -599,6 +607,7 @@ impl Default for ToolOptions {
             transform_reference_point: false,
             transform_relative_position: false,
             transform_interpolation: None,
+            transform_scope: "layer".into(),
             crop_ratio: String::new(),
             crop_custom_ratio_width: 0.0,
             crop_custom_ratio_height: 0.0,
