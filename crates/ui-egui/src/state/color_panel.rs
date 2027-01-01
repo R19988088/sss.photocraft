@@ -37,9 +37,9 @@ pub struct ColorPanelState {
     pub hsb_strip: bool,
     /// 色条: the Lab sliders under the 色盘.
     pub lab_strip: bool,
-    /// The colours picked most recently (newest first), drawn as the C2 layout's swatch column.
-    #[serde(default = "recent_default")]
-    pub recent: [[f32; 4]; 6],
+    /// The colours picked most recently (newest first), drawn as the C2 layout's 2 x 4 swatch column.
+    #[serde(default = "recent_default", deserialize_with = "deserialize_recent")]
+    pub recent: [[f32; 4]; 8],
     /// The height the Color tab drew its content at last frame: the chips, the face's square (its
     /// side follows the dock's width, never its height) and the strips under it. The dock gives a
     /// Color group at least this much, so the face keeps its proportions and nothing is cut off
@@ -72,8 +72,31 @@ impl Default for ColorPanelState {
 }
 
 /// The C2 layout's starting swatches, as the reference application shows them.
-fn recent_default() -> [[f32; 4]; 6] {
-    [[0.0, 0.0, 0.0, 1.0], [0.86, 0.12, 0.12, 1.0], [0.04, 0.32, 0.92, 1.0], [0.05, 0.52, 0.24, 1.0], [0.0; 4], [0.0; 4]]
+fn recent_default() -> [[f32; 4]; 8] {
+    [
+        [0.0, 0.0, 0.0, 1.0],
+        [0.86, 0.12, 0.12, 1.0],
+        [0.04, 0.32, 0.92, 1.0],
+        [0.05, 0.52, 0.24, 1.0],
+        [0.0; 4],
+        [0.0; 4],
+        [0.0; 4],
+        [0.0; 4],
+    ]
+}
+
+/// Reads a stored recent list of any length (an older file kept 6 swatches) into the 2 x 4
+/// column, keeping the newest entries and filling the rest as empty slots.
+fn deserialize_recent<'de, D>(deserializer: D) -> Result<[[f32; 4]; 8], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let stored = Vec::<[f32; 4]>::deserialize(deserializer)?;
+    let mut recent = [[0.0; 4]; 8];
+    for (slot, color) in recent.iter_mut().zip(stored) {
+        *slot = color;
+    }
+    Ok(recent)
 }
 /// The 色盘 the panel draws on top: the reference layout, Photoshop's Hue Cube or its Color Wheel.
 /// The panel keeps the disc whatever the 色条 below are switched to — a disc is the top half of the

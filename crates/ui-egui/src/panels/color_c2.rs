@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use egui::{Color32, Mesh, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use egui::{Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
 use crate::PhotocraftApp;
@@ -84,13 +84,19 @@ fn sources(app: &mut PhotocraftApp, ui: &mut egui::Ui, r: Rect) {
         }
         super::color_panel_ui::set_color(app, ui.ctx(), false, panels_srgb(complement));
     }
-    // The recent colours, two to a row.
+    // The recent colours: two to a row, four rows filling the column down to the field's bottom.
     let size = (width - 5. * scale) * 0.5;
+    let row_gap = 3. * scale;
+    let recent_top = row.bottom() + 5. * scale;
+    let cell_h = ((r.bottom() - recent_top - 3.0 * row_gap) / 4.0).max(1.0);
     let recent = app.ui.color_panel.recent;
     for (i, c) in recent.into_iter().enumerate() {
         let recent = Rect::from_min_size(
-            pos2(r.left() + (i % 2) as f32 * (size + 5. * scale), row.bottom() + 5. * scale + (i / 2) as f32 * 23. * scale),
-            vec2(size, 18. * scale),
+            pos2(
+                r.left() + (i % 2) as f32 * (size + 5. * scale),
+                recent_top + (i / 2) as f32 * (cell_h + row_gap),
+            ),
+            vec2(size, cell_h),
         );
         ui.painter().rect_filled(recent, t.radius_sm, if c[3] > 0. { c32(c) } else { t.field });
         ui.painter().rect_stroke(recent, t.radius_sm, Stroke::new(1., t.field_border), StrokeKind::Inside);
@@ -100,56 +106,66 @@ fn sources(app: &mut PhotocraftApp, ui: &mut egui::Ui, r: Rect) {
     }
 }
 
-/// A shaded quad grid mesh over `rect`, coloured by `color(x, y)` with x, y in 0..1 (y down).
-fn gradient_mesh(rect: Rect, nx: u32, ny: u32, color: impl Fn(f32, f32) -> Color32) -> Mesh {
-    let mut mesh = Mesh::default();
-    for y in 0..=ny {
-        for x in 0..=nx {
-            let (u, v) = (x as f32 / nx as f32, y as f32 / ny as f32);
-            mesh.colored_vertex(pos2(rect.left() + u * rect.width(), rect.top() + v * rect.height()), color(u, v));
+/// Corner radius of the C2 field and hue strip, in points.
+const PICKER_CORNER: u8 = 3;
+
+/// The saturation/brightness gradient's pixels for `hue`, top row v = 1 and the right column s = 1.
+fn sv_image(hue: f32) -> egui::ColorImage {
+    let n = 33;
+    let mut pixels = Vec::with_capacity(n * n);
+    for y in 0..n {
+        let v = 1. - y as f32 / (n - 1) as f32;
+        for x in 0..n {
+            let s = x as f32 / (n - 1) as f32;
+            pixels.push(hsva_color32(egui::ecolor::Hsva::new(hue, s, v, 1.)));
         }
     }
-    for y in 0..ny {
-        for x in 0..nx {
-            let a = y * (nx + 1) + x;
-            mesh.add_triangle(a, a + 1, a + nx + 2);
-            mesh.add_triangle(a, a + nx + 2, a + nx + 1);
+    egui::ColorImage::new([n, n], pixels)
+}
+
+/// The SV gradient texture for `hue`, kept in one handle and re-uploaded only when the hue
+/// changes (a texture lets the rounded field clip the gradient with GPU-filtered colours).
+pub(crate) fn sv_texture_id() -> egui::Id {
+    egui::Id::new("c2-sv-gradient")
+}
+
+fn sv_texture(ui: &egui::Ui, hue: f32) -> egui::TextureHandle {
+    type Cache = (u32, egui::TextureHandle, egui::ColorImage);
+    let id = sv_texture_id();
+    let key = hue.to_bits();
+    let cached = ui.data(|d| d.get_temp::<Cache>(id));
+    if let Some((k, tex, _)) = &cached
+        && *k == key
+    {
+        return tex.clone();
+    }
+    let image = sv_image(hue);
+    let tex = match cached {
+        Some((_, mut tex, _)) => {
+            tex.set(image.clone(), egui::TextureOptions::LINEAR);
+            tex
         }
-    }
-    mesh
+        None => ui.ctx().load_texture("c2-sv-gradient", image.clone(), egui::TextureOptions::LINEAR),
+    };
+    ui.data_mut(|d| d.insert_temp(id, (key, tex.clone(), image)));
+    tex
 }
 
-/// The saturation/brightness square's mesh for hue `hue`: rebuilt only when the square's rect or
-/// the hue changes, so dragging inside the square (and any ordinary repaint) reuses it instead
-/// of re-shading 441 vertices every frame.
-fn sv_mesh(ui: &egui::Ui, r: Rect, hue: f32) -> Mesh {
-    type Key = (u32, u32, u32, u32, u32);
-    let id = egui::Id::unique("c2-sv-mesh");
-    let key: Key = (r.min.x.to_bits(), r.min.y.to_bits(), r.width().to_bits(), r.height().to_bits(), hue.to_bits());
-    if let Some((cached, mesh)) = ui.data(|d| d.get_temp::<(Key, Mesh)>(id))
-        && cached == key
-    {
-        return mesh;
+/// The vertical hue strip's texture (red at both ends): its colours never depend on the picked
+/// hue, so it is built once and kept alive in the panel's temp data.
+fn hue_texture(ui: &egui::Ui) -> egui::TextureHandle {
+    let id = egui::Id::new("c2-hue-gradient");
+    if let Some(tex) = ui.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return tex;
     }
-    let mesh = gradient_mesh(r, 20, 20, |s, v| hsva_color32(egui::ecolor::Hsva::new(hue, s, 1. - v, 1.)));
-    ui.data_mut(|d| d.insert_temp(id, (key, mesh.clone())));
-    mesh
-}
-
-/// The vertical hue strip's mesh: its colours never depend on the picked hue, so it is built
-/// once per strip rect and reused every frame.
-fn hue_mesh(ui: &egui::Ui, r: Rect) -> Mesh {
-    type Key = (u32, u32, u32, u32);
-    let id = egui::Id::unique("c2-hue-mesh");
-    let key: Key = (r.min.x.to_bits(), r.min.y.to_bits(), r.width().to_bits(), r.height().to_bits());
-    if let Some((cached, mesh)) = ui.data(|d| d.get_temp::<(Key, Mesh)>(id))
-        && cached == key
-    {
-        return mesh;
-    }
-    let mesh = gradient_mesh(r, 1, 36, |_, v| hsva_color32(egui::ecolor::Hsva::new(v, 1., 1., 1.)));
-    ui.data_mut(|d| d.insert_temp(id, (key, mesh.clone())));
-    mesh
+    let n = 128;
+    let pixels = (0..n)
+        .map(|i| hsva_color32(egui::ecolor::Hsva::new(i as f32 / (n - 1) as f32, 1., 1., 1.)))
+        .collect();
+    let image = egui::ColorImage::new([1, n], pixels);
+    let tex = ui.ctx().load_texture("c2-hue-gradient", image, egui::TextureOptions::LINEAR);
+    ui.data_mut(|d| d.insert_temp(id, tex.clone()));
+    tex
 }
 
 /// egui HSB back to the straight sRGB the tools store.
@@ -278,14 +294,17 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     // one name would make either of them ambiguous.
     hue_response.widget_info(|| egui::WidgetInfo::slider(true, f64::from(h.h * 360.0), "Hue Strip"));
 
-    // 2. Paint with the settled colour. The gradients stay on the panel's own layer; the knob and
-    //    the hue indicator go on the floating overlay so they are not cut at the field's edge and
-    //    can cover the dock chrome above the panel.
+    // 2. Paint with the settled colour. The gradients stay on the panel's own layer as rounded
+    //    textures; the knob and the hue indicator go on the floating overlay so they are not cut
+    //    at the field's edge and can cover the dock chrome above the panel.
     let mut marks = PickerMarks::default();
-    ui.painter().add(sv_mesh(ui, square, h.h));
+    let uv = Rect::from_min_max(pos2(0., 0.), pos2(1., 1.));
+    let sv_tex = sv_texture(ui, h.h);
+    ui.painter().add(egui::epaint::RectShape::filled(square, CornerRadius::same(PICKER_CORNER), Color32::WHITE).with_texture(sv_tex.id(), uv));
     let knob_at = pos2(square.left() + h.s * square.width(), square.top() + (1. - h.v) * square.height());
     marks.knob(knob_at, hsva_color32(h), scale);
-    ui.painter().add(hue_mesh(ui, strip));
+    let hue_tex = hue_texture(ui);
+    ui.painter().add(egui::epaint::RectShape::filled(strip, CornerRadius::same(PICKER_CORNER), Color32::WHITE).with_texture(hue_tex.id(), uv));
     let y = strip.top() + h.h * strip.height();
     marks.line_segment(
         pos2(strip.left() - 2., y),

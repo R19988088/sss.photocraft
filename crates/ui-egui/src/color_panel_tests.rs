@@ -771,25 +771,14 @@ fn c2_hue_strip_picks_on_press_and_redraws_the_square_in_the_same_frame() {
     let hue = crate::panels::srgb_hsva(now);
     assert!((hue.h * 360.0 - 240.0).abs() < 8.0, "two thirds down is blue: {hue:?}");
     let want = crate::panels::hsva_color32(hue);
-    // The square is the 21 x 21 mesh; its row 0 is v = 1 and vertex 20 the pure hue corner.
-    let bounds = h
-        .output()
-        .shapes
-        .iter()
-        .find_map(|clipped| match &clipped.shape {
-            egui::Shape::Mesh(m) if m.vertices.len() == 21 * 21 => Some(m.calc_bounds()),
-            _ => None,
-        })
-        .expect("the C2 square is a 21 x 21 mesh");
-    let corner = h
-        .output()
-        .shapes
-        .iter()
-        .find_map(|clipped| match &clipped.shape {
-            egui::Shape::Mesh(m) if m.vertices.len() == 21 * 21 => Some(m.vertices[20].color),
-            _ => None,
-        })
-        .unwrap();
+    // The square's gradient texture is re-uploaded in the same frame; its top-right pixel is the
+    // pure hue corner (s = v = 1).
+    let bounds = h.get_by_label("Saturation / Brightness").rect();
+    let (_, _, image) = h
+        .ctx
+        .data(|d| d.get_temp::<(u32, egui::TextureHandle, egui::ColorImage)>(egui::Id::new("c2-sv-gradient")))
+        .expect("the C2 square gradient texture");
+    let corner = image[(image.size[0] - 1, 0)];
     let knob_at = pos2(bounds.right(), bounds.top());
     let mut knob_fill = None;
     for clipped in &h.output().shapes {
@@ -855,10 +844,12 @@ fn c2_palette_knob_floats_above_the_card_clip() {
     PhotocraftApp::setup_context(&h.ctx, ThemeKind::Studio);
     h.run_steps(3);
     let content = h.ctx.content_rect();
-    let (mut square, mut circles) = (None, Vec::new());
+    let field_rect = h.get_by_label("Saturation / Brightness").rect();
+    let mut square = None;
+    let mut circles = Vec::new();
     for clipped in &h.output().shapes {
         match &clipped.shape {
-            egui::Shape::Mesh(m) if m.vertices.len() == 21 * 21 => square = Some(m.calc_bounds()),
+            egui::Shape::Rect(rs) if rs.rect == field_rect => square = Some(rs.rect),
             egui::Shape::Circle(c) => circles.push((c.center, c.radius, clipped.clip_rect)),
             _ => {}
         }
@@ -877,4 +868,85 @@ fn c2_palette_knob_floats_above_the_card_clip() {
         );
         assert!(visible.top() < square.top() - 2.0, "the knob reaches above the square: {visible:?} vs {square:?}");
     }
+}
+
+/// The C2 square and hue strip are rounded with a 3 pt corner radius.
+#[test]
+fn c2_field_and_hue_strip_have_3px_rounded_corners() {
+    let h = color_tab(ThemeKind::Studio, ColorPanelMode::C2, [0.2, 0.4, 0.6, 1.0]);
+    let field = h.get_by_label("Saturation / Brightness").rect();
+    let strip = h.get_by_label("Hue Strip").rect();
+    let mut rounded = Vec::new();
+    for clipped in &h.output().shapes {
+        if let egui::Shape::Rect(rs) = &clipped.shape
+            && (rs.rect == field || rs.rect == strip)
+        {
+            rounded.push((rs.rect == field, rs.corner_radius));
+        }
+    }
+    for want_field in [true, false] {
+        let (_, corners) = rounded
+            .iter()
+            .find(|(is_field, _)| *is_field == want_field)
+            .unwrap_or_else(|| panic!("the {} is drawn", if want_field { "C2 square" } else { "hue strip" }));
+        assert_eq!(*corners, egui::CornerRadius::same(3), "3 px corners on the {}", if want_field { "square" } else { "hue strip" });
+    }
+}
+
+/// The C2 recent colours fill a 2 x 4 grid in the left column and its bottom row lines up with the
+/// bottom of the saturation/brightness square.
+#[test]
+fn c2_recent_swatches_are_two_by_four_bottom_aligned_with_the_field() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    let values: Vec<[f32; 4]> = (0..8).map(|i| [i as f32 / 9.0, i as f32 / 9.0, i as f32 / 9.0, 1.0]).collect();
+    // The foreground equals the newest swatch, so rendering keeps the stored recent order as is.
+    app.session.tools.foreground = values[0];
+    app.ui.color_panel.mode = ColorPanelMode::C2;
+    for (slot, c) in app.ui.color_panel.recent.iter_mut().zip(values.iter()) {
+        *slot = *c;
+    }
+    let mut h = Harness::builder().with_size(vec2(300.0, 400.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut PhotocraftApp| {
+            if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                crate::color_panel_ui::panel(app, ui);
+            }
+        },
+        app,
+    );
+    PhotocraftApp::setup_context(&h.ctx, ThemeKind::Studio);
+    h.run_steps(3);
+    let field = h.get_by_label("Saturation / Brightness").rect();
+    let expected: Vec<egui::Color32> = values
+        .iter()
+        .map(|c| {
+            egui::Color32::from_rgba_unmultiplied(
+                (c[0] * 255.0) as u8,
+                (c[1] * 255.0) as u8,
+                (c[2] * 255.0) as u8,
+                (c[3] * 255.0) as u8,
+            )
+        })
+        .collect();
+    let mut chips: Vec<egui::Rect> = Vec::new();
+    for clipped in &h.output().shapes {
+        if let egui::Shape::Rect(rs) = &clipped.shape
+            && expected.contains(&rs.fill)
+            && rs.rect.right() <= field.left()
+            && rs.rect.top() >= field.top()
+            // The solid/complement row shares the foreground colour; the recent cells are short.
+            && rs.rect.height() <= field.height() * 0.15
+        {
+            chips.push(rs.rect);
+        }
+    }
+    chips.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap().then(a.left().partial_cmp(&b.left()).unwrap()));
+    assert_eq!(chips.len(), 8, "a 2 x 4 grid of eight recents: {chips:?}");
+    for i in [0, 2, 4] {
+        assert!((chips[i + 2].left() - chips[i].left()).abs() < 0.01, "the left column lines up: {chips:?}");
+        assert!((chips[i + 3].left() - chips[i + 1].left()).abs() < 0.01, "the right column lines up: {chips:?}");
+        assert!(chips[i + 2].top() > chips[i].top() + 1.0, "four rows: {chips:?}");
+    }
+    assert!(chips[1].left() > chips[0].left() + 5.0, "the second column sits beside the first");
+    let bottom = chips.iter().map(|r| r.bottom()).fold(f32::MIN, f32::max);
+    assert!((bottom - field.bottom()).abs() < 0.01, "the last recent row ends at the field's bottom: {bottom} vs {}", field.bottom());
 }
