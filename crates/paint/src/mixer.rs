@@ -301,6 +301,92 @@ impl pulp::WithSimd for MixerSampleTile<'_> {
     }
 }
 
+/// SIMD deposit of one tile on an opaque RGBA8 canvas: the scalar opaque fast path without
+/// division, using the same arithmetic order and `2^23 + n` float tricks for byte conversion.
+struct MixerDepositTile<'a> {
+    dp: &'a mut [u32],
+    cov: &'a [f32],
+    fp_rect: Rect,
+    fpw: usize,
+    tr: Rect,
+    tx0: i32,
+    ty0: i32,
+    tw: usize,
+    paint: [f32; 3],
+    dep: f32,
+}
+
+impl pulp::WithSimd for MixerDepositTile<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, simd: S) {
+        let lanes = S::F32_LANES;
+        let zero = simd.splat_f32s(0.0);
+        let one = simd.splat_f32s(1.0);
+        let v255 = simd.splat_f32s(255.0);
+        let inv255 = simd.splat_f32s(1.0 / 255.0);
+        let dep = simd.splat_f32s(self.dep);
+        let magic_bits = simd.splat_u32s(0x4B00_0000);
+        let magic = simd.transmute_f32s_u32s(magic_bits);
+        let mask_byte = simd.splat_u32s(0xFF);
+        let sh8 = simd.splat_u32s(8);
+        let sh16 = simd.splat_u32s(16);
+        let p0 = simd.splat_f32s(self.paint[0]);
+        let p1 = simd.splat_f32s(self.paint[1]);
+        let p2 = simd.splat_f32s(self.paint[2]);
+        let to_f = |b: S::u32s| {
+            simd.mul_f32s(simd.sub_f32s(simd.transmute_f32s_u32s(simd.or_u32s(b, magic_bits)), magic), inv255)
+        };
+        let quant = |v: S::f32s| {
+            let cl = simd.max_f32s(simd.min_f32s(v, one), zero);
+            let qf = simd.add_f32s(simd.mul_f32s(cl, v255), simd.splat_f32s(0.5));
+            simd.and_u32s(simd.transmute_u32s_f32s(qf), mask_byte)
+        };
+        let tw = self.tw;
+        for y in self.tr.y0..self.tr.y1 {
+            let cov_off = (y - self.fp_rect.y0) as usize * self.fpw + (self.tr.x0 - self.fp_rect.x0) as usize;
+            let cov_row = &self.cov[cov_off..cov_off + tw];
+            let pix_off = ((y - self.ty0) * TILE_SIZE + (self.tr.x0 - self.tx0)) as usize;
+            let row = &mut self.dp[pix_off..pix_off + tw];
+            let mut x = 0;
+            while x + lanes <= tw {
+                let pv = S::as_simd_u32s(&row[x..x + lanes]).0[0];
+                let cov = S::as_simd_f32s(&cov_row[x..x + lanes]).0[0];
+                let k = simd.mul_f32s(cov, dep);
+                let kpos = simd.greater_than_f32s(k, zero);
+                let invk = simd.sub_f32s(one, k);
+                let pr = simd.mul_f32s(to_f(simd.and_u32s(pv, mask_byte)), invk);
+                let pg = simd.mul_f32s(to_f(simd.and_u32s(simd.wrapping_dyn_shr_u32s(pv, sh8), mask_byte)), invk);
+                let pb = simd.mul_f32s(to_f(simd.and_u32s(simd.wrapping_dyn_shr_u32s(pv, sh16), mask_byte)), invk);
+                let r = simd.add_f32s(simd.mul_f32s(p0, k), pr);
+                let g = simd.add_f32s(simd.mul_f32s(p1, k), pg);
+                let b = simd.add_f32s(simd.mul_f32s(p2, k), pb);
+                let qr = quant(r);
+                let qg = simd.wrapping_dyn_shl_u32s(quant(g), sh8);
+                let qb = simd.wrapping_dyn_shl_u32s(quant(b), sh16);
+                let out = simd.or_u32s(simd.or_u32s(qr, qg), simd.or_u32s(qb, simd.splat_u32s(0xFF00_0000)));
+                let res = simd.select_u32s(kpos, out, pv);
+                S::as_mut_simd_u32s(&mut row[x..x + lanes]).0[0] = res;
+                x += lanes;
+            }
+            for i in x..tw {
+                let k = cov_row[i] * self.dep;
+                if k <= 0.0 {
+                    continue;
+                }
+                let p = row[i].to_le_bytes();
+                let invk = 1.0 - k;
+                let q = |c: f32, v: u8| ((c * k + v as f32 * (1.0 / 255.0) * invk).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let r = q(self.paint[0], p[0]);
+                let g = q(self.paint[1], p[1]);
+                let b = q(self.paint[2], p[2]);
+                row[i] = u32::from_le_bytes([r, g, b, 255]);
+            }
+        }
+    }
+}
+
 /// [`apply_mixer_dab`] straight on an RGBA8 surface: samples and deposits tile by tile without
 /// copying the whole footprint through a dense `Region` (a 2000 px tip covers 4 M pixels).
 pub fn apply_mixer_dab_surface(
@@ -379,6 +465,61 @@ pub fn apply_mixer_dab_surface(
                     asum += m;
                 }
             }
+        } else if sample_kind == Some(1) {
+            // Sample All Layers with an RGBA8 composite: the sample tile has the same layout as
+            // the working tile, so the same SIMD accumulator reads it directly.
+            let sample_tile = sample.unwrap().tile(*tc);
+            if let Some(st) = sample_tile
+                && let Ok(bu) = bytemuck::try_cast_slice::<u8, u32>(&st.bytes()[..])
+            {
+                let (o, w, s) = pulp::Arch::new().dispatch(MixerSampleTile {
+                    bytes: bu,
+                    cov: &fp.cov,
+                    fp_rect: r,
+                    fpw,
+                    tr,
+                    tx0: tc.tx * TILE_SIZE,
+                    ty0: tc.ty * TILE_SIZE,
+                    tw,
+                });
+                let mut acc = [0.0f32; MAX_CH];
+                acc[0] = o[0];
+                acc[1] = o[1];
+                acc[2] = o[2];
+                return (acc, w, s);
+            }
+            let sbytes = sample_tile.as_ref().map(|t| t.bytes());
+            for y in tr.y0..tr.y1 {
+                let tile_row = (y - tc.ty * TILE_SIZE) as usize * TILE_SIZE as usize;
+                let cov = &fp.cov[((y - r.y0) as usize * fpw + (tr.x0 - r.x0) as usize)..][..tw];
+                let mut pi = tile_row + (tr.x0 - tc.tx * TILE_SIZE) as usize;
+                for cov_w in cov {
+                    let w = *cov_w;
+                    if w > 0.0 {
+                        let px = match (sample_kind, sbytes.as_deref()) {
+                            (Some(1), Some(b)) => {
+                                let i = pi * 4;
+                                [b[i] as f32 * INV255, b[i + 1] as f32 * INV255, b[i + 2] as f32 * INV255, b[i + 3] as f32 * INV255]
+                            }
+                            (Some(2), Some(b)) => {
+                                let i = pi * 16;
+                                let f = |o: usize| f32::from_ne_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+                                [f(i), f(i + 4), f(i + 8), f(i + 12)]
+                            }
+                            (Some(1 | 2), None) => sample_default.unwrap_or([0.0; 4]),
+                            _ => sample.unwrap().rgba(tc.tx * TILE_SIZE + (pi - tile_row) as i32, y),
+                        };
+                        let al = px[3];
+                        let m = w * al;
+                        a0 += px[0] * m;
+                        a1 += px[1] * m;
+                        a2 += px[2] * m;
+                        wsum += w;
+                        asum += m;
+                    }
+                    pi += 1;
+                }
+            }
         } else {
             let sample = sample.unwrap();
             let sample_tile = sample_kind.filter(|k| *k != 0).and_then(|_| sample.tile(*tc));
@@ -438,6 +579,26 @@ pub fn apply_mixer_dab_surface(
             let t = Arc::make_mut(tile);
             let mut bytes = t.bytes_mut();
             let tw = tr.width() as usize;
+            // The SIMD deposit assumes every pixel in the tile is opaque; a transparent canvas
+            // keeps the exact scalar over path.
+            let all_opaque = !lock_transparency && bytes.chunks_exact(4).all(|p| p[3] == 255);
+            if all_opaque
+                && let Ok(bu) = bytemuck::try_cast_slice_mut::<u8, u32>(&mut bytes[..])
+            {
+                pulp::Arch::new().dispatch(MixerDepositTile {
+                    dp: bu,
+                    cov: &fp.cov,
+                    fp_rect: r,
+                    fpw,
+                    tr,
+                    tx0: tc.tx * TILE_SIZE,
+                    ty0: tc.ty * TILE_SIZE,
+                    tw,
+                    paint: [p0, p1, p2],
+                    dep,
+                });
+                return;
+            }
             for y in tr.y0..tr.y1 {
                 let tile_row = (y - tc.ty * TILE_SIZE) as usize * TILE_SIZE as usize;
                 let cov = &fp.cov[((y - r.y0) as usize * fpw + (tr.x0 - r.x0) as usize)..][..tw];
