@@ -492,12 +492,14 @@ fn shape_drag_creates_layers_with_modifiers() {
     let st = app.session.active().unwrap();
     let b = st.doc.layer(st.active_layer.unwrap()).unwrap().surface().unwrap().content_bounds();
     assert_eq!((b.width(), b.height()), (50, 50), "shift = square");
-    // With a non-shape layer selected ⌥ draws from the centre (over a selected shape it subtracts).
+    // With a non-shape layer selected ⌥ no longer draws from the centre: over the canvas Alt is
+    // the Eyedropper unless a shape component is explicitly selected to subtract
+    // (`alt_drag_over_a_selected_shape_subtracts_and_shift_alt_intersects`).
     app.run("layer.select", json!({"layer": app.session.active().unwrap().doc.layers[0].id.0})).unwrap();
     finish_shape(&mut app, Tool::EllipseShape, [100.0, 100.0], [120.0, 110.0], egui::Modifiers::ALT);
     let st = app.session.active().unwrap();
     let b = st.doc.layer(st.active_layer.unwrap()).unwrap().surface().unwrap().content_bounds();
-    assert!(b.x0.abs_diff(80) <= 1 && b.width().abs_diff(40) <= 1, "alt = from centre: {b:?}");
+    assert_eq!((b.x0, b.y0, b.width(), b.height()), (100, 100, 20, 10), "alt keeps the dragged box: {b:?}");
     // With a pixel layer selected ⇧ constrains the line to 45° (with a shape layer selected it
     // merges into that shape instead — `shift_drag_with_a_selected_shape_merges_into_it`).
     app.run("layer.select", json!({"layer": app.session.active().unwrap().doc.layers[0].id.0})).unwrap();
@@ -724,8 +726,14 @@ fn alt_drag_over_a_selected_shape_subtracts_and_shift_alt_intersects() {
         let mut app = app();
         app.ui.tool_options.shape_fill = true;
         app.ui.tool_options.stroke_width = 0.0;
+        app.ui.tool = Tool::EllipseShape;
         finish_shape(&mut app, Tool::Rectangle, [20.0, 20.0], [120.0, 100.0], egui::Modifiers::NONE);
         let (id, before) = active_shape(&app);
+        // Only an explicit Ctrl/⌘ component selection makes Alt subtract; the active shape layer
+        // alone does not.
+        assert!(shape_mods(&app, mods).alt, "{expected:?}: active layer alone does not merge");
+        assert!(crate::path_components::shape_command_press(&mut app, [40.0, 40.0], egui::Modifiers::NONE));
+        crate::direct_select::pointer(&mut app, crate::canvas::ToolEvent::Up { x: 40.0, y: 40.0 }, egui::Modifiers::NONE);
         let layers = app.session.active().unwrap().doc.layers.len();
         // Alt is consumed by the operation (not centre drawing); the ellipse stays 70 × 40.
         assert!(!shape_mods(&app, mods).alt, "alt consumed");
@@ -780,7 +788,7 @@ fn shape_preview_is_the_committed_path() {
     };
     for tool in [Tool::Rectangle, Tool::EllipseShape, Tool::Triangle, Tool::Polygon, Tool::Line] {
         let shown = preview(&app, tool, [60.0, 30.0]).unwrap();
-        // No shape layer active: ⌥ draws from the centre; over a selected shape it subtracts.
+        // No shape layer active: Alt is the Eyedropper on the canvas; the geometry ignores it.
         app.run("layer.new.layer", json!({})).unwrap();
         finish_shape(&mut app, tool, [10.0, 10.0], [60.0, 30.0], egui::Modifiers::ALT);
         let st = app.session.active().unwrap();

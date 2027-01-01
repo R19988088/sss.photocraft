@@ -360,3 +360,93 @@ fn alt_click_with_the_mixer_brush_loads_the_reservoir_not_the_foreground() {
     assert_eq!(h.state().session.tools.mixer.reservoir, Some([0.0, 1.0, 0.0, 1.0]), "⌥-click loaded green");
     assert_eq!(h.state().session.tools.foreground, [0.0, 0.0, 1.0, 1.0]);
 }
+
+fn active_shape(h: &Harness<'static, PhotocraftApp>) -> (photocraft_doc::LayerId, photocraft_doc::ShapeLayer) {
+    let st = h.state().session.active().unwrap();
+    let id = st.active_layer.expect("an active layer");
+    let photocraft_doc::LayerContent::Shape(shape) = &st.doc.layer(id).unwrap().content else { panic!("layer {id:?} is not a shape") };
+    (id, shape.clone())
+}
+
+/// Shape tools: Alt is the Eyedropper with no shape and with an active but not explicitly selected
+/// shape layer (the reported bug); only a Ctrl/⌘-selected component makes Alt subtract.
+#[test]
+fn alt_with_a_shape_tool_samples_until_a_component_is_selected_to_subtract() {
+    use photocraft_doc::PathOp;
+    let mut h = harness(two_colours());
+    h.state_mut().ui.tool = Tool::Rectangle;
+    h.state_mut().ui.tool_options.shape_fill = true;
+    h.state_mut().ui.tool_options.stroke_width = 0.0;
+    h.state_mut().run("tools.setColors", json!({"foreground": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+    // 1. No shape yet: Alt samples, adds no layer/history.
+    let layers = h.state().session.active().unwrap().doc.layers.len();
+    let steps = h.state().session.active().unwrap().history.past_len();
+    click(&mut h, 50.0, 50.0, Modifiers::ALT);
+    assert_eq!(h.state().session.tools.foreground, [1.0, 0.0, 0.0, 1.0], "no shape: Alt sampled red");
+    assert_eq!(h.state().session.active().unwrap().doc.layers.len(), layers, "no shape layer created");
+    assert_eq!(h.state().session.active().unwrap().history.past_len(), steps, "no history step");
+    // 2. Draw a shape: it is the active layer, but not selected by Ctrl/⌘.
+    drag(&mut h, [20.0, 20.0], [120.0, 80.0], Modifiers::NONE);
+    let (id, shape) = active_shape(&h);
+    assert_eq!(shape.path.subpaths.len(), 1);
+    h.state_mut().run("tools.setColors", json!({"foreground": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+    let rev = h.state().session.active().unwrap().revision;
+    click(&mut h, 150.0, 50.0, Modifiers::ALT);
+    assert_eq!(h.state().session.tools.foreground, [0.0, 1.0, 0.0, 1.0], "shape exists but unselected: Alt sampled green");
+    assert_eq!(h.state().session.active().unwrap().revision, rev, "the shape was not modified");
+    assert_eq!(active_shape(&h).1.path.subpaths.len(), 1);
+    // 3. Ctrl/⌘-select the component: the blue anchors appear and Alt subtracts instead.
+    click(&mut h, 40.0, 40.0, Modifiers::CTRL);
+    assert!(crate::path_components::selected(h.state()).is_some(), "Ctrl/⌘ selected the shape component");
+    h.state_mut().run("tools.setColors", json!({"foreground": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+    drag(&mut h, [60.0, 35.0], [90.0, 65.0], Modifiers::ALT);
+    let st = h.state().session.active().unwrap();
+    assert_eq!(st.doc.layers.len(), layers + 1, "no new layer");
+    assert_eq!(st.active_layer, Some(id));
+    let (_, after) = active_shape(&h);
+    assert_eq!(after.path.subpaths.len(), 2, "Alt subtracted a component");
+    assert_eq!(after.path.subpaths[1].op, PathOp::Subtract);
+    assert_eq!(h.state().session.tools.foreground, [0.0, 0.0, 1.0, 1.0], "Alt subtract did not sample");
+}
+
+/// Path mode never merges into a shape layer: Alt stays the Eyedropper and leaves the work path
+/// and layers alone.
+#[test]
+fn alt_in_path_mode_samples_instead_of_adding_to_the_work_path() {
+    let mut h = harness(two_colours());
+    h.state_mut().ui.tool = Tool::Rectangle;
+    h.state_mut().ui.tool_options.shape_mode = "path".into();
+    h.state_mut().run("tools.setColors", json!({"foreground": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+    let layers = h.state().session.active().unwrap().doc.layers.len();
+    let rev = h.state().session.active().unwrap().revision;
+    drag(&mut h, [20.0, 20.0], [80.0, 80.0], Modifiers::ALT);
+    assert_eq!(h.state().session.tools.foreground, [1.0, 0.0, 0.0, 1.0], "Alt sampled red");
+    let st = h.state().session.active().unwrap();
+    assert_eq!(st.revision, rev, "nothing was drawn");
+    assert_eq!(st.doc.layers.len(), layers);
+    assert!(st.doc.work_path.is_none(), "no work path subpath was added");
+}
+
+/// The cursor's Alt marker, the Alt-grab hint and Alt sampling share the component-selection gate.
+#[test]
+fn shape_tool_alt_cursor_and_grab_follow_component_selection() {
+    let mut h = harness(two_colours());
+    h.state_mut().ui.tool = Tool::Star;
+    assert!(crate::canvas::alt_picks_for(h.state(), Tool::Star, Modifiers::ALT));
+    assert!(crate::alt_grab::alt_click_tool_for(h.state(), Tool::Star, Modifiers::ALT));
+    assert!(!crate::canvas::alt_picks_for(h.state(), Tool::Star, Modifiers::ALT | Modifiers::CTRL));
+    assert!(!crate::alt_grab::alt_click_tool_for(h.state(), Tool::Star, Modifiers::ALT | Modifiers::CTRL));
+    h.state_mut().ui.tool = Tool::Rectangle;
+    h.state_mut().ui.tool_options.shape_fill = true;
+    h.state_mut().ui.tool_options.stroke_width = 0.0;
+    drag(&mut h, [20.0, 20.0], [120.0, 80.0], Modifiers::NONE);
+    // Still unselected: the cursor still shows the Eyedropper.
+    assert!(crate::canvas::alt_picks_for(h.state(), Tool::Rectangle, Modifiers::ALT));
+    click(&mut h, 40.0, 40.0, Modifiers::CTRL);
+    assert!(!crate::canvas::alt_picks_for(h.state(), Tool::Rectangle, Modifiers::ALT), "selected shape: Alt means Subtract");
+    assert!(!crate::alt_grab::alt_click_tool_for(h.state(), Tool::Rectangle, Modifiers::ALT));
+    // A plain click elsewhere drops the component selection: Alt samples again.
+    click(&mut h, 170.0, 80.0, Modifiers::NONE);
+    assert!(crate::path_components::selected(h.state()).is_none(), "plain Shape-tool press deselected");
+    assert!(crate::canvas::alt_picks_for(h.state(), Tool::Rectangle, Modifiers::ALT));
+}

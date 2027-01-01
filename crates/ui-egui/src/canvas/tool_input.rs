@@ -505,6 +505,12 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
         return;
     }
 
+    // A plain Shape-tool press (not Ctrl/⌘ component selection, which already went to the Move
+    // tool above, and not Alt subtract, which needs the selection through the release) drops an
+    // older component selection, so Alt samples again after clicking or drawing elsewhere.
+    if matches!(ev, ToolEvent::Down { .. }) && crate::vector_ui::is_shape_tool(tool) && !mods.alt {
+        app.ui.direct_selection = Default::default();
+    }
     match ev {
         ToolEvent::Down { x, y, pressure } => {
             // Painting a type, shape, Smart Object or fill layer asks to rasterize it first

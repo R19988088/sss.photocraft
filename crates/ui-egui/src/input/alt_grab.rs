@@ -32,6 +32,12 @@ pub(crate) fn alt_click_tool(tool: Tool, mods: egui::Modifiers) -> bool {
     crate::canvas::alt_samples(tool, mods) || (mods.alt && !mods.ctrl && matches!(tool, Tool::MixerBrush | Tool::CloneStamp | Tool::Healing | Tool::Zoom))
 }
 
+/// [`alt_click_tool`] with the app state Shape tools need: Alt samples unless a shape component is
+/// explicitly selected with Ctrl/⌘ (then Alt subtracts).
+pub(crate) fn alt_click_tool_for(app: &PhotocraftApp, tool: Tool, mods: egui::Modifiers) -> bool {
+    crate::canvas::alt_samples_for(app, tool, mods) || (mods.alt && !mods.ctrl && matches!(tool, Tool::MixerBrush | Tool::CloneStamp | Tool::Healing | Tool::Zoom))
+}
+
 /// The status-bar message for an ⌥-click the desktop took.
 pub(crate) fn message() -> &'static str {
     tl!("Alt-click went to the desktop, which moves windows with Alt-drag. Set its window-move key to Super, or latch Alt in Window › Modifier Keys.")
@@ -57,6 +63,6 @@ pub(crate) fn watch(app: &mut PhotocraftApp, ctx: &Context, id: Id, rect: Rect, 
         }
     }
     // Only the physical key: a latched Window › Modifier Keys ⌥ isn't held on the keyboard.
-    w.armed = hover.filter(|p| active && !gone && !down && rect.shrink(MARGIN).contains(*p) && alt_click_tool(tool, mods) && !mods.command);
+    w.armed = hover.filter(|p| active && !gone && !down && rect.shrink(MARGIN).contains(*p) && alt_click_tool_for(app, tool, mods) && !mods.command);
     ctx.data_mut(|d| d.insert_temp(id, w));
 }

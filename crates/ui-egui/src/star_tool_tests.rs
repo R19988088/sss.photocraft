@@ -104,12 +104,31 @@ fn a_drag_makes_a_live_star_shape_layer_with_one_undo_step() {
 }
 
 #[test]
-fn shift_and_alt_constrain_and_centre_the_star_like_the_polygon_tool() {
+fn shift_constrains_the_star_like_the_polygon_tool() {
     let mut app = app();
     app.ui.tool = Tool::Star;
-    drag(&mut app, [100.0, 100.0], [140.0, 120.0], Modifiers::SHIFT | Modifiers::ALT);
+    drag(&mut app, [100.0, 100.0], [140.0, 120.0], Modifiers::SHIFT);
     match live_shape(&app) {
-        Some(LiveShape::Polygon { rect, .. }) => assert_eq!(rect, [60.0, 60.0, 80.0, 80.0], "a square box drawn from the centre"),
+        Some(LiveShape::Polygon { rect, .. }) => assert_eq!(rect, [100.0, 100.0, 40.0, 40.0], "a square box from the drag"),
         other => panic!("a live star shape, got {other:?}"),
     }
+}
+
+#[test]
+fn alt_is_the_eyedropper_for_the_star_tool_until_a_component_is_selected() {
+    let mut app = app();
+    app.ui.tool = Tool::Star;
+    app.ui.tool_options.shape_fill = true;
+    app.run("tools.setColors", json!({"foreground": "#ff0000", "background": "#0000ff"})).unwrap();
+    drag(&mut app, [20.0, 30.0], [120.0, 90.0], Modifiers::NONE);
+    let shape = shape_layer(&app).expect("a star shape layer");
+    let subpaths = shape.path.subpaths.len();
+    app.run("tools.setColors", json!({"foreground": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+    let before = app.session.active().unwrap().history.past_len();
+    // A star exists and is the active layer, but no Ctrl/⌘ component selection: Alt samples.
+    drag(&mut app, [60.0, 60.0], [90.0, 80.0], Modifiers::ALT);
+    assert_ne!(app.session.tools.foreground, [0.0, 0.0, 1.0, 1.0], "Alt sampled instead of drawing with the foreground");
+    assert_eq!(shape_layer(&app).unwrap().path.subpaths.len(), subpaths, "the star was not changed");
+    assert_eq!(app.session.active().unwrap().history.past_len(), before, "sampling adds no history");
+    assert_eq!(app.session.active().unwrap().doc.layers.len(), 2, "no new shape layer");
 }

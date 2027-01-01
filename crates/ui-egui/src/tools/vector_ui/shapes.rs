@@ -47,7 +47,7 @@ fn tool_paint_source(app: &PhotocraftApp, stroke: bool) -> (&Option<photocraft_d
 }
 
 /// Geometry of a Shape-tool drag as `shape.create` params, without fill and stroke (None when too
-/// small): ⇧ constrains proportions, ⌥ draws from the centre. Custom shapes give their box as a `rect`.
+/// small): ⇧ constrains proportions. Custom shapes give their box as a `rect`.
 /// Callers pass [`shape_mods`]: a ⇧ that merges into the selected shape layer does not constrain.
 pub(super) fn shape_geometry(o: &ToolOptions, tool: Tool, start: [f64; 2], end: [f64; 2], mods: egui::Modifiers) -> Option<Value> {
     Some(if tool == Tool::Line {
@@ -71,8 +71,7 @@ pub(super) fn shape_geometry(o: &ToolOptions, tool: Tool, start: [f64; 2], end: 
             let m = w.abs().max(h.abs());
             (w, h) = (m * w.signum(), m * h.signum());
         }
-        let (x0, y0) = if mods.alt { (start[0] - w, start[1] - h) } else { (start[0], start[1]) };
-        let (w, h) = if mods.alt { (w * 2.0, h * 2.0) } else { (w, h) };
+        let (x0, y0) = (start[0], start[1]);
         let rect = [x0.min(x0 + w).round(), y0.min(y0 + h).round(), w.abs().round(), h.abs().round()];
         if rect[2] < 1.0 || rect[3] < 1.0 {
             return None;
@@ -102,11 +101,26 @@ pub fn shape_bounds(o: &ToolOptions, tool: Tool, start: [f64; 2], end: [f64; 2],
     Some([x, y, x + w, y + h])
 }
 
+/// The active shape layer when a Shape tool holds an explicit Ctrl/⌘ selection on one of its
+/// components (the blue anchors of a selected shape): the only state in which Alt subtracts.
+/// A freshly drawn shape layer being active is not enough.
+pub(crate) fn selected_shape_component(app: &PhotocraftApp) -> Option<photocraft_doc::LayerId> {
+    let id = selected_shape(&app.session)?;
+    let (target, _, heads) = crate::path_components::selected(app)?;
+    (target == crate::direct_select::PathRef::Layer(id.0) && !heads.is_empty()).then_some(id)
+}
+
+/// Whether Alt over a Shape tool means Subtract Front Shape rather than the Eyedropper: Shape
+/// mode, with a component explicitly selected by Ctrl/⌘ (Path mode never merges, so Alt samples).
+pub(crate) fn shape_alt_subtracts(app: &PhotocraftApp) -> bool {
+    is_shape_tool(app.ui.tool) && !draws_path(&app.ui.tool_options) && selected_shape_component(app).is_some()
+}
+
 /// The selected shape layer a Shape-tool drag with a path-operation modifier adds its outline to,
 /// and the operation (Photoshop's: ⇧ Combine Shapes, ⌥ Subtract Front Shape, ⇧⌥ Intersect Shape
-/// Areas): Shape mode only, and only while a shape layer is active. `None` otherwise (the
-/// modifiers keep constraining proportions / drawing from the centre; Path mode adds to the work
-/// path).
+/// Areas): Shape mode only. Alt operations require a component explicitly selected with Ctrl/⌘
+/// (see [`selected_shape_component`]); ⇧ alone keeps combining into the active shape layer. `None`
+/// otherwise (the modifiers keep constraining proportions; Path mode adds to the work path).
 fn shape_merge(app: &PhotocraftApp, mods: egui::Modifiers) -> Option<(photocraft_doc::LayerId, &'static str)> {
     if draws_path(&app.ui.tool_options) || !(mods.shift || mods.alt) {
         return None;
@@ -116,19 +130,23 @@ fn shape_merge(app: &PhotocraftApp, mods: egui::Modifiers) -> Option<(photocraft
         (true, false) => "combine",
         _ => "subtract",
     };
-    selected_shape(&app.session).map(|id| (id, op))
+    if mods.alt {
+        selected_shape_component(app).map(|id| (id, op))
+    } else {
+        selected_shape(&app.session).map(|id| (id, op))
+    }
 }
 
 /// `mods` as a Shape-tool drag's geometry and preview see them: modifiers that merge into the
-/// selected shape layer ([`shape_merge`]) are consumed instead of constraining proportions or
-/// drawing from the centre.
+/// selected shape layer ([`shape_merge`]) are consumed instead of constraining proportions.
 pub(crate) fn shape_mods(app: &PhotocraftApp, mods: egui::Modifiers) -> egui::Modifiers {
     if shape_merge(app, mods).is_some() { egui::Modifiers { shift: false, alt: false, ..mods } } else { mods }
 }
 
 /// Finish a Shape-tool drag: a modifier over a selected shape layer adds the outline to that shape
-/// layer as its own component with Photoshop's operation (⇧ Combine, ⌥ Subtract, ⇧⌥ Intersect);
-/// otherwise ⇧ constrains proportions and ⌥ draws from the centre.
+/// layer as its own component with Photoshop's operation (⇧ Combine, ⌥ Subtract over a Ctrl/⌘
+/// selected component, ⇧⌥ Intersect); otherwise ⇧ constrains proportions. Alt is the Eyedropper
+/// unless a component is explicitly selected ([`shape_alt_subtracts`]).
 pub fn finish_shape(app: &mut PhotocraftApp, tool: Tool, start: [f64; 2], end: [f64; 2], mods: egui::Modifiers) {
     let merge = shape_merge(app, mods);
     let mods = shape_mods(app, mods);
@@ -159,6 +177,7 @@ pub fn finish_shape(app: &mut PhotocraftApp, tool: Tool, start: [f64; 2], end: [
         // The selected shape layer keeps its existing components' paint; the new outline is
         // appended as its own independently painted component with the chosen path operation, so
         // every subpath stays vector, independent and editable.
+        let selection = app.ui.direct_selection.clone();
         let r = if tool == Tool::CustomShape {
             match shape_outline(app, tool, start, end, mods) {
                 Some(outline) => {
@@ -198,9 +217,14 @@ pub fn finish_shape(app: &mut PhotocraftApp, tool: Tool, start: [f64; 2], end: [
                 None => return,
             }
         };
-        if let Err(e) = r {
-            app.ui.status = e;
-            app.ui.status_error = true;
+        match r {
+            // Keep the Ctrl/⌘ component selection usable for the next Alt subtract; the added
+            // component appends after the selected ones, so their anchors stay valid.
+            Ok(_) => crate::direct_select::keep_after_command(app, selection),
+            Err(e) => {
+                app.ui.status = e;
+                app.ui.status_error = true;
+            }
         }
         return;
     }

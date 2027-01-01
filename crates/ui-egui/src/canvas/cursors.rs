@@ -113,10 +113,25 @@ const RING_GREY: Color32 = Color32::from_gray(127);
 
 /// Tools on which holding ⌥ (Alt) switches to the Eyedropper: a click or drag sets the
 /// foreground colour, as with the Eyedropper itself (#417, the Background Eraser #11906, the Color
-/// Replacement tool #11914).
+/// Replacement tool #11914). Shape tools are decided by [`alt_samples_for`], which also sees
+/// whether a shape component is selected for Alt Subtract.
 pub(crate) fn alt_samples(tool: Tool, mods: egui::Modifiers) -> bool {
     // Control+Alt is the brush-resize drag (`brush_resize`), not sampling.
     mods.alt && !mods.ctrl && matches!(tool, Tool::Brush | Tool::Pencil | Tool::Gradient | Tool::PaintBucket | Tool::EncloseFill | Tool::BackgroundEraser | Tool::ColorReplacement)
+}
+
+/// [`alt_samples`] with the app state a Shape tool needs: with no shape, or a shape layer that is
+/// not explicitly selected by Ctrl/⌘, Alt samples the colour; only a Ctrl/⌘-selected shape
+/// component turns Alt into Subtract Front Shape (#shape-alt). Ctrl/⌘ with Alt stays the temporary
+/// Move / duplicate gesture.
+pub(crate) fn alt_samples_for(app: &PhotocraftApp, tool: Tool, mods: egui::Modifiers) -> bool {
+    if !mods.alt || mods.ctrl || mods.command {
+        return false;
+    }
+    if crate::vector_ui::is_shape_tool(tool) {
+        return !crate::vector_ui::shape_alt_subtracts(app);
+    }
+    alt_samples(tool, mods)
 }
 
 /// Preferences › Cursors › Other Cursors asks for the precise crosshair, or Caps Lock swaps the
@@ -205,7 +220,7 @@ pub(crate) fn paint_bucket_cursor(app: &mut PhotocraftApp, painter: &egui::Paint
 pub(super) fn alt_eyedropper(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers) -> bool {
     if matches!(ev, ToolEvent::Down { .. }) {
         let physical_right = app.services.right_button_down.as_ref().is_some_and(|f| f());
-        app.alt_sampling = !physical_right && !app.secondary_erase && alt_samples(app.active_tool(), mods);
+        app.alt_sampling = !physical_right && !app.secondary_erase && alt_samples_for(app, app.active_tool(), mods);
     }
     if !app.alt_sampling {
         return false;
@@ -312,6 +327,11 @@ pub(crate) fn alt_loads_mixer(tool: Tool, mods: egui::Modifiers) -> bool {
 }
 pub(crate) fn alt_picks(tool: Tool, mods: egui::Modifiers) -> bool {
     alt_samples(tool, mods) || alt_loads_mixer(tool, mods)
+}
+
+/// [`alt_picks`] with the app state Shape tools need (see [`alt_samples_for`]).
+pub(crate) fn alt_picks_for(app: &PhotocraftApp, tool: Tool, mods: egui::Modifiers) -> bool {
+    alt_samples_for(app, tool, mods) || alt_loads_mixer(tool, mods)
 }
 
 #[cfg(test)]
