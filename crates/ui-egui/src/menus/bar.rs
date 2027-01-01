@@ -109,8 +109,15 @@ pub fn menu_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> f32 {
                                     .position(|i| i.id == "help.systemInfo")
                                     .map(|p| if p > 0 && mine[p - 1].label == "---" { p - 1 } else { p })
                                     .unwrap_or(mine.len());
-                                render_level_rows(ui, &mine[..cut], 1, &mut clicked, nav);
-                                ui.add(egui::Separator::default().spacing(9.0));
+                                {
+                                    let top: Vec<&MenuItem> = mine[..cut].iter().copied().filter(|i| i.label != "---").collect();
+                                    if !top.is_empty() {
+                                        render_level_rows(ui, &top, 1, &mut clicked, nav);
+                                        ui.add(egui::Separator::default().spacing(9.0));
+                                    }
+                                }
+                                // `help_search` already ends with a separator; the tool settings
+                                // follow it directly when there are no rows above them.
                                 help_settings(ui, &mut help_sample, &mut help_size, &mut help_strength);
                                 if cut < mine.len() {
                                     let bottom: Vec<&MenuItem> = mine[cut..].iter().copied().filter(|i| i.label != "---").collect();
