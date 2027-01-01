@@ -876,7 +876,7 @@ fn the_panel_quick_size_footer_keeps_its_height_when_the_panel_stretches() {
     use super::super::brush_quick_sizes::panel_grid_height;
     for width in [332.0, 274.0] {
         let footer = panel_grid_height(width);
-        assert!((footer - 103.0).abs() < 0.01, "{width}: a 3-row footer is 103 pt, got {footer}");
+        assert!((footer - 87.0).abs() < 0.01, "{width}: a 3-row footer is 87 pt, got {footer}");
         let mut offsets = Vec::new();
         for height in [260.0, 380.0, 560.0, 800.0] {
             let h = panel_harness(brush_panel_app(), width, height, false);

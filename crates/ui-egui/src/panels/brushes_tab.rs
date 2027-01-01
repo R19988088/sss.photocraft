@@ -1562,48 +1562,62 @@ fn draw_quick_sizes_footer(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Token
     ui.add_space(brush_quick_sizes::PANEL_PAD_BOTTOM);
 }
 
-/// The search row shared by the Brushes tab (`show_actions`: delete, new and import buttons) and
-/// the Frequently Used tab (the search field alone, same filter).
-fn search_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens, inner_w: f32, show_actions: bool) {
-    ui.horizontal(|ui| {
-        icons::paint(ui, egui::Rect::from_min_size(ui.cursor().min + vec2(0.0, 3.0), vec2(16.0, 16.0)), "search", 14.0, t.text_faint);
-        ui.add_space(20.0);
-        // Room for the search glyph, its gap and the three actions on the right; `clamp` would
-        // panic on a column narrower than the minimum, so the ceiling never drops below it.
-        let search_w = if show_actions {
-            (inner_w - 132.0).clamp(90.0, (inner_w - 96.0).max(90.0))
-        } else {
-            (inner_w - 30.0).max(90.0)
-        };
-        widgets::text_field(ui, ui.scope_id().with("brush-search"), &mut app.ui.brushes_panel.filter, tl!("Search Brushes"), search_w, false);
-        if show_actions {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // The three preset actions, moved up from the footer row. The list/grid switch that
-                // was here is gone: the panel always draws the list.
-                let current = app.session.tools.current_preset.clone().filter(|n| app.session.tools.presets.iter().any(|p| p.name.eq_ignore_ascii_case(n)));
-                if ui.add_enabled_ui(current.is_some(), |ui| icons::button(ui, "trash", 24.0, false, "Delete brush")).inner.clicked()
-                    && let Some(name) = current
-                {
-                    run_or_status(app, "brush.presets.delete", json!({ "name": name }));
-                }
-                let new = icons::button(ui, "square-plus", 24.0, false, "Create new brush from the current settings");
-                if crate::brush_picker::named(new, "Create new brush from the current settings").clicked() {
-                    crate::brush_preset_dialog::open(app, None);
-                }
-                if icons::button(ui, "folder-open", 24.0, false, "Import Brushes… (.abr or image)").clicked() {
-                    let _ = crate::preset_files_ui::import_brushes(app);
-                }
-            });
-        }
-    });
+/// Width the Brushes group's tab strip reserves for the preset search box ([`tab_search`]) drawn
+/// right after the panel tabs. `panel_width` is the dock column's width; the strip shares it
+/// between the tabs, this box, the drag bar and the group header, and craft-ui squeezes the
+/// widest tab when the row is still too narrow.
+pub(crate) fn tab_search_width(panel_width: f32, d_template: bool) -> f32 {
+    // The header's grip and ☰ (plus ⋯ outside the D template), the drag bar, and the two short
+    // tabs 画笔 | 常用.
+    let header = if d_template { 52.0 } else { 80.0 };
+    let drag_bar = 40.0;
+    let tabs = 98.0;
+    (panel_width - header - drag_bar - tabs).clamp(72.0, 220.0)
+}
+
+/// The preset search box in the Brushes group's tab strip, to the right of the panel tabs: the
+/// same filter for the Brushes and the Frequently Used tab, now inline beside the tabs instead of
+/// on a row of its own above the list.
+pub(crate) fn tab_search(ui: &mut egui::Ui, filter: &mut String) {
+    let t = Tokens::get(ui.ctx());
+    let strip = ui.max_rect();
+    let h = (strip.height() - 4.0).clamp(18.0, widgets::TEXT_FIELD_H);
+    // A small gap after the last tab, like the reference layout.
+    let field_w = (strip.width() - 4.0).max(24.0);
+    let rect = egui::Rect::from_center_size(pos2(strip.left() + 4.0 + field_w * 0.5, strip.center().y), vec2(field_w, h));
+    let field_resp = ui.interact(rect, ui.id().with("brush-search-hit"), Sense::click());
+    ui.painter().rect_filled(rect, t.radius_sm, t.field);
+    if !t.bevel {
+        ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
+    }
+    let icon = egui::Rect::from_center_size(pos2(rect.left() + 13.0, rect.center().y), vec2(16.0, 16.0));
+    icons::paint(ui, icon, "search", 13.0, t.text_faint);
+    let text_rect = egui::Rect::from_min_max(pos2(rect.left() + 23.0, rect.top() + 1.0), pos2(rect.right() - 3.0, rect.bottom() - 1.0));
+    let mut child =
+        ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)));
+    child.spacing_mut().interact_size.y = text_rect.height();
+    child.style_mut().visuals.selection.bg_fill = t.field_selection();
+    let edit = egui::TextEdit::singleline(filter)
+        .id(ui.id().with("brush-search"))
+        .hint_text(tl!("Search Brushes").to_owned())
+        .frame(egui::Frame::NONE)
+        .font(egui::FontId::proportional(12.5))
+        .text_color(t.text)
+        .min_size(text_rect.size())
+        .align(egui::Align2::LEFT_CENTER)
+        .char_limit(widgets::TEXT_FIELD_LIMIT);
+    let text_resp = child.add(edit);
+    if field_resp.clicked() {
+        text_resp.request_focus();
+    }
 }
 
 /// The Frequently Used tab's content: every favorite preset, in the order it was added, as list
 /// rows (no group headers, no drag reordering; right-click removes or renames it), filtered by the
 /// same search box as the Brushes tab. Double-click picks and dismisses a picker like the list.
-fn favorites_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens, inner_w: f32) {
-    search_row(app, ui, t, inner_w, false);
-    ui.add_space(6.0);
+fn favorites_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    // The search box sits in the panel's tab strip, right of the tabs.
+    ui.add_space(4.0);
     let filter = app.ui.brushes_panel.filter.trim().to_lowercase();
     // Only the favorite whose temporary copy is loaded into the live brush is highlighted here;
     // picking the same preset in the Brushes tab loads the fixed preset instead.
@@ -1677,15 +1691,12 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     // bar, and the row it took goes to the presets.
     app.ui.brushes_panel.scale = 1.0;
     tab_frame(app, ui, |app, ui| {
-        let t = Tokens::get(ui.ctx());
-        let inner_w = ui.available_width().max(180.0);
-        search_row(app, ui, &t, inner_w, true);
-        // The preview-size slider Photoshop puts here is gone: the list draws its rows at one size,
-        // and the space it took goes to the presets themselves.
-        ui.add_space(6.0);
-        // The panel scrolls itself (`Group::scrolls_itself`): the search row, the group's header
-        // and the quick-size footer stay put; only the rows under the header scroll, so the list
-        // takes exactly what the body has left above the footer.
+        // The search box sits in the panel's tab strip, right of the tabs; the preview-size slider
+        // Photoshop puts here is gone, so the list starts directly under the tabs.
+        ui.add_space(4.0);
+        // The panel scrolls itself (`Group::scrolls_itself`): the group's header and the quick-size
+        // footer stay put; only the rows under the header scroll, so the list takes exactly what
+        // the body has left above the footer.
         let rest = ui.available_height().max(80.0);
         let acts = preset_list(ui, &app.session.tools.presets, app.session.tools.current_preset.as_deref(), &mut app.ui.brushes_panel, ListLayout { max_height: rest, ..PANEL_LIST });
         apply(app, acts);
@@ -1699,8 +1710,7 @@ pub fn show_favorites(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     app.ui.brushes_panel.scale = 1.0;
     tab_frame(app, ui, |app, ui| {
         let t = Tokens::get(ui.ctx());
-        let inner_w = ui.available_width().max(180.0);
-        favorites_body(app, ui, &t, inner_w);
+        favorites_body(app, ui, &t);
     });
     forget_missing_previews(app, ui.ctx());
 }

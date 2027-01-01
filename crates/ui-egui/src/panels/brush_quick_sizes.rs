@@ -17,12 +17,13 @@ pub(crate) const QUICK_BRUSH_SIZES: [f32; 23] = [
 
 // Brushes panel grid: fixed-height footer, bottom-anchored. Its height follows the panel's width
 // only (columns wrap when narrow); stretching the panel vertically never changes it.
-/// Padding above the divider line.
-pub(crate) const PANEL_PAD_TOP: f32 = 8.0;
+/// Padding above the divider line. Zero: the footer starts at the line itself, so the list above
+/// is clipped right on the line instead of ending in a blank band that reads as an opaque cover.
+pub(crate) const PANEL_PAD_TOP: f32 = 0.0;
 /// Gap between the divider line and the first row.
 pub(crate) const PANEL_DIVIDER_GAP: f32 = 6.0;
-/// Padding under the last row.
-pub(crate) const PANEL_PAD_BOTTOM: f32 = 8.0;
+/// Padding under the last row. Zero: the panel's own bottom body margin already leaves the gap.
+pub(crate) const PANEL_PAD_BOTTOM: f32 = 0.0;
 /// One row's button height.
 pub(crate) const PANEL_ROW_H: f32 = 24.0;
 /// Vertical gap between rows.

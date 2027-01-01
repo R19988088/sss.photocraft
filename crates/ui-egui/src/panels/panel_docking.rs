@@ -2256,6 +2256,21 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
             });
         });
     }
+    /// The Brushes card's search box sits in its tab strip, right after the Brushes and
+    /// Frequently Used tabs.
+    fn group_extra_tabs_width(&self, panels: &[String], _active: &String, _floating: bool) -> f32 {
+        if !panels.iter().any(|p| p == "brushes") {
+            return 0.0;
+        }
+        let d_template = self.app.ui.workspace == crate::menus::workspace_ui::DEFAULT;
+        crate::brushes_tab::tab_search_width(panel_dock_width(&*self.app), d_template)
+    }
+    fn group_extra_tabs(&mut self, ui: &mut egui::Ui, panels: &[String], _active: &String, _floating: bool) {
+        if !panels.iter().any(|p| p == "brushes") {
+            return;
+        }
+        crate::brushes_tab::tab_search(ui, &mut self.app.ui.brushes_panel.filter);
+    }
 }
 
 pub(crate) fn sync_visibility(app: &mut PhotocraftApp) {
