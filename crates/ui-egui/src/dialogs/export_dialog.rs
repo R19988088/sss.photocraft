@@ -61,7 +61,7 @@ fn valid_setting(key: &str, v: &Value) -> bool {
         "metadata" => one_of(&["none", "exif", "all"]),
         "tgaBits" => one_of(&["auto", "24", "32"]),
         "sizing" => one_of(&["scale", "pixels"]),
-        "profile" => one_of(&["document", "srgb"]),
+        "profile" => one_of(photocraft_engine::prefs::Save::PROFILE_CHOICES),
         _ => false,
     }
 }
@@ -112,7 +112,9 @@ fn open_sized(app: &mut PhotocraftApp, src_w: u32, src_h: u32) -> Result<u64, St
     f.insert("tgaBits".into(), json!("auto"));
     f.insert("sizing".into(), json!("scale"));
     f.insert("lockAspect".into(), json!(true));
-    f.insert("profile".into(), json!("document"));
+    // The format's Preferences › Saving profile is the default; Export As can override it below.
+    let profile = app.session.prefs().save.profile_for_extension("png").unwrap_or("document").to_string();
+    f.insert("profile".into(), json!(profile));
     f.insert("embedProfile".into(), json!(true));
     f.insert("width".into(), json!(src_w));
     f.insert("height".into(), json!(src_h));
@@ -313,18 +315,25 @@ fn nearest(f: &Map<String, Value>) -> bool {
 }
 
 /// The document as exported: scaled (engine Image Size, with the dialog's Resample method) and
-/// flattened over white when transparency is off or the format has no alpha.
+/// flattened over white when transparency is off or the format has no alpha. The Color Profile
+/// choice (a built-in profile id such as `srgb` or `display-p3`, or `document` to keep the
+/// document's own) converts the exported copy, not the document.
 fn export_document(doc: &Document, f: &Map<String, Value>, max_side: Option<u32>, source_profile: &Profile) -> Result<Document, String> {
     let resample = resample_method(f, max_side)?;
-    let srgb = s(f, "profile") == "srgb";
+    let target = profile_choice(f);
+    let convert = target != "document";
     let mut copy = doc.clone();
-    if srgb {
+    if convert {
         copy.icc_profile = Some(source_profile.to_bytes());
     }
     let mut session = photocraft_engine::Session::new();
     session.add_document(copy, None);
-    if srgb && (doc.mode != ColorMode::Rgb || !source_profile.same_bytes(photocraft_cms::Builtin::Srgb.profile())) {
-        session.execute("edit.convertToProfile", json!({"profile": "srgb", "intent": "perceptual"})).map_err(|e| e.to_string())?;
+    if convert {
+        let already = doc.mode == ColorMode::Rgb
+            && photocraft_engine::color_cmds::save_target_profile(&target).is_some_and(|dst| source_profile.same_bytes(dst));
+        if !already {
+            session.execute("edit.convertToProfile", json!({"profile": target, "intent": "perceptual"})).map_err(|e| e.to_string())?;
+        }
     }
     let (w, h) = export_pixels(f64::from(doc.size.width), f64::from(doc.size.height), f, max_side)?;
     if s_fmt(f) == "ico" && (w > 256.0 || h > 256.0) && max_side.is_none() {
@@ -425,9 +434,30 @@ fn export_pixels(src_w: f64, src_h: f64, f: &Map<String, Value>, max_side: Optio
     Ok((w, h))
 }
 
+/// Export As's Color Profile choice: a profile id from Preferences › Saving
+/// (`srgb`, `display-p3`, …) or `document` to keep the document's own profile. A missing or
+/// unknown value is `document`.
+fn profile_choice(f: &Map<String, Value>) -> String {
+    let p = s(f, "profile");
+    if photocraft_engine::prefs::Save::PROFILE_CHOICES.contains(&p.as_str()) { p } else { "document".into() }
+}
+
+/// The visible label of a Color Profile choice (literal `tl!`s, so the catalogue check sees them).
+fn profile_label(id: &str) -> &'static str {
+    match id {
+        "srgb" => tl!("sRGB"),
+        "display-p3" => tl!("Display P3"),
+        "adobe-rgb-compat" => tl!("Adobe RGB (1998)"),
+        "prophoto-compat" => tl!("ProPhoto RGB"),
+        _ => tl!("Document Profile"),
+    }
+}
+
 /// Export As already supports lossy WebP; reuse the Quick Export defaults when
-/// choosing that format so both flows expose the same quality and lossless options.
-fn set_format_defaults(f: &mut Map<String, Value>, fmt: &str, prefs: &photocraft_engine::prefs::Export) {
+/// choosing that format so both flows expose the same quality and lossless options. The Color
+/// Profile choice follows the format's Preferences › Saving profile (formats without one keep
+/// the current choice).
+fn set_format_defaults(f: &mut Map<String, Value>, fmt: &str, prefs: &photocraft_engine::prefs::Export, save: &photocraft_engine::prefs::Save) {
     f.insert("format".into(), json!(fmt));
     match fmt {
         "jpg" => {
@@ -438,6 +468,9 @@ fn set_format_defaults(f: &mut Map<String, Value>, fmt: &str, prefs: &photocraft
             f.insert("lossless".into(), json!(prefs.webp_lossless));
         }
         _ => {}
+    }
+    if let Some(profile) = save.profile_for_extension(fmt) {
+        f.insert("profile".into(), json!(profile));
     }
 }
 
@@ -473,6 +506,9 @@ fn settings(f: &Map<String, Value>) -> ExportSettings {
         // Metadata: None drops EXIF and resolution as well as XMP. A missing key keeps them,
         // which is what Export As wrote before the choice existed.
         embed_metadata: metadata != "none",
+        // The dialog already converted the exported copy to the chosen profile; the exporter
+        // must not convert it a second time from Preferences › Saving.
+        output_profile: Some(profile_choice(f)),
         ..Default::default()
     }
 }
@@ -814,7 +850,7 @@ fn preset_settings(f: &Map<String, Value>) -> Value {
         "lockAspect": f.get("lockAspect").and_then(Value::as_bool).unwrap_or(true),
         "sizing": if s(f, "sizing") == "pixels" { "pixels" } else { "scale" },
         "metadata": metadata,
-        "profile": if s(f, "profile") == "srgb" { "srgb" } else { "document" },
+        "profile": profile_choice(f),
         "embedProfile": f.get("embedProfile").and_then(Value::as_bool).unwrap_or(true),
         "tgaBits": bits,
         "resample": resample_method(f, None).unwrap_or(DEFAULT_RESAMPLE),
@@ -906,7 +942,8 @@ pub fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Valu
                 let mut fmt = s_fmt(f);
                 let opts: Vec<(String, &str)> = FORMATS.iter().map(|(k, l)| (k.to_string(), *l)).collect();
                 if crate::widgets::dropdown(ui, "export-format", tl!("Format"), &mut fmt, &opts, 130.0) {
-                    set_format_defaults(f, &fmt, &app.session.prefs().export);
+                    let prefs = app.session.prefs();
+                    set_format_defaults(f, &fmt, &prefs.export, &prefs.save);
                 }
             });
             let fmt = s_fmt(f);
@@ -946,11 +983,11 @@ pub fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Valu
             });
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(tl!("Color Profile")).color(t.text_dim));
-                let mut profile = s(f, "profile");
-                if profile != "srgb" {
-                    profile = "document".into();
-                }
-                let opts: Vec<(String, &str)> = vec![("document".into(), tl!("Document Profile")), ("srgb".into(), tl!("Convert to sRGB"))];
+                let mut profile = profile_choice(f);
+                // Keeping the document's own profile first, then each profile the saving
+                // preferences can choose (`document` keeps, e.g. `srgb` or `display-p3` converts).
+                let opts: Vec<(String, &str)> =
+                    photocraft_engine::prefs::Save::PROFILE_CHOICES.iter().map(|id| ((*id).to_string(), profile_label(id))).collect();
                 if crate::widgets::dropdown(ui, "export-profile", tl!("Color Profile"), &mut profile, &opts, 130.0) {
                     f.insert("profile".into(), json!(profile));
                 }

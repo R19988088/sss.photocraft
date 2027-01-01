@@ -705,6 +705,68 @@ impl Default for Export {
     }
 }
 
+/// Preferences › Saving: the colour profile a saved file is written in, per format. The document
+/// is converted (not merely re-tagged) to the chosen profile before it is encoded, and the saved
+/// file carries that profile; `"document"` keeps the document's own profile. Format ids are the
+/// built-in profile ids (`"srgb"`, `"display-p3"`, …) from [`Save::PROFILE_CHOICES`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Save {
+    /// `.sssp` projects. Display P3 by default: wide-gamut work keeps its colours across saves.
+    pub sssp: String,
+    /// `.tif` / `.tiff` (layered and flattened). Display P3 by default.
+    pub tiff: String,
+    /// `.psd` / `.psb`. sRGB, Photoshop's default RGB working space.
+    pub psd: String,
+    /// `.jpg` / `.jpeg`. sRGB, what browsers and photo labs assume.
+    pub jpeg: String,
+    /// `.png`. sRGB, as the PNG specification and browsers expect.
+    pub png: String,
+    /// `.webp`. sRGB, the WebP recommendation for SDR web images.
+    pub webp: String,
+    /// `.pdf`. sRGB for on-screen PDFs (CMYK documents keep their own profile).
+    pub pdf: String,
+    /// `.ora` (OpenRaster). sRGB: readers assume it (ORA does not store a profile).
+    pub ora: String,
+}
+
+impl Save {
+    /// Choices of every saving-profile preference; `"document"` keeps the document's profile.
+    pub const PROFILE_CHOICES: &'static [&'static str] = &["document", "srgb", "display-p3", "adobe-rgb-compat", "prophoto-compat"];
+
+    /// The profile preference for a saved file's lower-case extension (without the dot), or
+    /// `None` for formats that have no saving-profile preference (they keep what the exporter
+    /// already did: sRGB for formats without ICC support, the document's profile otherwise).
+    pub fn profile_for_extension(&self, ext: &str) -> Option<&str> {
+        Some(match ext {
+            "sssp" => self.sssp.as_str(),
+            "tif" | "tiff" => self.tiff.as_str(),
+            "psd" | "psb" => self.psd.as_str(),
+            "jpg" | "jpeg" | "jpe" | "jfif" => self.jpeg.as_str(),
+            "png" | "apng" => self.png.as_str(),
+            "webp" => self.webp.as_str(),
+            "pdf" => self.pdf.as_str(),
+            "ora" => self.ora.as_str(),
+            _ => return None,
+        })
+    }
+}
+
+impl Default for Save {
+    fn default() -> Self {
+        Self {
+            sssp: "display-p3".into(),
+            tiff: "display-p3".into(),
+            psd: "srgb".into(),
+            jpeg: "srgb".into(),
+            png: "srgb".into(),
+            webp: "srgb".into(),
+            pdf: "srgb".into(),
+            ora: "srgb".into(),
+        }
+    }
+}
+
 /// [`Performance::memory_usage_mb`]'s default.
 pub const DEFAULT_MEMORY_USAGE_MB: u32 = 8192;
 
@@ -1402,6 +1464,7 @@ pub struct Preferences {
     pub history_log: HistoryLog,
     pub file_handling: FileHandling,
     pub export: Export,
+    pub save: Save,
     pub performance: Performance,
     pub scratch_disks: ScratchDisks,
     pub cursors: Cursors,

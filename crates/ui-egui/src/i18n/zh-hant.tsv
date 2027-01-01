@@ -3693,3 +3693,9 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	liquify tool	液化工具
 	transform tool	變形工具
 	Refining Free Transform	最佳化變形預覽
+	Saving	儲存
+	sRGB	sRGB
+	Adobe RGB (1998)	Adobe RGB (1998)
+	ProPhoto RGB	ProPhoto RGB
+	OpenRaster (ORA)	OpenRaster (ORA)
+	Saved files are converted to the profile chosen for their format. Formats without an entry keep the document's profile; GIF, BMP, TGA and other formats that cannot embed an ICC profile are written as sRGB.	儲存的檔案會轉換為所選格式的色彩設定檔。未列出的格式保留文件自身的設定檔；GIF、BMP、TGA 等無法內嵌 ICC 設定檔的格式會以 sRGB 寫入。

@@ -519,6 +519,11 @@ impl PhotocraftApp {
             image_previews: previews,
             psd_maximize_compatibility: maximize,
             pcraft_full_composite: file_handling.pcraft_full_composite,
+            // Preferences › Saving: each format's colour profile is resolved from the file's
+            // extension when the save actually runs (see `ExportSettings::document_for_save`).
+            save_profiles: self.session.prefs().save.clone(),
+            save_intent: self.session.color.settings.intent(),
+            save_bpc: self.session.color.settings.bpc,
             ..ExportSettings::default()
         };
         if let Some(st) = self.session.active() {

@@ -3833,3 +3833,9 @@ mixerBrush	Very Wet, Heavy Mix	非常潮湿，深混合
 	Eyedropper Mode	吸管模式
 	Eyedropper Sample Size	吸管采样大小
 	Pigment Mixing Strength	颜料模式混合强度
+	Saving	保存
+	sRGB	sRGB
+	Adobe RGB (1998)	Adobe RGB (1998)
+	ProPhoto RGB	ProPhoto RGB
+	OpenRaster (ORA)	OpenRaster (ORA)
+	Saved files are converted to the profile chosen for their format. Formats without an entry keep the document's profile; GIF, BMP, TGA and other formats that cannot embed an ICC profile are written as sRGB.	保存的文件会转换到所选格式的颜色配置文件。未列出的格式保留文档自身的配置文件；GIF、BMP、TGA 等无法嵌入 ICC 配置文件的格式按 sRGB 写入。

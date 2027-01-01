@@ -708,7 +708,7 @@ fn layered_preview_runs_outside_the_ui_frame() {
 fn switching_export_formats_uses_independent_quality_preferences() {
     let prefs = photocraft_engine::prefs::Export { jpeg_quality: 43, webp_quality: 72, webp_lossless: false, ..Default::default() };
     let mut fields = Map::new();
-    set_format_defaults(&mut fields, "webp", &prefs);
+    set_format_defaults(&mut fields, "webp", &prefs, &photocraft_engine::prefs::Save::default());
     assert_eq!(fields["quality"], 72);
     assert_eq!(fields["lossless"], false);
     let s = settings(&fields);
@@ -716,12 +716,12 @@ fn switching_export_formats_uses_independent_quality_preferences() {
     assert_eq!(s.webp_quality, Some(72));
     assert_eq!(s.jpeg_quality, None);
 
-    set_format_defaults(&mut fields, "jpg", &prefs);
+    set_format_defaults(&mut fields, "jpg", &prefs, &photocraft_engine::prefs::Save::default());
     assert_eq!(fields["quality"], 43);
     assert_eq!(settings(&fields).jpeg_quality, Some(43));
     assert_eq!(settings(&fields).webp_quality, None);
 
-    set_format_defaults(&mut fields, "webp", &photocraft_engine::prefs::Export::default());
+    set_format_defaults(&mut fields, "webp", &photocraft_engine::prefs::Export::default(), &photocraft_engine::prefs::Save::default());
     assert!(settings(&fields).webp_lossless, "default WebP Quick Export mode is lossless");
     assert_eq!(settings(&fields).webp_quality, None);
 }

@@ -823,6 +823,41 @@ pub fn convert_document(doc: &mut Document, dst: &Profile, intent: Intent, bpc: 
     Ok(())
 }
 
+/// The RGB built-in profile a saving preference value names (`"srgb"`, `"display-p3"`,
+/// `"adobe-rgb-compat"`, `"prophoto-compat"`). `"document"`, unknown ids and non-RGB built-ins
+/// return `None`.
+pub fn save_target_profile(spec: &str) -> Option<&'static Profile> {
+    if spec == "document" {
+        return None;
+    }
+    let profile = Builtin::from_id(spec)?.profile();
+    (profile.color_space == ColorSpace::Rgb).then_some(profile)
+}
+
+/// The document a save to a format whose Preferences › Saving profile is `spec` writes: `None`
+/// when `doc` should be encoded unchanged (`"document"`, a non-RGB document, or an RGB document
+/// already in that profile with it attached); otherwise a copy converted to that profile
+/// (colours kept through `intent` / `bpc`), or a copy tagged with it when an untagged document's
+/// working space already is the target.
+pub fn document_for_save(doc: &Document, spec: &str, intent: Intent, bpc: bool) -> Result<Option<Document>> {
+    let Some(dst) = save_target_profile(spec) else { return Ok(None) };
+    if doc.mode != ColorMode::Rgb {
+        return Ok(None);
+    }
+    let src = document_profile(doc);
+    if src.same_colors(dst) {
+        if doc.icc_profile.is_some() {
+            return Ok(None);
+        }
+        let mut tagged = doc.clone();
+        tagged.icc_profile = Some(dst.to_bytes());
+        return Ok(Some(tagged));
+    }
+    let mut copy = doc.clone();
+    convert_document(&mut copy, dst, intent, bpc)?;
+    Ok(Some(copy))
+}
+
 /// Turns a Duotone document into the sRGB document it displays as: every gray pixel and colour
 /// value becomes its printed ink colour ([`Duotone::render`], sRGB like the inks), so converting
 /// to a colour mode keeps the inks' look, as Photoshop converts them to their equivalents.
@@ -1343,6 +1378,36 @@ pub fn specs() -> Vec<CommandSpec> {
 mod tests {
     use super::*;
     use photocraft_geom::Rect;
+
+    /// Preferences › Saving: an RGB document is converted (and tagged) into the format's profile
+    /// for the saved copy without touching the document itself.
+    #[test]
+    fn document_for_save_converts_to_the_saving_profile() {
+        let mut s = session("rgb", 8);
+        paint_rgb(&mut s);
+        let original = doc(&s).clone();
+        let red = original.layers[1].surface().unwrap().pixel(8, 8);
+        // "document" and unknown ids keep the document unchanged.
+        assert!(document_for_save(&original, "document", Intent::RelativeColorimetric, true).unwrap().is_none());
+        assert!(document_for_save(&original, "vulkan", Intent::RelativeColorimetric, true).unwrap().is_none());
+        // Untagged sRGB → Display P3: converted pixel values, tagged Display P3.
+        let p3 = document_for_save(&original, "display-p3", Intent::RelativeColorimetric, true).unwrap().expect("converted");
+        assert_eq!(p3.icc_profile.as_deref(), Some(&*Builtin::DisplayP3.profile().to_bytes()));
+        assert!(document_profile(&p3).same_colors(Builtin::DisplayP3.profile()));
+        let converted = p3.layers[1].surface().unwrap().pixel(8, 8);
+        assert!(converted[0] < red[0] - 0.02 && converted[1] > red[1] + 0.05, "sRGB red is wider in P3: {red:?} -> {converted:?}");
+        assert!(document_for_save(&original, "srgb", Intent::RelativeColorimetric, true).unwrap().is_some(), "an untagged sRGB document is tagged on save");
+        // Original untouched; a document already in the target profile with it attached is unchanged.
+        assert_eq!(original.icc_profile, None);
+        assert_eq!(original.layers[1].surface().unwrap().pixel(8, 8), red);
+        let mut tagged = session("rgb", 8);
+        tagged.execute("edit.convertToProfile", json!({"profile": "display-p3", "intent": "relative"})).unwrap();
+        assert!(document_for_save(doc(&tagged), "display-p3", Intent::RelativeColorimetric, true).unwrap().is_none());
+        // Non-RGB documents keep their own mode and profile.
+        let mut cmyk = session("rgb", 8);
+        cmyk.execute("image.mode.cmyk", json!({})).unwrap();
+        assert!(document_for_save(doc(&cmyk), "display-p3", Intent::RelativeColorimetric, true).unwrap().is_none());
+    }
 
     /// Image › Mode to CMYK keeps a filled background's shared tile shared (#4531): one
     /// converted tile for the whole grid, the same colour everywhere.

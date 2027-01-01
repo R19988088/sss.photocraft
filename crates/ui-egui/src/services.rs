@@ -158,6 +158,17 @@ pub struct ExportSettings {
     /// Read and embed the files linked smart objects name ([`photocraft_io::ExportOptions::read_linked_files`]).
     /// Off for automation saves, which are granted only their target.
     pub read_linked_files: bool,
+    /// Preferences › Saving: the colour profile each format's saved file is converted to and
+    /// tagged with (`PhotocraftApp::save_settings` fills it from the session's preferences).
+    pub save_profiles: photocraft_engine::prefs::Save,
+    /// An explicit colour-profile answer for this export (Export As: a built-in profile id, or
+    /// `"document"` to keep the document's own). `None` resolves from [`Self::save_profiles`] by
+    /// the saved file's extension.
+    pub output_profile: Option<String>,
+    /// Rendering intent of the saving conversion, from Color Settings.
+    pub save_intent: photocraft_cms::Intent,
+    /// Black-point compensation of the saving conversion, from Color Settings.
+    pub save_bpc: bool,
 }
 
 impl Default for ExportSettings {
@@ -183,6 +194,10 @@ impl Default for ExportSettings {
             document_path: None,
             pcraft_cache: None,
             read_linked_files: true,
+            save_profiles: photocraft_engine::prefs::Save::default(),
+            output_profile: None,
+            save_intent: photocraft_cms::Intent::RelativeColorimetric,
+            save_bpc: true,
         }
     }
 }
@@ -217,6 +232,31 @@ impl ExportSettings {
         opts.pcraft_cache = self.pcraft_cache.clone();
         opts.read_linked_files = self.read_linked_files;
         opts
+    }
+
+    /// The colour profile a save to `path` is written in: Export As's explicit answer when it
+    /// gave one, else Preferences › Saving for the file's format (`"document"` when the format
+    /// has no saving preference, or to keep the document's own profile).
+    pub fn save_profile_for(&self, path: &str) -> &str {
+        if let Some(spec) = self.output_profile.as_deref() {
+            return spec;
+        }
+        let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+        self.save_profiles.profile_for_extension(&ext).unwrap_or("document")
+    }
+
+    /// The document a save to `path` encodes: `doc` itself, or a converted (or newly tagged) copy
+    /// in the profile [`Self::save_profile_for`] picks. `Err` when the colour conversion fails.
+    pub fn document_for_save<'a>(&self, doc: &'a Document, path: &str) -> Result<std::borrow::Cow<'a, Document>, String> {
+        let spec = self.save_profile_for(path);
+        if spec == "document" {
+            return Ok(std::borrow::Cow::Borrowed(doc));
+        }
+        let prepared = photocraft_engine::color_cmds::document_for_save(doc, spec, self.save_intent, self.save_bpc).map_err(|e| e.to_string())?;
+        Ok(match prepared {
+            Some(converted) => std::borrow::Cow::Owned(converted),
+            None => std::borrow::Cow::Borrowed(doc),
+        })
     }
 }
 

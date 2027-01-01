@@ -1281,3 +1281,37 @@ fn an_effect_cache_above_the_cap_loads_clamped_and_does_not_block_apply() {
         assert_eq!(s.execute("prefs.get", json!({"path": "fileHandling.recentFileCount"})).unwrap(), json!(7), "{saved} MB");
     }
 }
+
+#[test]
+fn saving_profiles_default_per_format_and_validate() {
+    let d = Preferences::default();
+    assert_eq!((d.save.sssp.as_str(), d.save.tiff.as_str()), ("display-p3", "display-p3"), "SSSP and TIFF default to Display P3");
+    for (format, value) in [
+        ("psd", &d.save.psd),
+        ("jpeg", &d.save.jpeg),
+        ("png", &d.save.png),
+        ("webp", &d.save.webp),
+        ("pdf", &d.save.pdf),
+        ("ora", &d.save.ora),
+    ] {
+        assert_eq!(value.as_str(), "srgb", "{format} defaults to sRGB");
+    }
+    assert_eq!(d.save.profile_for_extension("sssp"), Some("display-p3"));
+    assert_eq!(d.save.profile_for_extension("tif"), Some("display-p3"));
+    assert_eq!(d.save.profile_for_extension("tiff"), Some("display-p3"));
+    assert_eq!(d.save.profile_for_extension("jpg"), Some("srgb"));
+    assert_eq!(d.save.profile_for_extension("psd"), Some("srgb"));
+    assert_eq!(d.save.profile_for_extension("ora"), Some("srgb"));
+    assert_eq!(d.save.profile_for_extension("gif"), None, "formats without a preference keep the exporter's sRGB output");
+    assert!(SECTIONS.iter().any(|(id, title)| *id == "save" && *title == "Saving"));
+    // Old preferences without the section load the defaults; the choices validate and reset.
+    let loaded: Preferences = serde_json::from_value(json!({"export": {}})).unwrap();
+    assert_eq!(loaded.save, Save::default());
+    let mut s = session();
+    s.execute("prefs.set", json!({"path": "save.tiff", "value": "srgb"})).unwrap();
+    assert_eq!(s.prefs().save.tiff, "srgb");
+    assert!(s.execute("prefs.set", json!({"path": "save.sssp", "value": "vulkan"})).is_err(), "unknown profiles are refused");
+    assert_eq!(s.prefs().save.sssp, "display-p3");
+    s.execute("prefs.reset", json!({"path": "save"})).unwrap();
+    assert_eq!(s.prefs().save, Save::default());
+}

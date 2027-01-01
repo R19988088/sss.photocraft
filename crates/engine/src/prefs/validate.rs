@@ -7,7 +7,7 @@ use super::{
 };
 
 /// Preferences dialog sections in Photoshop's order: (id, title).
-pub const SECTIONS: [(&str, &str); 19] = [
+pub const SECTIONS: [(&str, &str); 20] = [
     ("general", "General"),
     ("interface", "Interface"),
     ("workspace", "Workspace"),
@@ -18,6 +18,7 @@ pub const SECTIONS: [(&str, &str); 19] = [
     ("historyLog", "History Log"),
     ("fileHandling", "File Handling"),
     ("export", "Export"),
+    ("save", "Saving"),
     ("performance", "Performance"),
     ("scratchDisks", "Scratch Disks"),
     ("cursors", "Cursors"),
@@ -88,6 +89,7 @@ pub fn choices(path: &str) -> Option<&'static [&'static str]> {
         "export.quickExportFormat" => QuickExportFormat::NAMES,
         "export.quickExportLocation" => ExportLocation::NAMES,
         "export.metadata" => ExportMetadata::NAMES,
+        "save.sssp" | "save.tiff" | "save.psd" | "save.jpeg" | "save.png" | "save.webp" | "save.pdf" | "save.ora" => super::Save::PROFILE_CHOICES,
         "cursors.painting" => PaintingCursor::NAMES,
         "cursors.other" => OtherCursor::NAMES,
         "tools.rightClickWithPaintingTools" => RightClickPaint::NAMES,

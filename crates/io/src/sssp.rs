@@ -1388,7 +1388,17 @@ fn import_json(name: &str, bytes: &[u8]) -> Result<ImportResult> {
         flat.push((layer_id, finished));
     }
     document.layers = assemble_groups(flat, &root, &mut warnings);
+    document.icc_profile = sssp_color_profile(&root);
     Ok(ImportResult { document, warnings, source_read_only: true, preview_only: false })
+}
+
+/// The RGB ICC profile stored in the `pcColorProfile` metadata key (base64 ICC) by PhotoCraft's
+/// own saves; `None` when the key is absent, undecodable or not an RGB profile.
+fn sssp_color_profile(metadata: &Value) -> Option<std::sync::Arc<Vec<u8>>> {
+    let encoded = metadata.get("pcColorProfile")?.as_str()?;
+    let bytes = photocraft_sssp::base64_decode(encoded).ok()?;
+    let profile = photocraft_cms::Profile::parse(&bytes).ok()?;
+    (profile.color_space == photocraft_cms::ColorSpace::Rgb).then(|| std::sync::Arc::new(bytes))
 }
 
 /// A JSON raster layer's pixels as an `RGBA32F` surface at the canvas size.
@@ -1479,6 +1489,7 @@ fn import_project(name: &str, project: photocraft_sssp::Project) -> Result<Impor
         flat.push((layer_id, finished));
     }
     document.layers = assemble_groups(flat, &inline, &mut warnings);
+    document.icc_profile = sssp_color_profile(&inline);
     Ok(ImportResult { document, warnings, source_read_only: true, preview_only: false })
 }
 
@@ -2939,6 +2950,11 @@ pub fn export(doc: &Document, ctl: &photocraft_raster::Interrupt) -> Result<Expo
         project.metadata["activeLayerID"] = Value::String(active.clone());
     }
     project.metadata["canvasDPI"] = Value::from(doc.resolution_dpi);
+    // PhotoCraft extension: the document's colour profile, so a wide-gamut project (Display P3,
+    // Adobe RGB, a custom ICC) reopens in the profile it was saved in instead of sRGB.
+    if let Some(icc) = &doc.icc_profile {
+        project.metadata["pcColorProfile"] = Value::String(photocraft_sssp::base64_encode(icc.as_slice()));
+    }
     project.tiles = state.tiles;
     let warnings = state.warnings;
     // Big extension payloads (full-canvas masks, editable content blobs) live in the resource
@@ -2992,6 +3008,41 @@ mod tests {
         }).expect("a raster layer");
         assert!(raster.tiles().count() > 0);
         println!("warnings: {:?}", result.warnings);
+    }
+
+    /// PhotoCraft's own saves keep the document's ICC profile in `pcColorProfile`, so a Display P3
+    /// (or other wide-gamut) project reopens with its colours instead of sRGB.
+    #[test]
+    fn export_stores_and_import_restores_the_colour_profile() {
+        let p3 = photocraft_cms::Builtin::DisplayP3.profile();
+        let make_doc = |icc: Option<std::sync::Arc<Vec<u8>>>| {
+            let mut doc = Document::new("wide", Size::new(8, 6), ColorMode::Rgb, SampleType::F32);
+            let surf = Surface::with_default(PixelFormat::RGBA32F, &[0.2, 0.4, 0.6, 1.0]);
+            doc.layers.push(Layer::new("Background", LayerContent::Raster(surf)));
+            doc.icc_profile = icc;
+            doc
+        };
+        let saved = export(&make_doc(Some(p3.to_bytes())), &photocraft_raster::Interrupt::NONE).expect("export");
+        let back = import("wide.sssp", &saved.bytes).expect("import");
+        assert_eq!(back.document.icc_profile.as_deref(), Some(&*p3.to_bytes()));
+        // A document without a profile stays untagged.
+        let saved = export(&make_doc(None), &photocraft_raster::Interrupt::NONE).expect("export");
+        let back = import("plain.sssp", &saved.bytes).expect("import");
+        assert!(back.document.icc_profile.is_none());
+        // The JSON flavour (older C3 builds / shared files) carries the same key.
+        let json = serde_json::json!({
+            "formatName": "sssp", "formatVersion": 1, "canvasWidth": 2, "canvasHeight": 2,
+            "layers": [], "pcColorProfile": photocraft_sssp::base64_encode(p3.to_bytes().as_slice()),
+        });
+        let back = import("shared.sssp", json.to_string().as_bytes()).expect("json import");
+        assert_eq!(back.document.icc_profile.as_deref(), Some(&*p3.to_bytes()));
+        // A bogus profile is ignored rather than failing the import.
+        let bad = serde_json::json!({
+            "formatName": "sssp", "formatVersion": 1, "canvasWidth": 2, "canvasHeight": 2,
+            "layers": [], "pcColorProfile": photocraft_sssp::base64_encode(b"not an icc profile"),
+        });
+        let back = import("bad.sssp", bad.to_string().as_bytes()).expect("json import");
+        assert!(back.document.icc_profile.is_none());
     }
 
     fn sample_gradient_map() -> Option<Vec<u8>> {

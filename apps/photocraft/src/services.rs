@@ -474,6 +474,10 @@ fn save_through(
 ) -> Result<Vec<String>, String> {
     ctl.progress(0.0, "Encoding");
     let opts = export_options(settings);
+    // Preferences › Saving: convert (or tag) the document in this format's colour profile
+    // before encoding. The live document is untouched; only the encoded copy is converted.
+    let prepared = settings.document_for_save(doc, path)?;
+    let doc = prepared.as_ref();
     let cancelled = || ctl.check().is_err();
     let progress = |f: f32| ctl.progress(f * ENCODE_SHARE, "");
     let interrupt = photocraft_raster::Interrupt::new(&cancelled, &progress);
@@ -742,7 +746,10 @@ pub fn native(automation: Option<photocraft_automation::AuthorizedWorkspace>) ->
         })),
         export: Some(Box::new(|doc: &Document, path: &str, settings: &photocraft_ui_egui::ExportSettings| {
             let opts = export_options(settings);
-            crate::crash_guard::guard("Export", || photocraft_io::export(doc, path, &opts).map(|r| (r.bytes, r.warnings)).map_err(|e| e.to_string()))
+            // Preferences › Saving (or Export As's own Color Profile answer): the colour profile
+            // this file is written in.
+            let prepared = settings.document_for_save(doc, path)?;
+            crate::crash_guard::guard("Export", || photocraft_io::export(prepared.as_ref(), path, &opts).map(|r| (r.bytes, r.warnings)).map_err(|e| e.to_string()))
         })),
         save_file: Some(Arc::new(save_file)),
         file_dialog: Some(Box::new(show_file_dialog)),

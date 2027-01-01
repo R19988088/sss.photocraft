@@ -67,6 +67,18 @@ pub(super) fn humanize(key: &str) -> String {
     if key == "pcraftFullComposite" {
         return "Save Full-Size Composite in .pcraft Files".into();
     }
+    // Saving: the formats as people write them (SSSP, TIFF, WebP…), not "Sssp"/"Webp".
+    match key {
+        "sssp" => return "SSSP".into(),
+        "tiff" => return "TIFF".into(),
+        "psd" => return "PSD / PSB".into(),
+        "jpeg" => return "JPEG".into(),
+        "png" => return "PNG".into(),
+        "webp" => return "WebP".into(),
+        "pdf" => return "PDF".into(),
+        "ora" => return "OpenRaster (ORA)".into(),
+        _ => {}
+    }
     // Plug-ins: Photoshop's wording (#9392).
     if key == "generatorEnabled" {
         return "Enable Generator".into();
@@ -122,6 +134,12 @@ pub(super) fn choice_label(v: &str) -> String {
         "ahd" => "AHD (adaptive homogeneity)".into(),
         "mhc" => "Malvar–He–Cutler".into(),
         "cpu" => "CPU (no GPU acceleration)".into(),
+        // Preferences › Saving colour-profile choices.
+        "document" => "Document Profile".into(),
+        "srgb" => "sRGB".into(),
+        "display-p3" => "Display P3".into(),
+        "adobe-rgb-compat" => "Adobe RGB (1998)".into(),
+        "prophoto-compat" => "ProPhoto RGB".into(),
         v => humanize(v),
     }
 }
@@ -259,6 +277,15 @@ fn prefs_body(ui: &mut egui::Ui, f: &mut Map<String, Value>, system: Option<egui
                     }
                     if section == "performance" {
                         gpu_status_rows(ui, f.get("__gpuInfo"), f.get("__gpuAdapters"), obj);
+                    }
+                    if section == "save" {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(tl!(
+                                "Saved files are converted to the profile chosen for their format. Formats without an entry keep the document's profile; GIF, BMP, TGA and other formats that cannot embed an ICC profile are written as sRGB."
+                            ))
+                            .color(t.text_faint),
+                        );
                     }
                     ui.add_space(8.0);
                 }
