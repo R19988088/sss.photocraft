@@ -81,7 +81,7 @@ pub fn track_focus(ctx: &Context) {
 /// A colour picked while 图案 is armed keeps the mode on and paints that solid colour instead of
 /// the sampled patch: 图案 can output a single colour too. 图案 itself (or a new sample) brings
 /// the patch back (`tools.setColorSource` with `solid`).
-fn keep_pattern_solid(app: &mut PhotocraftApp) {
+pub(crate) fn keep_pattern_solid(app: &mut PhotocraftApp) {
     let b = &app.session.tools.brush;
     if b.pattern_enabled && !b.pattern_solid {
         let _ = app.run("tools.setColorSource", json!({"pattern": true, "solid": true}));

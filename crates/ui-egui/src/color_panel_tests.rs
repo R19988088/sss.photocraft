@@ -732,3 +732,149 @@ fn the_panel_menu_sets_the_brush_mixing_strength() {
     assert_eq!(h.state().session.prefs().painting.pigment_mix_strength, 70.0);
     assert!((h.state().session.tools.brush.pigment_mix_strength - 0.7).abs() < 1e-6, "the engine copies it onto the brush");
 }
+
+/// Presses the primary button at `at` (the pointer arrives there first) and runs exactly the
+/// press frame.
+fn pointer_down(h: &mut Harness<'_, PhotocraftApp>, at: Pos2) {
+    h.hover_at(at);
+    h.run_steps(1);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+}
+
+fn pointer_move(h: &mut Harness<'_, PhotocraftApp>, at: Pos2) {
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(1);
+}
+
+fn pointer_up(h: &mut Harness<'_, PhotocraftApp>, at: Pos2) {
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+}
+
+fn color_close(a: egui::Color32, b: egui::Color32) -> bool {
+    (0..4).all(|i| (i32::from(a[i]) - i32::from(b[i])).abs() <= 4)
+}
+
+/// The C2 palette's hue strip picks on the press frame, follows moves smaller than egui's click
+/// threshold, and the square's gradient and knob show the new hue in that same frame instead of
+/// trailing the indicator by a frame.
+#[test]
+fn c2_hue_strip_picks_on_press_and_redraws_the_square_in_the_same_frame() {
+    let mut h = color_tab(ThemeKind::Studio, ColorPanelMode::C2, [1.0, 0.0, 0.0, 1.0]);
+    let strip = h.get_by_label("Hue Strip").rect();
+    // Two thirds down is hue 240 (blue), the strip reading red at the top and hue 1 at the bottom.
+    let at = pos2(strip.center().x, strip.top() + strip.height() * 2.0 / 3.0);
+    pointer_down(&mut h, at);
+    let now = h.state().session.tools.foreground;
+    assert_ne!(now, [1.0, 0.0, 0.0, 1.0], "the press itself picks the hue");
+    let hue = crate::panels::srgb_hsva(now);
+    assert!((hue.h * 360.0 - 240.0).abs() < 8.0, "two thirds down is blue: {hue:?}");
+    let want = crate::panels::hsva_color32(hue);
+    // The square is the 21 x 21 mesh; its row 0 is v = 1 and vertex 20 the pure hue corner.
+    let bounds = h
+        .output()
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Mesh(m) if m.vertices.len() == 21 * 21 => Some(m.calc_bounds()),
+            _ => None,
+        })
+        .expect("the C2 square is a 21 x 21 mesh");
+    let corner = h
+        .output()
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Mesh(m) if m.vertices.len() == 21 * 21 => Some(m.vertices[20].color),
+            _ => None,
+        })
+        .unwrap();
+    let knob_at = pos2(bounds.right(), bounds.top());
+    let mut knob_fill = None;
+    for clipped in &h.output().shapes {
+        if let egui::Shape::Circle(c) = &clipped.shape
+            && c.center.distance(knob_at) < 0.6
+            && c.fill.a() == 255
+            && c.radius >= 4.0
+        {
+            knob_fill = Some(c.fill);
+        }
+    }
+    let knob = knob_fill.expect("the C2 knob is drawn at the square's top-right corner");
+    assert!(color_close(corner, want), "square top-right {corner:?} is the new hue {want:?}");
+    assert!(color_close(knob, want), "knob {knob:?} is the new hue {want:?}");
+    // A move smaller than the click threshold still follows at once. Hue runs from red at the top
+    // (0) to red at the bottom (1), so moving down raises the hue.
+    let before = h.state().session.tools.foreground;
+    pointer_move(&mut h, at + vec2(0.0, 3.0));
+    let after = h.state().session.tools.foreground;
+    assert_ne!(after, before, "a 3 pt drag adjusts the hue");
+    let moved = crate::panels::srgb_hsva(after);
+    assert!(moved.h > hue.h && moved.h < hue.h + 0.05, "moving down moves the hue down the strip: {hue:?} -> {moved:?}");
+    pointer_up(&mut h, at + vec2(0.0, 3.0));
+}
+
+/// Dragging the hue strip past either end clamps to red instead of wrapping round to the other end.
+#[test]
+fn c2_hue_strip_clamps_at_its_ends() {
+    let mut h = color_tab(ThemeKind::Studio, ColorPanelMode::C2, [0.2, 0.4, 0.6, 1.0]);
+    let strip = h.get_by_label("Hue Strip").rect();
+    let at = pos2(strip.center().x, strip.top() + strip.height() * 0.5);
+    pointer_down(&mut h, at);
+    pointer_move(&mut h, pos2(at.x, strip.bottom() + 30.0));
+    let bottom = crate::panels::srgb_hsva(h.state().session.tools.foreground);
+    assert!(bottom.h < 0.02 || bottom.h > 0.98, "below the strip stays at red (hue 1), not wrapped: {bottom:?}");
+    pointer_move(&mut h, pos2(at.x, strip.top() - 30.0));
+    let top = crate::panels::srgb_hsva(h.state().session.tools.foreground);
+    assert!(top.h < 0.02 || top.h > 0.98, "above the strip stays at red (hue 0), not wrapped: {top:?}");
+    pointer_up(&mut h, pos2(at.x, strip.top() - 30.0));
+}
+
+/// The C2 knob floats on the overlay above the panel's own clip: drawn inside a clipped card, a
+/// knob on the square's top-right corner is a complete circle that reaches above the card and is
+/// clipped only to the window.
+#[test]
+fn c2_palette_knob_floats_above_the_card_clip() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.session.tools.foreground = [1.0, 0.0, 0.0, 1.0];
+    app.ui.color_panel.mode = ColorPanelMode::C2;
+    let mut h = Harness::builder().with_size(vec2(300.0, 400.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut PhotocraftApp| {
+            if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                // A card that ends just below the square's top edge — as the dock card clips it.
+                let card = egui::Rect::from_min_size(pos2(20.0, 80.0), vec2(240.0, 40.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
+                    ui.set_clip_rect(card);
+                    crate::color_panel_ui::panel(app, ui);
+                });
+            }
+        },
+        app,
+    );
+    PhotocraftApp::setup_context(&h.ctx, ThemeKind::Studio);
+    h.run_steps(3);
+    let content = h.ctx.content_rect();
+    let (mut square, mut circles) = (None, Vec::new());
+    for clipped in &h.output().shapes {
+        match &clipped.shape {
+            egui::Shape::Mesh(m) if m.vertices.len() == 21 * 21 => square = Some(m.calc_bounds()),
+            egui::Shape::Circle(c) => circles.push((c.center, c.radius, clipped.clip_rect)),
+            _ => {}
+        }
+    }
+    let square = square.expect("the C2 square is drawn");
+    // Pure red is s = v = 1: the knob sits on the square's top-right corner.
+    let corner = pos2(square.right(), square.top());
+    let knob: Vec<_> = circles.into_iter().filter(|(c, _, _)| c.distance(corner) < 0.6).collect();
+    assert!(knob.iter().any(|(_, r, _)| *r >= 4.0), "the knob is drawn at the square's top-right corner: {knob:?}");
+    for (center, radius, clip) in knob {
+        assert_eq!(clip, content, "the knob is clipped to the window, not to the card: {clip:?}");
+        let visible = egui::Rect::from_center_size(center, vec2(2.0 * radius, 2.0 * radius)).intersect(clip);
+        assert!(
+            visible.height() >= 2.0 * radius - 0.01 && visible.width() >= 2.0 * radius - 0.01,
+            "the knob is a complete circle: {visible:?}"
+        );
+        assert!(visible.top() < square.top() - 2.0, "the knob reaches above the square: {visible:?} vs {square:?}");
+    }
+}

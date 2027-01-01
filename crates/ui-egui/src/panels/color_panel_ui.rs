@@ -245,8 +245,7 @@ fn track(ui: &egui::Ui, r: Rect, resp: &egui::Response, value: &mut f32, lo: f32
     ui.painter().add(mesh);
     ui.painter().rect_stroke(bar, 0.0, Stroke::new(1.0, t.field_border), StrokeKind::Outside);
     let mut changed = false;
-    if (resp.dragged() || resp.clicked())
-        && let Some(p) = resp.interact_pointer_pos()
+    if let Some(p) = widgets::pick_pos(resp)
         && bar.width() > 0.0
         && hi > lo
     {
@@ -336,9 +335,7 @@ fn wheel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     // The ring or the triangle, from where the press began (kept for frames without a press
     // origin), so a drag that leaves the ring keeps turning the hue.
     let drag_key = ui.scope_id().with("color-wheel-drag");
-    if (resp.dragged() || resp.clicked())
-        && let Some(p) = resp.interact_pointer_pos()
-    {
+    if let Some(p) = widgets::pick_pos(&resp) {
         // A click is where it landed; a drag goes by where its press began.
         let origin = if resp.clicked() { Some(p) } else { ui.input(|i| i.pointer.press_origin()) };
         // `None`: the press began beside the wheel (the area spans the panel), which picks nothing.
@@ -368,13 +365,14 @@ fn wheel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             None => {}
         }
     }
-    // Knobs: on the ring at the hue, in the triangle at the saturation and brightness.
+    // Knobs: on the ring at the hue, in the triangle at the saturation and brightness. They float
+    // on the overlay layer, so at the wheel's edge they are not clipped by the panel.
     let a = h * TAU;
     let ring_knob = center + vec2(a.cos(), -a.sin()) * (inner + ring_w / 2.0);
     let tri_knob = triangle_point(tri, s, b);
+    let mut marks = crate::panels::color::PickerMarks::default();
     for k in [ring_knob, tri_knob] {
-        ui.painter().circle_stroke(k, 5.0, Stroke::new(1.5, Color32::WHITE));
-        ui.painter().circle_stroke(k, 6.5, Stroke::new(1.0, Color32::from_black_alpha(160)));
+        marks.rings(k, 5.0, 6.5);
     }
     // Photoshop's add-to-swatches button under the wheel.
     let add = Rect::from_min_size(pos2(area.right() - 16.0, area.bottom() - 16.0), vec2(14.0, 14.0));
@@ -391,6 +389,9 @@ fn wheel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     }
     if changed {
         apply_values(app, ui, Model::Hsb, v);
+    }
+    if area.intersects(ui.clip_rect()) {
+        marks.paint(ui.ctx(), "wheel");
     }
 }
 
@@ -724,6 +725,16 @@ pub fn persist(app: &mut PhotocraftApp) {
         }
     }
     app.ui.color_panel_synced = Some(now);
+}
+
+/// [`persist`] once per frame from the dock. While a pointer button is held (a picker drag in
+/// flight) the panel is rewriting its colour every frame; skip the per-frame serialise and write
+/// on the release frame instead.
+pub fn persist_frame(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    if ctx.input(|i| i.pointer.any_down()) {
+        return;
+    }
+    persist(app);
 }
 
 /// Restore the remembered Color panel options (at launch, or after a preference change made

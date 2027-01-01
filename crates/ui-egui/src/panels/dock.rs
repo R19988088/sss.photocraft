@@ -18,7 +18,7 @@ pub fn dock_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let _ = &t;
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| crate::panel_docking::show(app, ui));
     crate::dock::persist(app, ui.ctx());
-    crate::color_panel_ui::persist(app);
+    crate::color_panel_ui::persist_frame(app, ui.ctx());
 }
 
 /// The dock and its icon rail as one right panel, for the layout with the toolbox between the
@@ -67,7 +67,7 @@ pub fn dock_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         let mut dock_ui = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
         crate::panel_docking::show_dock(app, &mut dock_ui);
         crate::dock::persist(app, ui.ctx());
-        crate::color_panel_ui::persist(app);
+        crate::color_panel_ui::persist_frame(app, ui.ctx());
         return;
     }
     let iconic = metrics.iconic_only;
@@ -195,7 +195,7 @@ pub fn dock_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         );
     crate::panel_docking::record::dock_panel_rect(ui.ctx(), panel.response.rect);
     crate::dock::persist(app, ui.ctx());
-    crate::color_panel_ui::persist(app);
+    crate::color_panel_ui::persist_frame(app, ui.ctx());
 }
 
 /// True while the dock-edge resize drag has a stored start: a synthetic/accessibility click can

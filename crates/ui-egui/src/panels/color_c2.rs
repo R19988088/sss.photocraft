@@ -14,7 +14,7 @@ use serde_json::json;
 
 use crate::PhotocraftApp;
 use crate::panels::c32;
-use crate::panels::color::{PALETTE_PICKER, PALETTE_WIDTH, hsva_color32, hsva_srgb, palette_scale, srgb_bytes, srgb_hsva};
+use crate::panels::color::{PALETTE_PICKER, PALETTE_WIDTH, PickerMarks, hsva_color32, hsva_srgb, palette_scale, srgb_bytes, srgb_hsva};
 use crate::theme::Tokens;
 
 /// The source column at the field's left, as the reference palette draws it: the sampled pattern
@@ -100,8 +100,8 @@ fn sources(app: &mut PhotocraftApp, ui: &mut egui::Ui, r: Rect) {
     }
 }
 
-/// A shaded quad grid over `rect`, coloured by `color(x, y)` with x, y in 0..1 (y down).
-fn gradient(ui: &egui::Ui, rect: Rect, nx: u32, ny: u32, color: impl Fn(f32, f32) -> Color32) {
+/// A shaded quad grid mesh over `rect`, coloured by `color(x, y)` with x, y in 0..1 (y down).
+fn gradient_mesh(rect: Rect, nx: u32, ny: u32, color: impl Fn(f32, f32) -> Color32) -> Mesh {
     let mut mesh = Mesh::default();
     for y in 0..=ny {
         for x in 0..=nx {
@@ -116,43 +116,40 @@ fn gradient(ui: &egui::Ui, rect: Rect, nx: u32, ny: u32, color: impl Fn(f32, f32
             mesh.add_triangle(a, a + nx + 2, a + nx + 1);
         }
     }
-    ui.painter().add(mesh);
+    mesh
 }
 
-fn knob(ui: &egui::Ui, p: egui::Pos2, color: Color32) {
-    ui.painter().circle_filled(p, 6.0, color);
-    ui.painter().circle_stroke(p, 6.5, Stroke::new(1.5, Color32::WHITE));
-    ui.painter().circle_stroke(p, 8.0, Stroke::new(1.0, Color32::from_black_alpha(150)));
-}
-
-/// The saturation/brightness square. Returns true when the pointer picked a colour.
-fn sv(ui: &mut egui::Ui, r: Rect, h: &mut egui::ecolor::Hsva) -> bool {
-    gradient(ui, r, 20, 20, |s, v| hsva_color32(egui::ecolor::Hsva::new(h.h, s, 1. - v, 1.)));
-    let response = ui.interact(r, ui.id().with("c2-sv"), Sense::click_and_drag());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, true, "Saturation / Brightness"));
-    let picked = (response.clicked() || response.dragged()) && response.interact_pointer_pos().is_some();
-    if picked && let Some(p) = response.interact_pointer_pos() {
-        h.s = ((p.x - r.left()) / r.width()).clamp(0., 1.);
-        h.v = (1. - (p.y - r.top()) / r.height()).clamp(0., 1.);
+/// The saturation/brightness square's mesh for hue `hue`: rebuilt only when the square's rect or
+/// the hue changes, so dragging inside the square (and any ordinary repaint) reuses it instead
+/// of re-shading 441 vertices every frame.
+fn sv_mesh(ui: &egui::Ui, r: Rect, hue: f32) -> Mesh {
+    type Key = (u32, u32, u32, u32, u32);
+    let id = egui::Id::unique("c2-sv-mesh");
+    let key: Key = (r.min.x.to_bits(), r.min.y.to_bits(), r.width().to_bits(), r.height().to_bits(), hue.to_bits());
+    if let Some((cached, mesh)) = ui.data(|d| d.get_temp::<(Key, Mesh)>(id))
+        && cached == key
+    {
+        return mesh;
     }
-    knob(ui, pos2(r.left() + h.s * r.width(), r.top() + (1. - h.v) * r.height()), hsva_color32(*h));
-    picked
+    let mesh = gradient_mesh(r, 20, 20, |s, v| hsva_color32(egui::ecolor::Hsva::new(hue, s, 1. - v, 1.)));
+    ui.data_mut(|d| d.insert_temp(id, (key, mesh.clone())));
+    mesh
 }
 
-/// The vertical hue strip. Returns true when the pointer picked a hue.
-fn hue(ui: &mut egui::Ui, r: Rect, h: &mut egui::ecolor::Hsva) -> bool {
-    gradient(ui, r, 1, 36, |_, v| hsva_color32(egui::ecolor::Hsva::new(v, 1., 1., 1.)));
-    let response = ui.interact(r, ui.id().with("c2-hue"), Sense::click_and_drag());
-    // "Hue Strip", not "Hue": the 颜色数值 rows below the swatches own "Hue", and two nodes with
-    // one name would make either of them ambiguous.
-    response.widget_info(|| egui::WidgetInfo::slider(true, f64::from(h.h * 360.0), "Hue Strip"));
-    let picked = (response.clicked() || response.dragged()) && response.interact_pointer_pos().is_some();
-    if picked && let Some(p) = response.interact_pointer_pos() {
-        h.h = ((p.y - r.top()) / r.height()).rem_euclid(1.);
+/// The vertical hue strip's mesh: its colours never depend on the picked hue, so it is built
+/// once per strip rect and reused every frame.
+fn hue_mesh(ui: &egui::Ui, r: Rect) -> Mesh {
+    type Key = (u32, u32, u32, u32);
+    let id = egui::Id::unique("c2-hue-mesh");
+    let key: Key = (r.min.x.to_bits(), r.min.y.to_bits(), r.width().to_bits(), r.height().to_bits());
+    if let Some((cached, mesh)) = ui.data(|d| d.get_temp::<(Key, Mesh)>(id))
+        && cached == key
+    {
+        return mesh;
     }
-    let y = r.top() + h.h * r.height();
-    ui.painter().line_segment([pos2(r.left() - 2., y), pos2(r.right() + 2., y)], Stroke::new(2., Tokens::get(ui.ctx()).text));
-    picked
+    let mesh = gradient_mesh(r, 1, 36, |_, v| hsva_color32(egui::ecolor::Hsva::new(v, 1., 1., 1.)));
+    ui.data_mut(|d| d.insert_temp(id, (key, mesh.clone())));
+    mesh
 }
 
 /// egui HSB back to the straight sRGB the tools store.
@@ -209,7 +206,11 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let left = 54. * scale;
     let side = PALETTE_PICKER * scale;
     let pad = ((width - PALETTE_WIDTH * scale) / 2.).max(0.);
-    let mut changed = false;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, side), Sense::hover());
+    sources(app, ui, Rect::from_min_size(rect.min + vec2(pad, 0.), vec2(left, side)));
+    let square = Rect::from_min_size(pos2(rect.min.x + pad + left + 8. * scale, rect.min.y), vec2(side, side));
+    let strip = Rect::from_min_size(pos2(square.right() + 8. * scale, square.top()), vec2(25. * scale, square.height()));
+
     let key = egui::Id::new(("c2-hue", background));
     let color = if background { app.session.tools.background } else { app.session.tools.foreground };
     let raw = srgb_hsva(color);
@@ -223,17 +224,78 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if h.v < 0.04 && h.s < remembered.1 {
         h.s += (remembered.1 - h.s) * (1. - h.v / 0.04).clamp(0., 1.);
     }
-    let (rect, _) = ui.allocate_exact_size(vec2(width, side), Sense::hover());
-    sources(app, ui, Rect::from_min_size(rect.min + vec2(pad, 0.), vec2(left, side)));
-    let square = Rect::from_min_size(pos2(rect.min.x + pad + left + 8. * scale, rect.min.y), vec2(side, side));
-    changed |= sv(ui, square, &mut h);
-    changed |= hue(ui, Rect::from_min_size(pos2(square.right() + 8. * scale, square.top()), vec2(25. * scale, square.height())), &mut h);
-    if changed {
-        super::color_panel_ui::set_color(app, ui.ctx(), background, panels_srgb(h));
+
+    // 1. Read the pointer first. `pick_pos` picks on the press itself and follows a drag from the
+    //    first pixel instead of waiting for egui's drag threshold (the Hue Cube's field and strip
+    //    already do, #7793), so a hue slide responds at once and the square, the knob, the hue
+    //    indicator and the source chips below all show this frame's pick instead of trailing a
+    //    frame behind.
+    let sv_response = ui.interact(square, ui.id().with("c2-sv"), Sense::click_and_drag());
+    let hue_response = ui.interact(strip, ui.id().with("c2-hue"), Sense::click_and_drag());
+    let sv_pick = crate::widgets::pick_pos(&sv_response);
+    let hue_pick = crate::widgets::pick_pos(&hue_response);
+    let mut adjusted = false;
+    if let Some(p) = hue_pick {
+        // Clamped, not wrapped: dragging past the strip's end stays at red instead of jumping
+        // back to the other end.
+        let hue = ((p.y - strip.top()) / strip.height()).clamp(0., 1.).min(0.9999);
+        if (hue - h.h).abs() > 1e-6 {
+            h.h = hue;
+            adjusted = true;
+        }
     }
-    if changed || (raw.s > 0.001 && (raw.v > 0.04 || raw.s > remembered.1)) {
+    if let Some(p) = sv_pick {
+        let s = ((p.x - square.left()) / square.width()).clamp(0., 1.);
+        let v = (1. - (p.y - square.top()) / square.height()).clamp(0., 1.);
+        if (s - h.s).abs() > 1e-6 || (v - h.v).abs() > 1e-6 {
+            h.s = s;
+            h.v = v;
+            adjusted = true;
+        }
+    }
+    let picked = sv_pick.is_some() || hue_pick.is_some();
+    let mut changed = adjusted;
+    if picked {
+        let rgb = panels_srgb(h);
+        let bytes = srgb_bytes([rgb[0], rgb[1], rgb[2], 1.0]);
+        if bytes != srgb_bytes(color) {
+            super::color_panel_ui::set_color(app, ui.ctx(), background, rgb);
+            changed = true;
+        } else if !background {
+            // Same colour picked again: no recolour, but picking the solid colour while 图案 is
+            // armed still switches 图案 to paint it (see `apply_color::foreground_changed`).
+            crate::apply_color::keep_pattern_solid(app);
+        }
+    }
+    if changed {
+        ui.ctx().request_repaint();
+    }
+    if picked || (raw.s > 0.001 && (raw.v > 0.04 || raw.s > remembered.1)) {
         ui.data_mut(|d| d.insert_temp(key, (h.h, h.s)));
     }
+    sv_response.widget_info(|| egui::WidgetInfo::slider(true, f64::from(h.v), "Saturation / Brightness"));
+    // "Hue Strip", not "Hue": the 颜色数值 rows below the swatches own "Hue", and two nodes with
+    // one name would make either of them ambiguous.
+    hue_response.widget_info(|| egui::WidgetInfo::slider(true, f64::from(h.h * 360.0), "Hue Strip"));
+
+    // 2. Paint with the settled colour. The gradients stay on the panel's own layer; the knob and
+    //    the hue indicator go on the floating overlay so they are not cut at the field's edge and
+    //    can cover the dock chrome above the panel.
+    let mut marks = PickerMarks::default();
+    ui.painter().add(sv_mesh(ui, square, h.h));
+    let knob_at = pos2(square.left() + h.s * square.width(), square.top() + (1. - h.v) * square.height());
+    marks.knob(knob_at, hsva_color32(h), scale);
+    ui.painter().add(hue_mesh(ui, strip));
+    let y = strip.top() + h.h * strip.height();
+    marks.line_segment(
+        pos2(strip.left() - 2., y),
+        pos2(strip.right() + 2., y),
+        Stroke::new(2., Tokens::get(ui.ctx()).text),
+    );
+    if square.intersects(ui.clip_rect()) || strip.intersects(ui.clip_rect()) {
+        marks.paint(ui.ctx(), "c2");
+    }
+
     // Store completed selections, not every intermediate colour along a drag.
     if !ui.input(|i| i.pointer.any_down()) {
         let current = if background { app.session.tools.background } else { app.session.tools.foreground };

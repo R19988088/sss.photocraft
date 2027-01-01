@@ -67,12 +67,82 @@ pub(crate) fn field_hsva(mut hsva: egui::ecolor::Hsva, remembered: (f32, f32)) -
     hsva
 }
 
+/// The marks a colour disc draws over its field — the C2 palette's round knob, the Hue Cube's and
+/// the colour wheel's rings, a hue strip's indicator — collected while the face is laid out and
+/// painted afterwards on a top-level overlay layer.
+///
+/// The overlay is an egui `Area` in `Order::Foreground` (not a bare `layer_painter`, which egui
+/// drains after every Area of that order and would cover right-click menus and dialogs). It is
+/// clipped only to the window's content rect, so a knob sitting on the field's edge is not cut by
+/// the dock card or its scroll area and can cover the tab strip above it; it takes no input, so
+/// the picker's own widgets keep every click and drag.
+#[derive(Default)]
+pub(crate) struct PickerMarks {
+    shapes: Vec<egui::Shape>,
+}
+
+/// The overlay layer's id for one picking face (`tag` distinguishes faces that may be on screen
+/// in the same frame, e.g. the dock's panel and a picker dialog). It is reused every frame so the
+/// area keeps its place in the layer order (later popups and dialogs are opened above it).
+fn marks_id(tag: &'static str) -> egui::Id {
+    egui::Id::new(("photocraft-color-picker-marks", tag))
+}
+
+impl PickerMarks {
+    pub(crate) fn push(&mut self, shape: egui::Shape) {
+        self.shapes.push(shape);
+    }
+
+    /// The C2 palette's round knob: soft shadow, the picked colour, a white ring and a dark
+    /// outline. Radii follow the dock scale `s` so a narrow dock keeps the same proportions.
+    pub(crate) fn knob(&mut self, center: egui::Pos2, fill: Color32, s: f32) {
+        let s = s.max(0.5);
+        self.shapes.push(egui::Shape::circle_filled(center + vec2(0.0, 0.9 * s), 9.4 * s, Color32::from_black_alpha(26)));
+        self.shapes.push(egui::Shape::circle_filled(center + vec2(0.0, 0.5 * s), 8.8 * s, Color32::from_black_alpha(42)));
+        self.shapes.push(egui::Shape::circle_filled(center, 6.0 * s, fill));
+        self.shapes.push(egui::Shape::circle_stroke(center, 6.5 * s, Stroke::new(1.5 * s, Color32::WHITE)));
+        self.shapes.push(egui::Shape::circle_stroke(center, 8.0 * s, Stroke::new(1.0 * s, Color32::from_black_alpha(150))));
+    }
+
+    /// The two-ring marker of the Hue Cube's field and the colour wheel.
+    pub(crate) fn rings(&mut self, center: egui::Pos2, inner: f32, outer: f32) {
+        self.shapes.push(egui::Shape::circle_stroke(center, inner, Stroke::new(1.5, Color32::WHITE)));
+        self.shapes.push(egui::Shape::circle_stroke(center, outer, Stroke::new(1.0, Color32::from_black_alpha(160))));
+    }
+
+    /// A hue strip's indicator line.
+    pub(crate) fn line_segment(&mut self, a: egui::Pos2, b: egui::Pos2, stroke: Stroke) {
+        self.shapes.push(egui::Shape::line_segment([a, b], stroke));
+    }
+
+    /// Paint every collected mark on the overlay. Nothing is drawn without marks, so the area only
+    /// exists in frames where a disc face is on show.
+    pub(crate) fn paint(self, ctx: &egui::Context, tag: &'static str) {
+        let shapes = self.shapes;
+        if shapes.is_empty() {
+            return;
+        }
+        let _ = egui::Area::new(marks_id(tag))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .fixed_pos(egui::Pos2::ZERO)
+            .show(ctx, |ui| {
+                let painter = ui.painter();
+                for shape in shapes {
+                    painter.add(shape);
+                }
+            });
+    }
+}
+
 /// Photoshop's Color panel Hue Cube: a saturation/brightness field with its hue strip, drawn as
 /// shaded meshes, over a hex/RGB readout. A 色盘 face: the strip belongs to the field, nothing
 /// below it is a slider.
 pub(crate) fn color_field(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let bg_active = app.ui.color_panel.background;
+    let mut marks = PickerMarks::default();
+    let mut field_rect = Rect::NOTHING;
     let key = egui::Id::unique(("color-field-hue", bg_active));
     let mut hsva = srgb_hsva(if bg_active { app.session.tools.background } else { app.session.tools.foreground });
     // What the field showed last: a grey carries no hue, black neither hue nor saturation (#3228).
@@ -99,6 +169,7 @@ pub(crate) fn color_field(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
         // Saturation across and brightness up, hue on the strip.
         let (field, fresp) = ui.allocate_exact_size(vec2(side, side), Sense::click_and_drag());
+        field_rect = field;
         let at = |x: f32, y: f32| egui::ecolor::Hsva::new(hsva.h, x, 1.0 - y, 1.0);
         ui.painter().add(color_grid(field, 16, |x, y| hsva_color32(at(x, y))));
         ui.painter().rect_stroke(field, 0.0, Stroke::new(1.0, t.separator), StrokeKind::Outside);
@@ -113,10 +184,9 @@ pub(crate) fn color_field(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
         let (kx, ky) = (hsva.s, 1.0 - hsva.v);
         let knob = pos2(field.left() + kx * field.width(), field.top() + ky * field.height());
-        // At the extremes the knob sits on the edge: clip it to the field (#8968).
-        let painter = ui.painter().with_clip_rect(field);
-        painter.circle_stroke(knob, 5.0, Stroke::new(1.5, Color32::WHITE));
-        painter.circle_stroke(knob, 6.5, Stroke::new(1.0, Color32::from_black_alpha(160)));
+        // The knob floats on the overlay layer: a knob on the field's edge is complete and can
+        // cover the dock chrome above the panel instead of being clipped to the field.
+        marks.rings(knob, 5.0, 6.5);
         // The hue strip: red at both ends, as Photoshop's.
         let (strip, sresp) = ui.allocate_exact_size(vec2(strip_w, side), Sense::click_and_drag());
         ui.painter().add(color_grid(strip, 24, |_, y| hsva_color32(egui::ecolor::Hsva::new(1.0 - y, 1.0, 1.0, 1.0))));
@@ -128,7 +198,7 @@ pub(crate) fn color_field(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
         let y = strip.top() + (1.0 - hsva.h) * strip.height();
         let tri = vec![pos2(strip.right() + 1.0, y), pos2(strip.right() + 6.0, y - 4.0), pos2(strip.right() + 6.0, y + 4.0)];
-        ui.painter().add(egui::Shape::convex_polygon(tri, t.text, Stroke::NONE));
+        marks.push(egui::Shape::convex_polygon(tri, t.text, Stroke::NONE));
         if field_pick.is_some() || strip_pick.is_some() {
             if bg_active {
                 app.session.tools.background = hsva_srgb(hsva);
@@ -158,6 +228,11 @@ pub(crate) fn color_field(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
         }
     });
+    // Only when the field is at least partly on show: a scrolled-away field leaves no knob
+    // floating over other panels.
+    if field_rect.intersects(ui.clip_rect()) {
+        marks.paint(ui.ctx(), "hue-cube");
+    }
     crate::apply_color::track_focus(ui.ctx());
 }
 

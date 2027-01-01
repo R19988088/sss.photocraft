@@ -418,10 +418,11 @@ fn the_cube_field_keeps_the_palette_square_at_any_size() {
 }
 
 
-/// #8968: the round cursor sits on the field's edge at the extremes and must not paint past it
-/// (over the hue strip or the chips).
+/// The picker's round cursor sits on the field's edge at the extremes and floats on the overlay:
+/// complete (it is no longer clipped to the field, so it may cover the chips, the hue strip and
+/// the dock chrome above the panel), yet still clipped to the window.
 #[test]
-fn color_field_cursor_stays_inside_the_field() {
+fn color_field_cursor_floats_past_the_field() {
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
     // Black is s = 0, v = 0: the bottom-left corner.
     app.session.tools.foreground = [0.0, 0.0, 0.0, 1.0];
@@ -442,9 +443,12 @@ fn color_field_cursor_stays_inside_the_field() {
         circles.into_iter().filter(|(center, radius, _)| center.distance(expected_center) < 0.01 && (*radius == 5.0 || *radius == 6.5)).collect();
     assert!(rings.iter().any(|(_, radius, _)| *radius == 5.0), "inner ring sits at the field's bottom-left corner");
     assert!(rings.iter().any(|(_, radius, _)| *radius == 6.5), "outer ring sits at the field's bottom-left corner");
+    let content = h.ctx.content_rect();
     for (center, radius, clip) in rings {
         let visible = egui::Rect::from_center_size(center, vec2(2.0 * radius, 2.0 * radius)).intersect(clip);
-        assert!(field.contains_rect(visible), "cursor ring {visible:?} leaves the field {field:?}");
+        assert!(!field.contains_rect(visible), "the cursor ring {visible:?} floats past the field {field:?}");
+        assert!(content.contains_rect(visible), "the cursor ring {visible:?} stays inside the window {content:?}");
+        assert!(visible.width() >= 2.0 * radius - 0.01 && visible.height() >= 2.0 * radius - 0.01, "the ring is complete: {visible:?}");
     }
 }
 
