@@ -181,13 +181,23 @@ pub fn menu_items(app: &PhotocraftApp) -> Vec<MenuItem> {
             items.insert(after + 1 + k, it);
         }
     }
-    // Keep the update command with the links, ahead of System Info and About.
+    // Help shows only the tool settings, System Info, Check for Updates and About; the external
+    // community/site links stay available to the rest of the UI but are not listed in this menu.
+    items.retain(|i| {
+        !(i.path.first().map(String::as_str) == Some("Help")
+            && matches!(i.id.as_str(), "help.discord" | "help.website" | "help.artcraftWebsite" | "help.github" | "help.reportIssue"))
+    });
+    // Check for Updates is the second-to-last row, between System Info and About.
     if let Some(at) = items.iter().position(|i| i.id == "help.checkForUpdates") {
         let update = items.remove(at);
-        let before = items.iter().position(|i| i.id == "help.systemInfo" || i.id == "help.about").unwrap_or(items.len());
+        let before = items
+            .iter()
+            .position(|i| i.id == "help.about")
+            .or_else(|| items.iter().position(|i| i.id == "help.systemInfo").map(|p| p + 1))
+            .unwrap_or(items.len());
         items.insert(before, update);
     }
-    // Help: the link items and update check, a separator, then System Info and About.
+    // Help: System Info, Check for Updates and About follow the tool settings after a separator.
     if let Some(at) = items.iter().position(|i| i.id == "help.systemInfo" || i.id == "help.about") {
         items.insert(
             at,

@@ -113,8 +113,11 @@ pub fn menu_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> f32 {
                                 ui.add(egui::Separator::default().spacing(9.0));
                                 help_settings(ui, &mut help_sample, &mut help_size, &mut help_strength);
                                 if cut < mine.len() {
-                                    ui.add(egui::Separator::default().spacing(9.0));
-                                    render_level_rows(ui, &mine[cut..], 1, &mut clicked, nav);
+                                    let bottom: Vec<&MenuItem> = mine[cut..].iter().copied().filter(|i| i.label != "---").collect();
+                                    if !bottom.is_empty() {
+                                        ui.add(egui::Separator::default().spacing(9.0));
+                                        render_level_rows(ui, &bottom, 1, &mut clicked, nav);
+                                    }
                                 }
                             });
                         } else {
