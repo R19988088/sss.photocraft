@@ -2,7 +2,7 @@
 
 分支：`engine-0235`
 文档目录：`docs/custom/`
-状态：已实现（针对项 UI 测试通过；待构建 Windows 绿色版并提交推送）
+状态：已实现并验证（19 项针对项 UI 测试通过；Windows 绿色版已构建；已提交推送 `engine-0235`）
 
 > 注意：当前工作树已有与本任务无关的未提交改动（`apps/photocraft-web/src/web.rs`、`apps/photocraft/src/services.rs`、`crates/engine/src/prefs*`、`crates/io/src/sssp.rs`、`crates/ui-egui/src/app/files.rs`、`dialogs/export_dialog*`、`i18n/*`、`panels/options_bar.rs` 等）。实现时只改本计划列出的文件，提交前按文件拆分，不把无关改动一起提交。
 
