@@ -1179,6 +1179,21 @@ pub(crate) fn sampled_brush(cmd: &str, v: &[f32], w: usize, h: usize) -> Result<
 pub(crate) fn set_brush(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "tools.setBrush";
     let mut b = s.tools.brush.clone();
+    // `fresh`: start from the default brush instead of the current one, so a field the incoming
+    // settings don't name falls back to its default (Flow 100 %, Opacity 100 %, …) rather than
+    // inheriting the previous preset's or tool's value. The session's own fields (colour,
+    // background, erase, seed) stay: they are not brush parameters.
+    if flag(p, "fresh", false) {
+        let cur = &s.tools.brush;
+        b = BrushSettings {
+            color: cur.color,
+            color_cmyk: cur.color_cmyk,
+            background: cur.background,
+            erase: cur.erase,
+            seed: cur.seed,
+            ..BrushSettings::default()
+        };
+    }
     let mut picked = None;
     let mut picked_color = None;
     if let Some(name) = p.get("preset").and_then(Value::as_str) {
@@ -1194,7 +1209,7 @@ pub(crate) fn set_brush(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut patch = p.clone();
     if let Some(o) = patch.as_object_mut() {
-        for k in ["preset", "reset", "coalesce"] {
+        for k in ["preset", "reset", "coalesce", "fresh"] {
             o.remove(k);
         }
         if let Some(inner) = o.remove("brush") {
@@ -1493,7 +1508,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("brush.presets.setCurrent", "Set Current Brush Preset", r##"{"name":string}"##, always, presets_set_current, true),
         spec!("brush.defineFromSelection", "Define Brush Preset…", r##"{"name":string}"##, has_selection_and_pixels, define_from_selection, true),
         spec!("brush.get", "Get Brush", "{}", always, |s, _| Ok(brush_json(&s.tools.brush)), false),
-        spec!("tools.setBrush", "Set Brush", r##"{"preset":name?,"reset":bool?,…BrushSettings fields (camelCase, deep-merged)}"##, always, set_brush, true),
+        spec!("tools.setBrush", "Set Brush", r##"{"preset":name?,"reset":bool?,"fresh":bool?,…BrushSettings fields (camelCase, deep-merged)}"##, always, set_brush, true),
     ]
 }
 

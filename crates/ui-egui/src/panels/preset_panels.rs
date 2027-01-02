@@ -757,6 +757,42 @@ mod tests {
         assert_eq!(Tool::from_name(&tool_id(Tool::CustomShape)), Some(Tool::CustomShape));
     }
 
+    /// A tool preset is a snapshot: brush fields it does not store fall back to the brush
+    /// defaults (Flow 100 %), never the previous brush's values, and the preset tool's options
+    /// it does not store go back to their defaults (other tools' options keep theirs).
+    #[test]
+    fn tool_preset_resets_the_parameters_it_does_not_carry() {
+        let (mut app, _) = app();
+        app.ui.tool = Tool::Brush;
+        app.session.tools.brush.flow = 0.25;
+        app.session.tools.brush.opacity = 0.5;
+        app.session.tools.brush.spacing = 0.8;
+        // The engine command alone (the control channel's path) also falls back to defaults.
+        app.run("tool.presets.select", json!({"preset": "Soft Round 100 px"})).unwrap();
+        assert_eq!(app.session.tools.brush.flow, 1.0, "Flow falls back to its default of 100 %");
+        app.session.tools.brush.flow = 0.25;
+        app.session.tools.brush.opacity = 0.5;
+        app.session.tools.brush.spacing = 0.8;
+        select_tool_preset(&mut app, "Hard Round 12 px");
+        assert_eq!(app.ui.tool, Tool::Brush);
+        assert_eq!(app.session.tools.brush.size, 12.0);
+        assert_eq!(app.session.tools.brush.hardness, 1.0);
+        assert_eq!(app.session.tools.brush.flow, 1.0, "Flow falls back to its default of 100 %");
+        assert_eq!(app.session.tools.brush.opacity, 1.0);
+        assert_eq!(app.session.tools.brush.spacing, 0.1);
+
+        let d = ToolOptions::default();
+        app.ui.tool_options.gradient_dither = !d.gradient_dither;
+        app.ui.tool_options.gradient_reverse = !d.gradient_reverse;
+        app.ui.tool_options.feather = 12.0;
+        select_tool_preset(&mut app, "Radial Gradient");
+        assert_eq!(app.ui.tool, Tool::Gradient);
+        assert_eq!(app.ui.tool_options.gradient_style, "radial");
+        assert_eq!(app.ui.tool_options.gradient_dither, d.gradient_dither);
+        assert_eq!(app.ui.tool_options.gradient_reverse, d.gradient_reverse);
+        assert_eq!(app.ui.tool_options.feather, 12.0, "the marquee's Feather is not the Gradient tool's");
+    }
+
     /// A crop preset picked in Tool Presets fits the frame to its ratio at once, as the options
     /// bar's dropdown does.
     #[test]

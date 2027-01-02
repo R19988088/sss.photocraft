@@ -978,3 +978,13 @@ Ctrl+S 都会再弹一次文件选择框。改动三处：
 - UI：`move_ui::moves_selected_pixels_with` 允许多选，只要 `float_layout` 中存在可见像素层且 `select.float` 启用；`carries_selection` 仅在多选且无法浮动时携带选区；浮动预览的 bounds 并上 `whole` 层范围；`transform_controls` 的多选框按浮动 outline ∪ `whole` 层框绘制；`tool_input::handle_move_pointer` 多选时 Ctrl/⌘（含形状/画笔等临时移动工具）不再 `pickAt` 重选单层、形状工具不再抢去做单形状组件编辑，多选+选区+可浮动时不再走整层 `command_moves_layer`；`selection_drag_kind` 允许 Ctrl 在选区外也浮动。
 - 测试：UI `cargo test -p photocraft-ui-egui --lib -- canvas::move_ui::tests canvas::transform_controls_tests` 41 passed（新增多选 像素+形状移动工具、Ctrl+形状工具、多选+选区 像素层仅选区移动且形状整体移动、Ctrl+画笔多选选区移动，并改写多选选区历史/变换框测试）；引擎集成 `cargo test -p photocraft-engine --test it -- multi_layer_float_move` 3 passed（多片像素层一起 float/drop/undo、Alt 复制、像素+形状+选区整体平移形状）。引擎 lib 测试仍受仓库既有缺失符号编译错误阻塞，与本次改动无关。
 - 交付：release（`-j 6`，静态 CRT）17m48s 构建成功，输出 `dist/photocraft-0.24.0-windows-x64-engine0235-multi-layer-move.exe` 与 `-portable.zip`，并同步 `dist/photocraft.exe`；旧包未覆盖。
+
+## 30. 切换工具预设时未携带的画笔参数回落默认（2027-01-02）
+
+用户反馈：切换预设时流量（Flow）参数也会被继承；要求切换预设时预设没有的参数一律归为默认，流量默认 100%，并排查其他同类继承。
+
+- 根因：`tool.presets.select` 把预设的 `brush` 当补丁 `tools.setBrush {"brush": …}` 叠在当前画笔上（`merge_brush`），内置工具预设只存 `size` / `hardness`（如 `Soft Round 100 px`、`Hard Round 12 px`），其余字段（`flow`、`opacity`、`spacing`、`mode`、动态、纹理、锁定等）全部继承上一份画笔；UI `select_tool_preset` 切换工具后又对工具自己的画笔重复同一补丁合并。
+- 修复：`tools.setBrush` 新增 `fresh: true` 参数——先以 `BrushSettings::default()` 为底（保留会话级的 `color` / `colorCmyk` / `background` / `erase` / `seed`，它们不是画笔参数）再合并 `brush` 补丁，补丁没写的字段一律回落默认（Flow 1.0 = 100%、Opacity 1.0、Spacing 0.1 等）。`presets/tools.rs::select` 与 UI `preset_panels/panels.rs::select_tool_preset` 都改用 `fresh`。
+- 同类排查：工具选项同属「预设没写就继承」逻辑（如内置 `Radial Gradient` 只存 `gradient_style`，`crop` 预设只存部分字段）——`select_tool_preset` 现在先把该预设工具自己的选项恢复到默认，再套用预设里存的 `toolOptions`；其它工具的选项保持不动（#5524 / #7356），预设里的 `toolOptions` 解析失败时整体不改（沿用原做法）。画笔预设（Brushes 面板 / 右键拾取器 / `,` `.` / 导入）走 `BrushPreset::picked_over` 整份替换，缺字段由 serde 默认补齐，无此问题；风格预设的混合/不透明度、工具预设的 `foreground` 属于显式可选捕获，保持原设计。
+- 测试：`cargo test -p photocraft-ui-egui --lib --offline -j 6 -- panels::preset_panels::tests tools::crop_presets::tests tools::crop_options_labels_tests` 27 passed / 1 既有失败（`window_menu_toggles_panels_and_color_tabs` 的 `dock_tabs.color == 2` 断言，与本次改动无关）；新增 `tool_preset_resets_the_parameters_it_does_not_carry`（Flow 0.25 → 切到 `Soft Round 100 px` / `Hard Round 12 px` 后 1.0，Opacity/Spacing 同样回落；Gradient 预设把 `gradient_dither`/`gradient_reverse` 恢复默认且不动 marquee 的 `feather`），引擎单测 `tool_preset_selection_defaults_the_brush_fields_it_does_not_store` 同源覆盖（`photocraft-engine --lib` 测试目标仍有既有编译错误，未运行）。
+- 交付：release（`-j 6`，静态 CRT）17m19s 构建成功，输出 `dist/photocraft-0.24.0-windows-x64-engine0235-tool-preset-defaults-portable/` 与同名 `-portable.zip`，并同步 `dist/photocraft.exe`；旧包未覆盖。

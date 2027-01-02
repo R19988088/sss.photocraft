@@ -170,7 +170,10 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     if let Some(b) = t.options.get("brush").filter(|b| b.is_object()) {
-        super::call(s, "tools.setBrush", json!({"brush": b}))?;
+        // A tool preset is a complete snapshot of its tool's brush: fields the preset does not
+        // store (the built-in presets hold only size and hardness) go to the brush defaults —
+        // Flow 100 %, Opacity 100 %, … — instead of inheriting the previous brush.
+        super::call(s, "tools.setBrush", json!({"fresh": true, "brush": b}))?;
     }
     s.tools.foreground = foreground;
     Ok(json!({"name": t.name, "tool": t.tool, "options": t.options}))

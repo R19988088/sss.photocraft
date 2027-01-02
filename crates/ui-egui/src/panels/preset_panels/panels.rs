@@ -407,15 +407,23 @@ pub(super) fn tool_id(t: Tool) -> String {
 /// Apply a tool preset: the engine sets the brush/colour, the shell switches tool and options.
 pub fn select_tool_preset(app: &mut PhotocraftApp, name: &str) {
     let before_ratio = crate::crop_ui::preset_ratio(app);
+    let before_options = app.ui.tool_options.clone();
     let Some(r) = run(app, "tool.presets.select", json!({"preset": name})) else { return };
-    if let Some(tool) = r["tool"].as_str().and_then(Tool::from_name) {
+    let preset_tool = r["tool"].as_str().and_then(Tool::from_name);
+    if let Some(tool) = preset_tool {
         crate::tool_memory::select(app, tool);
         // Each tool keeps its own brush (#218), so switch it in before the preset's brush lands
-        // on it, and re-apply the brush the command just set for the old tool.
+        // on it, and re-apply the brush the command just set for the old tool. `fresh` starts
+        // from the defaults, so a brush field the preset does not name (the built-in presets
+        // store only size and hardness) falls back to its default — Flow 100 % — instead of
+        // being inherited from the tool's previous brush.
         crate::paint_mouse::sync_tool_brush(app);
         if let Some(b) = r["options"].get("brush").filter(|b| b.is_object()) {
-            let _ = app.run("tools.setBrush", json!({"brush": b}));
+            let _ = app.run("tools.setBrush", json!({"fresh": true, "brush": b}));
         }
+        // The same rule for the tool's options: the preset's tool starts from its defaults and
+        // takes only the options the preset stored; other tools' options are left alone (#5524).
+        crate::tool_reset::reset_options(&mut app.ui.tool_options, tool);
     }
     if let Some(o) = r["options"].get("toolOptions").and_then(Value::as_object) {
         let mut cur = serde_json::to_value(&app.ui.tool_options).unwrap_or_default();
@@ -431,8 +439,10 @@ pub fn select_tool_preset(app: &mut PhotocraftApp, name: &str) {
                 }
             }
         }
-        if let Ok(opts) = serde_json::from_value(cur) {
-            app.ui.tool_options = opts;
+        match serde_json::from_value(cur) {
+            Ok(opts) => app.ui.tool_options = opts,
+            // A malformed stored options object changes nothing, the default reset included.
+            Err(_) => app.ui.tool_options = before_options,
         }
     }
     // As the options bar does: a crop preset's ratio (or W x H) fits the frame at once.

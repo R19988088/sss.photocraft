@@ -612,6 +612,23 @@ fn tool_presets_save_filter_select() {
     assert!(s.execute("tool.presets.new", json!({"name": "x"})).is_err());
 }
 
+/// A tool preset is a complete snapshot of its tool's brush: a field the preset does not store
+/// (the built-in presets hold only size and hardness) falls back to the brush default — Flow
+/// 100 % — instead of inheriting the brush it replaces. The session's paint colour stays.
+#[test]
+fn tool_preset_selection_defaults_the_brush_fields_it_does_not_store() {
+    let mut s = Session::new();
+    let color = [0.3, 0.4, 0.5, 1.0];
+    s.execute("tools.setBrush", json!({"brush": {"flow": 0.25, "opacity": 0.5, "spacing": 0.8, "color": color}})).unwrap();
+    s.execute("tool.presets.select", json!({"preset": "Soft Round 100 px"})).unwrap();
+    assert_eq!(s.tools.brush.size, 100.0);
+    assert_eq!(s.tools.brush.hardness, 0.0);
+    assert_eq!(s.tools.brush.flow, 1.0, "Flow falls back to its default of 100 %");
+    assert_eq!(s.tools.brush.opacity, 1.0);
+    assert_eq!(s.tools.brush.spacing, 0.1);
+    assert_eq!(s.tools.brush.color, color, "the session's paint colour is not a preset parameter");
+}
+
 #[test]
 fn tool_presets_reject_invalid_colors_before_applying_the_brush() {
     let mut invalid = vec![
