@@ -207,6 +207,7 @@ impl PhotocraftApp {
             discard: None,
             file_dialog: None,
             save_dirs: HashMap::new(),
+            auto_name_day_override: None,
             disk_stamps: HashMap::new(),
             targa_options: None,
             jpeg_options: None,

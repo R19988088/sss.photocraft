@@ -659,10 +659,19 @@ pub(super) fn front(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, para
 fn save_a_copy(app: &mut PhotocraftApp) -> Result<Value, String> {
     let doc = app.session.active().ok_or("no document")?.doc.clone();
     let stem = doc.name.rsplit_once('.').map_or(doc.name.as_str(), |(a, _)| a);
-    // "<name> copy.psd", or with Preferences › File Handling › Do not append "copy" to filename
-    // when saving a copy the document's own name (only the extension may change), as in
-    // Photoshop (#8080).
-    let suggested = format!("{stem}{}.psd", app.session.prefs().file_handling.copy_suffix());
+    // "<name> copy.tif" for a new (untitled) document — its name carries no extension; TIFF is
+    // the default save type, with SSSP when TIFF can't hold it — and "<name> copy.psd" for a
+    // document whose name has one; or with Preferences › File Handling › Do not append "copy"
+    // to filename when saving a copy the document's own name (only the extension may change), as
+    // in Photoshop (#8080).
+    let default_ext = if doc.name.contains('.') {
+        "psd"
+    } else if photocraft_io::tiff_layers::holds(&doc) {
+        "tif"
+    } else {
+        "sssp"
+    };
+    let suggested = format!("{stem}{}.{default_ext}", app.session.prefs().file_handling.copy_suffix());
     // The copy is of the document as it was when asked.
     app.pick_save(&suggested, move |app, path| {
         // An RGB Targa asks for its bits per pixel first, a DDS texture for its compression and a

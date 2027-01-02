@@ -637,6 +637,10 @@ pub struct FileHandling {
     /// A folder whose `.cube`, `.3dl` and `.look` files Color Lookup lists under its built-in
     /// looks (native only, #6558). Empty lists none.
     pub lut_folder: String,
+    /// Automatic new-document names (`sp_<YYYYMMDD><NN>`): the local day (`YYYYMMDD`) the daily
+    /// sequence belongs to, and the next sequence number to hand out that day.
+    pub auto_name_date: String,
+    pub auto_name_next: u32,
 }
 
 impl FileHandling {
@@ -669,6 +673,8 @@ impl Default for FileHandling {
             recent_file_count: 20,
             recent_files: Vec::new(),
             lut_folder: String::new(),
+            auto_name_date: String::new(),
+            auto_name_next: 1,
         }
     }
 }

@@ -274,7 +274,7 @@ fn every_save_dialog_leads_with_its_own_extension() {
     };
     new_doc(&mut app, "#ff0000");
     // Save As, Save a Copy.
-    // Files in a format Save As can't write, like .dng, should suggest .psd instead.
+    // Files in a format Save As can't write, like .dng, should suggest .tif instead.
     let _ = invoke(&mut app, "file.saveAs");
     for name in ["cat.pcraft", "cat.jpeg", "cat.gif", "cat.bmp", "cat.dng"] {
         app.session.active_mut().unwrap().path = Some(name.into());
@@ -302,9 +302,9 @@ fn every_save_dialog_leads_with_its_own_extension() {
     let exts: Vec<&str> = asked.iter().filter_map(|s| s.rsplit_once('.').map(|(_, e)| e)).collect();
     // The extension each save above should suggest, in order.
     let want = [
-        "psd",                            // Save As untitled
-        "pcraft jpeg gif bmp psd",        // Save As opened .pcraft .jpeg .gif .bmp .dng
-        "psd",                            // Save a Copy
+        "tif",                            // Save As untitled: TIFF is the default type
+        "pcraft jpeg gif bmp tif",        // Save As opened .pcraft .jpeg .gif .bmp .dng
+        "tif",                            // Save a Copy
         "png jpg webp tif tga",           // Export As
         "png jpg gif webp",               // Quick Export
         "gif png png jpg webp wbmp html", // Save for Web: gif png8 png24 jpeg webp wbmp, then with slices
@@ -316,7 +316,7 @@ fn every_save_dialog_leads_with_its_own_extension() {
         // The first type's first extension is the one Windows adds to the bare name.
         assert_eq!(save_filters(name)[0].1.first().map(String::as_str), Some(ext), "{name}: {:?}", save_filters(name)[0]);
     }
-    assert_eq!(save_filters("Untitled")[0].0, "SSSP Project", "no extension starts on the project format");
+    assert_eq!(save_filters("Untitled")[0].0, "TIFF", "no extension starts on TIFF");
 }
 
 /// The SSSP project format is openable and listed in Save As, first for an .sssp document.
@@ -325,10 +325,10 @@ fn sssp_is_offered_in_open_and_save_dialogs() {
     let filters = save_filters("art.sssp");
     assert_eq!(filters[0].0, "SSSP Project", "an .sssp document starts on its own type: {filters:?}");
     assert_eq!(filters[0].1, vec!["sssp".to_string()]);
-    // Save As lists the project format, then TIFF, PSD and PhotoCraft, as 小p's dialog does.
+    // Save As lists TIFF first, then the project format, PSD and PhotoCraft.
     let listed = save_filters("Untitled");
     let order: Vec<&str> = listed.iter().take(4).map(|(name, _)| name.as_str()).collect();
-    assert_eq!(order, ["SSSP Project", "TIFF", "PSD Document", "PhotoCraft"], "{listed:?}");
+    assert_eq!(order, ["TIFF", "SSSP Project", "PSD Document", "PhotoCraft"], "{listed:?}");
     let opened = open_filters();
     let sssp = opened.iter().find(|(name, _)| *name == "SSSP Project").map(|(_, exts)| exts).unwrap_or_else(|| panic!("no SSSP filter: {opened:?}"));
     assert!(sssp.iter().any(|e| e.eq_ignore_ascii_case("sssp")), "{sssp:?}");

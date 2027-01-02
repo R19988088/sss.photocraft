@@ -501,7 +501,7 @@ fn paste(s: &mut Session, p: &Value, in_place: bool) -> Result<Value> {
     let clip = s.clipboard.clone().ok_or(EngineError::Other("the clipboard is empty".into()))?;
     let Some(d) = s.active() else {
         // Nothing open to paste into: the clipboard becomes a document of its own (#368).
-        return new_from_clipboard(s);
+        return new_from_clipboard(s, None);
     };
     if mode.is_none() && crate::channel_cmds::target_of(p) != crate::channel_cmds::Target::Pixels {
         return paste_to_target(s, p, in_place, None, "Paste");
@@ -682,7 +682,7 @@ pub(crate) fn paste_to_target(s: &mut Session, p: &Value, in_place: bool, limit:
 
 /// A new document the size of the clipboard image, holding it as its one layer, in the pixel
 /// format it was copied in (#368).
-fn new_from_clipboard(s: &mut Session) -> Result<Value> {
+fn new_from_clipboard(s: &mut Session, name: Option<&str>) -> Result<Value> {
     let clip = s.clipboard.clone().ok_or(EngineError::Other("the clipboard is empty".into()))?;
     let b = clip.bounds;
     let (w, h) = (b.width(), b.height());
@@ -695,7 +695,7 @@ fn new_from_clipboard(s: &mut Session) -> Result<Value> {
     let fmt = clip.surface.format();
     let target = PixelFormat::new(fmt.mode, fmt.sample, true);
     let moved = if dx == 0 && dy == 0 { clip.surface } else { photocraft_algo::resample::translate_surface(&clip.surface, dx, dy) };
-    let mut doc = Document::new("Untitled", photocraft_geom::Size::new(w, h), fmt.mode, fmt.sample);
+    let mut doc = Document::new(name.unwrap_or("Untitled"), photocraft_geom::Size::new(w, h), fmt.mode, fmt.sample);
     if let Some(r) = clip.resolution.filter(|r| r.is_finite() && *r > 0.0) {
         doc.resolution_dpi = r;
     }
@@ -1256,7 +1256,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{} (a new document the size of the clipboard image, holding it as one layer)",
             has_clip_only,
-            |s, _| new_from_clipboard(s)
+            |s, p| new_from_clipboard(s, p.get("name").and_then(Value::as_str))
         ),
         spec!(
             "edit.pasteSpecial.pasteInPlace",

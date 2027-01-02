@@ -242,7 +242,11 @@ impl PhotocraftApp {
                     Some("sssp") => "sssp",
                     Some("pdn") => "pcraft",
                     Some("kra" | "krz") => "ora",
-                    _ => "psd",
+                    // A new document saves as TIFF by default (the first Save As type). A document
+                    // TIFF cannot hold (Lab, Indexed, Bitmap, Multichannel) falls back to SSSP,
+                    // which keeps everything.
+                    _ if photocraft_io::tiff_layers::holds(&st.doc) => "tif",
+                    _ => "sssp",
                 };
                 std::path::Path::new(source).with_extension(ext).to_string_lossy().into_owned()
             }
@@ -878,6 +882,11 @@ impl PhotocraftApp {
     /// request, so the OS clipboard is read here, as for a paste.
     pub(crate) fn new_document_fields(&mut self) -> serde_json::Map<String, serde_json::Value> {
         let mut f = crate::state::UiState::new_document_fields();
+        // The automatic name for this new document (the dialog shows it; the counter is only
+        // taken when Create actually makes the document).
+        let auto = self.peek_auto_name();
+        f.insert("name".into(), json!(auto));
+        f.insert("__autoName".into(), json!(auto));
         if let Some(serde_json::Value::Object(saved)) = self.session.prefs().dialogs.get(NEW_DOCUMENT) {
             for k in NEW_DOCUMENT_REMEMBERED {
                 if let Some(v) = saved.get(k).filter(|v| remembered_new_document_value(k, v)) {

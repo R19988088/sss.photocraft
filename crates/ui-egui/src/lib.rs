@@ -27,6 +27,7 @@ macro_rules! tl {
         $crate::i18n::t($s)
     };
 }
+mod auto_name;
 mod brush_mode_menu;
 pub mod canvas;
 pub mod control;
@@ -737,6 +738,9 @@ pub struct PhotocraftApp {
     /// Where each document was last saved or exported to through a dialog (#1826): its next Save
     /// As or export dialog starts there rather than beside the document. Session-only.
     pub(crate) save_dirs: HashMap<photocraft_doc::DocId, std::path::PathBuf>,
+    /// Local day (`YYYYMMDD`) automatic new-document names use; `None` reads the local clock
+    /// (tests pin it, see `auto_name`).
+    pub(crate) auto_name_day_override: Option<String>,
     /// Each document's own file as it was when the document was opened from it or saved to it
     /// (see [`FileStamp`]).
     pub(crate) disk_stamps: HashMap<photocraft_doc::DocId, (String, FileStamp)>,

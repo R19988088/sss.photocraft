@@ -84,11 +84,12 @@ fn open_filters() -> Vec<(&'static str, Vec<String>)> {
 }
 
 /// File › Save As formats: (filter name, extensions). The filter matching the suggested name's
-/// extension comes first, so a document keeps saving in its own type. SSSP, the project format,
-/// leads the list (the type a name without an extension starts on); TIFF, PSD and PhotoCraft follow.
+/// extension comes first, so a document keeps saving in its own type. TIFF leads the list (the
+/// type a name without an extension starts on, and the default for a new document); SSSP, the
+/// project format, PSD and PhotoCraft follow.
 const SAVE_FILTERS: &[(&str, &[&str])] = &[
-    ("SSSP Project", &["sssp"]),
     ("TIFF", &["tif", "tiff"]),
+    ("SSSP Project", &["sssp"]),
     ("PSD Document", &["psd", "psb"]),
     ("PhotoCraft", &["pcraft"]),
     ("PDF", &["pdf"]),

@@ -1224,7 +1224,16 @@ pub fn confirm(app: &mut PhotocraftApp, id: u64) -> Result<Value, String> {
     let d = app.ui.close_dialog(id).ok_or_else(|| format!("no dialog {id}"))?;
     match d.kind {
         DialogKind::NewDocument => {
-            let r = app.run("file.new", crate::new_doc_ui::command_params(&d.fields));
+            // A name still equal to the automatic one the dialog opened with takes the next
+            // automatic name now (so a cancelled dialog leaves the counter alone, and a name
+            // taken meanwhile is never repeated); a name the user typed stays as typed.
+            let mut params = crate::new_doc_ui::command_params(&d.fields);
+            let auto_used = d.fields.get("__autoName").and_then(Value::as_str).is_some_and(|auto| d.fields.get("name").and_then(Value::as_str) == Some(auto));
+            if auto_used && let Some(o) = params.as_object_mut() {
+                let name = app.take_auto_name();
+                o.insert("name".into(), json!(name));
+            }
+            let r = app.run("file.new", params);
             if let Some(i) = app.session.active_index() {
                 app.ui.views[i].fit_pending = true;
             }
