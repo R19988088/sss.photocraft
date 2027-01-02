@@ -45,6 +45,12 @@ pub struct Drag {
     /// The last ⇧-locked offset of a selection-tool drag of the selection (`move_mods`, #6231);
     /// keeps the locked direction stable between events. The Move tool's own drags use `move_mods`.
     pub sel_axis: Option<[f64; 2]>,
+    /// A Move drag that was started by a selection tool's ⌘ press or a Shape/Type tool's temporary
+    /// Move: ⇧ locks it to horizontal / vertical (4 directions), unlike the Move tool's own 8.
+    pub move_axis: bool,
+    /// A single-layer ⌘⌥ selection copy whose `select.float copy` is deferred until the pointer
+    /// moves past `move_mods::DUPLICATE_THRESHOLD`: a click leaves no floating copy or history.
+    pub copy_pending: bool,
     pub lasso: Option<crate::lasso_ui::Lasso>,
     /// Freeform Pen and Path Selection gestures belong to their source document and target.
     pub(super) vector_owner: Option<VectorGestureOwner>,
@@ -77,6 +83,8 @@ impl Drag {
             left_press: false,
             transfer_floating_before: None,
             sel_axis: None,
+            move_axis: false,
+            copy_pending: false,
             lasso: None,
             vector_owner: None,
             pen_owner: None,

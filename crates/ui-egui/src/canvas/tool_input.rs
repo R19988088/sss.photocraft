@@ -20,6 +20,25 @@ const LASSO_POINT_SPACING: f64 = 4.0;
 /// on. It does not feed the live stroke, so the canvas can push a whole frame's recovered samples
 /// and update the live stroke once (see `canvas_view`).
 fn tool_move(app: &mut PhotocraftApp, x: f64, y: f64, pressure: f32, mods: egui::Modifiers) {
+    // A deferred single-layer ⌘⌥ copy starts its floating copy only once the drag passes the
+    // duplicate threshold, so a click leaves no floating piece and no history.
+    if app.drag.as_ref().is_some_and(|d| d.copy_pending) {
+        let Some(d) = app.drag.as_ref() else { return };
+        let zoom = f64::from(app.point_zoom().max(0.01));
+        let far = (x - d.start[0]).hypot(y - d.start[1]) * zoom >= crate::move_mods::DUPLICATE_THRESHOLD;
+        if !far {
+            return;
+        }
+        if let Err(e) = app.run("select.float", json!({"dx": 0, "dy": 0, "copy": true})) {
+            app.ui.status = e;
+            app.ui.status_error = true;
+            return;
+        }
+        crate::snap_ui::follow_cut(app);
+        if let Some(d) = app.drag.as_mut() {
+            d.copy_pending = false;
+        }
+    }
     let tool = app.active_tool();
     if tool.is_type() && app.drag.is_none() {
         crate::type_tool::pointer_move(app, x, y, mods);
@@ -292,14 +311,29 @@ fn handle_move_pointer(app: &mut PhotocraftApp, ev: ToolEvent, tool: Tool, mods:
             // edit; the release commits one `path.moveAnchors`.
             if temp_move && crate::vector_ui::is_shape_tool(app.ui.tool) && !several {
                 let active_before = app.session.active().and_then(|st| st.active_layer);
-                if crate::path_components::shape_command_press(app, [x, y], mods) {
+                if mods.command && mods.alt {
+                    // Single layer ⌘⌥ is an in-layer content copy: shape components copy inside the
+                    // same shape layer, raster layers only their selected pixels (whole content
+                    // only with Select All). It never duplicates or picks a layer.
+                    if crate::path_components::shape_alt_copy_press(app, [x, y]) {
+                        note_move_pick(app, active_before);
+                        return true;
+                    }
+                    // A non-shape (pixel) layer only copies its whole content when the canvas is
+                    // fully selected; a local or absent selection is refused, never a layer copy.
+                    let full = app.session.active().is_some_and(|st| photocraft_engine::selection_cmds::selection_is_full_canvas(&st.doc));
+                    if !full || !crate::move_ui::moves_selected_pixels_with(app, Tool::Move) {
+                        app.ui.status = tl!("Select all to copy the whole layer with the Shape tool.").into();
+                        app.ui.status_error = false;
+                        return true;
+                    }
+                } else if crate::path_components::shape_command_press(app, [x, y], mods) {
                     note_move_pick(app, active_before);
                     return true;
-                }
-                // Select Across Layers off: ⌘ only picks and moves components of the active
-                // layer's shapes; a press on blank space starts a marquee over that layer's
-                // components (never switches layers, moves the layer, or draws a new shape).
-                if !app.ui.tool_options.cross_layer_select {
+                } else if !app.ui.tool_options.cross_layer_select {
+                    // Select Across Layers off: ⌘ only picks and moves components of the active
+                    // layer's shapes; a press on blank space starts a marquee over that layer's
+                    // components (never switches layers, moves the layer, or draws a new shape).
                     crate::path_components::shape_command_marquee(app, [x, y], mods.shift);
                     note_move_pick(app, active_before);
                     return true;
@@ -372,6 +406,19 @@ fn handle_move_pointer(app: &mut PhotocraftApp, ev: ToolEvent, tool: Tool, mods:
             // With a selection: cut the selected pixels (⌥ copies them) and drag them as a floating
             // piece, from anywhere, as a marquee ⌘-drag does.
             if crate::move_ui::moves_selected_pixels_with(app, tool) {
+                // Shape tool single-layer ⌘⌥ copy (Select All on a pixel layer): deferred to the
+                // drag threshold like the selection tools, so a click makes no floating copy.
+                let defer_shape_copy = crate::vector_ui::is_shape_tool(app.ui.tool)
+                    && mods.command
+                    && mods.alt
+                    && app.session.active().is_some_and(|st| st.selected_layers().len() <= 1);
+                if defer_shape_copy {
+                    let mut d = Drag::new(tool, [x, y], vec![[x, y, pressure as f64]], mods, false);
+                    d.sel_move = Some(true);
+                    d.copy_pending = true;
+                    app.drag = Some(d);
+                    return true;
+                }
                 if crate::move_ui::float_selected_for_drag(app, mods.alt) {
                     let mut d = Drag::new(tool, [x, y], vec![[x, y, pressure as f64]], mods, false);
                     d.sel_move = Some(true);
@@ -523,6 +570,44 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
             if !sets_source && crate::rasterize_prompt::intercept(app, tool, x, y, pressure) {
                 return;
             }
+            // Single layer ⌘⌥ with a selection tool copies content in the same layer. Outside the
+            // selection that is only allowed once the whole canvas is selected; a local or absent
+            // selection refuses (no layer duplicate, no layer change).
+            if mods.command
+                && mods.alt
+                && crate::tool_feedback::is_selection_tool(app.ui.tool)
+                && app.session.active().is_some_and(|st| st.selected_layers().len() <= 1)
+                && !inside_selection(app, unsnapped(raw))
+            {
+                let full = app.session.active().is_some_and(|st| photocraft_engine::selection_cmds::selection_is_full_canvas(&st.doc));
+                if !full {
+                    let has_selection = app.session.active().is_some_and(|st| st.doc.selection.is_some());
+                    app.ui.status = if has_selection {
+                        tl!("Drag inside the selection to copy it; copying the whole layer needs Select All.").into()
+                    } else {
+                        tl!("Select all, or make a selection, to copy content; whole-layer copy needs Select All.").into()
+                    };
+                    app.ui.status_error = false;
+                    return;
+                }
+                let had_floating = app.session.active().and_then(photocraft_engine::float_cmds::floating).is_some();
+                if had_floating
+                    && let Err(e) = app.run("select.drop", json!({}))
+                {
+                    app.ui.status = e;
+                    app.ui.status_error = true;
+                    return;
+                }
+                if had_floating {
+                    crate::snap_ui::follow_cut(app);
+                }
+                // Defer the floating copy until the drag passes the threshold: a click does nothing.
+                let mut d = Drag::new(tool, [x, y], vec![[x, y, pressure as f64]], mods, false);
+                d.sel_move = Some(true);
+                d.copy_pending = true;
+                app.drag = Some(d);
+                return;
+            }
             // ⌘ with a selection tool is the Move tool for the drag: outside the selection (or
             // without one) it moves the whole layer, ⌘⌥ a duplicate of it. It never combines
             // selections.
@@ -534,7 +619,9 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
                     app.ui.status_error = true;
                     return;
                 }
-                app.drag = Some(Drag::new(Tool::Move, [x, y], vec![[x, y, pressure as f64]], mods, false));
+                let mut d = Drag::new(Tool::Move, [x, y], vec![[x, y, pressure as f64]], mods, false);
+                d.move_axis = true;
+                app.drag = Some(d);
                 return;
             }
             // Marquee / lasso inside the selection: drag the outline, or ⌘-drag to cut the selected
@@ -542,6 +629,9 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
             // press was before snapping, as `snap_ui::begin` judges it: snapped, a press just outside
             // can land on the selection's edge (#11392).
             if let Some(cut) = selection_drag_kind(app, tool, unsnapped(raw), mods) {
+                // Single layer ⌘⌥ copy is deferred until the drag passes the threshold; a click
+                // leaves no floating copy and no history.
+                let defer_copy = cut && mods.alt && mods.command && app.session.active().is_some_and(|st| st.selected_layers().len() <= 1);
                 // ⌘⌥ on a floating piece leaves it where it is and drags a copy of it.
                 if cut
                     && mods.alt
@@ -554,6 +644,7 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
                     return;
                 }
                 if cut
+                    && !defer_copy
                     && app.session.active().is_some_and(|st| photocraft_engine::float_cmds::floating(st).is_none())
                     && let Err(e) = app.run("select.float", json!({"dx": 0, "dy": 0, "copy": mods.alt}))
                 {
@@ -561,9 +652,12 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
                     app.ui.status_error = true;
                     return;
                 }
-                crate::snap_ui::follow_cut(app);
+                if !defer_copy {
+                    crate::snap_ui::follow_cut(app);
+                }
                 let mut d = Drag::new(tool, [x, y], vec![[x, y, pressure as f64]], mods, false);
                 d.sel_move = Some(cut);
+                d.copy_pending = defer_copy;
                 app.drag = Some(d);
                 return;
             }
@@ -691,6 +785,7 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
             // ⌥ flips Dodge/Burn and Blur/Sharpen for this stroke.
             let tool = crate::retouch_ui::alt_flipped(tool, mods.alt);
             let mut drag = Drag { clear, ..Drag::new(tool, from.map_or([x, y], |p| [p[0], p[1]]), points, mods, erase) };
+            drag.move_axis = tool == Tool::Move && app.ui.tool != Tool::Move;
             drag.capture_vector_owners(app);
             drag.capture_selection_at_press(app);
             drag.document = super::drag::DragDocument::capture(app);

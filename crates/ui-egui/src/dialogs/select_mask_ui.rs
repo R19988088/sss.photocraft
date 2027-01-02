@@ -1932,6 +1932,21 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
         if let Some(e) = options_bar(&mut bui, w) {
             edit = Some(e);
         }
+        // The rest of the top bar drags the application window, as the main title bar's free gap
+        // does: the workspace overlays the native title bar, so without this there is no drag area.
+        let used_right = bui.min_rect().right().max(bui.cursor().min.x);
+        let drag_left = (used_right + 4.0).min(bar.right());
+        let drag_rect = ERect::from_min_max(pos2(drag_left, bar.top()), bar.max);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("select-mask-title-drag-rect"), drag_rect));
+        if drag_rect.width() > 0.0 && drag_rect.height() > 0.0 {
+            let drag = ui.interact(drag_rect, egui::Id::unique("select-mask-title-drag"), Sense::click_and_drag());
+            if drag.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            if drag.drag_started_by(egui::PointerButton::Primary) {
+                crate::titlebar::start_os_move(ctx);
+            }
+        }
         let body = ERect::from_min_max(pos2(full.left(), bar.bottom()), full.max);
         // The tools on the left: Lasso and Polygonal Lasso share a slot (right-click to pick).
         let left = ERect::from_min_size(body.min, vec2(LEFT_W, body.height()));

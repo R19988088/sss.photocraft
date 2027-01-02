@@ -32,12 +32,14 @@ pub const MOVE_DIRECTIONS: u32 = 8;
 /// Directions ⇧ locks a Free Transform body drag, or a Move-tool drag of selected pixels, to: the
 /// axes and the 45° diagonals.
 pub const TRANSFORM_DIRECTIONS: u32 = 8;
+/// Directions ⇧ locks a selection or shape tool's ⌘ move / copy drag to: horizontal and vertical.
+pub const AXIS_DIRECTIONS: u32 = 4;
 /// Extra angle (degrees) the pointer must pass the half-way line by before the locked axis
 /// switches, so it doesn't flicker when dragging near the diagonal.
 const HYSTERESIS_DEG: f64 = 8.0;
 /// ⌥-drag duplicates only once the pointer has moved this far (screen points), so an ⌥-click
 /// without a drag doesn't make a copy (Photoshop).
-const DUPLICATE_THRESHOLD: f64 = 2.0;
+pub(crate) const DUPLICATE_THRESHOLD: f64 = 2.0;
 /// History label of an ⌥-nudge. An ⌥-drag of a layer is a plain "Move", as in Photoshop (#11383).
 pub const DUPLICATE_MOVE_LABEL: &str = "Duplicate + Move";
 
@@ -151,7 +153,8 @@ fn drag_to(app: &mut PhotocraftApp, p: [f64; 2], mods: egui::Modifiers) -> [f64;
     let pixels = app.drag.as_ref().is_some_and(|d| d.sel_move.is_some());
     let mut d = [p[0] - start[0], p[1] - start[1]];
     if mods.shift {
-        d = constrain(d, app.move_mods.last, if pixels { TRANSFORM_DIRECTIONS } else { MOVE_DIRECTIONS });
+        let n = if app.ui.tool != Tool::Move { AXIS_DIRECTIONS } else if pixels { TRANSFORM_DIRECTIONS } else { MOVE_DIRECTIONS };
+        d = constrain(d, app.move_mods.last, n);
     }
     app.move_mods.last = Some(d);
     let zoom = f64::from(app.point_zoom().max(0.01));
@@ -170,12 +173,15 @@ fn drag_to(app: &mut PhotocraftApp, p: [f64; 2], mods: egui::Modifiers) -> [f64;
 /// lasso tools start, including ⌘-drags of the selected pixels. The locked offset is kept on the
 /// drag between events so the direction doesn't flicker between two neighbours.
 pub(crate) fn selection_drag_to(d: &mut crate::canvas::Drag, p: [f64; 2], shift: bool) -> [f64; 2] {
-    if d.sel_move.is_none() || !shift {
+    if (!d.sel_move.is_some() && !d.move_axis) || !shift {
         d.sel_axis = None;
         return p;
     }
     let delta = [p[0] - d.start[0], p[1] - d.start[1]];
-    let locked = constrain(delta, d.sel_axis, TRANSFORM_DIRECTIONS);
+    // A plain outline drag keeps its 45° steps; moving selected pixels, copying and a temporary
+    // Move lock to horizontal / vertical.
+    let n = if d.sel_move == Some(false) { TRANSFORM_DIRECTIONS } else { AXIS_DIRECTIONS };
+    let locked = constrain(delta, d.sel_axis, n);
     d.sel_axis = Some(locked);
     [d.start[0] + locked[0], d.start[1] + locked[1]]
 }

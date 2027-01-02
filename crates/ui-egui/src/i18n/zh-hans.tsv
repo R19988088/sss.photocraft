@@ -3839,3 +3839,9 @@ mixerBrush	Very Wet, Heavy Mix	非常潮湿，深混合
 	ProPhoto RGB	ProPhoto RGB
 	OpenRaster (ORA)	OpenRaster (ORA)
 	Saved files are converted to the profile chosen for their format. Formats without an entry keep the document's profile; GIF, BMP, TGA and other formats that cannot embed an ICC profile are written as sRGB.	保存的文件会转换到所选格式的颜色配置文件。未列出的格式保留文档自身的配置文件；GIF、BMP、TGA 等无法嵌入 ICC 配置文件的格式按 sRGB 写入。
+	Select all, or a selection, to copy content; whole-layer copy needs Select All.	请先全选或建立选区再复制内容；复制整层需要先全选。
+	Drag inside the selection to copy it; copying the whole layer needs Select All.	请在选区内拖动以复制选区内容；复制整层需要先全选。
+	Select all, or make a selection, to copy content; whole-layer copy needs Select All.	请先全选或建立选区再复制内容；复制整层需要先全选。
+	Select all components, or press on a component, to copy it; whole content copies only when everything is selected.	请先全选组件或按在组件上再复制；整层内容仅在全部选中时允许复制。
+	This shape layer is locked.	该形状图层已锁定。
+	Select all to copy the whole layer with the Shape tool.	使用形状工具复制整层内容前，请先全选。

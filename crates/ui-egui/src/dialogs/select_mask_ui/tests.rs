@@ -591,6 +591,52 @@ fn renders_photoshops_layout() {
     assert!(cov(app, 5, 5) < 0.01 && cov(app, 100, 50) > 0.99, "the inverted selection");
 }
 
+/// The empty rest of the workspace's top bar drags the application window: grab cursor on hover
+/// and a window-drag request on primary drag, while the controls on the left keep their hits.
+#[test]
+fn top_bar_blank_area_drags_the_window() {
+    use egui::{PointerButton, Pos2};
+    let mut app = app_with_selection();
+    open(&mut app).unwrap();
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_ui_state(
+        |ui, app: &mut PhotocraftApp| {
+            let ctx = ui.ctx().clone();
+            if !ctx.fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                return;
+            }
+            keys(app, &ctx);
+            show(app, &ctx);
+        },
+        app,
+    );
+    PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+    h.run_steps(4);
+    let rect = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("select-mask-title-drag-rect"))).expect("the top bar drag rect");
+    assert!(rect.width() > 100.0, "the blank top bar area is a wide drag target: {rect:?}");
+    assert!(rect.top() >= 0.0 && rect.bottom() <= BAR_H + 0.5, "it stays inside the top bar: {rect:?}");
+    // Its left edge starts after the options controls, so it cannot steal their hits.
+    assert!(rect.left() > 100.0, "the options controls stay outside {rect:?}");
+    let at = rect.center();
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(2);
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Grab, "grab cursor over the blank top bar");
+    let start_drags = |h: &egui_kittest::Harness<'_, PhotocraftApp>| {
+        h.output()
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map_or(0, |v| v.commands.iter().filter(|c| matches!(c, egui::ViewportCommand::StartDrag)).count())
+    };
+    h.event(egui::Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    let mut drags = start_drags(&h);
+    h.event(egui::Event::PointerMoved(at + egui::vec2(12.0, 4.0)));
+    h.run_steps(1);
+    drags += start_drags(&h);
+    h.event(egui::Event::PointerButton { pos: at + egui::vec2(12.0, 4.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    assert_eq!(drags, 1, "one window drag request");
+}
+
 /// Panning shows Photoshop's hand: open while Space is held (or the Hand tool is picked), closed
 /// while dragging; and Space doesn't press the panel button clicked last.
 #[test]

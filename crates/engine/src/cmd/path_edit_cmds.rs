@@ -386,6 +386,145 @@ fn set_operation(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// Copies the components holding `subpaths` inside the same path and layer (a Shape tool's
+/// ⌘⌥-drag). Original components stay put; the copies are appended and returned with their new
+/// head subpath indices and anchors. A compound shape keeps the live parameters of the original
+/// components (a single live shape turns compound) and copies the component's paint override.
+fn duplicate_components(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "path.duplicateComponents";
+    let requested: Vec<usize> = p
+        .get("subpaths")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| bad(CMD, "`subpaths` must list subpath indices"))?
+        .iter()
+        .map(|v| v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(CMD, "each subpath is an index")))
+        .collect::<Result<_>>()?;
+    let name = match p.get("name") {
+        Some(v) => v.as_str().ok_or_else(|| bad(CMD, "`name` must be a path name, \"work\" or \"layer\""))?,
+        None => "work",
+    }
+    .to_owned();
+    if name == "layer" && p.get("layer").is_some_and(|v| !v.is_u64()) {
+        return Err(bad(CMD, "`layer` must be a layer id"));
+    }
+    let layer = if name == "layer" { Some(layer_id(s, p)?) } else { None };
+    let type_path = p.get("typePath").and_then(Value::as_bool).unwrap_or(false);
+    let typed = layer.filter(|id| {
+        s.active().and_then(|d| d.doc.layer(*id)).is_some_and(|l| {
+            matches!(&l.content, LayerContent::Text(t) if crate::type_extra_cmds::type_path(t).is_some()) && (type_path || l.vector_mask.is_none())
+        })
+    });
+    if typed.is_none()
+        && let Some(id) = layer.filter(|id| s.active().and_then(|d| d.doc.layer(*id)).is_some_and(|l| matches!(l.content, LayerContent::Shape(_))))
+    {
+        let mut new_heads = Vec::new();
+        let mut new_anchors: Vec<[usize; 2]> = Vec::new();
+        let path = with_shape(s, id, "Duplicate Shape Components", |sh, _| {
+            let comps = sh.path.components();
+            let mut ranges = Vec::new();
+            for i in &requested {
+                let c = comps.iter().find(|c| c.contains(i)).ok_or_else(|| bad(CMD, format!("no subpath {i} (the path has {})", sh.path.subpaths.len())))?;
+                if !ranges.contains(c) {
+                    ranges.push(c.clone());
+                }
+            }
+            let old_len = sh.path.subpaths.len();
+            let old_components = comps.len();
+            // A single live shape turns compound: its live parameters stay with its component.
+            if sh.component_live.is_empty()
+                && let Some(live) = sh.live.take()
+            {
+                let mut lives = vec![None; old_len];
+                if let Some(slot) = lives.first_mut() {
+                    *slot = Some(live);
+                }
+                sh.component_live = lives;
+            }
+            if !sh.component_live.is_empty() {
+                sh.component_live.resize(old_len, None);
+            }
+            let styles_were_present = !sh.component_styles.is_empty();
+            if styles_were_present && sh.component_styles.len() != old_components {
+                sh.component_styles.resize(old_components, None);
+            }
+            let mut copied_styles = Vec::new();
+            for range in &ranges {
+                let comp_index = comps.iter().position(|c| c == range).unwrap_or(0);
+                let live = sh.component_live.get(range.start).cloned().flatten();
+                let style = styles_were_present.then(|| sh.component_styles.get(comp_index).cloned().flatten());
+                let mut head = None;
+                for (j, si) in range.clone().enumerate() {
+                    let mut sp = sh.path.subpaths[si].clone();
+                    if j == 0 {
+                        sp.op = sh.path.effective_op(range.start);
+                        head = Some(sh.path.subpaths.len());
+                    }
+                    let at = sh.path.subpaths.len();
+                    sh.path.subpaths.push(sp);
+                    if !sh.component_live.is_empty() {
+                        sh.component_live.push(if j == 0 { live.clone() } else { None });
+                    }
+                    for k in 0..sh.path.subpaths[at].knots.len() {
+                        new_anchors.push([at, k]);
+                    }
+                }
+                if let Some(h) = head {
+                    new_heads.push(h);
+                }
+                if let Some(style) = style {
+                    copied_styles.push(style);
+                }
+            }
+            if styles_were_present {
+                sh.component_styles.extend(copied_styles);
+                let total = sh.path.components().len();
+                sh.component_styles.resize(total, None);
+            }
+            sh.live = None;
+            sh.psd_raw = None;
+            photocraft_vector::flatten::validate_shape(&sh.path, sh.stroke.as_ref()).map_err(|e| bad(CMD, e))?;
+            Ok(path_json(&sh.path))
+        })?;
+        return Ok(json!({"name": name, "path": path, "heads": new_heads, "anchors": new_anchors}));
+    }
+    let mut result = None;
+    let r = edit_path(s, CMD, p, "Duplicate Path Components", |path| {
+        let comps = path.components();
+        let mut ranges = Vec::new();
+        for i in &requested {
+            let c = comps.iter().find(|c| c.contains(i)).ok_or_else(|| format!("no subpath {i} (the path has {})", path.subpaths.len()))?;
+            if !ranges.contains(c) {
+                ranges.push(c.clone());
+            }
+        }
+        let mut heads = Vec::new();
+        let mut anchors = Vec::new();
+        for range in ranges {
+            let mut head = None;
+            for (j, si) in range.clone().enumerate() {
+                let mut sp = path.subpaths[si].clone();
+                if j == 0 {
+                    sp.op = path.effective_op(range.start);
+                    head = Some(path.subpaths.len());
+                }
+                let at = path.subpaths.len();
+                path.subpaths.push(sp);
+                for k in 0..path.subpaths[at].knots.len() {
+                    anchors.push([at, k]);
+                }
+            }
+            if let Some(h) = head {
+                heads.push(h);
+            }
+        }
+        result = Some((heads, anchors));
+        Ok(())
+    })?;
+    let (heads, anchors) = result.unwrap_or_default();
+    Ok(json!({"name": r["name"].clone(), "path": r["path"].clone(), "heads": heads, "anchors": anchors}))
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     const TARGET: &str = r#""name":str|"work"|"layer"="work","layer":id? (with "layer": a shape layer's path, a vector mask, or else type on a path's Type Path),"typePath":bool=false (with "layer": the Type Path even when the type layer has a vector mask)"#;
     let spec = |id: &'static str, label: &'static str, params: String, run: fn(&mut Session, &Value) -> Result<Value>| CommandSpec {
@@ -441,6 +580,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Path Operation",
             r#""subpaths":[i,…],"op":"combine|subtract|intersect|exclude" (the shape components holding these subpaths take the operation; the first component always combines and keeps its own; the Path Operations menu with components selected)"#.into(),
             set_operation,
+        ),
+        spec(
+            "path.duplicateComponents",
+            "Duplicate Shape Components",
+            r#""subpaths":[i,…] (the components holding these subpaths are copied in the same path and layer, originals stay; the copies are appended; the result also has heads:[new subpath,…] and anchors:[[subpath,knot],…])"#.into(),
+            duplicate_components,
         ),
     ]
 }

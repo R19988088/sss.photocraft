@@ -607,6 +607,10 @@ pub struct UiState {
     pub selection_mode: u8,
     #[serde(default)]
     pub tool_options: ToolOptions,
+    /// The marquee options bar's Style / Width / Height group (the `…` button): closed at launch,
+    /// kept while the app runs; the chosen style and size are kept whether it is open or closed.
+    #[serde(skip)]
+    pub marquee_style_open: bool,
     /// The shape Fill / Stroke swatches' recently used gradients, newest first (the Gradient
     /// tab's Recent row).
     #[serde(default)]
@@ -763,6 +767,7 @@ impl Default for UiState {
             brushes_panel: Default::default(),
             selection_mode: 0,
             tool_options: ToolOptions::default(),
+            marquee_style_open: false,
             recent_gradients: Vec::new(),
             polygon: Vec::new(),
             polygon_mode: String::new(),

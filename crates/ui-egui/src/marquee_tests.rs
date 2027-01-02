@@ -840,6 +840,86 @@ fn cmd_shift_drag_moves_the_selected_pixels_instead_of_adding() {
     }
 }
 
+/// Single layer ⌘⌥ with a selection tool never duplicates the layer: outside the selection it
+/// copies content only with Select All, and a local or absent selection is refused in place.
+/// With Select All, a drag from outside the canvas copies the whole layer inside the same layer.
+#[test]
+fn single_layer_cmd_alt_copies_content_in_layer_and_whole_layer_only_when_all_selected() {
+    use crate::canvas::{ToolEvent, tool_event};
+    let (mut app, layer) = painted();
+    let alpha = |app: &PhotocraftApp, x, y| app.session.active().unwrap().doc.layer(layer).unwrap().surface().unwrap().rgba(x, y)[3];
+    let layers = |app: &PhotocraftApp| app.session.active().unwrap().doc.layers.len();
+    let active = |app: &PhotocraftApp| app.session.active().unwrap().active_layer;
+    let cmd_alt = Modifiers::COMMAND | Modifiers::ALT;
+    let active_before = active(&app);
+    let steps = app.session.active().unwrap().history.past_len();
+    // A local selection, pressed outside it: refused, nothing moves, no floating piece, no history.
+    drag(&mut app, [60.0, 50.0], [70.0, 60.0], cmd_alt);
+    assert_eq!((layers(&app), active(&app), app.session.active().unwrap().history.past_len()), (1, active_before, steps));
+    assert!(photocraft_engine::float_cmds::floating(app.session.active().unwrap()).is_none());
+    assert!(!app.ui.status.is_empty());
+    // No selection at all: also refused (whole content is not copied without Select All).
+    app.run("select.deselect", json!({})).unwrap();
+    let steps = app.session.active().unwrap().history.past_len();
+    drag(&mut app, [60.0, 50.0], [70.0, 60.0], cmd_alt);
+    assert_eq!((layers(&app), active(&app), app.session.active().unwrap().history.past_len()), (1, active_before, steps));
+    assert!(photocraft_engine::float_cmds::floating(app.session.active().unwrap()).is_none());
+    // Select All, press outside the canvas and drag: the whole layer copies as a floating piece
+    // of the same layer (no layer copy, no layer change), then drops back into that layer.
+    app.run("select.all", json!({})).unwrap();
+    let steps = app.session.active().unwrap().history.past_len();
+    // A click without dragging: no floating copy, no history.
+    tool_event(&mut app, ToolEvent::Down { x: 85.0, y: 65.0, pressure: 1.0 }, cmd_alt);
+    tool_event(&mut app, ToolEvent::Up { x: 85.0, y: 65.0 }, cmd_alt);
+    assert!(photocraft_engine::float_cmds::floating(app.session.active().unwrap()).is_none());
+    assert_eq!((layers(&app), active(&app), app.session.active().unwrap().history.past_len()), (1, active_before, steps));
+    drag(&mut app, [85.0, 65.0], [95.0, 75.0], cmd_alt);
+    assert_eq!((layers(&app), active(&app)), (1, active_before), "no layer copy, same active layer");
+    let float_offset = photocraft_engine::float_cmds::floating(app.session.active().unwrap()).map(|f| f.offset);
+    assert_eq!(float_offset, Some((10, 10)), "the whole layer copies inside the same layer as a floating piece");
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps, "still floating: no history until dropped");
+    assert_eq!(alpha(&app, 12, 12), 1.0, "the original pixel stays");
+    app.run("select.drop", json!({})).unwrap();
+    assert!(photocraft_engine::float_cmds::floating(app.session.active().unwrap()).is_none(), "the copy dropped back into the layer");
+    assert_eq!(alpha(&app, 12, 12), 1.0, "the original pixel stays after drop");
+    assert_eq!(alpha(&app, 22, 22), 1.0, "the copied pixel lands offset by the drag");
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps + 1, "one history step for the copy and drop");
+    // A local selection with ⌘⌥ pressed inside it still copies just the selected pixels.
+    let (mut app, layer) = painted();
+    let alpha = |app: &PhotocraftApp, x, y| app.session.active().unwrap().doc.layer(layer).unwrap().surface().unwrap().rgba(x, y)[3];
+    let steps = app.session.active().unwrap().history.past_len();
+    // A click inside the selection with ⌘⌥ also copies nothing.
+    tool_event(&mut app, ToolEvent::Down { x: 20.0, y: 20.0, pressure: 1.0 }, cmd_alt);
+    tool_event(&mut app, ToolEvent::Up { x: 20.0, y: 20.0 }, cmd_alt);
+    assert!(photocraft_engine::float_cmds::floating(app.session.active().unwrap()).is_none());
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps);
+    drag(&mut app, [20.0, 20.0], [30.0, 20.0], cmd_alt);
+    assert_eq!(app.session.active().unwrap().doc.layers.len(), 1);
+    assert_eq!(photocraft_engine::float_cmds::floating(app.session.active().unwrap()).map(|f| f.offset), Some((10, 0)));
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps, "still floating: no history until dropped");
+    app.run("select.drop", json!({})).unwrap();
+    assert_eq!(alpha(&app, 12, 20), 1.0, "the original pixel stays");
+    assert_eq!(alpha(&app, 32, 20), 1.0, "selected pixels copied +10 in the same layer");
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps + 1);
+}
+
+/// Selection tools' ⌘ move and ⌘⌥ copy lock to horizontal / vertical with ⇧, not 45° diagonals.
+#[test]
+fn selection_tool_cmd_move_locks_to_an_axis_with_shift() {
+    use crate::canvas::{ToolEvent, tool_event};
+    let (mut app, layer) = painted();
+    let alpha = |app: &PhotocraftApp, x, y| app.session.active().unwrap().doc.layer(layer).unwrap().surface().unwrap().rgba(x, y)[3];
+    let cmd = Modifiers::COMMAND;
+    let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+    // Press outside the selection: ⌘ moves the layer; a near-horizontal diagonal drag locks to x only.
+    tool_event(&mut app, ToolEvent::Down { x: 60.0, y: 50.0, pressure: 1.0 }, cmd);
+    tool_event(&mut app, ToolEvent::Move { x: 73.0, y: 52.0, pressure: 1.0 }, cmd_shift);
+    tool_event(&mut app, ToolEvent::Up { x: 73.0, y: 52.0 }, cmd_shift);
+    assert_eq!(alpha(&app, 12, 12), 0.0, "the original column moved");
+    assert_eq!(alpha(&app, 25, 12), 1.0, "moved +13, 0: horizontal axis only");
+    assert_eq!(app.session.active().unwrap().doc.layers.len(), 1);
+}
+
 /// ⌘-drag cuts the selected pixels into a floating piece (`select.float`): shown at the pointer
 /// while dragging, moved again by ⌘-drags, put back by Undo, dropped by Deselect.
 #[test]
@@ -1169,7 +1249,8 @@ fn selection_cursor_follows_the_modifiers_and_the_floating_piece() {
     // ⌘ ready to move with a selection tool: the Move tool's arrow outside the selection (⌘⌥ the
     // duplicate's double arrow), and ⇧ keeps it rather than turning the press into an add.
     assert_eq!(selection_cursor(&app, Tool::RectMarquee, outside, Modifiers::COMMAND), Some(SelCursor::Layer));
-    assert_eq!(selection_cursor(&app, Tool::RectMarquee, outside, cmd_alt), Some(SelCursor::Copy));
+    // Single layer ⌘⌥ outside a local selection is refused (whole-layer copy needs Select All).
+    assert_eq!(selection_cursor(&app, Tool::RectMarquee, outside, cmd_alt), None);
     assert_eq!(
         selection_cursor(&app, Tool::RectMarquee, inside, Modifiers::COMMAND | Modifiers::SHIFT),
         Some(SelCursor::Cut),

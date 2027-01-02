@@ -391,38 +391,47 @@ fn marquee_options(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     widgets::value_field(ui, &mut o.feather, 0.0..=1000.0, "px", 62.0);
     // Photoshop greys Anti-alias for the Rectangular Marquee (its edges are always hard).
     ui.add_enabled_ui(app.ui.tool == Tool::EllipseMarquee, |ui| widgets::checkbox(ui, &mut o.anti_alias, tl!("Anti-alias")));
-    // A single row or column has no style or size: Photoshop greys them.
+    // A single row or column has no style or size: Photoshop greys them. On the rectangle and
+    // ellipse marquees the style / width / height group sits behind a `…` toggle, closed by default.
     let sized = matches!(app.ui.tool, Tool::RectMarquee | Tool::EllipseMarquee);
-    ui.add_enabled_ui(sized, |ui| opt_label(ui, tl!("Style")));
-    let styles = [("normal".to_string(), tl!("Normal")), ("fixedRatio".to_string(), tl!("Fixed Ratio")), ("fixedSize".to_string(), tl!("Fixed Size"))];
-    if ui.add_enabled_ui(sized, |ui| widgets::dropdown(ui, "marquee-style", tl!("Style"), &mut o.marquee_style, &styles, 96.0)).inner {
-        (o.marquee_width, o.marquee_height) = if o.marquee_style == "fixedSize" { (64.0, 64.0) } else { (1.0, 1.0) };
+    if sized {
+        let open = app.ui.marquee_style_open;
+        if icons::button(ui, "ellipsis", 24.0, open, tl!("More options")).clicked() {
+            app.ui.marquee_style_open = !open;
+        }
     }
-    let fixed = sized && o.marquee_style != "normal";
-    let fixed_size = o.marquee_style == "fixedSize";
-    // Fixed Size shows its pixels in the unit picked by right-clicking Width or Height (#7910).
-    let units = widgets::FieldUnits { unit: photocraft_engine::prefs::Unit::parse(&o.marquee_unit).unwrap_or_default(), ..units };
-    ui.add_enabled_ui(fixed, |ui| {
-        let mut picked = None;
-        opt_label(ui, tl!("Width"));
-        if fixed_size {
-            picked = fixed_size_field(ui, &mut o.marquee_width, units, size[0]);
-        } else {
-            widgets::value_field(ui, &mut o.marquee_width, crate::tool_memory::style_range(&o.marquee_style), "", 62.0);
+    if sized && app.ui.marquee_style_open {
+        opt_label(ui, tl!("Style"));
+        let styles = [("normal".to_string(), tl!("Normal")), ("fixedRatio".to_string(), tl!("Fixed Ratio")), ("fixedSize".to_string(), tl!("Fixed Size"))];
+        if widgets::dropdown(ui, "marquee-style", tl!("Style"), &mut o.marquee_style, &styles, 96.0) {
+            (o.marquee_width, o.marquee_height) = if o.marquee_style == "fixedSize" { (64.0, 64.0) } else { (1.0, 1.0) };
         }
-        if icons::button(ui, "arrow-left-right", 22.0, false, tl!("Swaps height and width")).clicked() {
-            std::mem::swap(&mut o.marquee_width, &mut o.marquee_height);
-        }
-        opt_label(ui, tl!("Height"));
-        if fixed_size {
-            picked = fixed_size_field(ui, &mut o.marquee_height, units, size[1]).or(picked);
-        } else {
-            widgets::value_field(ui, &mut o.marquee_height, crate::tool_memory::style_range(&o.marquee_style), "", 62.0);
-        }
-        if let Some(name) = picked {
-            o.marquee_unit = name.into();
-        }
-    });
+        let fixed = o.marquee_style != "normal";
+        let fixed_size = o.marquee_style == "fixedSize";
+        // Fixed Size shows its pixels in the unit picked by right-clicking Width or Height (#7910).
+        let units = widgets::FieldUnits { unit: photocraft_engine::prefs::Unit::parse(&o.marquee_unit).unwrap_or_default(), ..units };
+        ui.add_enabled_ui(fixed, |ui| {
+            let mut picked = None;
+            opt_label(ui, tl!("Width"));
+            if fixed_size {
+                picked = fixed_size_field(ui, &mut o.marquee_width, units, size[0]);
+            } else {
+                widgets::value_field(ui, &mut o.marquee_width, crate::tool_memory::style_range(&o.marquee_style), "", 62.0);
+            }
+            if icons::button(ui, "arrow-left-right", 22.0, false, tl!("Swaps height and width")).clicked() {
+                std::mem::swap(&mut o.marquee_width, &mut o.marquee_height);
+            }
+            opt_label(ui, tl!("Height"));
+            if fixed_size {
+                picked = fixed_size_field(ui, &mut o.marquee_height, units, size[1]).or(picked);
+            } else {
+                widgets::value_field(ui, &mut o.marquee_height, crate::tool_memory::style_range(&o.marquee_style), "", 62.0);
+            }
+            if let Some(name) = picked {
+                o.marquee_unit = name.into();
+            }
+        });
+    }
     select_and_mask_button(app, ui);
 }
 

@@ -30,6 +30,21 @@ fn has_selection(s: &Session) -> std::result::Result<(), String> {
 fn f(p: &Value, k: &str, d: f32) -> f32 {
     p.get(k).and_then(Value::as_f64).map_or(d, |v| v as f32)
 }
+
+/// Whether `doc` has a selection that covers the whole canvas with full coverage: Select All
+/// (`⌘A` / `select.all`) or an equivalent full-canvas selection. A local selection, a shape that
+/// only touches the canvas edges, a feathered or partly transparent selection is not full.
+pub fn selection_is_full_canvas(doc: &Document) -> bool {
+    let b = doc.bounds();
+    if b.is_empty() {
+        return false;
+    }
+    let Some(sel) = doc.selection.as_ref() else { return false };
+    if sel.content_bounds().intersect(&b) != b {
+        return false;
+    }
+    sel::mask_from_surface(Some(sel), b).iter().all(|v| v.is_finite() && *v >= 1.0 - 1e-6)
+}
 fn b(p: &Value, k: &str, d: bool) -> bool {
     p.get(k).and_then(Value::as_bool).unwrap_or(d)
 }
@@ -923,3 +938,37 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod full_canvas_tests {
+    use serde_json::json;
+
+    use crate::Session;
+
+    fn session() -> Session {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 40, "height": 30, "background": "white"})).unwrap();
+        s
+    }
+
+    #[test]
+    fn select_all_is_full_canvas_and_local_or_edge_touching_selections_are_not() {
+        use super::selection_is_full_canvas;
+        let mut s = session();
+        assert!(!selection_is_full_canvas(&s.active().unwrap().doc));
+        s.execute("select.all", json!({})).unwrap();
+        assert!(selection_is_full_canvas(&s.active().unwrap().doc), "select.all covers the canvas");
+        s.execute("select.inverse", json!({})).unwrap();
+        assert!(!selection_is_full_canvas(&s.active().unwrap().doc), "an empty selection is not full");
+        s.execute("select.rect", json!({"x": 0, "y": 0, "width": 40, "height": 30})).unwrap();
+        assert!(selection_is_full_canvas(&s.active().unwrap().doc), "a rectangle over the canvas is full");
+        s.execute("select.rect", json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
+        assert!(!selection_is_full_canvas(&s.active().unwrap().doc), "a local rectangle is not full");
+        // An ellipse touching every edge has full bounds but leaves the corners unselected.
+        s.execute("select.rect", json!({"x": 0, "y": 0, "width": 40, "height": 30, "ellipse": true})).unwrap();
+        assert_eq!(s.active().unwrap().doc.selection.as_ref().unwrap().content_bounds(), s.active().unwrap().doc.bounds());
+        assert!(!selection_is_full_canvas(&s.active().unwrap().doc), "an edge-touching ellipse is not full");
+        s.execute("select.rect", json!({"x": 0, "y": 0, "width": 40, "height": 30, "feather": 2})).unwrap();
+        assert!(!selection_is_full_canvas(&s.active().unwrap().doc), "a feathered selection is not full coverage");
+    }
+}

@@ -3699,3 +3699,9 @@ smartSvg	AI/PDF/EPS contents will be edited as SVG. Saving replaces the embedded
 	ProPhoto RGB	ProPhoto RGB
 	OpenRaster (ORA)	OpenRaster (ORA)
 	Saved files are converted to the profile chosen for their format. Formats without an entry keep the document's profile; GIF, BMP, TGA and other formats that cannot embed an ICC profile are written as sRGB.	儲存的檔案會轉換為所選格式的色彩設定檔。未列出的格式保留文件自身的設定檔；GIF、BMP、TGA 等無法內嵌 ICC 設定檔的格式會以 sRGB 寫入。
+	Select all, or a selection, to copy content; whole-layer copy needs Select All.	請先全選或建立選區再複製內容；複製整層需要先全選。
+	Drag inside the selection to copy it; copying the whole layer needs Select All.	請在選區內拖曳以複製選區內容；複製整層需要先全選。
+	Select all, or make a selection, to copy content; whole-layer copy needs Select All.	請先全選或建立選區再複製內容；複製整層需要先全選。
+	Select all components, or press on a component, to copy it; whole content copies only when everything is selected.	請先全選元件或按在元件上再複製；整層內容僅在全部選取時允許複製。
+	This shape layer is locked.	該形狀圖層已鎖定。
+	Select all to copy the whole layer with the Shape tool.	使用形狀工具複製整層內容前，請先全選。

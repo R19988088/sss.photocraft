@@ -23,6 +23,56 @@ fn harness() -> Harness<'static, PhotocraftApp> {
     h
 }
 
+fn marquee_harness(tool: crate::state::Tool) -> Harness<'static, PhotocraftApp> {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", serde_json::json!({"width": 200, "height": 200})).unwrap();
+    app.ui.tool = tool;
+    let mut h = Harness::builder().with_step_dt(1.0 / 60.0).with_size(vec2(1400.0, 60.0)).build_ui_state(
+        |ui, app: &mut PhotocraftApp| {
+            if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                crate::panels::options_bar(app, ui);
+            }
+        },
+        app,
+    );
+    PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::Studio);
+    h.run_steps(4);
+    h
+}
+
+/// The marquee style / width / height group sits behind a `…` toggle, closed by default; opening
+/// and closing keeps the chosen values and the state is not persisted.
+#[test]
+fn marquee_style_options_are_collapsed_behind_ellipsis_by_default() {
+    use crate::state::Tool;
+    let mut h = marquee_harness(Tool::RectMarquee);
+    assert!(!h.state().ui.marquee_style_open, "closed at launch");
+    assert!(h.query_by_label("More options").is_some(), "the … toggle");
+    assert!(h.query_by_label("Style").is_none(), "Style hidden while collapsed");
+    assert!(h.query_by_label("Width").is_none(), "Width hidden while collapsed");
+    assert!(h.query_by_label("Height").is_none(), "Height hidden while collapsed");
+    h.state_mut().ui.tool_options.marquee_style = "fixedSize".into();
+    h.state_mut().ui.tool_options.marquee_width = 64.0;
+    h.state_mut().ui.tool_options.marquee_height = 48.0;
+    h.get_by_label("More options").click();
+    h.run_steps(2);
+    assert!(h.state().ui.marquee_style_open, "clicked open");
+    assert!(h.query_by_label("Style").is_some() && h.query_by_label("Width").is_some() && h.query_by_label("Height").is_some());
+    h.get_by_label("More options").click();
+    h.run_steps(2);
+    assert!(!h.state().ui.marquee_style_open, "clicked closed again");
+    assert!(h.query_by_label("Style").is_none());
+    let o = &h.state().ui.tool_options;
+    assert_eq!((o.marquee_style.as_str(), o.marquee_width, o.marquee_height), ("fixedSize", 64.0, 48.0), "values kept while collapsed");
+    let json = serde_json::to_value(&h.state().ui).unwrap();
+    assert!(json.get("marquee_style_open").is_none(), "collapsed state is not persisted");
+    // Single row / column has no style or size: no ellipsis toggle either.
+    for tool in [Tool::SingleRowMarquee, Tool::SingleColumnMarquee] {
+        let h = marquee_harness(tool);
+        assert!(h.query_by_label("More options").is_none(), "{tool:?}: no style controls");
+    }
+}
+
 fn geometry(h: &Harness<'_, PhotocraftApp>) -> (Rect, Rect) {
     // The visible caption, not the number field it names: kittest returns the labelled control
     // for `get_by_label`, whose rect would put the drag inside the numeric editor.

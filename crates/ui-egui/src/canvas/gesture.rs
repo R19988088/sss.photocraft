@@ -162,6 +162,10 @@ fn finish(app: &mut PhotocraftApp, mut d: Drag, click: Option<bool>) {
 /// (`tool_input`), so it is never a move; the line snaps as a click outside the selection does (its
 /// press began as a move, which keeps the press point).
 fn finish_selection_release(app: &mut PhotocraftApp, d: &mut Drag, end: [f64; 3], click: Option<bool>) -> Option<[f64; 3]> {
+    // A deferred copy that never passed the drag threshold: a click does nothing.
+    if d.copy_pending {
+        return None;
+    }
     let floating = d.sel_move?;
     let unmoved = (end[0] - d.start[0]).round() == 0.0 && (end[1] - d.start[1]).round() == 0.0;
     let click = click.unwrap_or(unmoved);

@@ -313,9 +313,79 @@ pub(crate) fn shape_command_press(app: &mut PhotocraftApp, at: [f64; 2], mods: M
         target: Some(r),
         anchors: anchors.clone(),
         owner,
-        drag: Some(Drag::Edit { target: r, base: path, edit: Edit::Anchors(anchors), start: at, end: at, preview: None }),
+        drag: Some(Drag::Edit { target: r, base: path, edit: Edit::Anchors(anchors), start: at, end: at, preview: None, axis: false }),
         ..Default::default()
     };
+    true
+}
+
+/// A Shape tool's ⌘/Ctrl+⌥-press on the active shape layer: copies the component under the
+/// pointer (or the selected components when pressing a selected one / blank canvas) inside the
+/// same shape layer with `path.duplicateComponents` and drags the copies, one History step.
+/// Never picks another layer or duplicates the layer: a focus-layer copy is content only, and
+/// whole-layer content may only be copied when every component is selected. Returns false when
+/// the active layer is not a shape layer, so the caller can refuse or handle raster content.
+pub(crate) fn shape_alt_copy_press(app: &mut PhotocraftApp, at: [f64; 2]) -> bool {
+    let Some(st) = app.session.active() else { return false };
+    let Some(id) = st.active_layer else { return false };
+    let Some(layer) = st.doc.layer(id) else { return false };
+    let LayerContent::Shape(sh) = &layer.content else { return false };
+    let locks = st.doc.effective_locks(id);
+    if locks.all || locks.pixels {
+        app.ui.status = tl!("This shape layer is locked.").into();
+        app.ui.status_error = false;
+        return true;
+    }
+    let path = sh.path.clone();
+    let r = PathRef::Layer(id.0);
+    let tol = 6.0 / f64::from(app.point_zoom().max(0.01));
+    let hit = component_at(&path, at, tol);
+    let components = path.components();
+    let current: Vec<usize> = if crate::direct_select::still_valid(app, &app.ui.direct_selection) && app.ui.direct_selection.target == Some(r) {
+        let mut heads: Vec<usize> = app
+            .ui
+            .direct_selection
+            .anchors
+            .iter()
+            .filter_map(|[s, _]| components.iter().find(|c| c.contains(s)).map(|c| c.start))
+            .collect();
+        heads.sort_unstable();
+        heads.dedup();
+        heads
+    } else {
+        Vec::new()
+    };
+    let source: Vec<usize> = match hit {
+        Some(range) => {
+            if current.contains(&range.start) {
+                current
+            } else {
+                vec![range.start]
+            }
+        }
+        None => {
+            if current.is_empty() {
+                app.ui.status = tl!("Select all components, or press on a component, to copy it; whole content copies only when everything is selected.").into();
+                app.ui.status_error = false;
+                return true;
+            }
+            current
+        }
+    };
+    if source.is_empty() {
+        return true;
+    }
+    // The copy itself waits in `Drag::CopyPending` until the pointer moves past the drag threshold
+    // (see `direct_select::pointer`), so a click creates no duplicate and no history step.
+    let owner = crate::direct_select::Owner::current(app);
+    let ds = &mut app.ui.direct_selection;
+    if ds.target != Some(r) {
+        *ds = DirectSelection { target: Some(r), ..Default::default() };
+    }
+    ds.owner = owner;
+    ds.segment = None;
+    ds.coalesce = None;
+    ds.drag = Some(Drag::CopyPending { target: r, source, start: at, end: at });
     true
 }
 

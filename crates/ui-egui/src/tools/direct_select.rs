@@ -174,9 +174,13 @@ pub(crate) fn keep_after_command(app: &mut PhotocraftApp, mut selection: DirectS
 #[derive(Clone, Debug, PartialEq)]
 pub enum Drag {
     /// Editing `target`: `base` is its path at the press, `preview` the edit so far.
-    Edit { target: PathRef, base: Path, edit: Edit, start: [f64; 2], end: [f64; 2], preview: Option<Path> },
+    /// `axis` locks a ⇧ anchor drag to horizontal / vertical instead of 45° steps (a ⌘⌥ copy drag).
+    Edit { target: PathRef, base: Path, edit: Edit, start: [f64; 2], end: [f64; 2], preview: Option<Path>, axis: bool },
     /// Marquee-selecting anchors (⇧ adds to the selection).
     Marquee { start: [f64; 2], end: [f64; 2], add: bool },
+    /// A Shape tool ⌘⌥ copy waiting for the pointer to pass the drag threshold: `source` lists
+    /// the component heads to duplicate in `target`; no copy exists until then.
+    CopyPending { target: PathRef, source: Vec<usize>, start: [f64; 2], end: [f64; 2] },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -192,9 +196,19 @@ pub enum Edit {
 }
 
 impl Edit {
-    /// The drag's end with ⇧ held: moving anchors locks to multiples of 45°, as in Photoshop (#5475).
-    fn constrain(&self, start: [f64; 2], p: [f64; 2], shift: bool) -> [f64; 2] {
-        if shift && matches!(self, Edit::Anchors(_)) { crate::stroke_constraint::snap45(start, p) } else { p }
+    /// The drag's end with ⇧ held: moving anchors locks to multiples of 45°, as in Photoshop (#5475);
+    /// a copy drag locks to horizontal / vertical (`axis`).
+    fn constrain(&self, start: [f64; 2], p: [f64; 2], shift: bool, axis: bool) -> [f64; 2] {
+        if shift && matches!(self, Edit::Anchors(_)) {
+            if axis {
+                let (dx, dy) = (p[0] - start[0], p[1] - start[1]);
+                if dx.abs() >= dy.abs() { [p[0], start[1]] } else { [start[0], p[1]] }
+            } else {
+                crate::stroke_constraint::snap45(start, p)
+            }
+        } else {
+            p
+        }
     }
 
     /// The edit for a drag from `start` to `end`, as a command and its params (without target).
@@ -448,20 +462,35 @@ pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: Modifiers) -> bool 
             press(app, [x, y], mods, convert)
         }
         ToolEvent::Move { x, y, .. } => {
+            // A Shape tool ⌘⌥ copy: wait until the pointer passes the drag threshold, then
+            // duplicate the components (one coalesced history step) and continue as an axis-locked
+            // anchor drag of the copies. A click never duplicates anything.
+            if let Some(Drag::CopyPending { target, source, start, end }) = app.ui.direct_selection.drag.clone() {
+                let zoom = f64::from(app.point_zoom().max(0.01));
+                if (x - start[0]).hypot(y - start[1]) * zoom < crate::move_mods::DUPLICATE_THRESHOLD {
+                    if let Some(Drag::CopyPending { end, .. }) = app.ui.direct_selection.drag.as_mut() {
+                        *end = [x, y];
+                    }
+                    return true;
+                }
+                start_copy_drag(app, target, &source, start, [x, y], mods);
+                return true;
+            }
             let ds = &mut app.ui.direct_selection;
             match &mut ds.drag {
-                Some(Drag::Edit { base, edit, start, end, preview, .. }) => {
-                    *end = edit.constrain(*start, [x, y], mods.shift);
+                Some(Drag::Edit { base, edit, start, end, preview, axis, .. }) => {
+                    *end = edit.constrain(*start, [x, y], mods.shift, *axis);
                     *preview = edit.preview(base, *start, *end);
                 }
                 Some(Drag::Marquee { end, .. }) => *end = [x, y],
+                Some(Drag::CopyPending { .. }) => return true,
                 None => return owns(tool),
             }
             true
         }
         ToolEvent::Up { x, y } => match app.ui.direct_selection.drag.take() {
-            Some(Drag::Edit { target, base, edit, start, .. }) => {
-                let end = edit.constrain(start, [x, y], mods.shift);
+            Some(Drag::Edit { target, base, edit, start, axis, .. }) => {
+                let end = edit.constrain(start, [x, y], mods.shift, axis);
                 release(app, target, &base, &edit, start, end);
                 app.ui.direct_selection.coalesce = None;
                 true
@@ -470,9 +499,63 @@ pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: Modifiers) -> bool 
                 marquee(app, start, [x, y], add);
                 true
             }
+            // A click / sub-threshold release: no duplicate, no history, no change.
+            Some(Drag::CopyPending { .. }) => true,
             None => owns(tool),
         },
     }
+}
+
+/// The pointer passed the threshold on a `Drag::CopyPending`: duplicate the source components in
+/// the same path (`path.duplicateComponents`, with a `coalesce` key so the following drag's
+/// `path.moveAnchors` joins it into one history step), select the copies and start their
+/// axis-locked anchor drag.
+fn start_copy_drag(app: &mut PhotocraftApp, target: PathRef, source: &[usize], start: [f64; 2], at: [f64; 2], mods: Modifiers) {
+    let key = format!("shape-copy-{}", app.ui.alloc_id());
+    let mut params = target.params(app);
+    params["subpaths"] = json!(source);
+    params["coalesce"] = json!(key);
+    let value = match app.run("path.duplicateComponents", params) {
+        Ok(v) => v,
+        Err(e) => {
+            app.ui.status = e;
+            app.ui.status_error = true;
+            app.ui.direct_selection.drag = None;
+            return;
+        }
+    };
+    let anchors: Vec<[usize; 2]> = value
+        .get("anchors")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    let a = p.as_array()?;
+                    Some([usize::try_from(a.first()?.as_u64()?).ok()?, usize::try_from(a.get(1)?.as_u64()?).ok()?])
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some((_, new_path)) = active_paths(app).into_iter().find(|(p, _)| *p == target) else {
+        app.ui.direct_selection.drag = None;
+        return;
+    };
+    if anchors.is_empty() {
+        app.ui.direct_selection.drag = None;
+        return;
+    }
+    let edit = Edit::Anchors(anchors.clone());
+    let end = edit.constrain(start, at, mods.shift, true);
+    let preview = edit.preview(&new_path, start, end);
+    let owner = Owner::current(app);
+    let ds = &mut app.ui.direct_selection;
+    ds.target = Some(target);
+    ds.anchors = anchors;
+    ds.segment = None;
+    ds.owner = owner;
+    ds.cancelled_drag = false;
+    ds.coalesce = Some(key);
+    ds.drag = Some(Drag::Edit { target, base: new_path, edit, start, end, preview, axis: true });
 }
 
 /// Does a press at `p` hit the Pen path being drawn: one of its anchors, shown handles or segments?
@@ -508,7 +591,7 @@ fn press_selected_anchor(app: &mut PhotocraftApp, p: [f64; 2]) -> bool {
     ds.owner = owner;
     ds.segment = None;
     let edit = Edit::Anchors(ds.anchors.clone());
-    ds.drag = Some(Drag::Edit { target, base, edit, start: p, end: p, preview: None });
+    ds.drag = Some(Drag::Edit { target, base, edit, start: p, end: p, preview: None, axis: false });
     true
 }
 
@@ -596,7 +679,7 @@ fn press(app: &mut PhotocraftApp, p: [f64; 2], mods: Modifiers, convert: bool) -
             Edit::Segment(k, t)
         }
     };
-    ds.drag = Some(Drag::Edit { target, base, edit, start: p, end: p, preview: None });
+    ds.drag = Some(Drag::Edit { target, base, edit, start: p, end: p, preview: None, axis: false });
     true
 }
 
@@ -696,7 +779,7 @@ fn curvature_press(app: &mut PhotocraftApp, p: [f64; 2]) -> bool {
         Hit::Handle(..) => return false,
     };
     app.ui.direct_selection = DirectSelection { target: Some(target), anchors: vec![k], coalesce, owner: Owner::current(app), ..Default::default() };
-    app.ui.direct_selection.drag = Some(Drag::Edit { target, base, edit: Edit::Curvature(vec![k]), start: p, end: p, preview: None });
+    app.ui.direct_selection.drag = Some(Drag::Edit { target, base, edit: Edit::Curvature(vec![k]), start: p, end: p, preview: None, axis: false });
     true
 }
 

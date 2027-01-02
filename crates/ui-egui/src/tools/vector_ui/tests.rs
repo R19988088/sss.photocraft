@@ -713,6 +713,156 @@ fn shift_drag_with_a_selected_shape_merges_into_it() {
     assert_eq!(undone.path, before.path);
 }
 
+/// Single shape layer, Shape tool ⌘⌥: copies the component (or selected components) inside the
+/// same shape layer and drags the copy; never duplicates the layer, never picks another layer.
+/// ⇧ locks the copy drag to horizontal / vertical. A blank press with no selected component is
+/// refused unless every component of the shape is selected.
+#[test]
+fn shape_tool_cmd_alt_copies_components_in_layer_and_refuses_without_a_selection() {
+    use crate::canvas::{ToolEvent, tool_event};
+    let mut app = app();
+    app.ui.tool_options.shape_fill = true;
+    app.ui.tool_options.stroke_width = 0.0;
+    finish_shape(&mut app, Tool::Rectangle, [20.0, 20.0], [120.0, 100.0], egui::Modifiers::NONE);
+    let (id, before) = active_shape(&app);
+    let layers = app.session.active().unwrap().doc.layers.len();
+    let cmd_alt = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
+    let cmd_alt_shift = cmd_alt | egui::Modifiers::SHIFT;
+    app.ui.tool = Tool::Rectangle;
+    // Blank press with nothing selected: refused, no layer copy, no component copy, no drag.
+    let steps = app.session.active().unwrap().history.past_len();
+    tool_event(&mut app, ToolEvent::Down { x: 180.0, y: 180.0, pressure: 1.0 }, cmd_alt);
+    assert!(app.drag.is_none() && app.ui.direct_selection.drag.is_none(), "refused: no drag");
+    assert_eq!(app.session.active().unwrap().doc.layers.len(), layers);
+    assert_eq!(app.session.active().unwrap().active_layer, Some(id));
+    assert_eq!(active_shape(&app).1.path.subpaths.len(), 1, "no component copied");
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps);
+    assert!(!app.ui.status.is_empty());
+    // Press on the component: no copy yet (it waits for the drag threshold), no layer Move drag.
+    tool_event(&mut app, ToolEvent::Down { x: 40.0, y: 40.0, pressure: 1.0 }, cmd_alt);
+    assert!(app.drag.is_none(), "components stay Direct Selection, not a layer Move drag");
+    assert!(matches!(app.ui.direct_selection.drag, Some(crate::direct_select::Drag::CopyPending { .. })), "copy waits for movement");
+    assert_eq!(active_shape(&app).1.path.subpaths.len(), 1, "a click without movement copies nothing");
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps, "no history before moving");
+    tool_event(&mut app, ToolEvent::Up { x: 40.0, y: 40.0 }, cmd_alt);
+    assert!(app.ui.direct_selection.drag.is_none(), "released without dragging: pending copy dropped");
+    assert_eq!(active_shape(&app).1.path.subpaths.len(), 1, "a click copies no component");
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps, "a click leaves no history");
+    tool_event(&mut app, ToolEvent::Down { x: 40.0, y: 40.0, pressure: 1.0 }, cmd_alt);
+    tool_event(&mut app, ToolEvent::Move { x: 53.0, y: 42.0, pressure: 1.0 }, cmd_alt_shift);
+    assert_eq!(active_shape(&app).1.path.subpaths.len(), 2, "the copy is inside the same path once dragged");
+    match &app.ui.direct_selection.drag {
+        Some(crate::direct_select::Drag::Edit { edit: crate::direct_select::Edit::Anchors(anchors), preview, end, .. }) => {
+            assert!(!anchors.is_empty() && preview.is_some(), "anchors={anchors:?} end={end:?} preview={preview:?}")
+        }
+        other => panic!("expected copy edit drag, got {other:?}"),
+    }
+    tool_event(&mut app, ToolEvent::Up { x: 53.0, y: 42.0 }, cmd_alt_shift);
+    let st = app.session.active().unwrap();
+    assert_eq!(st.doc.layers.len(), layers, "no layer duplicated");
+    assert_eq!(st.active_layer, Some(id));
+    assert_eq!(st.history.past_len(), steps + 1, "copy + move is one history step");
+    assert!(!app.ui.status_error, "moveAnchors failed: {}", app.ui.status);
+    let after = active_shape(&app).1;
+    assert_eq!(after.path.subpaths.len(), 2);
+    assert_eq!(before.path.subpaths.len(), 1);
+    let orig = photocraft_doc::vector::Path { subpaths: vec![after.path.subpaths[0].clone()], ..Default::default() }.control_bounds().unwrap();
+    let copy = photocraft_doc::vector::Path { subpaths: vec![after.path.subpaths[1].clone()], ..Default::default() }.control_bounds().unwrap();
+    assert!((orig.0 - 20.0).abs() < 0.5 && (orig.2 - 120.0).abs() < 0.5 && (orig.1 - 20.0).abs() < 0.5 && (orig.3 - 100.0).abs() < 0.5, "original stays: {orig:?}");
+    assert!((copy.0 - 33.0).abs() < 0.5 && (copy.2 - 133.0).abs() < 0.5, "copy moved +13 on x: {copy:?}");
+    assert!((copy.1 - 20.0).abs() < 0.5 && (copy.3 - 100.0).abs() < 0.5, "⇧ locked to the horizontal axis (no y shift): {copy:?}");
+}
+
+/// A Shape tool's ⌘ temporary Move locks layer movement to horizontal / vertical with ⇧.
+#[test]
+fn shape_tool_temporary_move_locks_to_an_axis_with_shift() {
+    use crate::canvas::{ToolEvent, tool_event};
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.session.execute("file.new", json!({"width": 200, "height": 200, "background": "transparent"})).unwrap();
+    app.sync_views();
+    let layer = app.session.active().unwrap().active_layer.unwrap();
+    app.session
+        .edit("paint", |doc, _| {
+            doc.layer_mut(layer).unwrap().surface_mut().unwrap().fill_rect(photocraft_geom::Rect::new(20, 20, 60, 60), &[1.0, 0.0, 0.0, 1.0]);
+            Ok(())
+        })
+        .unwrap();
+    app.ui.tool = Tool::Rectangle;
+    app.ui.tool_options.cross_layer_select = true;
+    app.tool_override = Some(Tool::Move);
+    let cmd = egui::Modifiers::COMMAND;
+    let cmd_shift = cmd | egui::Modifiers::SHIFT;
+    tool_event(&mut app, ToolEvent::Down { x: 150.0, y: 150.0, pressure: 1.0 }, cmd);
+    tool_event(&mut app, ToolEvent::Move { x: 163.0, y: 152.0, pressure: 1.0 }, cmd_shift);
+    tool_event(&mut app, ToolEvent::Up { x: 163.0, y: 152.0 }, cmd_shift);
+    app.tool_override = None;
+    let s = app.session.active().unwrap().doc.layer(layer).unwrap().surface().unwrap();
+    assert_eq!(s.rgba(25, 25)[3], 0.0, "the original column moved");
+    assert_eq!(s.rgba(38, 25)[3], 1.0, "moved +13, 0: horizontal axis only");
+}
+
+/// A Shape tool's ⌘⌥ on a single pixel layer: a local selection is refused (never a layer copy
+/// or cross-layer pick); Select All defers the whole-layer content copy to the drag threshold,
+/// so a click does nothing and a ⇧ drag moves only the in-layer copy along one axis.
+#[test]
+fn shape_tool_cmd_alt_on_pixel_layer_requires_select_all_and_copies_in_layer() {
+    use crate::canvas::{ToolEvent, tool_event};
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.session.execute("file.new", json!({"width": 200, "height": 200, "background": "transparent"})).unwrap();
+    app.sync_views();
+    let layer = app.session.active().unwrap().active_layer.unwrap();
+    app.session
+        .edit("paint", |doc, _| {
+            doc.layer_mut(layer).unwrap().surface_mut().unwrap().fill_rect(photocraft_geom::Rect::new(20, 20, 60, 60), &[1.0, 0.0, 0.0, 1.0]);
+            Ok(())
+        })
+        .unwrap();
+    app.ui.tool = Tool::Rectangle;
+    app.ui.tool_options.cross_layer_select = true;
+    let cmd_alt = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
+    let cmd_alt_shift = cmd_alt | egui::Modifiers::SHIFT;
+    app.run("select.rect", json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap();
+    let steps = app.session.active().unwrap().history.past_len();
+    // Local selection: refused; no layer copy, no floating pixels, no drag, no history.
+    tool_event(&mut app, ToolEvent::Down { x: 25.0, y: 25.0, pressure: 1.0 }, cmd_alt);
+    assert!(app.drag.is_none(), "local selection refused before any drag");
+    assert!(photocraft_engine::float_cmds::floating(app.session.active().unwrap()).is_none());
+    assert_eq!(app.session.active().unwrap().doc.layers.len(), 1);
+    assert_eq!(app.session.active().unwrap().active_layer, Some(layer));
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps);
+    assert!(!app.ui.status.is_empty());
+    // Select All: click does nothing (copy deferred until the pointer moves).
+    app.run("select.all", json!({})).unwrap();
+    let steps = app.session.active().unwrap().history.past_len();
+    tool_event(&mut app, ToolEvent::Down { x: 150.0, y: 150.0, pressure: 1.0 }, cmd_alt);
+    assert!(matches!(app.drag, Some(crate::canvas::Drag { copy_pending: true, .. })), "copy waits for movement");
+    assert!(photocraft_engine::float_cmds::floating(app.session.active().unwrap()).is_none());
+    tool_event(&mut app, ToolEvent::Up { x: 150.0, y: 150.0 }, cmd_alt);
+    assert!(app.drag.is_none());
+    assert!(photocraft_engine::float_cmds::floating(app.session.active().unwrap()).is_none());
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps);
+    // Drag with ⇧: in-layer copy moves horizontally only; original stays, no new layer.
+    tool_event(&mut app, ToolEvent::Down { x: 150.0, y: 150.0, pressure: 1.0 }, cmd_alt);
+    tool_event(&mut app, ToolEvent::Move { x: 163.0, y: 152.0, pressure: 1.0 }, cmd_alt_shift);
+    tool_event(&mut app, ToolEvent::Up { x: 163.0, y: 152.0 }, cmd_alt_shift);
+    let offset = photocraft_engine::float_cmds::floating(app.session.active().unwrap()).map(|f| f.offset);
+    assert_eq!(offset, Some((13, 0)), "the in-layer copy floats on the horizontal axis; ⇧ ignored the y offset");
+    app.run("select.drop", json!({})).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(st.doc.layers.len(), 1, "no layer copied");
+    assert_eq!(st.active_layer, Some(layer));
+    assert!(!app.ui.status_error, "drag status: {}", app.ui.status);
+    assert_eq!(st.history.past_len(), steps + 1, "copy + move is one history step");
+    let s = st.doc.layer(layer).unwrap().surface().unwrap();
+    assert_eq!(s.rgba(25, 25)[3], 1.0, "original stays");
+    assert_eq!(s.rgba(38, 25)[3], 1.0, "original content + copy overlap");
+    // The square is (20..60) × (20..60); its +13 copy is (33..73) × (20..60). x=65 is beyond the
+    // original but inside the copy on the same layer; y=61 is absent unless the copy also moved +2.
+    assert_eq!(s.rgba(65, 25)[3], 1.0, "the +13 copy exists on the same layer");
+    assert_eq!(s.rgba(65, 21)[3], 1.0, "⇧ kept the copy's top edge at y=20");
+    assert_eq!(s.rgba(65, 61)[3], 0.0, "⇧ locked to the horizontal axis (no y shift)");
+}
+
 /// Over a selected shape layer, ⌥ adds the outline as a Subtract component and ⇧⌥ as Intersect
 /// (Photoshop's path-operation modifiers): one shape layer, live-corner components preserved,
 /// and neither modifier constrains the drag or draws it from the centre.

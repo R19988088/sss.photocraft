@@ -48,6 +48,14 @@ pub fn selection_cursor(app: &PhotocraftApp, tool: Tool, p: [f64; 2], mods: egui
         crate::move_ui::moves_selected_pixels_with(app, tool)
     } else if command_move {
         if selection_drag_kind(app, tool, p, mods) != Some(true) {
+            // Single layer ⌘⌥ outside the selection copies content only with Select All; a local
+            // or absent selection is refused, so it must not show the copy (or layer) cursor.
+            if mods.alt
+                && app.session.active().is_some_and(|st| st.selected_layers().len() <= 1)
+                && !app.session.active().is_some_and(|st| photocraft_engine::selection_cmds::selection_is_full_canvas(&st.doc))
+            {
+                return None;
+            }
             return Some(if mods.alt { SelCursor::Copy } else { SelCursor::Layer });
         }
         true
