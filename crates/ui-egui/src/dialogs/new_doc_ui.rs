@@ -631,6 +631,30 @@ pub fn category_menu(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
     }
 }
 
+/// The shape specification shown at the top of Preset Details: the picked built-in preset's
+/// localized name (A4, Square…), or a built-in shape whose size the dialog holds (a remembered or
+/// recent size). Everything else — a size typed by hand, a recent custom size, a saved preset or
+/// the Clipboard size — is `Custom`. It describes a shape only; the document's file name is not
+/// part of the New Document dialog.
+pub fn shape_spec(f: &Map<String, Value>, units: &UnitsAndRulers) -> String {
+    if let Some(name) = f.get("__preset").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if name != CLIPBOARD && CATEGORIES.iter().any(|c| c.1.iter().any(|p| p.0 == name)) {
+            return tl!(name).to_string();
+        }
+        return tl!("Custom").to_string();
+    }
+    if f.get("__savedPreset").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+        return tl!("Custom").to_string();
+    }
+    let (w, h, ppi) = (get_f(f, "width", 1920.0), get_f(f, "height", 1080.0), get_f(f, "resolution", 72.0));
+    CATEGORIES
+        .iter()
+        .flat_map(|c| c.1.iter())
+        .map(|p| at_pref_resolutions(p, units))
+        .find(|p| p.3 == ppi && ((p.1 as f32, p.2 as f32) == (w, h) || (p.2 as f32, p.1 as f32) == (w, h)))
+        .map_or_else(|| tl!("Custom").to_string(), |p| tl!(p.0).to_string())
+}
+
 /// Returns whether a preset double-click requested creation, after applying its settings.
 /// A recent category click can make egui count the preset double-click as a triple-click.
 pub fn body(app: &mut crate::PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Value>) -> bool {
@@ -668,22 +692,22 @@ pub fn body(app: &mut crate::PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<Strin
         let ui = &mut right;
         ui.label(RichText::new(tl!("PRESET DETAILS")).size(11.0).color(t.text_faint));
             ui.add_space(4.0);
-            // Keep the canonical English default in state; only the TextEdit shows a translation.
-            let raw = get_s(f, "name", "Untitled-1");
-            let mut name = if raw == "Untitled-1" { tl!("Untitled-1").to_string() } else { raw };
-            let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(250.0).font(egui::FontId::proportional(15.0))).accessible_name(tl!("Name"));
-            if r.changed() {
-                f.insert("name".into(), json!(name));
-            }
-            crate::field_tab::register(ui.ctx(), r.id);
-            // Photoshop opens the dialog with the name selected, so typing replaces it and Tab goes
-            // straight on to Width. (`__focused` marks that this instance has had its turn.)
+            // The header names the shape being made (a built-in preset such as A4 or Square,
+            // else Custom) — a specification, never a file name. `name` stays at its default so
+            // a new document keeps its untitled name until its first save names it.
+            let spec = shape_spec(f, &units);
+            egui::Frame::new()
+                .fill(t.field)
+                .stroke(Stroke::new(1.0, t.field_border))
+                .corner_radius(t.radius)
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_min_size(vec2(234.0, 20.0));
+                    ui.add(egui::Label::new(RichText::new(&spec).size(15.0).color(t.text)));
+                });
+            // (`__focused` marks that this dialog instance has had its first frame.)
             if !f.contains_key("__focused") {
                 f.insert("__focused".into(), json!(true));
-                crate::field_tab::focus(ui.ctx(), r.id);
-            }
-            if r.gained_focus() {
-                crate::field_tab::select_all(ui.ctx(), r.id, &name);
             }
             ui.add_space(8.0);
             let ppi = get_f(f, "resolution", 72.0);

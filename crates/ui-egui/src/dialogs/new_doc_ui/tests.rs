@@ -336,7 +336,7 @@ fn saved_selection_restores_all_settings_but_keeps_the_document_name() {
 }
 /// The real dialog (#254): a typed size must reach `file.new`, however it is confirmed.
 mod dialog {
-    use super::super::{CATEGORIES, apply_preset};
+    use super::super::{CATEGORIES, CLIPBOARD, UnitsAndRulers, apply_preset, set_size, shape_spec};
     use crate::PhotocraftApp;
     use crate::state::{DialogKind, UiState};
     use egui::accesskit::Role;
@@ -597,6 +597,47 @@ mod dialog {
         h.output().platform_output.cursor_icon
     }
 
+    #[test]
+    fn the_details_header_names_the_shape_not_a_file_name() {
+        let units = UnitsAndRulers::default();
+        let tr = |s: &str| crate::i18n::tr(crate::i18n::current(), s).to_string();
+        let mut f = crate::state::UiState::new_document_fields();
+        // The default 1920 x 1080 @ 72 px is a built-in shape, not the document's name.
+        assert_eq!(f["name"], "Untitled-1");
+        assert_eq!(shape_spec(&f, &units), tr("Web Large"));
+        let find = |name: &str| *CATEGORIES.iter().flat_map(|c| c.1.iter()).find(|p| p.0 == name).unwrap();
+        apply_preset(&mut f, &find("A4"), &units);
+        assert_eq!(shape_spec(&f, &units), tr("A4"));
+        apply_preset(&mut f, &find("Square"), &units);
+        assert_eq!(shape_spec(&f, &units), tr("Square"));
+        // Typing another size, a recent custom size, a saved preset or the Clipboard size: Custom.
+        set_size(&mut f, "width", 512.0, "px", 72.0);
+        assert_eq!(shape_spec(&f, &units), tr("Custom"));
+        for (k, v) in [("width", serde_json::json!(710)), ("height", serde_json::json!(531)), ("resolution", serde_json::json!(72.0))] {
+            f.insert(k.into(), v);
+        }
+        assert_eq!(shape_spec(&f, &units), tr("Custom"), "a recent custom size");
+        f.insert("__savedPreset".into(), serde_json::json!("My card"));
+        assert_eq!(shape_spec(&f, &units), tr("Custom"), "a saved preset is a custom shape");
+        f.remove("__savedPreset");
+        apply_preset(&mut f, &(CLIPBOARD, 640, 360, 72.0), &units);
+        assert_eq!(shape_spec(&f, &units), tr("Custom"), "the Clipboard size");
+        assert_eq!(f["name"], "Untitled-1", "the shape specification is never the document name");
+    }
+
+    #[test]
+    fn creating_from_a_builtin_preset_keeps_the_untitled_document_name() {
+        let mut h = harness();
+        pick_category(&mut h, "Print");
+        let at = preset_title_at(&h, "A4");
+        click_at(&mut h, at);
+        assert_eq!(fields(&h)["name"], "Untitled-1");
+        assert_eq!(shape_spec(&fields(&h), &UnitsAndRulers::default()), crate::i18n::tr(crate::i18n::current(), "A4"));
+        enter(&mut h);
+        assert_eq!(created(&h), (2480, 3508, 300.0));
+        assert_eq!(h.state().session.active().unwrap().doc.name, "Untitled-1", "creating is a shape, not a file name");
+    }
+
     /// #8331: headings and field labels keep the arrow; only the text fields show the I-beam.
     #[test]
     fn labels_show_the_arrow_and_only_text_fields_the_text_cursor() {
@@ -612,9 +653,12 @@ mod dialog {
             let at = label_at(&h, text);
             assert_eq!(cursor_over(&mut h, at), egui::CursorIcon::Default, "over {text:?}");
         }
-        // The name field still shows the text cursor, so the check above can tell them apart.
-        let name = h.query_all_by_role(Role::TextInput).next().map(|n| n.rect().center()).expect("the name field");
-        assert_eq!(cursor_over(&mut h, name), egui::CursorIcon::Text, "over the name field");
+        // The shape specification is a read-only box, not a file-name field: the arrow cursor,
+        // and a fresh dialog has no text input at all.
+        assert!(h.query_all_by_role(Role::TextInput).next().is_none(), "no file-name text field in the new document dialog");
+        let spec_text = shape_spec(&fields(&h), &UnitsAndRulers::default());
+        let spec_at = h.get_by_label(&spec_text).rect().center();
+        assert_eq!(cursor_over(&mut h, spec_at), egui::CursorIcon::Default, "over the shape specification");
         // The Saved category's labels too.
         pick_category(&mut h, "Saved");
         let at = label_at(&h, "No saved presets yet.");
