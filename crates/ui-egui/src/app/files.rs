@@ -234,6 +234,14 @@ impl PhotocraftApp {
                 || (e == "ora" && holds_ora)
                 || (flat && photocraft_codecs::from_extension(&e).is_some_and(|f| f.caps().write))
         });
+        // A new document saves as TIFF by default (the first Save As type). A document TIFF
+        // cannot hold (Lab, Indexed, Bitmap, Multichannel) falls back to SSSP, which keeps
+        // everything.
+        let new_doc_ext = if photocraft_io::tiff_layers::holds(&st.doc) { "tif" } else { "sssp" };
+        // The first save of a new document shows the automatic `sp_<YYYYMMDD><NN>` name; the
+        // document itself keeps its default name until that save succeeds (cancelling the dialog
+        // leaves both alone).
+        let auto_name = st.path.is_none() && crate::auto_name::is_default_untitled_name(&st.doc.name);
         let suggested = match &st.path {
             Some(p) if writable => p.clone(),
             p => {
@@ -242,13 +250,10 @@ impl PhotocraftApp {
                     Some("sssp") => "sssp",
                     Some("pdn") => "pcraft",
                     Some("kra" | "krz") => "ora",
-                    // A new document saves as TIFF by default (the first Save As type). A document
-                    // TIFF cannot hold (Lab, Indexed, Bitmap, Multichannel) falls back to SSSP,
-                    // which keeps everything.
-                    _ if photocraft_io::tiff_layers::holds(&st.doc) => "tif",
-                    _ => "sssp",
+                    _ => new_doc_ext,
                 };
-                std::path::Path::new(source).with_extension(ext).to_string_lossy().into_owned()
+                let name = if auto_name { self.peek_auto_name() } else { source.to_string() };
+                std::path::Path::new(&name).with_extension(ext).to_string_lossy().into_owned()
             }
         };
         let doc = st.doc.id;
@@ -664,6 +669,8 @@ impl PhotocraftApp {
             }
         };
         self.ui.status = crate::i18n::fmt(tl!("Saved {name}"), &[("name", path)]);
+        // A saved automatic name (`sp_<YYYYMMDD><NN>`) moves today's counter past it.
+        self.note_saved_auto_name(path);
         // The file was written, copy or not: another tab bound to it no longer matches it.
         self.detach_others_from_file(path, doc);
         if !copy {
@@ -882,11 +889,6 @@ impl PhotocraftApp {
     /// request, so the OS clipboard is read here, as for a paste.
     pub(crate) fn new_document_fields(&mut self) -> serde_json::Map<String, serde_json::Value> {
         let mut f = crate::state::UiState::new_document_fields();
-        // The automatic name for this new document (the dialog shows it; the counter is only
-        // taken when Create actually makes the document).
-        let auto = self.peek_auto_name();
-        f.insert("name".into(), json!(auto));
-        f.insert("__autoName".into(), json!(auto));
         if let Some(serde_json::Value::Object(saved)) = self.session.prefs().dialogs.get(NEW_DOCUMENT) {
             for k in NEW_DOCUMENT_REMEMBERED {
                 if let Some(v) = saved.get(k).filter(|v| remembered_new_document_value(k, v)) {

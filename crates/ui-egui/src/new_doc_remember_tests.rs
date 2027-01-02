@@ -7,9 +7,7 @@ use crate::PhotocraftApp;
 use crate::state::DialogKind;
 
 fn app() -> PhotocraftApp {
-    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
-    app.auto_name_day_override = Some("20270101".into());
-    app
+    PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default())
 }
 
 /// Open New Document, set `fields`, press Create.
@@ -26,16 +24,8 @@ fn create(app: &mut PhotocraftApp, fields: Value) {
 #[test]
 fn new_document_starts_from_the_last_settings() {
     let mut app = app();
-    // The first time: the defaults (1920 × 1080, 72 ppi), named automatically for the day.
-    let f = app.new_document_fields();
-    let defaults = crate::state::UiState::new_document_fields();
-    for (k, v) in &defaults {
-        if k != "name" {
-            assert_eq!(f.get(k), Some(v), "{k}");
-        }
-    }
-    assert_eq!(f["name"], "sp_2027010101");
-    assert_eq!(f["__autoName"], "sp_2027010101");
+    // The first time: the defaults (1920 × 1080, 72 ppi).
+    assert_eq!(app.new_document_fields(), crate::state::UiState::new_document_fields());
     create(
         &mut app,
         json!({"name": "Poster", "width": 640, "height": 480, "resolution": 300.0, "mode": "cmyk", "depth": 16, "background": "transparent", "__unit": "in", "__resUnit": "ppi"}),
@@ -56,7 +46,7 @@ fn new_document_starts_from_the_last_settings() {
     ] {
         assert_eq!(f.get(k), Some(&v), "{k}");
     }
-    assert_eq!(f["name"], "sp_2027010101");
+    assert_eq!(f["name"], "Untitled-1");
     // They live in the preferences, so they survive a restart.
     assert_eq!(app.session.prefs().dialogs["file.new"]["resolution"], json!(300.0));
 

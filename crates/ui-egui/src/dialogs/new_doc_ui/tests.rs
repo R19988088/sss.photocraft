@@ -271,15 +271,8 @@ fn recent_category_lists_clipboard_then_c3_defaults_then_personal_documents_and_
 fn clipboard_preset_comes_first_and_is_selected() {
     // Nothing on the clipboard: the dialog opens as before.
     let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
-    app.auto_name_day_override = Some("20270101".into());
     let f = app.new_document_fields();
-    for (k, v) in crate::state::UiState::new_document_fields() {
-        if k != "name" {
-            assert_eq!(f.get(&k), Some(&v), "{k}");
-        }
-    }
-    assert_eq!(f["name"], "sp_2027010101");
-    assert_eq!(f["__autoName"], "sp_2027010101");
+    assert_eq!(f, crate::state::UiState::new_document_fields());
     assert!(clipboard_preset(&f).is_none());
     // Pixels copied in the app: the Clipboard preset takes their size, at 72 ppi, selected.
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();

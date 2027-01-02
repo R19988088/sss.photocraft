@@ -41,6 +41,14 @@ pub fn next_seq(stored_day: &str, stored_next: u32, day: &str, dir_max: u32) -> 
     stored.max(dir_max.saturating_add(1))
 }
 
+/// Whether `name` is the default name of a newly created document (the New Document dialog's
+/// `Untitled-1`, kept untranslated in the document, or `Untitled` from scripts and New from
+/// Clipboard). Only such a document — still without a file — takes an automatic name when it is
+/// saved for the first time.
+pub fn is_default_untitled_name(name: &str) -> bool {
+    name == "Untitled-1" || name == "Untitled"
+}
+
 impl PhotocraftApp {
     /// The local day (`YYYYMMDD`) automatic names use; tests can pin it.
     pub(crate) fn auto_name_day(&self) -> String {
@@ -67,24 +75,28 @@ impl PhotocraftApp {
         seq
     }
 
-    /// The automatic name the next new document would get, without taking it (the New Document
-    /// dialog shows it; cancelling leaves the counter alone).
+    /// The automatic name the first save of a new document suggests (`sp_<YYYYMMDD><NN>`); the
+    /// day's counter only moves once a save with that name succeeds ([`Self::note_saved_auto_name`]),
+    /// so cancelling the save dialog leaves it alone.
     pub(crate) fn peek_auto_name(&self) -> String {
         let day = self.auto_name_day();
         sp_name(&day, self.auto_name_seq(&day))
     }
 
-    /// Take the next automatic name and advance the day's counter.
-    pub(crate) fn take_auto_name(&mut self) -> String {
+    /// A save to `path` finished: when its name is one of today's automatic names, move the day's
+    /// counter past it so the next new document's first save gets the following number.
+    pub(crate) fn note_saved_auto_name(&mut self, path: &str) {
         let day = self.auto_name_day();
-        let seq = self.auto_name_seq(&day);
-        let name = sp_name(&day, seq);
+        let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let Some(seq) = sp_seq(&day, stem) else { return };
         let next = seq + 1;
         self.session.prefs.edit(|p| {
-            p.file_handling.auto_name_date = day;
-            p.file_handling.auto_name_next = next;
+            let fh = &mut p.file_handling;
+            if fh.auto_name_date != day || fh.auto_name_next <= seq {
+                fh.auto_name_date = day;
+                fh.auto_name_next = next;
+            }
         });
-        name
     }
 }
 
@@ -131,57 +143,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn the_new_document_dialog_takes_the_name_only_when_create_creates_it() {
-        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    fn new_app(services: crate::Services) -> PhotocraftApp {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), services);
         app.auto_name_day_override = Some("20270101".into());
-        // The dialog shows the automatic name; cancelling leaves the counter alone.
-        let fields = app.new_document_fields();
-        assert_eq!(fields["name"], "sp_2027010101");
-        app.ui.open_dialog(crate::state::DialogKind::NewDocument, fields);
-        let id = app.ui.dialogs.last().unwrap().id;
-        crate::dialogs::cancel(&mut app, id).unwrap();
-        assert_eq!(app.peek_auto_name(), "sp_2027010101");
-        // Create takes it.
-        let fields = app.new_document_fields();
-        app.ui.open_dialog(crate::state::DialogKind::NewDocument, fields);
-        let id = app.ui.dialogs.last().unwrap().id;
-        crate::dialogs::confirm(&mut app, id).unwrap();
-        assert_eq!(app.session.active().unwrap().doc.name, "sp_2027010101");
-        // A name the user typed replaces the automatic one and doesn't use up a number.
-        let mut fields = app.new_document_fields();
-        assert_eq!(fields["name"], "sp_2027010102");
-        fields.insert("name".into(), serde_json::json!("海报"));
-        app.ui.open_dialog(crate::state::DialogKind::NewDocument, fields);
-        let id = app.ui.dialogs.last().unwrap().id;
-        crate::dialogs::confirm(&mut app, id).unwrap();
-        assert_eq!(app.session.active().unwrap().doc.name, "海报");
-        assert_eq!(app.peek_auto_name(), "sp_2027010102");
+        app
+    }
+
+    fn services_with(
+        answers: Vec<Option<crate::file_dialog::FileDialogAnswer>>,
+    ) -> (crate::Services, std::rc::Rc<std::cell::RefCell<Vec<crate::file_dialog::FileDialogRequest>>>) {
+        let (show, asked) = crate::file_dialog::fake(answers);
+        let services = crate::Services {
+            export: Some(Box::new(|_, _, _| Ok((b"out".to_vec(), Vec::new())))),
+            write: Some(Box::new(|_, _| Ok(()))),
+            file_dialog: Some(show),
+            ..Default::default()
+        };
+        (services, asked)
     }
 
     #[test]
-    fn new_documents_take_consecutive_names_and_keep_them_across_restarts() {
-        let services = || crate::Services::default();
-        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), services());
-        app.auto_name_day_override = Some("20270101".into());
+    fn a_new_document_keeps_its_default_name_until_its_first_save() {
+        // The New Document dialog and plain `file.new` leave the name as before.
+        let mut app = new_app(crate::Services::default());
+        assert_eq!(app.new_document_fields()["name"], "Untitled-1");
+        app.run("file.new", serde_json::json!({"width": 4, "height": 4, "name": "Untitled-1"})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc.name, "Untitled-1");
+        app.run("file.new", serde_json::json!({"width": 4, "height": 4})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc.name, "Untitled");
+        assert!(is_default_untitled_name("Untitled-1") && is_default_untitled_name("Untitled"));
+        assert!(!is_default_untitled_name("Untitled-2") && !is_default_untitled_name("Poster"));
+    }
+
+    #[test]
+    fn the_first_save_of_a_new_document_suggests_the_auto_name_and_advances_on_save() {
+        use crate::file_dialog::{FileDialogAnswer, FileDialogRequest};
+        let ctx = egui::Context::default();
+        let (services, asked) = services_with(vec![
+            None, // first save cancelled: the counter must not move
+            Some(FileDialogAnswer::SaveTo("sp_2027010101.tif".into())),
+            Some(FileDialogAnswer::SaveTo("sp_2027010102.tif".into())),
+        ]);
+        let mut app = new_app(services);
+        app.run("file.new", serde_json::json!({"width": 4, "height": 4, "name": "Untitled-1"})).unwrap();
+        // First Save As suggests the automatic name and .tif.
+        app.save_as(None).unwrap();
+        app.poll_file_dialog(&ctx, None);
+        assert!(matches!(asked.borrow().last(), Some(FileDialogRequest::Save { suggested }) if suggested == "sp_2027010101.tif"), "{:?}", asked.borrow());
+        assert_eq!(app.session.active().unwrap().doc.name, "Untitled-1", "cancelled: still the default name");
         assert_eq!(app.peek_auto_name(), "sp_2027010101");
-        app.run("file.new", serde_json::json!({"width": 4, "height": 4})).unwrap();
-        assert_eq!(app.session.active().unwrap().doc.name, "sp_2027010101");
-        // Peeking again shows the next one; a cancelled dialog does not take it.
+        // Saving takes it: the document is named after the file, the counter moves on.
+        app.save_as(None).unwrap();
+        app.poll_file_dialog(&ctx, None);
+        assert_eq!(app.session.active().unwrap().doc.name, "sp_2027010101.tif");
+        assert_eq!(app.session.active().unwrap().path.as_deref(), Some("sp_2027010101.tif"));
         assert_eq!(app.peek_auto_name(), "sp_2027010102");
-        app.run("file.new", serde_json::json!({"width": 4, "height": 4, "name": "Poster"})).unwrap();
-        assert_eq!(app.session.active().unwrap().doc.name, "Poster");
+        // The next new document's first save shows the next number.
         app.run("file.new", serde_json::json!({"width": 4, "height": 4})).unwrap();
-        assert_eq!(app.session.active().unwrap().doc.name, "sp_2027010102");
-        // The counter lives in the preferences, so a restart the same day continues it.
-        let mut restarted = PhotocraftApp::new(photocraft_engine::Session::new(), services());
+        app.save_as(None).unwrap();
+        app.poll_file_dialog(&ctx, None);
+        assert!(matches!(asked.borrow().last(), Some(FileDialogRequest::Save { suggested }) if suggested == "sp_2027010102.tif"), "{:?}", asked.borrow());
+        assert_eq!(app.session.active().unwrap().doc.name, "sp_2027010102.tif");
+    }
+
+    #[test]
+    fn a_customly_named_document_keeps_its_name_and_the_counter_survives_a_restart() {
+        use crate::file_dialog::{FileDialogAnswer, FileDialogRequest};
+        let ctx = egui::Context::default();
+        let (services, asked) = services_with(vec![Some(FileDialogAnswer::SaveTo("海报.tif".into()))]);
+        let mut app = new_app(services);
+        app.run("file.new", serde_json::json!({"width": 4, "height": 4, "name": "海报"})).unwrap();
+        app.save_as(None).unwrap();
+        app.poll_file_dialog(&ctx, None);
+        assert!(matches!(asked.borrow().last(), Some(FileDialogRequest::Save { suggested }) if suggested == "海报.tif"), "{:?}", asked.borrow());
+        assert_eq!(app.peek_auto_name(), "sp_2027010101", "a custom name uses no number");
+        // Save one automatic name, then restart the same day: numbering continues; a new day restarts.
+        app.note_saved_auto_name("C:/pics/sp_2027010101.tif");
+        let mut restarted = new_app(crate::Services::default());
         restarted.session.load_prefs_json(&app.session.prefs_to_json()).unwrap();
         restarted.auto_name_day_override = Some("20270101".into());
-        restarted.run("file.new", serde_json::json!({"width": 4, "height": 4})).unwrap();
-        assert_eq!(restarted.session.active().unwrap().doc.name, "sp_2027010103");
-        // The next day starts again at 01.
+        assert_eq!(restarted.peek_auto_name(), "sp_2027010102");
         restarted.auto_name_day_override = Some("20270102".into());
-        restarted.run("file.new", serde_json::json!({"width": 4, "height": 4})).unwrap();
-        assert_eq!(restarted.session.active().unwrap().doc.name, "sp_2027010201");
+        assert_eq!(restarted.peek_auto_name(), "sp_2027010201");
     }
 }

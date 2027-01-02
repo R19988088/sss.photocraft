@@ -27,7 +27,7 @@ fn new_clipboard_document_rejects_an_unrepresentable_origin() {
         source: None,
         board: None,
     });
-    let result = new_from_clipboard(&mut s, None);
+    let result = new_from_clipboard(&mut s);
     assert!(result.unwrap_err().to_string().contains("clipboard origin"));
     assert!(s.execute("file.newFromClipboard", json!({})).is_err());
     assert!(s.documents().is_empty());

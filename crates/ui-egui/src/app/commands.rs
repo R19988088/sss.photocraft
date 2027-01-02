@@ -6,21 +6,6 @@ use super::{
 impl PhotocraftApp {
     /// Run an engine command, reporting errors in the status bar.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        // A new document created without a name (scripts, automation, the New dialog's default)
-        // takes the automatic `sp_<YYYYMMDD><NN>` name (see `auto_name`). `file.new` with no
-        // parameters opens the New Document dialog and is left alone.
-        let params = if id == "file.new" || id == "file.newFromClipboard" {
-            let mut o = params.as_object().cloned().unwrap_or_default();
-            // `file.new` with no parameters opens the New Document dialog, not a document.
-            let creates = id == "file.newFromClipboard" || !o.is_empty();
-            if creates && o.get("name").and_then(Value::as_str).is_none() {
-                let name = self.take_auto_name();
-                o.insert("name".into(), json!(name));
-            }
-            Value::Object(o)
-        } else {
-            params
-        };
         let params = if id == "select.findLayers" { crate::layer_filter_ui::find::params_for_run(self, params) } else { params };
         if let Some(result) = delete_layer_prompt::intercept(self, id, &params) {
             return result;
