@@ -133,11 +133,36 @@ pub fn draw_overlay(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform
     let tool = app.ui.tool;
     let accent = Tokens::get(painter.ctx()).accent;
     let to_scr = |q: [f64; 2]| xf.to_screen(q[0] as f32, q[1] as f32);
-    let draw_path = |p: &Path, anchors: bool| {
+    let draw_path = |p: &Path, anchors: bool, target: Option<crate::direct_select::PathRef>| {
         draw_outline(painter, p, &to_scr, accent);
         if anchors {
-            for k in p.subpaths.iter().flat_map(|s| &s.knots) {
-                draw_anchor(painter, to_scr([k.anchor.x, k.anchor.y]), false, accent);
+            // Pen / Freeform Pen with a live anchor selection (⌥-convert, ⌘-drag): show the
+            // selected anchor filled and its two non-retracted direction handles. During a drag
+            // Direct Selection's overlay draws the preview, so only the idle selection shows here.
+            let selected: &[[usize; 2]] = match target {
+                Some(r)
+                    if matches!(tool, Tool::Pen | Tool::FreeformPen)
+                        && app.ui.direct_selection.drag.is_none()
+                        && app.ui.direct_selection.target == Some(r)
+                        && !app.ui.direct_selection.anchors.is_empty()
+                        && crate::direct_select::still_valid(app, &app.ui.direct_selection) =>
+                {
+                    &app.ui.direct_selection.anchors
+                }
+                _ => &[],
+            };
+            for (s, sp) in p.subpaths.iter().enumerate() {
+                for (k, kn) in sp.knots.iter().enumerate() {
+                    let c = to_scr([kn.anchor.x, kn.anchor.y]);
+                    let chosen = selected.contains(&[s, k]);
+                    if chosen && !(kn.in_ctrl.x == kn.anchor.x && kn.in_ctrl.y == kn.anchor.y) {
+                        draw_handle(painter, c, to_scr([kn.in_ctrl.x, kn.in_ctrl.y]), accent);
+                    }
+                    if chosen && !(kn.out_ctrl.x == kn.anchor.x && kn.out_ctrl.y == kn.anchor.y) {
+                        draw_handle(painter, c, to_scr([kn.out_ctrl.x, kn.out_ctrl.y]), accent);
+                    }
+                    draw_anchor(painter, c, chosen, accent);
+                }
             }
         }
     };
@@ -163,11 +188,11 @@ pub fn draw_overlay(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform
         if let Some(wp) = doc.work_path.as_ref().filter(|_| work_path_shown_in(app, doc))
             && (anchors || app.ui.selected_path.as_deref() == Some("work"))
         {
-            draw_path(moved(MovedPath::Work).unwrap_or(wp), anchors);
+            draw_path(moved(MovedPath::Work).unwrap_or(wp), anchors, Some(crate::direct_select::PathRef::Work));
         }
         // The saved path selected in the Paths panel is the target path (#6550).
-        if let Some(p) = selected_saved_path(app) {
-            draw_path(moved(MovedPath::Saved).unwrap_or(p), anchors);
+        if let Some((i, p)) = crate::vector_ui::selected_saved_path_index(app) {
+            draw_path(moved(MovedPath::Saved).unwrap_or(&p), anchors, Some(crate::direct_select::PathRef::Saved(i)));
         }
         let st = app.session.active();
         // A Path Selection drag on the active shape layer moves its outline and anchors with the
@@ -182,16 +207,16 @@ pub fn draw_overlay(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform
             let transforming_this_shape =
                 app.ui.transform.as_ref().is_some_and(|t| t.layer == l.id.0 && !t.selection && t.target.is_none() && t.path.is_none());
             if !transforming_this_shape {
-                draw_path(moving_shape.as_ref().unwrap_or(&sh.path), anchors);
+                draw_path(moving_shape.as_ref().unwrap_or(&sh.path), anchors, Some(crate::direct_select::PathRef::Layer(l.id.0)));
             }
         }
         // A targeted vector mask shows its path with any tool (#196).
-        if let Some((_, p)) = targeted_vector_mask(app) {
-            draw_path(&p, anchors);
+        if let Some((id, p)) = targeted_vector_mask(app) {
+            draw_path(&p, anchors, Some(crate::direct_select::PathRef::Layer(id)));
         }
         // So does type on a path's Type Path, which the Pen's Auto Add/Delete edits (#9114).
-        if let Some((_, p)) = active_type_path(app) {
-            draw_path(&p, anchors);
+        if let Some((id, p)) = active_type_path(app) {
+            draw_path(&p, anchors, Some(crate::direct_select::PathRef::TypePath(id)));
         }
         // Path Selection's selected components show solid anchors, as in Photoshop; the Shape
         // tools show the component their ⌘/Ctrl-press selected the same way.

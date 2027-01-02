@@ -342,24 +342,90 @@ pub(super) fn try_pen_commit(app: &mut PhotocraftApp, closed: bool) -> Result<()
         return if app.ui.pen.is_none() { Ok(()) } else { Err(app.ui.status.clone()) };
     }
     let Some(mut pen) = app.ui.pen.take() else { return Ok(()) };
-    if app.ui.direct_selection.target == Some(crate::direct_select::PathRef::Pen) {
-        // Its anchors are no longer the Pen's: the committed path is another path.
-        app.ui.direct_selection = Default::default();
-    }
+    // An Alt-converted draft anchor keeps its selection once committed: the handles stay on the
+    // finished shape or path instead of vanishing with the draft. A plain ⌘/Ctrl selection goes.
+    let draft_anchors = if app.ui.direct_selection.target == Some(crate::direct_select::PathRef::Pen) {
+        let ds = std::mem::take(&mut app.ui.direct_selection);
+        if ds.converted { ds.anchors } else { Vec::new() }
+    } else {
+        Vec::new()
+    };
     let mut original = pen.clone();
     original.dragging = false;
     original.adjusting_last = false;
     if pen.curvature {
         curvature_refresh(&mut pen, closed);
     }
+    let committed_anchors: Vec<[f64; 2]> = draft_anchors
+        .iter()
+        .filter(|&&[s, _]| s == 0)
+        .filter_map(|&[_, k]| pen.knots.get(k).map(|kn| kn[0]))
+        .collect();
     if let Err(e) = commit_path(app, &pen, closed) {
         app.ui.pen = Some(PenPath { commit_failed: true, ..original });
         app.ui.status = e.clone();
         app.ui.status_error = true;
         return Err(e);
     }
+    restore_committed_selection(app, &committed_anchors);
     app.ui.pen_doc = None;
     Ok(())
+}
+
+/// After a Pen commit, select the committed copies of the draft's selected anchors on the path
+/// that received them (the new shape layer, the joined/selected path or the target vector mask),
+/// so their handles remain visible. Leaves the selection alone when there is none to restore.
+fn restore_committed_selection(app: &mut PhotocraftApp, committed: &[[f64; 2]]) {
+    if committed.is_empty() {
+        return;
+    }
+    let same = |k: &photocraft_doc::Knot, q: &[f64; 2]| (k.anchor.x - q[0]).abs() < 1e-4 && (k.anchor.y - q[1]).abs() < 1e-4;
+    let mut candidates = crate::direct_select::active_paths(app);
+    // The committed path is the selected saved path (or Work path) in Path mode, and the active
+    // shape layer in Shape mode; try that target before any other path that may share anchors.
+    let selected = app.ui.selected_path.clone();
+    let preferred_index = candidates.iter().position(|(target, _)| match (&selected, target) {
+        (Some(name), crate::direct_select::PathRef::Work) => name == "work",
+        (Some(name), crate::direct_select::PathRef::Saved(i)) => {
+            app.session.active().and_then(|st| st.doc.paths.get(*i)).is_some_and(|p| p.name == *name)
+        }
+        _ => false,
+    });
+    if let Some(i) = preferred_index {
+        let preferred = candidates.remove(i);
+        candidates.insert(0, preferred);
+    }
+    if app.ui.tool_options.vector_mode == "shape"
+        && let Some(i) = candidates.iter().position(|(target, _)| matches!(target, crate::direct_select::PathRef::Layer(_)))
+    {
+        let preferred = candidates.remove(i);
+        candidates.insert(0, preferred);
+    }
+    let Some((target, path)) = candidates.into_iter().find(|(_, path)| {
+        committed.iter().all(|q| path.subpaths.iter().any(|sp| sp.knots.iter().any(|kn| same(kn, q))))
+    }) else {
+        return;
+    };
+    let mut anchors = Vec::new();
+    for q in committed {
+        let found = path.subpaths.iter().enumerate().find_map(|(s, sp)| {
+            sp.knots.iter().enumerate().find(|(_, kn)| same(kn, q)).map(|(k, _)| [s, k])
+        });
+        if let Some(a) = found
+            && !anchors.contains(&a)
+        {
+            anchors.push(a);
+        }
+    }
+    if anchors.is_empty() {
+        return;
+    }
+    app.ui.direct_selection = crate::direct_select::DirectSelection {
+        target: Some(target),
+        anchors,
+        owner: crate::direct_select::Owner::current(app),
+        ..Default::default()
+    };
 }
 
 /// Another tool finishes the Pen's draft, once: a draft whose commit failed waits for the user.

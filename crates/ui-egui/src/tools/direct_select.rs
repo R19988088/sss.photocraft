@@ -85,6 +85,10 @@ pub struct DirectSelection {
     pub(crate) owner: Option<Owner>,
     #[serde(skip)]
     pub(crate) cancelled_drag: bool,
+    /// The selection came from an Alt/Convert Point anchor conversion: its handles stay selected
+    /// after a Pen draft commits them, unlike a ⌘/Ctrl drag selection.
+    #[serde(skip)]
+    pub(crate) converted: bool,
 }
 
 /// Runtime selection ownership is never restored from settings onto another document.
@@ -636,24 +640,25 @@ fn press(app: &mut PhotocraftApp, p: [f64; 2], mods: Modifiers, convert: bool) -
     ds.owner = owner;
     let edit = match hit {
         Hit::Handle(k, h) => {
+            ds.converted = false;
             let kn = base.subpaths.get(k[0]).and_then(|s| s.knots.get(k[1]));
             let from = kn.map_or(Point::new(p[0], p[1]), |kn| if h == Handle::In { kn.in_ctrl } else { kn.out_ctrl });
             // Converting moves a handle on its own, as ⌥ does with Direct Selection.
             Edit::Handle(k, h, from, mods.alt || convert)
         }
         Hit::Anchor(k) if convert => {
-            // The tool selects the anchor it works on, so the anchor's handles show. A Pen draft's
-            // converted anchor is selected too: its symmetric handles show while dragged.
-            if own_tool || app.ui.tool == Tool::CurvaturePen || target == PathRef::Pen {
-                ds.segment = None;
-                ds.anchors = vec![k];
-            }
+            // Selected whatever the path is (a Pen draft, a shape, the work or a saved path): its
+            // symmetric handles show while dragged and, for the Pen, after the release too.
+            ds.segment = None;
+            ds.anchors = vec![k];
+            ds.converted = true;
             Edit::Convert(k)
         }
         // Pen + ⌥ on a segment does nothing.
         Hit::Segment(..) if convert => return true,
         Hit::Anchor(k) => {
             ds.segment = None;
+            ds.converted = false;
             if mods.alt {
                 ds.anchors = edit::subpath_anchors(&base, k[0]);
             } else if mods.shift {
@@ -671,11 +676,13 @@ fn press(app: &mut PhotocraftApp, p: [f64; 2], mods: Modifiers, convert: bool) -
         Hit::Segment(k, _) if mods.alt => {
             ds.segment = None;
             ds.anchors = edit::subpath_anchors(&base, k[0]);
+            ds.converted = false;
             Edit::Anchors(ds.anchors.clone())
         }
         Hit::Segment(k, t) => {
             ds.anchors.clear();
             ds.segment = Some(k);
+            ds.converted = false;
             Edit::Segment(k, t)
         }
     };

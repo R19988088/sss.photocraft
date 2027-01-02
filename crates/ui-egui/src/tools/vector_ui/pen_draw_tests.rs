@@ -250,6 +250,50 @@ fn alt_drag_on_a_pen_anchor_pulls_out_symmetric_handles_without_adding_an_anchor
     assert!(near(k[0], [160.0, 20.0]) && near(k[1], [140.0, -20.0]) && near(k[2], [180.0, 60.0]), "symmetric dual handles: {k:?}");
 }
 
+/// The accent round handle end painted at `at` (vector_ui::draw_handle).
+fn handle_dot_painted(h: &Harness<'static, PhotocraftApp>, at: Pos2) -> bool {
+    let accent = crate::theme::Tokens::get(&h.ctx).accent;
+    h.output().shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Circle(c) if c.radius == 3.0 && c.center.distance(at) < 1.0 && c.fill == accent))
+}
+
+/// After ⌥-dragging an anchor of the Pen draft (and after committing it), both symmetric handles
+/// remain visibly painted — not just stored in the geometry.
+#[test]
+fn alt_converted_pen_anchor_keeps_both_handles_painted_after_release_and_commit() {
+    let mut h = harness();
+    h.state_mut().ui.extras.snap = false;
+    for p in [[40.0, 40.0], [100.0, 40.0], [160.0, 40.0]] {
+        click(&mut h, p);
+    }
+    drag(&mut h, &[[100.0, 40.0], [140.0, 40.0]], Some(0));
+    let anchor = screen(&h, [100.0, 40.0]);
+    let (in_end, out_end) = (screen(&h, [60.0, 40.0]), screen(&h, [140.0, 40.0]));
+    assert!(handle_dot_painted(&h, in_end) && handle_dot_painted(&h, out_end), "both draft handles are painted after release");
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert!(h.state().ui.pen.is_none() && h.state().session.active().unwrap().doc.work_path.is_some());
+    assert_eq!(h.state().ui.direct_selection.target, Some(crate::direct_select::PathRef::Work));
+    assert!(handle_dot_painted(&h, anchor) == false, "the anchor itself is a square, not a dot");
+    assert!(handle_dot_painted(&h, in_end) && handle_dot_painted(&h, out_end), "both committed handles are painted");
+}
+
+/// ⌥-dragging an anchor of a finished shape layer shows both handles after releasing, as the
+/// Direct Selection tool does.
+#[test]
+fn alt_converted_shape_anchor_shows_both_handles_after_release() {
+    let mut h = harness();
+    h.state_mut().ui.extras.snap = false;
+    let id = h.state_mut().run("shape.create", json!({"kind": "rect", "rect": [40, 40, 80, 80], "fill": "#ff0000"})).unwrap()["layer"]
+        .as_u64()
+        .unwrap();
+    h.run_steps(2);
+    drag(&mut h, &[[120.0, 120.0], [150.0, 120.0]], Some(0));
+    assert_eq!(h.state().ui.direct_selection.target, Some(crate::direct_select::PathRef::Layer(id)));
+    assert_eq!(h.state().ui.direct_selection.anchors, vec![[0, 2]]);
+    assert!(handle_dot_painted(&h, screen(&h, [90.0, 120.0])), "incoming handle is painted");
+    assert!(handle_dot_painted(&h, screen(&h, [150.0, 120.0])), "outgoing handle is painted");
+}
+
 /// #5702: a finished work path showed again whenever the Pen came back, and ⌫ / Delete reached
 /// Edit › Clear (the pixels under it) instead, so the path looked impossible to delete. With the
 /// Pen the key deletes the path, in one undoable step, and leaves the pixels; other tools keep

@@ -208,6 +208,8 @@ fn pen_with_alt_converts_points() {
     drag(&mut app, [40.0, 120.0], [40.0, 140.0], Modifiers::ALT);
     let k = work(&app).subpaths[0].knots[3];
     assert_eq!((k.in_ctrl, k.out_ctrl, k.smooth), (Point::new(40.0, 100.0), Point::new(40.0, 140.0), true), "⌥-drag pulls out smooth handles");
+    assert_eq!(app.ui.direct_selection.target, Some(PathRef::Work));
+    assert_eq!(app.ui.direct_selection.anchors, vec![[0, 3]], "the converted anchor stays selected, so its handles show");
     assert!(app.ui.pen.is_none(), "no pen path was started");
     // ⌥ off the path adds no anchor and starts no Pen path.
     click(&mut app, [170.0, 170.0], Modifiers::ALT);
@@ -215,6 +217,71 @@ fn pen_with_alt_converts_points() {
     // Without ⌥ the Pen still adds an anchor.
     click(&mut app, [170.0, 170.0], Modifiers::NONE);
     assert_eq!(app.ui.pen.as_ref().map(|p| p.knots.len()), Some(1));
+}
+
+#[test]
+fn pen_alt_convert_on_a_shape_layer_selects_the_converted_anchor() {
+    let mut app = app(Tool::Pen);
+    let id = app.run("shape.create", json!({"kind": "rect", "rect": [40, 40, 80, 80], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    let n = steps(&app);
+    drag(&mut app, [120.0, 120.0], [140.0, 150.0], Modifiers::ALT);
+    assert!(app.ui.pen.is_none(), "⌥ never starts a Pen path");
+    assert_eq!(steps(&app), n + 1, "one history step for the conversion");
+    assert_eq!(app.ui.direct_selection.target, Some(PathRef::Layer(id)));
+    assert_eq!(app.ui.direct_selection.anchors, vec![[0, 2]], "the converted shape anchor stays selected");
+    let k = app.run("shape.info", json!({"layer": id})).unwrap()["path"]["subpaths"][0]["knots"][2].clone();
+    assert_eq!(k["anchor"], json!([120.0, 120.0]));
+    assert_eq!((k["in"].clone(), k["out"].clone()), (json!([100.0, 90.0]), json!([140.0, 150.0])), "symmetric handles");
+}
+
+#[test]
+fn pen_alt_convert_on_a_saved_path_selects_the_converted_anchor() {
+    let mut app = app(Tool::Pen);
+    with_path(&mut app);
+    save_path(&mut app);
+    app.ui.selected_path = Some("Saved".into());
+    drag(&mut app, [40.0, 120.0], [40.0, 140.0], Modifiers::ALT);
+    assert!(app.ui.pen.is_none(), "⌥ never starts a Pen path");
+    assert_eq!(app.ui.direct_selection.target, Some(PathRef::Saved(0)));
+    assert_eq!(app.ui.direct_selection.anchors, vec![[0, 3]]);
+    let k = saved(&app).subpaths[0].knots[3];
+    assert_eq!((k.in_ctrl, k.out_ctrl, k.smooth), (Point::new(40.0, 100.0), Point::new(40.0, 140.0), true));
+    assert_eq!(work(&app).subpaths[0].knots[3].smooth, false, "the work path is untouched");
+}
+
+#[test]
+fn pen_alt_draft_convert_keeps_its_selection_after_commit() {
+    let mut app = app(Tool::Pen);
+    for p in [[40.0, 40.0], [100.0, 40.0], [160.0, 40.0]] {
+        click(&mut app, p, Modifiers::NONE);
+    }
+    drag(&mut app, [100.0, 40.0], [100.0, 70.0], Modifiers::ALT);
+    assert_eq!(app.ui.direct_selection.target, Some(PathRef::Pen));
+    assert_eq!(app.ui.direct_selection.anchors, vec![[0, 1]]);
+    crate::vector_ui::pen_commit(&mut app, false);
+    assert_eq!(app.ui.pen, None);
+    assert_eq!(app.ui.direct_selection.target, Some(PathRef::Work));
+    assert_eq!(app.ui.direct_selection.anchors, vec![[0, 1]], "the committed anchor keeps its handles visible");
+    assert!(super::still_valid(&app, &app.ui.direct_selection));
+}
+
+#[test]
+fn pen_alt_draft_convert_keeps_its_selection_on_the_committed_shape() {
+    let mut app = app(Tool::Pen);
+    app.ui.tool_options.vector_mode = "shape".into();
+    for p in [[40.0, 40.0], [100.0, 40.0], [160.0, 40.0]] {
+        click(&mut app, p, Modifiers::NONE);
+    }
+    drag(&mut app, [100.0, 40.0], [100.0, 70.0], Modifiers::ALT);
+    assert_eq!(app.ui.direct_selection.target, Some(PathRef::Pen));
+    crate::vector_ui::pen_commit(&mut app, false);
+    assert_eq!(app.ui.pen, None);
+    let id = app.session.active().unwrap().active_layer.expect("a new shape layer").0;
+    assert_eq!(app.ui.direct_selection.target, Some(PathRef::Layer(id)));
+    assert_eq!(app.ui.direct_selection.anchors, vec![[0, 1]], "the converted shape anchor keeps its handles visible");
+    assert!(super::still_valid(&app, &app.ui.direct_selection));
+    let k = app.run("shape.info", json!({"layer": id})).unwrap()["path"]["subpaths"][0]["knots"][1].clone();
+    assert_eq!((k["in"].clone(), k["out"].clone()), (json!([100.0, 10.0]), json!([100.0, 70.0])));
 }
 
 #[test]
